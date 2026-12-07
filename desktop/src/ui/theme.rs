@@ -361,6 +361,7 @@ pub fn restore_ui_fonts(ctx: &egui::Context, loaded_mask: u8) {
 
 fn apply_system_fonts(ctx: &egui::Context, script_mask: u8, include_ui_symbols: bool) {
     ctx.set_fonts(build_font_definitions(script_mask, include_ui_symbols));
+    crate::ui::display_text::clear_wrapped_text_cache(ctx);
 }
 
 fn build_font_definitions(script_mask: u8, include_ui_symbols: bool) -> FontDefinitions {

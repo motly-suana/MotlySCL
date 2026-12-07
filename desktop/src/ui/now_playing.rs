@@ -11,7 +11,7 @@ use crate::api::lyrics::TrackLyrics;
 use crate::artwork::ArtworkCache;
 use crate::i18n::{tr, view_artist_profile_tip, Language};
 use crate::models::{StreamQuality, Track};
-use crate::ui::display_text::{display_rich_text, display_text};
+use crate::ui::display_text::{display_rich_text, display_tooltip, needs_arabic_layout};
 use crate::ui::icons::{
     paint_heart, paint_lucide, LUCIDE_CHEVRON_DOWN, LUCIDE_COPY, LUCIDE_SHUFFLE, LUCIDE_TRASH,
 };
@@ -258,10 +258,11 @@ pub fn render_now_playing(ui: &mut Ui, props: NowPlayingProps<'_>) -> NowPlaying
                                 ))
                                 .sense(Sense::click()),
                             )
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text(display_text(
-                                &view_artist_profile_tip(props.lang, &track.artist),
-                            ));
+                            .on_hover_cursor(CursorIcon::PointingHand);
+                        let resp = display_tooltip(
+                            resp,
+                            &view_artist_profile_tip(props.lang, &track.artist),
+                        );
                         if resp.hovered() {
                             ui.painter().line_segment(
                                 [
@@ -524,15 +525,26 @@ pub fn render_now_playing(ui: &mut Ui, props: NowPlayingProps<'_>) -> NowPlaying
                                 } else {
                                     semibold(15.5)
                                 };
+                                let shaped = needs_arabic_layout(&line.text);
+                                let selectable = !shaped && ui.style().interaction.selectable_labels;
                                 let resp = ui
                                     .add(
                                         egui::Label::new(display_rich_text(
                                             ui, &line.text, font, col,
                                         ))
                                         .wrap()
+                                        .selectable(selectable)
                                         .sense(Sense::click()),
                                     )
                                     .on_hover_cursor(CursorIcon::PointingHand);
+                                if shaped {
+                                    resp.context_menu(|ui| {
+                                        if ui.button(s.lyrics_copy_line).clicked() {
+                                            ui.ctx().copy_text(line.text.clone());
+                                            ui.close();
+                                        }
+                                    });
+                                }
                                 if is_active {
                                     let bar = Rect::from_min_size(
                                         pos2(resp.rect.left() - 8.0, resp.rect.top() + 2.0),
@@ -554,6 +566,13 @@ pub fn render_now_playing(ui: &mut Ui, props: NowPlayingProps<'_>) -> NowPlaying
                         .auto_shrink([false, false])
                         .show(&mut rui, |ui| {
                             ui.add_space(8.0);
+                            let shaped = needs_arabic_layout(plain);
+                            if shaped && ui.button(s.lyrics_copy).clicked() {
+                                ui.ctx().copy_text(plain.clone());
+                            }
+                            // egui's label selection would copy the visual-order glyphs.
+                            // The copy button sends the source string in reading order.
+                            let selectable = !shaped && ui.style().interaction.selectable_labels;
                             ui.add(
                                 egui::Label::new(display_rich_text(
                                     ui,
@@ -561,7 +580,8 @@ pub fn render_now_playing(ui: &mut Ui, props: NowPlayingProps<'_>) -> NowPlaying
                                     regular(15.0),
                                     TEXT_PRIMARY,
                                 ))
-                                .wrap(),
+                                .wrap()
+                                .selectable(selectable),
                             );
                             ui.add_space(32.0);
                         });

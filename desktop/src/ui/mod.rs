@@ -3172,11 +3172,14 @@ impl MotlyApp {
             egui::Id::new("motly_toast"),
         ));
         let max_w = (screen.width() * 0.45).clamp(200.0, 420.0);
+        let text_width = max_w - 34.0;
+        let font = semibold(12.5);
+        let text = display_text::wrapped_display_text(ctx, &toast.message, &font, text_width);
         let mut job = egui::text::LayoutJob::single_section(
-            display_text::display_text(&toast.message).into_owned(),
-            egui::text::TextFormat::simple(semibold(12.5), with_alpha(TEXT_PRIMARY, alpha)),
+            text,
+            egui::text::TextFormat::simple(font, with_alpha(TEXT_PRIMARY, alpha)),
         );
-        job.wrap.max_width = max_w - 34.0;
+        job.wrap.max_width = text_width;
         let galley = ctx.fonts_mut(|f| f.layout_job(job));
         let box_size = galley.size() + egui::vec2(34.0, 18.0);
         let rect = egui::Rect::from_min_size(

@@ -12,7 +12,7 @@ use crate::i18n::{
     back_to_tip, playlist_subtitle, tr, tracks_count, view_artist_profile_tip, Language,
 };
 use crate::models::{Playlist, StreamQuality, Track};
-use crate::ui::display_text::{display_rich_text, display_text, elided_text};
+use crate::ui::display_text::{display_rich_text, display_text, display_tooltip, elided_text};
 use crate::ui::icons::{
     paint_heart, paint_lucide, paint_music_placeholder, paint_play, LUCIDE_PLUS, LUCIDE_X,
 };
@@ -965,8 +965,8 @@ pub fn track_row(
         let art_click_r = artist_rect.expand2(vec2(2.0, 2.0));
         let art_link = ui
             .interact(art_click_r, id.with("artist_link"), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(display_text(&view_artist_profile_tip(lang, &track.artist)));
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let art_link = display_tooltip(art_link, &view_artist_profile_tip(lang, &track.artist));
         if art_link.hovered() {
             ui.painter().line_segment(
                 [
@@ -1174,9 +1174,10 @@ pub fn render_playlist_detail(
 
     ui.horizontal(|ui| {
         let (br, bresp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
-        let bresp = bresp
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(back_to_tip(lang, back_label));
+        let bresp = display_tooltip(
+            bresp.on_hover_cursor(CursorIcon::PointingHand),
+            &back_to_tip(lang, back_label),
+        );
         ui.painter().circle_filled(
             br.center(),
             15.0,
@@ -1194,11 +1195,7 @@ pub fn render_playlist_detail(
             act.back = true;
         }
         ui.add_space(6.0);
-        ui.label(
-            egui::RichText::new(back_label)
-                .font(semibold(13.5))
-                .color(TEXT_SECONDARY),
-        );
+        ui.label(display_rich_text(ui, back_label, semibold(13.5), TEXT_SECONDARY));
     });
     ui.add_space(12.0);
 
@@ -1230,8 +1227,8 @@ pub fn render_playlist_detail(
                             )
                             .sense(Sense::click()),
                         )
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text(display_text(&view_artist_profile_tip(lang, &pl.creator)));
+                        .on_hover_cursor(CursorIcon::PointingHand);
+                    let cresp = display_tooltip(cresp, &view_artist_profile_tip(lang, &pl.creator));
                     if cresp.hovered() {
                         ui.painter().line_segment(
                             [

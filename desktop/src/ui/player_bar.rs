@@ -14,7 +14,7 @@ use crate::artwork::ArtworkCache;
 use crate::audio::PlaybackSnapshot;
 use crate::i18n::{tr, view_artist_profile_tip, Language};
 use crate::models::{RepeatMode, StreamQuality, Track};
-use crate::ui::display_text::display_text;
+use crate::ui::display_text::display_tooltip;
 use crate::ui::icons::{
     paint_heart, paint_lucide, paint_pause, paint_play, paint_repeat_one, LUCIDE_CAST,
     LUCIDE_CHEVRON_DOWN, LUCIDE_CHEVRON_UP, LUCIDE_MIC, LUCIDE_PIP, LUCIDE_QUEUE, LUCIDE_REPEAT,
@@ -535,10 +535,11 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
                                 Id::new(("motly_bar_artist", track.id)),
                                 Sense::click(),
                             )
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text(display_text(
-                                &view_artist_profile_tip(props.lang, &track.artist),
-                            ));
+                            .on_hover_cursor(CursorIcon::PointingHand);
+                        let aresp = display_tooltip(
+                            aresp,
+                            &view_artist_profile_tip(props.lang, &track.artist),
+                        );
                         if aresp.hovered() {
                             ui.painter().line_segment(
                                 [
