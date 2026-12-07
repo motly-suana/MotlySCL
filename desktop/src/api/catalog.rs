@@ -490,21 +490,18 @@ impl SoundCloudClient {
                     None,
                 ),
             );
-            let mut items = Vec::new();
-            if let Ok(r) = own {
-                items.extend(r.collection.into_iter().map(|p| (p.into_raw(), false)));
-            }
-            if let Ok(r) = liked {
-                items.extend(r.collection.into_iter().map(|p| (p.into_raw(), false)));
-            }
-            if !items.is_empty() {
-                let mut pls = map_playlists_from_dtos(items);
-                for pl in &mut pls {
-                    if !pl.tracks.is_empty() && pl.tracks.len() <= 50 {
-                        self.hydrate_stub_or_preview_tracks(&mut pl.tracks).await;
+            match resolve_oauth_playlists_outcome(own, liked) {
+                OAuthPlaylistsOutcome::Loaded(items) => {
+                    let mut pls = map_playlists_from_dtos(items);
+                    for pl in &mut pls {
+                        if !pl.tracks.is_empty() && pl.tracks.len() <= 50 {
+                            self.hydrate_stub_or_preview_tracks(&mut pl.tracks).await;
+                        }
                     }
+                    return Ok(pls);
                 }
-                return Ok(pls);
+                OAuthPlaylistsOutcome::Unauthorized(err) => return Err(err),
+                OAuthPlaylistsOutcome::FallbackPublic => {}
             }
         }
 
@@ -759,6 +756,35 @@ impl SoundCloudClient {
     }
 }
 
+#[derive(Debug)]
+enum OAuthPlaylistsOutcome {
+    Loaded(Vec<(RawPlaylistDto, bool)>),
+    Unauthorized(String),
+    FallbackPublic,
+}
+
+fn resolve_oauth_playlists_outcome(
+    own: Result<PagedPlaylistPageResponse, String>,
+    liked: Result<PagedPlaylistPageResponse, String>,
+) -> OAuthPlaylistsOutcome {
+    if own.is_ok() || liked.is_ok() {
+        let mut items = Vec::new();
+        if let Ok(r) = own {
+            items.extend(r.collection.into_iter().map(|p| (p.into_raw(), false)));
+        }
+        if let Ok(r) = liked {
+            items.extend(r.collection.into_iter().map(|p| (p.into_raw(), false)));
+        }
+        return OAuthPlaylistsOutcome::Loaded(items);
+    }
+    for err in [own.err(), liked.err()].into_iter().flatten() {
+        if crate::api::auth::is_unauthorized_auth_error(&err) {
+            return OAuthPlaylistsOutcome::Unauthorized(err);
+        }
+    }
+    OAuthPlaylistsOutcome::FallbackPublic
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -862,5 +888,32 @@ mod tests {
         assert!(!is_soundcloud_url("https://evil.com/soundcloud.com/a"));
         assert!(!is_soundcloud_url("https://127.0.0.1/tracks/1"));
         assert!(!is_soundcloud_url("not a url"));
+    }
+
+    #[test]
+    fn oauth_empty_playlists_do_not_fall_back_to_anonymous_api() {
+        let empty = || PagedPlaylistPageResponse {
+            collection: Vec::new(),
+        };
+        match resolve_oauth_playlists_outcome(Ok(empty()), Ok(empty())) {
+            OAuthPlaylistsOutcome::Loaded(items) => assert!(items.is_empty()),
+            other => panic!("expected Loaded(empty), got {other:?}"),
+        }
+
+        match resolve_oauth_playlists_outcome(
+            Err("HTTP 401 Unauthorized".to_string()),
+            Err("HTTP 401 Unauthorized".to_string()),
+        ) {
+            OAuthPlaylistsOutcome::Unauthorized(e) => assert!(e.contains("401")),
+            other => panic!("expected Unauthorized, got {other:?}"),
+        }
+
+        match resolve_oauth_playlists_outcome(
+            Err("Network error: timeout".to_string()),
+            Err("HTTP 502 Bad Gateway".to_string()),
+        ) {
+            OAuthPlaylistsOutcome::FallbackPublic => {}
+            other => panic!("expected FallbackPublic, got {other:?}"),
+        }
     }
 }

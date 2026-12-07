@@ -26,6 +26,7 @@ use crossbeam_channel::{Receiver, Sender};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
+use crate::api::auth::is_unauthorized_auth_error;
 use crate::api::catalog::{is_soundcloud_url, ResolvedSoundCloudUrl};
 use crate::api::importer::{
     extract_playlist_seeds, load_imported_playlists, match_seeds_on_soundcloud,
@@ -1193,6 +1194,50 @@ impl MotlyApp {
         self.trigger_verify_auth();
     }
 
+    /// Clears dead/revoked saved credentials and cached account library after a
+    /// definitive HTTP 401 Unauthorized response so startup does not dead-loop
+    /// 401 errors forever while pretending the user is still signed in.
+    fn clear_expired_auth_session(&mut self) {
+        self.oauth_cancel.store(true, Ordering::Release);
+        self.oauth_flow_gen = self.oauth_flow_gen.wrapping_add(1);
+        self.auth_session_gen = self.auth_session_gen.wrapping_add(1);
+        self.oauth_waiting_url = None;
+        self.oauth_waiting_host = None;
+        self.auth_busy = false;
+        self.user = None;
+        self.show_token_plain = false;
+        self.config.oauth_token = None;
+        self.config.oauth_session_id = None;
+        self.config.oauth_api_host = None;
+        self.has_session_auth = false;
+        self.token_pending_persist = false;
+        crate::platform::secrets::delete_secret("oauth_token");
+        crate::platform::secrets::delete_secret("oauth_session_id");
+        clear_library_cache(&self.cfg_path);
+        self.save_config();
+        let _ = std::fs::remove_file(self.cfg_path.with_extension("json.bak"));
+        self.likes_tracks.clear();
+        self.likes_tracks.shrink_to_fit();
+        self.likes_rev = self.likes_rev.wrapping_add(1);
+        self.likes_filtered_cache = None;
+        self.likes_next_href = None;
+        self.likes_busy = false;
+        self.playlists_busy = false;
+        self.playlists = self.imported_playlists.clone();
+        if self
+            .selected_playlist_id
+            .is_some_and(|id| !self.playlists.iter().any(|p| p.id == id))
+        {
+            self.selected_playlist_id = None;
+        }
+        let client = self.client.clone();
+        self.rt.block_on(async {
+            client.set_oauth_token(None).await;
+            client.set_oauth_session_id(None).await;
+            client.set_oauth_api_host(None).await;
+        });
+    }
+
     fn logout(&mut self, ctx: &egui::Context) {
         self.oauth_cancel.store(true, Ordering::Release);
         self.oauth_flow_gen = self.oauth_flow_gen.wrapping_add(1);
@@ -2317,8 +2362,6 @@ impl MotlyApp {
                     self.auth_busy = false;
                     self.oauth_waiting_url = None;
                     self.oauth_waiting_host = None;
-                    self.auth_error = Some(error.clone());
-                    self.show_toast(ctx, ToastKind::Error, error);
                     if self.token_pending_persist {
                         // The manually entered token is invalid: drop it
                         // from config, client and disk so the next start
@@ -2331,7 +2374,23 @@ impl MotlyApp {
                         let client = self.client.clone();
                         self.rt.block_on(async {
                             client.set_oauth_token(None).await;
+                            client.set_oauth_session_id(None).await;
+                            client.set_oauth_api_host(None).await;
                         });
+                        self.auth_error = Some(error.clone());
+                        self.show_toast(ctx, ToastKind::Error, error);
+                    } else if is_unauthorized_auth_error(&error) {
+                        // Saved credentials were definitively rejected (HTTP 401):
+                        // clear them and the cached account snapshot once so the app
+                        // does not repeat 401 on every relaunch while looking signed in.
+                        // Transient errors (offline / 5xx / timeout) preserve saved auth.
+                        self.clear_expired_auth_session();
+                        let msg = tr(self.config.language).toast_session_expired.to_string();
+                        self.auth_error = Some(msg.clone());
+                        self.show_toast(ctx, ToastKind::Error, msg);
+                    } else {
+                        self.auth_error = Some(error.clone());
+                        self.show_toast(ctx, ToastKind::Error, error);
                     }
                 }
                 AppEvent::OAuthLoginUrlReady {

@@ -279,6 +279,17 @@ pub(crate) fn map_scnative_me(val: &serde_json::Value) -> Result<User, String> {
     })
 }
 
+/// Returns `true` when an auth/API error string represents a definitive HTTP 401
+/// Unauthorized rejection (expired, revoked, or invalid credential) rather than a
+/// transient network outage, timeout, or server 5xx error.
+pub fn is_unauthorized_auth_error(error: &str) -> bool {
+    let trimmed = error.trim();
+    trimmed == "HTTP 401"
+        || trimmed.starts_with("HTTP 401 ")
+        || trimmed.starts_with("HTTP 401:")
+        || trimmed.contains("401 Unauthorized")
+}
+
 impl SoundCloudClient {
     /// Verifies either the direct `oauth_token` (`api-v2`) or the OAuth `session_id`
     /// and returns the authenticated user profile.
@@ -361,5 +372,24 @@ mod tests {
             oauth_user.subscription_plan.as_deref(),
             Some("SoundCloud Go+")
         );
+    }
+
+    #[test]
+    fn detects_only_definitive_401_auth_errors() {
+        assert!(is_unauthorized_auth_error("HTTP 401 Unauthorized"));
+        assert!(is_unauthorized_auth_error(
+            "HTTP 401 Unauthorized: invalid_session"
+        ));
+        assert!(is_unauthorized_auth_error("HTTP 401"));
+        assert!(is_unauthorized_auth_error(
+            "Failed to load profile after sign-in: HTTP 401 Unauthorized"
+        ));
+
+        assert!(!is_unauthorized_auth_error("Network error: connection refused"));
+        assert!(!is_unauthorized_auth_error("HTTP 502 Bad Gateway"));
+        assert!(!is_unauthorized_auth_error("HTTP 503 Service Unavailable"));
+        assert!(!is_unauthorized_auth_error("HTTP 429 Too Many Requests"));
+        assert!(!is_unauthorized_auth_error("HTTP 403 Forbidden"));
+        assert!(!is_unauthorized_auth_error("OAuth API unreachable"));
     }
 }
