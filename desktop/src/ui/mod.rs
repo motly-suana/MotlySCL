@@ -1,6 +1,7 @@
 pub mod backdrop;
 #[cfg(feature = "demo-capture")]
 pub mod demo;
+mod display_text;
 pub mod icons;
 pub mod login_view;
 pub mod main_view;
@@ -3172,7 +3173,7 @@ impl MotlyApp {
         ));
         let max_w = (screen.width() * 0.45).clamp(200.0, 420.0);
         let mut job = egui::text::LayoutJob::single_section(
-            toast.message.clone(),
+            display_text::display_text(&toast.message).into_owned(),
             egui::text::TextFormat::simple(semibold(12.5), with_alpha(TEXT_PRIMARY, alpha)),
         );
         job.wrap.max_width = max_w - 34.0;

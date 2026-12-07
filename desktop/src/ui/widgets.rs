@@ -12,6 +12,7 @@ use crate::i18n::{
     back_to_tip, playlist_subtitle, tr, tracks_count, view_artist_profile_tip, Language,
 };
 use crate::models::{Playlist, StreamQuality, Track};
+use crate::ui::display_text::{display_rich_text, display_text, elided_text};
 use crate::ui::icons::{
     paint_heart, paint_lucide, paint_music_placeholder, paint_play, LUCIDE_PLUS, LUCIDE_X,
 };
@@ -507,7 +508,7 @@ pub fn text_elided(
     max_width: f32,
 ) -> Rect {
     let mut job = egui::text::LayoutJob::single_section(
-        text.to_string(),
+        elided_text(ui.ctx(), text, &font, max_width.max(12.0)),
         egui::text::TextFormat::simple(font, color),
     );
     job.wrap = egui::text::TextWrapping::truncate_at_width(max_width.max(12.0));
@@ -965,7 +966,7 @@ pub fn track_row(
         let art_link = ui
             .interact(art_click_r, id.with("artist_link"), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(view_artist_profile_tip(lang, &track.artist));
+            .on_hover_text(display_text(&view_artist_profile_tip(lang, &track.artist)));
         if art_link.hovered() {
             ui.painter().line_segment(
                 [
@@ -1217,24 +1218,20 @@ pub fn render_playlist_detail(
                 .font(semibold(10.5))
                 .color(TEXT_MUTED),
             );
-            ui.label(
-                egui::RichText::new(&pl.title)
-                    .font(bold(24.0))
-                    .color(TEXT_PRIMARY),
-            );
+            ui.label(display_rich_text(ui, &pl.title, bold(24.0), TEXT_PRIMARY));
             ui.horizontal(|ui| {
                 if let Some(cid) = pl.creator_id.filter(|&id| id > 0) {
                     let cresp = ui
                         .add(
                             egui::Label::new(
-                                egui::RichText::new(&pl.creator)
+                                egui::RichText::new(display_text(&pl.creator))
                                     .font(semibold(13.0))
                                     .color(TEXT_SECONDARY),
                             )
                             .sense(Sense::click()),
                         )
                         .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text(view_artist_profile_tip(lang, &pl.creator));
+                        .on_hover_text(display_text(&view_artist_profile_tip(lang, &pl.creator)));
                     if cresp.hovered() {
                         ui.painter().line_segment(
                             [
@@ -1249,7 +1246,7 @@ pub fn render_playlist_detail(
                     }
                 } else {
                     ui.label(
-                        egui::RichText::new(&pl.creator)
+                        egui::RichText::new(display_text(&pl.creator))
                             .font(regular(13.0))
                             .color(TEXT_SECONDARY),
                     );

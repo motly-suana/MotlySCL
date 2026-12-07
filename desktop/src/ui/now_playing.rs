@@ -11,6 +11,7 @@ use crate::api::lyrics::TrackLyrics;
 use crate::artwork::ArtworkCache;
 use crate::i18n::{tr, view_artist_profile_tip, Language};
 use crate::models::{StreamQuality, Track};
+use crate::ui::display_text::{display_rich_text, display_text};
 use crate::ui::icons::{
     paint_heart, paint_lucide, LUCIDE_CHEVRON_DOWN, LUCIDE_COPY, LUCIDE_SHUFFLE, LUCIDE_TRASH,
 };
@@ -237,26 +238,30 @@ pub fn render_now_playing(ui: &mut Ui, props: NowPlayingProps<'_>) -> NowPlaying
 
                     ui.add_space(if art_side < 140.0 { 12.0 } else { 20.0 });
                     ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(&track.title)
-                                .font(bold(if art_side < 140.0 { 18.0 } else { 21.0 }))
-                                .color(TEXT_PRIMARY),
-                        )
+                        egui::Label::new(display_rich_text(
+                            ui,
+                            &track.title,
+                            bold(if art_side < 140.0 { 18.0 } else { 21.0 }),
+                            TEXT_PRIMARY,
+                        ))
                         .wrap(),
                     );
                     ui.add_space(4.0);
                     if let Some(aid) = track.artist_id.filter(|&id| id > 0) {
-                        let resp = ui
-                            .add(
-                                egui::Label::new(
-                                    egui::RichText::new(&track.artist)
-                                        .font(regular(14.5))
-                                        .color(TEXT_SECONDARY),
-                                )
+                        let resp =
+                            ui.add(
+                                egui::Label::new(display_rich_text(
+                                    ui,
+                                    &track.artist,
+                                    regular(14.5),
+                                    TEXT_SECONDARY,
+                                ))
                                 .sense(Sense::click()),
                             )
                             .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text(view_artist_profile_tip(props.lang, &track.artist));
+                            .on_hover_text(display_text(
+                                &view_artist_profile_tip(props.lang, &track.artist),
+                            ));
                         if resp.hovered() {
                             ui.painter().line_segment(
                                 [
@@ -270,11 +275,12 @@ pub fn render_now_playing(ui: &mut Ui, props: NowPlayingProps<'_>) -> NowPlaying
                             action.open_artist = Some(aid);
                         }
                     } else {
-                        ui.label(
-                            egui::RichText::new(&track.artist)
-                                .font(regular(14.5))
-                                .color(TEXT_SECONDARY),
-                        );
+                        ui.label(display_rich_text(
+                            ui,
+                            &track.artist,
+                            regular(14.5),
+                            TEXT_SECONDARY,
+                        ));
                     }
                     if let Some(age) = track
                         .created_at
@@ -513,12 +519,16 @@ pub fn render_now_playing(ui: &mut Ui, props: NowPlayingProps<'_>) -> NowPlaying
                                 } else {
                                     TEXT_SECONDARY
                                 };
-                                let font = if is_active { bold(19.0) } else { semibold(15.5) };
+                                let font = if is_active {
+                                    bold(19.0)
+                                } else {
+                                    semibold(15.5)
+                                };
                                 let resp = ui
                                     .add(
-                                        egui::Label::new(
-                                            egui::RichText::new(&line.text).font(font).color(col),
-                                        )
+                                        egui::Label::new(display_rich_text(
+                                            ui, &line.text, font, col,
+                                        ))
                                         .wrap()
                                         .sense(Sense::click()),
                                     )
@@ -545,11 +555,12 @@ pub fn render_now_playing(ui: &mut Ui, props: NowPlayingProps<'_>) -> NowPlaying
                         .show(&mut rui, |ui| {
                             ui.add_space(8.0);
                             ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(plain)
-                                        .font(regular(15.0))
-                                        .color(TEXT_PRIMARY),
-                                )
+                                egui::Label::new(display_rich_text(
+                                    ui,
+                                    plain,
+                                    regular(15.0),
+                                    TEXT_PRIMARY,
+                                ))
                                 .wrap(),
                             );
                             ui.add_space(32.0);
