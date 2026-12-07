@@ -11,6 +11,7 @@ use egui::{
 use crate::artwork::ArtworkCache;
 use crate::i18n::{followers_tracks, profile_stats_line, tr, Language};
 use crate::models::{Playlist, ProfileTab, Track, UserProfile};
+use crate::ui::display_text::{display_rich_text, display_text};
 use crate::ui::icons::{
     paint_lucide, LUCIDE_CHECK, LUCIDE_CHEVRON_LEFT, LUCIDE_EXTERNAL_LINK, LUCIDE_REFRESH,
 };
@@ -434,20 +435,25 @@ pub fn render_profile_view(ui: &mut Ui, props: ProfileViewProps<'_>) -> ProfileV
                         };
                         if let Some(l) = loc {
                             ui.add_space(6.0);
-                            ui.label(egui::RichText::new(l).font(regular(11.5)).color(TEXT_MUTED));
+                            ui.label(
+                                egui::RichText::new(display_text(&l))
+                                    .font(regular(11.5))
+                                    .color(TEXT_MUTED),
+                            );
                         }
                     });
 
-                    ui.label(
-                        egui::RichText::new(profile_display_name(p))
-                            .font(bold(24.0))
-                            .color(TEXT_PRIMARY),
-                    );
+                    ui.label(display_rich_text(
+                        ui,
+                        profile_display_name(p),
+                        bold(24.0),
+                        TEXT_PRIMARY,
+                    ));
                     if !p.full_name.trim().is_empty()
                         && !p.full_name.trim().eq_ignore_ascii_case(p.username.trim())
                     {
                         ui.label(
-                            egui::RichText::new(format!("@{}", p.username))
+                            egui::RichText::new(display_text(&format!("@{}", p.username)))
                                 .font(regular(12.5))
                                 .color(TEXT_MUTED),
                         );
@@ -478,11 +484,12 @@ pub fn render_profile_view(ui: &mut Ui, props: ProfileViewProps<'_>) -> ProfileV
                             ui.add_space(4.0);
                             let suffix = if bio.chars().count() > 150 { "…" } else { "" };
                             ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(format!("{clean}{suffix}"))
-                                        .font(regular(12.0))
-                                        .color(TEXT_MUTED),
-                                )
+                                egui::Label::new(display_rich_text(
+                                    ui,
+                                    &format!("{clean}{suffix}"),
+                                    regular(12.0),
+                                    TEXT_MUTED,
+                                ))
                                 .wrap(),
                             );
                         }

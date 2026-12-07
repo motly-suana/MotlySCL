@@ -9,6 +9,7 @@ use crate::api::MOTLY_AUTH_API_HOST;
 use crate::config::AppConfig;
 use crate::i18n::{tr, Language};
 use crate::models::{LoginBrowserTab, User};
+use crate::ui::display_text::display_text;
 use crate::ui::settings_view::SettingsAction;
 use crate::ui::theme::{
     bold, glass, lerp_color, regular, semibold, with_alpha, ERROR_RED, GREEN_GO, TEXT_MUTED,
@@ -94,7 +95,7 @@ fn render_signed_in_profile(
         ui.add_space(8.0);
         ui.vertical(|ui| {
             ui.label(
-                egui::RichText::new(&u.username)
+                egui::RichText::new(display_text(&u.username))
                     .font(semibold(15.5))
                     .color(TEXT_PRIMARY),
             );

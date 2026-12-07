@@ -9,6 +9,7 @@ use egui::{
 use crate::artwork::ArtworkCache;
 use crate::i18n::{tr, tracks_count, update_available_label, Language};
 use crate::models::{NavTab, Playlist};
+use crate::ui::display_text::display_tooltip;
 use crate::ui::icons::{
     paint_brand_mark, paint_heart, paint_lucide, LUCIDE_COMPASS, LUCIDE_MENU, LUCIDE_PLAYLISTS,
     LUCIDE_QUEUE, LUCIDE_SEARCH, LUCIDE_SETTINGS, LUCIDE_X,
@@ -309,7 +310,7 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
                             }
                             resp = resp.on_hover_cursor(CursorIcon::PointingHand);
                             if is_rail {
-                                resp = resp.on_hover_text(&pl.title);
+                                resp = display_tooltip(resp, &pl.title);
                             }
                             let h = ease_out_cubic(anim_bool(
                                 ctx,

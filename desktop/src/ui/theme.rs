@@ -361,6 +361,7 @@ pub fn restore_ui_fonts(ctx: &egui::Context, loaded_mask: u8) {
 
 fn apply_system_fonts(ctx: &egui::Context, script_mask: u8, include_ui_symbols: bool) {
     ctx.set_fonts(build_font_definitions(script_mask, include_ui_symbols));
+    crate::ui::display_text::clear_wrapped_text_cache(ctx);
 }
 
 fn build_font_definitions(script_mask: u8, include_ui_symbols: bool) -> FontDefinitions {
@@ -586,6 +587,24 @@ fn build_font_definitions(script_mask: u8, include_ui_symbols: bool) -> FontDefi
         );
     }
 
+    // Keep the platform UI fonts first for line metrics and Latin text.
+    // The embedded fallback supplies Arabic presentation forms on every OS.
+    const ARABIC_FONT: &str = "fb_arabic";
+    defs.font_data.insert(
+        ARABIC_FONT.to_string(),
+        FontData::from_static(include_bytes!(
+            "../../assets/fonts/NotoSansArabic-Regular.ttf"
+        ))
+        .into(),
+    );
+    for chain in defs.families.values_mut() {
+        let index = chain
+            .iter()
+            .position(|name| name.starts_with("fb_"))
+            .unwrap_or(chain.len());
+        chain.insert(index, ARABIC_FONT.to_string());
+    }
+
     defs
 }
 
@@ -636,6 +655,20 @@ mod tests {
         assert_eq!(detect_script_mask("BTS (방탄소년단)") & SCRIPT_KR, SCRIPT_KR);
         assert_eq!(detect_script_mask("周杰倫 - 晴天") & SCRIPT_CN, SCRIPT_CN);
         assert_eq!(detect_script_mask("Night Drive 🌙✨") & SCRIPT_SYM, SCRIPT_SYM);
+    }
+
+    #[test]
+    fn base_font_set_can_draw_shaped_arabic_in_each_ui_weight() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(build_font_definitions(0, false));
+        let _ = ctx.run(Default::default(), |ctx| {
+            let visual = crate::ui::display_text::display_text("بَت سلام");
+            ctx.fonts_mut(|fonts| {
+                for font in [regular(14.0), semibold(14.0), bold(14.0)] {
+                    assert!(fonts.has_glyphs(&font, &visual), "{font:?}: {visual}");
+                }
+            });
+        });
     }
 
     #[test]
