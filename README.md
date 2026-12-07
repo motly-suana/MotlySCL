@@ -10,7 +10,7 @@
 
 <p>
   <a href="https://motlysuana.org"><img src="https://img.shields.io/badge/Website-motlysuana.org-FF5C1A?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Website" /></a>
-  <a href="https://github.com/motly-suana/MotlySCL/releases/latest"><img src="https://img.shields.io/badge/Release-v1.8.1-FF5C1A?style=for-the-badge" alt="Latest Release v1.8.1" /></a>
+  <a href="https://github.com/motly-suana/MotlySCL/releases/latest"><img src="docs/badge-release-en.svg" alt="Latest Release v1.8.1" /></a>
   <a href="desktop/Cargo.toml"><img src="https://img.shields.io/badge/Pure_Rust-OpenGL_%C2%B7_egui-18161F?style=for-the-badge&logo=rust&logoColor=FF5C1A" alt="Pure Rust OpenGL" /></a>
   <a href="#benchmarks--footprint"><img src="https://img.shields.io/badge/RAM-2.0%E2%80%938_MB_Tray_%C2%B7_%3C90_MB_Open-10B981?style=for-the-badge" alt="2.0–8 MB Tray RAM · Under 90 MB Open" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-5B62E8?style=for-the-badge" alt="GPL-3.0 License" /></a>
