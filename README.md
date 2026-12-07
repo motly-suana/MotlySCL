@@ -309,6 +309,7 @@ Thanks to everyone helping push native Rust performance and cross-platform polis
 - **[Bui Huy Hoang (`@dusk2608-cyber`)](https://github.com/dusk2608-cyber)** — Discover charts & Radio, 6 themes (OLED Pitch Black), Speed/Pitch Shift DSP, Synced LRCLib Lyrics, Floating Miniplayer, Playlist Importer & Win32 resize controls ([#2](https://github.com/motly-suana/MotlySCL/pull/2))
 - **[`@JVNECZKO`](https://github.com/JVNECZKO)** — Native macOS universal `.app` port, `NSStatusItem` Menu Bar tray & background playback, `MPNowPlayingInfoCenter` / `MPRemoteCommandCenter` media controls, Dock/Window menu integration, `ChaCha20-Poly1305` local credential store & legacy macOS key/config migration ([#5](https://github.com/motly-suana/MotlySCL/pull/5), [#7](https://github.com/motly-suana/MotlySCL/pull/7))
 - **[`@ra1n08`](https://github.com/ra1n08)** — Reported & isolated Linux Fedora 45 PipeWire master-volume routing, Chrome audio contention recovery, and single-instance duplicate window/tray fixes for `v1.7.10` ([#4](https://github.com/motly-suana/MotlySCL/issues/4))
+- **[Taha Chelly (`@taha3313`)](https://github.com/taha3313)** — Contextual Arabic text shaping & Unicode bidirectional (RTL/mixed-script) layout across desktop labels, lyrics copy preservation, and bundled Arabic-only `Noto Sans Arabic` subset ([#10](https://github.com/motly-suana/MotlySCL/pull/10))
 
 ---
 

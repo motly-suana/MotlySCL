@@ -273,6 +273,7 @@ Cảm ơn cộng đồng đã chung tay tối ưu hiệu năng Native Rust và m
 - **[Bui Huy Hoang (`@dusk2608-cyber`)](https://github.com/dusk2608-cyber)** — Khám phá & Radio, 6 Theme (gồm OLED Đen sâu), Speed/Pitch DSP, Lời bài hát đồng bộ LRCLib, Miniplayer nổi, Nhập Playlist & resize cửa sổ Win32 ([#2](https://github.com/motly-suana/MotlySCL/pull/2))
 - **[`@JVNECZKO`](https://github.com/JVNECZKO)** — Cổng macOS Universal `.app`, menu bar tray `NSStatusItem` & phát nền, điều khiển media `MPNowPlayingInfoCenter` / `MPRemoteCommandCenter`, tích hợp Dock/Window menu, mã hóa `ChaCha20-Poly1305` cục bộ & migrate key/config cũ atomic ([#5](https://github.com/motly-suana/MotlySCL/pull/5), [#7](https://github.com/motly-suana/MotlySCL/pull/7))
 - **[`@ra1n08`](https://github.com/ra1n08)** — Báo cáo & mô tả chi tiết lỗi định tuyến âm lượng tổng PipeWire trên Fedora 45, xung đột audio Chrome/YouTube và mở trùng cửa sổ/khay hệ thống được xử lý trong `v1.7.10` ([#4](https://github.com/motly-suana/MotlySCL/issues/4))
+- **[Taha Chelly (`@taha3313`)](https://github.com/taha3313)** — Sửa hiển thị chữ Ả Rập (nối nét ngữ cảnh & bố cục 2 chiều Unicode Bidi RTL/LTR) trên toàn bộ nhãn giao diện, giữ nguyên thứ tự gốc khi sao chép lời bài hát và nhúng font subset `Noto Sans Arabic` (~100 KB) ([#10](https://github.com/motly-suana/MotlySCL/pull/10))
 
 ---
 
