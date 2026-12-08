@@ -38,7 +38,7 @@ MotlySCL es un reproductor nativo de SoundCloud construido en Rust (`winit`, `gl
 | :--- | :--- | :--- | :--- |
 | **Memoria (Minimizado en bandeja)** | **2,0–8 MB** (`0%` CPU) | El navegador sigue residente | Chromium / WebView2 sigue residente |
 | **Memoria (Abierto / Reproduciendo)** | **< 90 MB** (típico `35–85 MB`) | Pestaña + JS VM + pila multimedia | Renderizador embebido + proceso de audio |
-| **Tamaño de descarga** | **10,47 MiB** (`.exe`) · **9,02 MiB** (AppImage) · **11,26 MiB** (`.dmg`) | Requiere navegador | Instalador completo del runtime |
+| **Tamaño de descarga** | **10,93 MiB** (`.exe`) · **9,18 MiB** (AppImage) · **11,62 MiB** (`.dmg`) | Requiere navegador | Instalador completo del runtime |
 | **Ejecuta un navegador dentro** | **No** (Rust nativo + OpenGL) | Sí | Sí |
 
 | Estado | Captura del Administrador de tareas de Windows |

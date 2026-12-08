@@ -38,7 +38,7 @@ MotlySCL là ứng dụng nghe nhạc SoundCloud viết thuần Rust (`winit`, `
 | :--- | :--- | :--- | :--- |
 | **RAM (Ẩn xuống khay hệ thống)** | **2.0–8 MB** (`0%` CPU) | Trình duyệt vẫn chạy nền | Chromium / WebView2 vẫn chạy nền |
 | **RAM (Mở cửa sổ / Đang phát)** | **Dưới 90 MB** (thường `35–85 MB`) | Tab trình duyệt + JS VM + media | Trình duyệt nhúng + tiến trình audio |
-| **Dung lượng tải** | **10.47 MiB** (`.exe`) · **9.02 MiB** (AppImage) · **11.26 MiB** (`.dmg`) | Cần trình duyệt | Bộ cài kèm runtime |
+| **Dung lượng tải** | **10.93 MiB** (`.exe`) · **9.18 MiB** (AppImage) · **11.62 MiB** (`.dmg`) | Cần trình duyệt | Bộ cài kèm runtime |
 | **Chạy trình duyệt bên trong** | **Không** (Rust + OpenGL) | Có | Có |
 
 | Trạng thái | Ảnh chụp thực tế Windows Task Manager |
