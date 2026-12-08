@@ -166,11 +166,20 @@ jobs:
           rm -rf release-verify release-appimage
           (cd release-dist && sha256sum -b motly-scl.exe MotlySCL-x86_64.AppImage MotlySCL-macos.dmg MotlySCL-macos.zip > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt && cat SHA256SUMS.txt)
 
+      - name: Checkout repository for release notes
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+          path: release-notes-repo
+          sparse-checkout: |
+            docs/releases
+
       - name: Publish or update GitHub Release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${{ inputs.tag || github.ref_name }}"
+          NOTES_FILE="release-notes-repo/docs/releases/${TAG}.md"
           if gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload "$TAG" -R "${{ github.repository }}" \
               release-dist/motly-scl.exe \
@@ -181,15 +190,31 @@ jobs:
               release-dist/THIRD_PARTY_NOTICES.md \
               release-dist/LICENSE \
               --clobber
+            if [ -f "$NOTES_FILE" ]; then
+              gh release edit "$TAG" -R "${{ github.repository }}" --title "MotlySCL $TAG" --notes-file "$NOTES_FILE"
+            fi
           else
-            gh release create "$TAG" -R "${{ github.repository }}" \
-              release-dist/motly-scl.exe \
-              release-dist/MotlySCL-x86_64.AppImage \
-              release-dist/MotlySCL-macos.dmg \
-              release-dist/MotlySCL-macos.zip \
-              release-dist/SHA256SUMS.txt \
-              release-dist/THIRD_PARTY_NOTICES.md \
-              release-dist/LICENSE \
-              --title "MotlySCL $TAG" \
-              --generate-notes
+            if [ -f "$NOTES_FILE" ]; then
+              gh release create "$TAG" -R "${{ github.repository }}" \
+                release-dist/motly-scl.exe \
+                release-dist/MotlySCL-x86_64.AppImage \
+                release-dist/MotlySCL-macos.dmg \
+                release-dist/MotlySCL-macos.zip \
+                release-dist/SHA256SUMS.txt \
+                release-dist/THIRD_PARTY_NOTICES.md \
+                release-dist/LICENSE \
+                --title "MotlySCL $TAG" \
+                --notes-file "$NOTES_FILE"
+            else
+              gh release create "$TAG" -R "${{ github.repository }}" \
+                release-dist/motly-scl.exe \
+                release-dist/MotlySCL-x86_64.AppImage \
+                release-dist/MotlySCL-macos.dmg \
+                release-dist/MotlySCL-macos.zip \
+                release-dist/SHA256SUMS.txt \
+                release-dist/THIRD_PARTY_NOTICES.md \
+                release-dist/LICENSE \
+                --title "MotlySCL $TAG" \
+                --generate-notes
+            fi
           fi
