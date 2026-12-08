@@ -151,6 +151,18 @@ impl RepeatMode {
             (Language::Vietnamese, Self::Off) => "Lặp: Tắt",
             (Language::Vietnamese, Self::All) => "Lặp: Tất cả",
             (Language::Vietnamese, Self::One) => "Lặp: Một bài",
+            (Language::German, Self::Off) => "Wiederholen: Aus",
+            (Language::German, Self::All) => "Wiederholen: Alle",
+            (Language::German, Self::One) => "Wiederholen: Eins",
+            (Language::Russian, Self::Off) => "Повтор: Выкл",
+            (Language::Russian, Self::All) => "Повтор: Все",
+            (Language::Russian, Self::One) => "Повтор: Один",
+            (Language::Spanish, Self::Off) => "Repetir: No",
+            (Language::Spanish, Self::All) => "Repetir: Todo",
+            (Language::Spanish, Self::One) => "Repetir: Una",
+            (Language::ChineseSimplified, Self::Off) => "循环：关闭",
+            (Language::ChineseSimplified, Self::All) => "循环：全部",
+            (Language::ChineseSimplified, Self::One) => "循环：单曲",
         }
     }
 }

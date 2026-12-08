@@ -644,6 +644,10 @@ pub fn build_demo(ctx: &egui::Context, artwork: &mut ArtworkCache) -> Option<Dem
     };
     let language = match std::env::var("MOTLY_DEMO_LANG").ok().as_deref() {
         Some("vi") => Language::Vietnamese,
+        Some("de") => Language::German,
+        Some("ru") => Language::Russian,
+        Some("es") => Language::Spanish,
+        Some("zh") | Some("zh-cn") | Some("zh_cn") => Language::ChineseSimplified,
         _ => Language::English,
     };
 

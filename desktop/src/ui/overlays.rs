@@ -312,7 +312,11 @@ pub fn render_quick_audio_popover(
                             for &mins in &[15u32, 30, 45, 60] {
                                 let label = match lang {
                                     Language::Vietnamese => format!("{mins}p"),
-                                    Language::English => format!("{mins}m"),
+                                    Language::Russian => format!("{mins} мин"),
+                                    Language::ChineseSimplified => format!("{mins} 分"),
+                                    Language::English | Language::German | Language::Spanish => {
+                                        format!("{mins}m")
+                                    }
                                 };
                                 let active = matches!(
                                     props.sleep_timer,
@@ -776,6 +780,58 @@ pub fn render_shortcuts_modal(
                     ("Ctrl + + / - / 0", "Phóng to / Thu nhỏ giao diện"),
                     ("Esc", "Đóng cửa sổ nổi / Now Playing"),
                     ("?  hoặc  Ctrl + /", "Mở bảng phím tắt này"),
+                ],
+                Language::German => &[
+                    ("Space", "Abspielen / Pause"),
+                    ("Ctrl + Left / Right", "Vorheriger / Nächster Titel"),
+                    ("Left / Right  oder  J / L", "-5 s / +5 s spulen"),
+                    ("M", "Stumm / Ton an"),
+                    ("Mausrad auf Lautstärke", "Lautstärke ±5%"),
+                    ("Ctrl + V", "SoundCloud-Link einfügen & öffnen"),
+                    ("Rechtsklick auf Titel", "Als Nächstes, Verschieben, Link kopieren"),
+                    ("Ctrl + M", "Miniplayer ein-/ausblenden"),
+                    ("Ctrl + + / - / 0", "Zoom vergrößern / verkleinern / zurücksetzen"),
+                    ("Esc", "Overlay / Aktuelle Wiedergabe schließen"),
+                    ("?  oder  Ctrl + /", "Tastaturkürzel anzeigen"),
+                ],
+                Language::Russian => &[
+                    ("Space", "Пуск / Пауза"),
+                    ("Ctrl + Left / Right", "Предыдущий / Следующий трек"),
+                    ("Left / Right  или  J / L", "Перемотка -5 с / +5 с"),
+                    ("M", "Без звука / Вкл. звук"),
+                    ("Колёсико на громкости", "Громкость ±5%"),
+                    ("Ctrl + V", "Вставить и открыть ссылку SoundCloud"),
+                    ("ПКМ по треку", "Следующим, Переместить, Копировать ссылку"),
+                    ("Ctrl + M", "Переключить мини-плеер"),
+                    ("Ctrl + + / - / 0", "Масштаб интерфейса"),
+                    ("Esc", "Закрыть окно / Экран плеера"),
+                    ("?  или  Ctrl + /", "Показать горячие клавиши"),
+                ],
+                Language::Spanish => &[
+                    ("Space", "Reproducir / Pausar"),
+                    ("Ctrl + Left / Right", "Pista anterior / siguiente"),
+                    ("Left / Right  o  J / L", "Retroceder / avanzar 5 s"),
+                    ("M", "Silenciar / Activar sonido"),
+                    ("Rueda en volumen", "Ajustar volumen ±5%"),
+                    ("Ctrl + V", "Pegar y abrir enlace de SoundCloud"),
+                    ("Clic derecho en pista", "Siguiente, Subir/Bajar, Copiar enlace"),
+                    ("Ctrl + M", "Alternar minireproductor flotante"),
+                    ("Ctrl + + / - / 0", "Zoom de interfaz"),
+                    ("Esc", "Cerrar ventana / Reproduciendo"),
+                    ("?  o  Ctrl + /", "Mostrar atajos"),
+                ],
+                Language::ChineseSimplified => &[
+                    ("Space", "播放 / 暂停"),
+                    ("Ctrl + Left / Right", "上一首 / 下一首"),
+                    ("Left / Right  或  J / L", "快退 / 快进 5 秒"),
+                    ("M", "静音 / 取消静音"),
+                    ("在音量条上滚动滚轮", "调节音量 ±5%"),
+                    ("Ctrl + V", "粘贴并直接打开 SoundCloud 链接"),
+                    ("右键点击曲目", "下一首播放、上下移动、复制链接"),
+                    ("Ctrl + M", "切换悬浮迷你播放器"),
+                    ("Ctrl + + / - / 0", "界面缩放 / 重置"),
+                    ("Esc", "关闭弹窗 / 正在播放界面"),
+                    ("?  或  Ctrl + /", "打开此快捷键面板"),
                 ],
                 Language::English => &[
                     ("Space", "Play / Pause"),

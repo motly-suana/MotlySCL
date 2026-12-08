@@ -96,6 +96,10 @@ pub fn format_relative_upload_age_at(raw: &str, now_secs: i64, lang: Language) -
         return Some(match lang {
             Language::English => "Just now".to_string(),
             Language::Vietnamese => "Vừa xong".to_string(),
+            Language::German => "Gerade eben".to_string(),
+            Language::Russian => "Только что".to_string(),
+            Language::Spanish => "Ahora mismo".to_string(),
+            Language::ChineseSimplified => "刚刚".to_string(),
         });
     }
     const MINUTE: i64 = 60;
@@ -110,36 +114,60 @@ pub fn format_relative_upload_age_at(raw: &str, now_secs: i64, lang: Language) -
         match lang {
             Language::English => format!("{m}m ago"),
             Language::Vietnamese => format!("{m} phút trước"),
+            Language::German => format!("vor {m} Min."),
+            Language::Russian => format!("{m} мин. назад"),
+            Language::Spanish => format!("hace {m} min"),
+            Language::ChineseSimplified => format!("{m} 分钟前"),
         }
     } else if diff < DAY {
         let h = diff / HOUR;
         match lang {
             Language::English => format!("{h}h ago"),
             Language::Vietnamese => format!("{h} giờ trước"),
+            Language::German => format!("vor {h} Std."),
+            Language::Russian => format!("{h} ч. назад"),
+            Language::Spanish => format!("hace {h} h"),
+            Language::ChineseSimplified => format!("{h} 小时前"),
         }
     } else if diff < WEEK {
         let d = diff / DAY;
         match lang {
             Language::English => format!("{d}d ago"),
             Language::Vietnamese => format!("{d} ngày trước"),
+            Language::German => format!("vor {d} T."),
+            Language::Russian => format!("{d} дн. назад"),
+            Language::Spanish => format!("hace {d} d"),
+            Language::ChineseSimplified => format!("{d} 天前"),
         }
     } else if diff < MONTH {
         let w = diff / WEEK;
         match lang {
             Language::English => format!("{w}w ago"),
             Language::Vietnamese => format!("{w} tuần trước"),
+            Language::German => format!("vor {w} Wo."),
+            Language::Russian => format!("{w} нед. назад"),
+            Language::Spanish => format!("hace {w} sem"),
+            Language::ChineseSimplified => format!("{w} 周前"),
         }
     } else if diff < YEAR {
         let mo = (diff / MONTH).max(1);
         match lang {
             Language::English => format!("{mo}mo ago"),
             Language::Vietnamese => format!("{mo} tháng trước"),
+            Language::German => format!("vor {mo} Mon."),
+            Language::Russian => format!("{mo} мес. назад"),
+            Language::Spanish => format!("hace {mo} mes"),
+            Language::ChineseSimplified => format!("{mo} 个月前"),
         }
     } else {
         let y = diff / YEAR;
         match lang {
             Language::English => format!("{y}y ago"),
             Language::Vietnamese => format!("{y} năm trước"),
+            Language::German => format!("vor {y} J."),
+            Language::Russian => format!("{y} г. назад"),
+            Language::Spanish => format!("hace {y} a"),
+            Language::ChineseSimplified => format!("{y} 年前"),
         }
     };
     Some(label)

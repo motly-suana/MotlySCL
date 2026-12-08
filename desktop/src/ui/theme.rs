@@ -326,19 +326,37 @@ fn insert_deduped_font(
 }
 
 fn load_system_fonts(ctx: &egui::Context) {
-    apply_system_fonts(ctx, 0, true);
+    apply_system_fonts(ctx, 0, true, false);
 }
 
 /// Ensures any newly encountered CJK / Emoji / non-Latin script fallback fonts are
 /// loaded lazily on demand. Returns `true` if the font atlas was updated.
-pub fn ensure_script_fonts(ctx: &egui::Context, loaded_mask: &mut u8, needed_mask: u8) -> bool {
+pub fn ensure_script_fonts(
+    ctx: &egui::Context,
+    loaded_mask: &mut u8,
+    needed_mask: u8,
+    prefer_cn: bool,
+) -> bool {
     let missing = needed_mask & !*loaded_mask;
     if missing == 0 {
         return false;
     }
     *loaded_mask |= missing;
-    apply_system_fonts(ctx, *loaded_mask, true);
+    apply_system_fonts(ctx, *loaded_mask, true, prefer_cn);
     true
+}
+
+/// Replaces the active script fallback mask with `target_mask` and rebuilds `egui`'s
+/// font atlas cleanly, immediately dropping unused script fonts (e.g. when switching
+/// away from Simplified Chinese) and clearing stale glyph/text caches.
+pub fn sync_script_fonts(
+    ctx: &egui::Context,
+    loaded_mask: &mut u8,
+    target_mask: u8,
+    prefer_cn: bool,
+) {
+    *loaded_mask = target_mask;
+    apply_system_fonts(ctx, target_mask, true, prefer_cn);
 }
 
 /// Drops heavy optional CJK / Emoji (and macOS symbol) fallback font buffers before
@@ -347,24 +365,37 @@ pub fn reset_heavy_script_fonts(ctx: &egui::Context, loaded_mask: &mut u8) {
     let was_loaded = *loaded_mask != 0;
     *loaded_mask = 0;
     if was_loaded || cfg!(target_os = "macos") {
-        apply_system_fonts(ctx, 0, false);
+        apply_system_fonts(ctx, 0, false, false);
     }
 }
 
 /// Restores platform symbol fallback fonts when waking from tray/minimize.
-pub fn restore_ui_fonts(ctx: &egui::Context, loaded_mask: u8) {
+pub fn restore_ui_fonts(ctx: &egui::Context, loaded_mask: u8, prefer_cn: bool) {
     #[cfg(target_os = "macos")]
-    apply_system_fonts(ctx, loaded_mask, true);
+    apply_system_fonts(ctx, loaded_mask, true, prefer_cn);
     #[cfg(not(target_os = "macos"))]
-    let _ = (ctx, loaded_mask);
+    let _ = (ctx, loaded_mask, prefer_cn);
 }
 
-fn apply_system_fonts(ctx: &egui::Context, script_mask: u8, include_ui_symbols: bool) {
-    ctx.set_fonts(build_font_definitions(script_mask, include_ui_symbols));
+fn apply_system_fonts(
+    ctx: &egui::Context,
+    script_mask: u8,
+    include_ui_symbols: bool,
+    prefer_cn: bool,
+) {
+    ctx.set_fonts(build_font_definitions(
+        script_mask,
+        include_ui_symbols,
+        prefer_cn,
+    ));
     crate::ui::display_text::clear_wrapped_text_cache(ctx);
 }
 
-fn build_font_definitions(script_mask: u8, include_ui_symbols: bool) -> FontDefinitions {
+fn build_font_definitions(
+    script_mask: u8,
+    include_ui_symbols: bool,
+    prefer_cn: bool,
+) -> FontDefinitions {
     let mut defs = FontDefinitions::empty();
     let mut seen_paths: HashMap<PathBuf, String> = HashMap::new();
 
@@ -435,87 +466,90 @@ fn build_font_definitions(script_mask: u8, include_ui_symbols: bool) -> FontDefi
             None
         };
 
-        let fallback_specs: &[(u8, &str, &[&str])] = &[
-            (
-                SCRIPT_JP,
-                "fb_jp",
-                &[
-                    r"C:\Windows\Fonts\YuGothR.ttc",
-                    r"C:\Windows\Fonts\meiryo.ttc",
-                    r"C:\Windows\Fonts\msgothic.ttc",
-                    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-                    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-                    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-                    "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
-                    "/System/Library/Fonts/Hiragino Sans GB.ttc",
-                    "/System/Library/Fonts/AquaKana.ttc",
-                ],
-            ),
-            (
-                SCRIPT_KR,
-                "fb_kr",
-                &[
-                    r"C:\Windows\Fonts\malgun.ttf",
-                    r"C:\Windows\Fonts\gulim.ttc",
-                    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-                    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-                    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-                    "/System/Library/Fonts/AppleSDGothicNeo.ttc",
-                ],
-            ),
-            (
-                SCRIPT_CN,
-                "fb_cn",
-                &[
-                    r"C:\Windows\Fonts\msyh.ttc",
-                    r"C:\Windows\Fonts\simhei.ttf",
-                    r"C:\Windows\Fonts\simsun.ttc",
-                    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-                    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-                    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-                    "/System/Library/Fonts/STHeiti Light.ttc",
-                    "/System/Library/Fonts/Supplemental/Songti.ttc",
-                    "/System/Library/Fonts/Hiragino Sans GB.ttc",
-                ],
-            ),
-            (
-                SCRIPT_SYM,
-                "fb_sym",
-                &[
-                    r"C:\Windows\Fonts\seguisym.ttf",
-                    r"C:\Windows\Fonts\seguiemj.ttf",
-                    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-                    "/System/Library/Fonts/ZapfDingbats.ttf",
-                    "/System/Library/Fonts/Menlo.ttc",
-                ],
-            ),
-            (
-                SCRIPT_INTL,
-                "fb_intl",
-                &[
-                    r"C:\Windows\Fonts\tahoma.ttf",
-                    r"C:\Windows\Fonts\arial.ttf",
-                    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-                    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-                    "/System/Library/Fonts/Supplemental/Arial.ttf",
-                ],
-            ),
+        const CN_PATHS: &[&str] = &[
+            r"C:\Windows\Fonts\msyh.ttc",
+            r"C:\Windows\Fonts\simhei.ttf",
+            r"C:\Windows\Fonts\simsun.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansSC-Regular.otf",
+            "/usr/share/fonts/noto-cjk/NotoSansSC-Regular.otf",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/wenquanyi/wqy-zenhei/wqy-zenhei.ttc",
+            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/STHeiti Light.ttc",
+            "/System/Library/Fonts/Supplemental/Songti.ttc",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
         ];
+        const JP_PATHS: &[&str] = &[
+            r"C:\Windows\Fonts\YuGothR.ttc",
+            r"C:\Windows\Fonts\meiryo.ttc",
+            r"C:\Windows\Fonts\msgothic.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+            "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+            "/System/Library/Fonts/AquaKana.ttc",
+        ];
+        const KR_PATHS: &[&str] = &[
+            r"C:\Windows\Fonts\malgun.ttf",
+            r"C:\Windows\Fonts\gulim.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+            "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+        ];
+        const SYM_PATHS: &[&str] = &[
+            r"C:\Windows\Fonts\seguisym.ttf",
+            r"C:\Windows\Fonts\seguiemj.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/System/Library/Fonts/ZapfDingbats.ttf",
+            "/System/Library/Fonts/Menlo.ttc",
+        ];
+        const INTL_PATHS: &[&str] = &[
+            r"C:\Windows\Fonts\tahoma.ttf",
+            r"C:\Windows\Fonts\arial.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+        ];
+
+        // When the UI language is Simplified Chinese, load the SC system font first
+        // so Hanzi render with authentic Simplified forms; otherwise keep JP first
+        // so Japanese tracks reuse Kanji without loading a second 20–45 MB CJK pack.
+        let fallback_specs: [(u8, &str, &[&str]); 5] = if prefer_cn {
+            [
+                (SCRIPT_CN, "fb_cn", CN_PATHS),
+                (SCRIPT_JP, "fb_jp", JP_PATHS),
+                (SCRIPT_KR, "fb_kr", KR_PATHS),
+                (SCRIPT_SYM, "fb_sym", SYM_PATHS),
+                (SCRIPT_INTL, "fb_intl", INTL_PATHS),
+            ]
+        } else {
+            [
+                (SCRIPT_JP, "fb_jp", JP_PATHS),
+                (SCRIPT_KR, "fb_kr", KR_PATHS),
+                (SCRIPT_CN, "fb_cn", CN_PATHS),
+                (SCRIPT_SYM, "fb_sym", SYM_PATHS),
+                (SCRIPT_INTL, "fb_intl", INTL_PATHS),
+            ]
+        };
 
         let mut fallbacks: Vec<String> = Vec::new();
         let mut loaded_jp_cjk = false;
         for (bit, key, paths) in fallback_specs {
-            if (script_mask & *bit) == 0 {
+            if (script_mask & bit) == 0 {
                 continue;
             }
             // Japanese system fonts (YuGothR.ttc, NotoSansCJK, Hiragino) already include
             // CJK Unified Ideographs (Kanji). Skip loading a second 20-45 MB Chinese TTC
-            // when a Japanese track triggers both SCRIPT_JP and SCRIPT_CN.
-            if *bit == SCRIPT_CN && loaded_jp_cjk {
+            // when a Japanese track triggers both SCRIPT_JP and SCRIPT_CN (unless UI is zh-CN).
+            if !prefer_cn && bit == SCRIPT_CN && loaded_jp_cjk {
                 continue;
             }
             if let Some(fb_key) = insert_deduped_font(&mut defs, &mut seen_paths, key, paths) {
-                if *bit == SCRIPT_JP {
+                if bit == SCRIPT_JP {
                     loaded_jp_cjk = true;
                 }
                 if !fallbacks.contains(&fb_key) {
@@ -660,7 +694,7 @@ mod tests {
     #[test]
     fn base_font_set_can_draw_shaped_arabic_in_each_ui_weight() {
         let ctx = egui::Context::default();
-        ctx.set_fonts(build_font_definitions(0, false));
+        ctx.set_fonts(build_font_definitions(0, false, false));
         let _ = ctx.run(Default::default(), |ctx| {
             let visual = crate::ui::display_text::display_text("بَت سلام");
             ctx.fonts_mut(|fonts| {
@@ -669,6 +703,33 @@ mod tests {
                 }
             });
         });
+    }
+
+    #[test]
+    fn base_font_set_renders_german_spanish_russian_with_zero_fallback_fonts() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(build_font_definitions(0, false, false));
+        let _ = ctx.run(Default::default(), |ctx| {
+            ctx.fonts_mut(|fonts| {
+                for sample in [
+                    "Einstellungen · Lautstärke · Schließen",
+                    "Añadir · Álbum · Configuración",
+                    "Настройки · Поиск · Плейлисты",
+                ] {
+                    assert!(fonts.has_glyphs(&regular(14.0), sample), "missing glyphs for {sample}");
+                }
+            });
+        });
+    }
+
+    #[test]
+    fn sync_script_fonts_evicts_unused_script_bits_on_language_switch() {
+        let ctx = egui::Context::default();
+        let mut loaded = 0u8;
+        sync_script_fonts(&ctx, &mut loaded, SCRIPT_CN, true);
+        assert_eq!(loaded, SCRIPT_CN);
+        sync_script_fonts(&ctx, &mut loaded, 0, false);
+        assert_eq!(loaded, 0);
     }
 
     #[test]

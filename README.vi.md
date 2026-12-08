@@ -6,7 +6,9 @@
 
 **Trình nghe nhạc SoundCloud nhẹ cho Windows, Linux và macOS — viết bằng Rust.**
 
-[English](README.md) · [Tiếng Việt](README.vi.md) · [Trang chủ](https://motlysuana.org) · [Tải xuống](https://github.com/motly-suana/MotlySCL/releases/latest) · [Quyền riêng tư](PRIVACY.md) · [Bảo mật](SECURITY.md) · [Auth API](https://github.com/motly-suana/motly-auth-api)
+[English](README.md) · **Tiếng Việt** · [Deutsch](docs/i18n/README.de.md) · [Русский](docs/i18n/README.ru.md) · [Español](docs/i18n/README.es.md) · [简体中文](docs/i18n/README.zh-CN.md)
+
+[Trang chủ](https://motlysuana.org) · [Tải xuống](https://github.com/motly-suana/MotlySCL/releases/latest) · [Quyền riêng tư](PRIVACY.md) · [Bảo mật](SECURITY.md) · [Auth API](https://github.com/motly-suana/motly-auth-api)
 
 <p>
   <a href="https://motlysuana.org"><img src="https://img.shields.io/badge/Website-motlysuana.org-FF5C1A?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Trang chủ" /></a>

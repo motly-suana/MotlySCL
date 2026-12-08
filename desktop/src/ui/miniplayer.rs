@@ -81,6 +81,10 @@ pub fn render_miniplayer(ctx: &egui::Context, props: MiniplayerProps<'_>) -> Min
             .on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text(match props.lang {
                 Language::Vietnamese => "Đóng / Ẩn",
+                Language::German => "Schließen",
+                Language::Russian => "Закрыть",
+                Language::Spanish => "Cerrar",
+                Language::ChineseSimplified => "关闭",
                 Language::English => "Close",
             });
         if close_resp.hovered() {
@@ -102,6 +106,10 @@ pub fn render_miniplayer(ctx: &egui::Context, props: MiniplayerProps<'_>) -> Min
         let expand_r = Rect::from_min_size(pos2(close_r.left() - 28.0, inner.top()), Vec2::splat(24.0));
         let expand_tip = crate::i18n::keys(match props.lang {
             Language::Vietnamese => "Mở rộng cửa sổ đầy đủ (Ctrl+M)",
+            Language::German => "Vollbildfenster öffnen (Ctrl+M)",
+            Language::Russian => "Развернуть окно (Ctrl+M)",
+            Language::Spanish => "Expandir ventana completa (Ctrl+M)",
+            Language::ChineseSimplified => "展开完整窗口 (Ctrl+M)",
             Language::English => "Expand to full window (Ctrl+M)",
         });
         let expand_resp = ui

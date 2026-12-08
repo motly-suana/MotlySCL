@@ -1170,6 +1170,10 @@ fn render_discover_tab(
     let s = tr(lang);
     let title = match lang {
         Language::Vietnamese => "Khám phá âm nhạc",
+        Language::German => "Entdecken",
+        Language::Russian => "Обзор",
+        Language::Spanish => "Explorar",
+        Language::ChineseSimplified => "发现音乐",
         Language::English => "Discover",
     };
 
@@ -1219,6 +1223,10 @@ fn render_discover_tab(
         ui.add_space(4.0);
         let (trend_lbl, top_lbl) = match lang {
             Language::Vietnamese => ("Thịnh hành", "Top 50"),
+            Language::German => ("Im Trend", "Top 50"),
+            Language::Russian => ("В тренде", "Топ 50"),
+            Language::Spanish => ("Tendencias", "Top 50"),
+            Language::ChineseSimplified => ("热门趋势", "Top 50"),
             Language::English => ("Trending", "Top 50"),
         };
         if chip_toggle(ui, trend_lbl, kind == "trending", accent).clicked() && kind != "trending" {
@@ -1270,7 +1278,11 @@ fn render_discover_tab(
         for &(slug, en, vi) in genres {
             let lbl = match lang {
                 Language::Vietnamese => vi,
-                Language::English => en,
+                Language::German if slug == "all-music" => "Alle Genres",
+                Language::Russian if slug == "all-music" => "Вся музыка",
+                Language::Spanish if slug == "all-music" => "Toda la música",
+                Language::ChineseSimplified if slug == "all-music" => "全部音乐",
+                _ => en,
             };
             if chip_toggle(ui, lbl, genre == slug, accent).clicked() && genre != slug {
                 *genre = slug.to_string();
@@ -1298,6 +1310,10 @@ fn render_discover_tab(
                 title,
                 match lang {
                     Language::Vietnamese => "Bấm làm mới để tải bảng xếp hạng SoundCloud.",
+                    Language::German => "Klicke auf Aktualisieren, um SoundCloud-Charts zu laden.",
+                    Language::Russian => "Нажмите «Обновить», чтобы загрузить чарты SoundCloud.",
+                    Language::Spanish => "Pulsa actualizar para cargar las listas de SoundCloud.",
+                    Language::ChineseSimplified => "点击刷新以加载 SoundCloud 榜单。",
                     Language::English => "Click refresh to load SoundCloud charts.",
                 },
             );
@@ -1313,6 +1329,10 @@ fn render_discover_tab(
                 ui.label(
                     egui::RichText::new(match lang {
                         Language::Vietnamese => "Playlist gợi ý cho bạn",
+                        Language::German => "Empfohlene Playlists",
+                        Language::Russian => "Рекомендуемые плейлисты",
+                        Language::Spanish => "Playlists recomendadas",
+                        Language::ChineseSimplified => "推荐歌单",
                         Language::English => "Recommended Playlists",
                     })
                     .font(crate::ui::theme::semibold(15.5))
@@ -1339,6 +1359,10 @@ fn render_discover_tab(
                 ui.label(
                     egui::RichText::new(match lang {
                         Language::Vietnamese => "Bảng xếp hạng & Thịnh hành",
+                        Language::German => "Charts & Trends",
+                        Language::Russian => "Чарты и тренды",
+                        Language::Spanish => "Listas y tendencias",
+                        Language::ChineseSimplified => "榜单与热门",
                         Language::English => "Charts & Trending",
                     })
                     .font(crate::ui::theme::semibold(15.5))
@@ -1469,8 +1493,12 @@ fn render_playlists_tab(
         );
         if import_enabled {
             let import_lbl = match lang {
-                Language::Vietnamese => "+ Nhập Playlist (Spotify, Apple, Deezer...)",
-                Language::English => "+ Import Playlist (Spotify, Apple, Deezer...)",
+                Language::Vietnamese => "+ Nhập Playlist (YouTube, Spotify, Apple...)",
+                Language::German => "+ Playlist importieren (YouTube, Spotify...)",
+                Language::Russian => "+ Импорт плейлиста (YouTube, Spotify...)",
+                Language::Spanish => "+ Importar Playlist (YouTube, Spotify...)",
+                Language::ChineseSimplified => "+ 导入歌单（YouTube、Spotify 等）",
+                Language::English => "+ Import Playlist (YouTube, Spotify, Apple...)",
             };
             if chip_toggle(ui, import_lbl, *import_open, accent).clicked() {
                 *import_open = !*import_open;
@@ -1509,6 +1537,10 @@ fn render_playlists_tab(
                 ui.label(
                     egui::RichText::new(match lang {
                         Language::Vietnamese => "Đồng bộ Playlist từ YouTube, Spotify, Apple Music, Deezer, Tidal, Amazon Music, Resso",
+                        Language::German => "Playlist importieren von YouTube, Spotify, Apple Music, Deezer, Tidal, Amazon Music, Resso",
+                        Language::Russian => "Импорт плейлиста из YouTube, Spotify, Apple Music, Deezer, Tidal, Amazon Music, Resso",
+                        Language::Spanish => "Importar playlist desde YouTube, Spotify, Apple Music, Deezer, Tidal, Amazon Music, Resso",
+                        Language::ChineseSimplified => "从 YouTube、Spotify、Apple Music、Deezer、Tidal、Amazon Music、Resso 导入歌单",
                         Language::English => "Import Playlist from YouTube, Spotify, Apple Music, Deezer, Tidal, Amazon Music, Resso",
                     })
                     .font(crate::ui::theme::semibold(14.0))
@@ -1518,6 +1550,10 @@ fn render_playlists_tab(
                 ui.label(
                     egui::RichText::new(match lang {
                         Language::Vietnamese => "Dán link playlist công khai HOẶC danh sách bài hát (mỗi dòng: Nghệ sĩ - Tên bài hát hoặc CSV):",
+                        Language::German => "Öffentlichen Playlist-Link ODER Titelliste einfügen (pro Zeile: Künstler - Titel oder CSV):",
+                        Language::Russian => "Вставьте публичную ссылку на плейлист ИЛИ список треков (Исполнитель - Название или CSV):",
+                        Language::Spanish => "Pega un enlace público de playlist O una lista de pistas (Artista - Título o CSV):",
+                        Language::ChineseSimplified => "粘贴公开歌单链接或曲目列表（每行：艺人 - 歌名 或 CSV）：",
                         Language::English => "Paste a public playlist URL OR a track list (one per line: Artist - Title or CSV):",
                     })
                     .font(regular(12.0))
@@ -1529,6 +1565,10 @@ fn render_playlists_tab(
                     ui.label(
                         egui::RichText::new(match lang {
                             Language::Vietnamese => "Tên playlist (tuỳ chọn):",
+                            Language::German => "Playlist-Name (optional):",
+                            Language::Russian => "Название плейлиста (необяз.):",
+                            Language::Spanish => "Nombre de playlist (opcional):",
+                            Language::ChineseSimplified => "歌单名称（可选）：",
                             Language::English => "Playlist name (optional):",
                         })
                         .font(regular(12.5))
@@ -1559,6 +1599,10 @@ fn render_playlists_tab(
                     } else {
                         match lang {
                             Language::Vietnamese => "Bắt đầu đồng bộ",
+                            Language::German => "In MotlySCL importieren",
+                            Language::Russian => "Импортировать в MotlySCL",
+                            Language::Spanish => "Importar a MotlySCL",
+                            Language::ChineseSimplified => "导入到 MotlySCL",
                             Language::English => "Import to MotlySCL",
                         }
                         .to_string()

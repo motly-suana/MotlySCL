@@ -14,7 +14,7 @@ MotlySCL is an independent open-source desktop SoundCloud client. We built Motly
 ## 1. Summary — What We Never Collect
 
 - **No telemetry, analytics, or crash uploaders:** MotlySCL never phones home with usage metrics, listening habits, search history, hardware fingerprints, or crash dumps.
-- **No ad trackers or tracking cookies:** Neither the desktop app nor [`motlysuana.org`](https://motlysuana.org) sets advertising or behavioral cookies. (`motlysuana.org` only stores your `EN` / `VI` language preference in browser `localStorage` under `motly_lang` when toggled.)
+- **No ad trackers or tracking cookies:** Neither the desktop app nor [`motlysuana.org`](https://motlysuana.org) sets advertising or behavioral cookies. (`motlysuana.org` only stores your display language preference — `en`, `vi`, `de`, `ru`, `es`, or `zh-CN` — in browser `localStorage` under `motly_lang` when selected.)
 - **No password collection:** Authentication happens via your browser directly with SoundCloud (OAuth 2.1 + PKCE) or using a session token you supply locally.
 - **No audio proxying:** When streaming via `motlysuana.org`, audio bytes never pass through `motlysuana.org` — `/tracks/{urn}/stream` responds with an HTTP `302 Found` directly to SoundCloud's official CDN.
 
@@ -73,7 +73,7 @@ For full trust boundaries and release checksum verification, see [`SECURITY.md`]
 
 1. **Không Telemetry, Không Quảng cáo, Không Cookie theo dõi:**
    - Ứng dụng desktop không gắn SDK phân tích hành vi, không tự gửi báo cáo lỗi (`crash.log` và tối đa 50 bài lịch sử `recent_history.json` chỉ nằm cục bộ trên máy bạn).
-   - Trang web `motlysuana.org` không đặt cookie quảng cáo/theo dõi (chỉ lưu lựa chọn ngôn ngữ `EN`/`VI` tại `localStorage` trình duyệt khi bạn bấm đổi ngôn ngữ).
+   - Trang web `motlysuana.org` không đặt cookie quảng cáo/theo dõi (chỉ lưu lựa chọn ngôn ngữ `EN`/`VI`/`DE`/`RU`/`ES`/`简体中文` tại `localStorage` trình duyệt khi bạn bấm đổi ngôn ngữ).
 2. **Dữ liệu xử lý khi bạn sử dụng từng tính năng:**
    - **Nghe nhạc & Đăng nhập 1-Click OAuth (`motlysuana.org`):** Trong lúc đăng nhập trên trình duyệt, server tạo mã PKCE tạm thời (tự hết hạn mặc định sau 10 phút). Sau khi bạn bấm *Allow* trên SoundCloud, server chỉ lưu `access_token` và `refresh_token` được **mã hóa AES-256-GCM** (trong file `/data/sessions.enc`, và tùy chọn Upstash Redis mã hóa nếu người vận hành cấu hình) gắn với `session_id` ngẫu nhiên (tối đa `SESSION_TTL_DAYS = 3650` ngày nếu không đăng xuất). Âm thanh **không** đi qua `motlysuana.org` — mọi yêu cầu phát trả HTTP `302` trực tiếp tới CDN SoundCloud.
    - **Không ghi log nhạy cảm:** Nhật ký truy cập trên `motlysuana.org` chỉ ghi phương thức HTTP, đường dẫn, mã trạng thái và độ trễ; **tuyệt đối không ghi token, `x-session-id` hay query string (`code`/`state`)**. Giới hạn tốc độ (rate-limit) IP chỉ giữ tạm trong RAM để chống spam/DDoS.

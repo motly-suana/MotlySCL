@@ -166,6 +166,10 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
             // ── Animated Sliding Active Indicator & Primary Navigation ───────
             let discover_label = match props.lang {
                 Language::Vietnamese => "Khám phá",
+                Language::German => "Entdecken",
+                Language::Russian => "Обзор",
+                Language::Spanish => "Explorar",
+                Language::ChineseSimplified => "发现",
                 Language::English => "Discover",
             };
             let mut nav_items: Vec<(NavTab, &str, Option<usize>)> = Vec::with_capacity(5);

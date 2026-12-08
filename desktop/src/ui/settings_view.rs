@@ -109,21 +109,26 @@ pub fn render_settings_view(ui: &mut Ui, props: SettingsViewProps<'_>) -> Settin
                 .color(TEXT_PRIMARY),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            for option in [Language::Vietnamese, Language::English] {
-                if chip_toggle(
-                    ui,
-                    option.native_name(),
-                    props.config.language == option,
-                    props.accent,
+            egui::ComboBox::from_id_salt("settings_lang_quick")
+                .selected_text(
+                    egui::RichText::new(props.config.language.native_name())
+                        .font(semibold(12.5))
+                        .color(TEXT_PRIMARY),
                 )
-                .clicked()
-                    && props.config.language != option
-                {
-                    props.config.language = option;
-                    action.config_changed = true;
-                    action.language_changed = true;
-                }
-            }
+                .width(126.0)
+                .show_ui(ui, |ui| {
+                    for option in Language::ALL {
+                        if ui
+                            .selectable_label(props.config.language == option, option.native_name())
+                            .clicked()
+                            && props.config.language != option
+                        {
+                            props.config.language = option;
+                            action.config_changed = true;
+                            action.language_changed = true;
+                        }
+                    }
+                });
         });
     });
     ui.add_space(12.0);
@@ -452,6 +457,18 @@ fn render_audio_tab(
                     Language::Vietnamese => {
                         format!("Cao độ (Pitch): {:+.1} bán cung", config.playback_pitch)
                     }
+                    Language::German => {
+                        format!("Tonhöhe (Pitch): {:+.1} Halbtöne", config.playback_pitch)
+                    }
+                    Language::Russian => {
+                        format!("Высота тона (Pitch): {:+.1} полут.", config.playback_pitch)
+                    }
+                    Language::Spanish => {
+                        format!("Tono (Pitch): {:+.1} semitonos", config.playback_pitch)
+                    }
+                    Language::ChineseSimplified => {
+                        format!("变调 (Pitch)：{:+.1} 半音", config.playback_pitch)
+                    }
                     Language::English => {
                         format!("Pitch Shift: {:+.1} semitones", config.playback_pitch)
                     }
@@ -724,6 +741,10 @@ fn render_equalizer_tab(
                         .on_hover_cursor(CursorIcon::PointingHand)
                         .on_hover_text(match lang {
                             Language::Vietnamese => "Xóa preset",
+                            Language::German => "Preset löschen",
+                            Language::Russian => "Удалить пресет",
+                            Language::Spanish => "Eliminar preset",
+                            Language::ChineseSimplified => "删除预设",
                             Language::English => "Delete preset",
                         });
                     if del_resp.clicked() {
@@ -949,6 +970,22 @@ fn render_appearance_tab(
             "Giao diện & Chủ đề (Theme)",
             "Chọn phong cách màu sắc & bố cục (bao gồm chế độ OLED Đen tuyệt đối)",
         ),
+        Language::German => (
+            "Design & Farbschema",
+            "Wähle Oberflächenstil und Farbschema einschließlich OLED Tiefschwarz",
+        ),
+        Language::Russian => (
+            "Тема и оформление",
+            "Выберите стиль панелей и цветовую тему, включая OLED Чёрный",
+        ),
+        Language::Spanish => (
+            "Tema y estilo de diseño",
+            "Elige el estilo de paneles y colores, incluido OLED Negro puro",
+        ),
+        Language::ChineseSimplified => (
+            "主题与界面风格",
+            "选择面板材质与配色主题（包含 OLED 纯黑）",
+        ),
         Language::English => (
             "Theme & Layout Style",
             "Choose panel surface style and color theme including OLED Pitch Black",
@@ -999,6 +1036,18 @@ fn render_appearance_tab(
             let hint = match lang {
                 Language::Vietnamese => {
                     "Hiệu ứng nền động & Liquid Glass đang TẮT trong tab Hiệu năng — app dùng nền tĩnh siêu nhẹ."
+                }
+                Language::German => {
+                    "Animierter Hintergrund & Liquid Glass sind im Tab Leistung AUS — statischer Leichtmodus aktiv."
+                }
+                Language::Russian => {
+                    "Анимация фона и Liquid Glass отключены во вкладке Производительность — используется лёгкий плоский фон."
+                }
+                Language::Spanish => {
+                    "El fondo animado y Liquid Glass están desactivados en Rendimiento — usando fondo plano ligero."
+                }
+                Language::ChineseSimplified => {
+                    "动态背景与 Liquid Glass 已在“性能”标签页关闭 — 当前使用超轻量纯色背景。"
                 }
                 Language::English => {
                     "Dynamic Backdrop & Liquid Glass are OFF in the Performance tab — using ultra-light flat backdrop."

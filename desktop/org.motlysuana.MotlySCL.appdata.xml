@@ -13,6 +13,7 @@
     </p>
     <p>
       Features include Wi-Fi Speakers (Google Cast &amp; DLNA/UPnP), Discord Rich Presence, 14 modular performance toggles,
+      6 UI languages (English, Vietnamese, German, Russian, Spanish, Simplified Chinese) with zero-heap unused language storage,
       Discover charts, Related Tracks Radio, non-DRM Go+ HQ (256kbps AAC/Opus/HLS),
       10-band graphic equalizer with custom presets, AutoMix beat-sync crossfade, smart volume
       normalization, A-B loop, Sleep Timer, synced LRCLib lyrics, third-party playlist importer,

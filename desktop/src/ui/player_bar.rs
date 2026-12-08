@@ -903,6 +903,10 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
             if props.enable_miniplayer && cursor_x - 15.0 >= right_min {
                 let mini_tip = crate::i18n::keys(match props.lang {
                     Language::Vietnamese => "Trình phát thu nhỏ (Ctrl+M)",
+                    Language::German => "Schwebender Miniplayer (Ctrl+M)",
+                    Language::Russian => "Плавающий мини-плеер (Ctrl+M)",
+                    Language::Spanish => "Minireproductor flotante (Ctrl+M)",
+                    Language::ChineseSimplified => "悬浮迷你播放器 (Ctrl+M)",
                     Language::English => "Floating Miniplayer (Ctrl+M)",
                 });
                 if transport_icon(

@@ -77,8 +77,8 @@ use crate::ui::sidebar::{render_sidebar, SidebarProps};
 use crate::ui::theme::{
     anim_bool, apply_theme, detect_script_mask, ease_out_cubic, ensure_script_fonts, lerp_color,
     reset_heavy_script_fonts, resolve_accent, restore_ui_fonts, semibold, set_active_theme,
-    set_backdrop_effects_enabled, with_alpha, BG_BASE, ERROR_RED, GLASS_MODAL, GREEN_GO,
-    TEXT_PRIMARY,
+    set_backdrop_effects_enabled, sync_script_fonts, with_alpha, BG_BASE, ERROR_RED, GLASS_MODAL,
+    GREEN_GO, TEXT_PRIMARY,
 };
 use crate::ui::titlebar::{handle_resize_edges, render_window_controls};
 use crate::ui::widgets::{ambient_backdrop, soft_shadow};
@@ -915,7 +915,17 @@ impl MotlyApp {
         }
 
         if !self.config.enable_cjk_fonts {
-            reset_heavy_script_fonts(ctx, &mut self.loaded_script_fonts);
+            let req = self.config.language.required_script_mask();
+            if req == 0 {
+                reset_heavy_script_fonts(ctx, &mut self.loaded_script_fonts);
+            } else {
+                sync_script_fonts(
+                    ctx,
+                    &mut self.loaded_script_fonts,
+                    req,
+                    self.config.language.prefers_chinese_font(),
+                );
+            }
         } else {
             self.scan_loaded_scripts();
         }
@@ -1019,13 +1029,11 @@ impl MotlyApp {
         }
     }
 
-    fn scan_loaded_scripts(&mut self) {
-        if !self.config.enable_cjk_fonts
-            || self.loaded_script_fonts == crate::ui::theme::ALL_SCRIPT_MASKS
-        {
-            return;
+    fn compute_needed_script_mask(&self) -> u8 {
+        let mut mask = self.config.language.required_script_mask();
+        if !self.config.enable_cjk_fonts {
+            return mask;
         }
-        let mut mask = 0u8;
         for t in self
             .queue
             .iter()
@@ -1047,7 +1055,35 @@ impl MotlyApp {
                 mask |= detect_script_mask(plain);
             }
         }
-        ensure_script_fonts(&self.egui_ctx, &mut self.loaded_script_fonts, mask);
+        mask
+    }
+
+    fn sync_language_fonts(&mut self, ctx: &egui::Context) {
+        let target = self.compute_needed_script_mask();
+        sync_script_fonts(
+            ctx,
+            &mut self.loaded_script_fonts,
+            target,
+            self.config.language.prefers_chinese_font(),
+        );
+        ctx.clear_animations();
+        crate::platform::trim_process_memory();
+    }
+
+    fn scan_loaded_scripts(&mut self) {
+        let ui_req = self.config.language.required_script_mask();
+        let prefer_cn = self.config.language.prefers_chinese_font();
+        if !self.config.enable_cjk_fonts {
+            if ui_req != 0 {
+                ensure_script_fonts(&self.egui_ctx, &mut self.loaded_script_fonts, ui_req, prefer_cn);
+            }
+            return;
+        }
+        if self.loaded_script_fonts == crate::ui::theme::ALL_SCRIPT_MASKS {
+            return;
+        }
+        let mask = self.compute_needed_script_mask();
+        ensure_script_fonts(&self.egui_ctx, &mut self.loaded_script_fonts, mask, prefer_cn);
     }
 
     fn scan_tracks_scripts(&mut self, tracks: &[Track]) {
@@ -1058,7 +1094,12 @@ impl MotlyApp {
         for t in tracks {
             mask |= detect_script_mask(&t.title) | detect_script_mask(&t.artist);
         }
-        ensure_script_fonts(&self.egui_ctx, &mut self.loaded_script_fonts, mask);
+        ensure_script_fonts(
+            &self.egui_ctx,
+            &mut self.loaded_script_fonts,
+            mask,
+            self.config.language.prefers_chinese_font(),
+        );
     }
 
     fn scan_playlists_scripts(&mut self, pls: &[Playlist]) {
@@ -1072,7 +1113,12 @@ impl MotlyApp {
                 mask |= detect_script_mask(&t.title) | detect_script_mask(&t.artist);
             }
         }
-        ensure_script_fonts(&self.egui_ctx, &mut self.loaded_script_fonts, mask);
+        ensure_script_fonts(
+            &self.egui_ctx,
+            &mut self.loaded_script_fonts,
+            mask,
+            self.config.language.prefers_chinese_font(),
+        );
     }
 
     fn scan_lyrics_scripts(&mut self, lyr: &TrackLyrics) {
@@ -1086,7 +1132,12 @@ impl MotlyApp {
         if let Some(ref plain) = lyr.plain {
             mask |= detect_script_mask(plain);
         }
-        ensure_script_fonts(&self.egui_ctx, &mut self.loaded_script_fonts, mask);
+        ensure_script_fonts(
+            &self.egui_ctx,
+            &mut self.loaded_script_fonts,
+            mask,
+            self.config.language.prefers_chinese_font(),
+        );
     }
 
     fn trigger_verify_auth(&mut self) {
@@ -1808,7 +1859,12 @@ impl MotlyApp {
         );
         if self.config.enable_cjk_fonts {
             let mask = detect_script_mask(&track.title) | detect_script_mask(&track.artist);
-            ensure_script_fonts(&self.egui_ctx, &mut self.loaded_script_fonts, mask);
+            ensure_script_fonts(
+                &self.egui_ctx,
+                &mut self.loaded_script_fonts,
+                mask,
+                self.config.language.prefers_chinese_font(),
+            );
         }
 
         self.lyrics = None;
@@ -2486,7 +2542,12 @@ impl MotlyApp {
                             mask |=
                                 detect_script_mask(&u.username) | detect_script_mask(&u.full_name);
                         }
-                        ensure_script_fonts(&self.egui_ctx, &mut self.loaded_script_fonts, mask);
+                        ensure_script_fonts(
+                            &self.egui_ctx,
+                            &mut self.loaded_script_fonts,
+                            mask,
+                            self.config.language.prefers_chinese_font(),
+                        );
                     }
                     if append {
                         self.search_users.extend(users);
@@ -2949,7 +3010,12 @@ impl MotlyApp {
                         if self.config.enable_cjk_fonts {
                             let mask = detect_script_mask(&track.title)
                                 | detect_script_mask(&track.artist);
-                            ensure_script_fonts(&self.egui_ctx, &mut self.loaded_script_fonts, mask);
+                            ensure_script_fonts(
+                                &self.egui_ctx,
+                                &mut self.loaded_script_fonts,
+                                mask,
+                                self.config.language.prefers_chinese_font(),
+                            );
                         }
 
                         self.lyrics = None;
@@ -3300,7 +3366,11 @@ impl NativeApp for MotlyApp {
         if let Some(ref tray) = self.tray {
             tray.mark_shown();
         }
-        restore_ui_fonts(&self.egui_ctx, self.loaded_script_fonts);
+        restore_ui_fonts(
+            &self.egui_ctx,
+            self.loaded_script_fonts,
+            self.config.language.prefers_chinese_font(),
+        );
         self.scan_loaded_scripts();
     }
 
@@ -3315,7 +3385,11 @@ impl NativeApp for MotlyApp {
         if let Some(ref tray) = self.tray {
             tray.mark_shown();
         }
-        restore_ui_fonts(&self.egui_ctx, self.loaded_script_fonts);
+        restore_ui_fonts(
+            &self.egui_ctx,
+            self.loaded_script_fonts,
+            self.config.language.prefers_chinese_font(),
+        );
         self.scan_loaded_scripts();
     }
 
@@ -4278,6 +4352,7 @@ impl NativeApp for MotlyApp {
             if let Some(ref tray) = self.tray {
                 tray.set_language(self.config.language);
             }
+            self.sync_language_fonts(ctx);
         }
         if st.eq_preset_saved {
             let s = tr(self.config.language);
