@@ -428,6 +428,8 @@ pub struct AppConfig {
     #[serde(default = "default_true")]
     pub enable_discover: bool,
     #[serde(default = "default_true")]
+    pub enable_following_feed: bool,
+    #[serde(default = "default_true")]
     pub enable_radio: bool,
     #[serde(default = "default_true")]
     pub enable_lyrics: bool,
@@ -445,7 +447,7 @@ pub struct AppConfig {
     pub discord_client_id: Option<String>,
 }
 
-pub const PERF_FEATURE_COUNT: usize = 14;
+pub const PERF_FEATURE_COUNT: usize = 15;
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
@@ -472,6 +474,7 @@ impl AppConfig {
         self.enable_transitions = false;
         self.enable_normalization = false;
         self.enable_discover = false;
+        self.enable_following_feed = false;
         self.enable_radio = false;
         self.enable_lyrics = false;
         self.enable_miniplayer = false;
@@ -489,6 +492,7 @@ impl AppConfig {
         self.enable_transitions = true;
         self.enable_normalization = true;
         self.enable_discover = true;
+        self.enable_following_feed = true;
         self.enable_radio = true;
         self.enable_lyrics = true;
         self.enable_miniplayer = true;
@@ -507,6 +511,7 @@ impl AppConfig {
             !self.enable_transitions,
             !self.enable_normalization,
             !self.enable_discover,
+            !self.enable_following_feed,
             !self.enable_radio,
             !self.enable_lyrics,
             !self.enable_miniplayer,
@@ -564,6 +569,7 @@ impl Default for AppConfig {
             enable_transitions: true,
             enable_normalization: true,
             enable_discover: true,
+            enable_following_feed: true,
             enable_radio: true,
             enable_lyrics: true,
             enable_miniplayer: true,
@@ -1593,6 +1599,7 @@ mod tests {
         assert!(!reloaded.enable_transitions);
         assert!(!reloaded.enable_normalization);
         assert!(!reloaded.enable_discover);
+        assert!(!reloaded.enable_following_feed);
         assert!(!reloaded.enable_radio);
         assert!(!reloaded.enable_lyrics);
         assert!(!reloaded.enable_miniplayer);

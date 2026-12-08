@@ -512,6 +512,22 @@ pub struct Strings {
     pub discord_reset_id_btn: &'static str,
     pub discord_id_saved_toast: &'static str,
     pub discord_id_invalid_toast: &'static str,
+
+    // Following Feed (On-Demand, Zero Background Polling)
+    pub nav_following: &'static str,
+    pub feed_title: &'static str,
+    pub feed_sub: &'static str,
+    pub feed_filter_all: &'static str,
+    pub feed_filter_uploads: &'static str,
+    pub feed_repost_badge: &'static str,
+    pub feed_load_more: &'static str,
+    pub feed_refresh_btn: &'static str,
+    pub feed_signin_title: &'static str,
+    pub feed_signin_sub: &'static str,
+    pub feed_empty_title: &'static str,
+    pub feed_empty_sub: &'static str,
+    pub perf_following_title: &'static str,
+    pub perf_following_sub: &'static str,
 }
 
 pub const fn tr(lang: Language) -> &'static Strings {

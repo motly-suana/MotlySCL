@@ -12,7 +12,7 @@ use crate::models::{NavTab, Playlist};
 use crate::ui::display_text::display_tooltip;
 use crate::ui::icons::{
     paint_brand_mark, paint_heart, paint_lucide, LUCIDE_COMPASS, LUCIDE_MENU, LUCIDE_PLAYLISTS,
-    LUCIDE_QUEUE, LUCIDE_SEARCH, LUCIDE_SETTINGS, LUCIDE_X,
+    LUCIDE_QUEUE, LUCIDE_RSS, LUCIDE_SEARCH, LUCIDE_SETTINGS, LUCIDE_X,
 };
 use crate::updater::UpdateInfo;
 use crate::ui::theme::{
@@ -38,6 +38,7 @@ pub struct SidebarProps<'a> {
     pub opacity_mul: f32,
     pub frameless: bool,
     pub enable_discover: bool,
+    pub enable_following_feed: bool,
     pub available_update: Option<&'a UpdateInfo>,
     pub lang: Language,
 }
@@ -172,9 +173,12 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
                 Language::ChineseSimplified => "发现",
                 Language::English => "Discover",
             };
-            let mut nav_items: Vec<(NavTab, &str, Option<usize>)> = Vec::with_capacity(5);
+            let mut nav_items: Vec<(NavTab, &str, Option<usize>)> = Vec::with_capacity(6);
             if props.enable_discover {
                 nav_items.push((NavTab::Discover, discover_label, None));
+            }
+            if props.enable_following_feed {
+                nav_items.push((NavTab::Following, s.nav_following, None));
             }
             nav_items.push((NavTab::Search, s.nav_search, None));
             nav_items.push((
@@ -595,6 +599,14 @@ fn render_nav_row(
             ui.ctx(),
             ui.painter(),
             LUCIDE_COMPASS,
+            icon_center,
+            18.0,
+            icon_col,
+        ),
+        NavTab::Following => paint_lucide(
+            ui.ctx(),
+            ui.painter(),
+            LUCIDE_RSS,
             icon_center,
             18.0,
             icon_col,

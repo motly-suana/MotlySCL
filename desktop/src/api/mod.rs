@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod catalog;
+pub mod feed;
 pub mod hls_crypto;
 pub mod importer;
 pub mod lyrics;

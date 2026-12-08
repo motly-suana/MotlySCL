@@ -14,14 +14,15 @@ use crate::artwork::ArtworkCache;
 use crate::config::AppConfig;
 use crate::i18n::{import_matching_label, tr, tracks_count, Language};
 use crate::models::{
-    LoginBrowserTab, NavTab, Playlist, ProfileTab, SearchMode, SettingsTab, StreamQuality, Track,
-    User, UserProfile,
+    FeedFilter, FeedItem, LoginBrowserTab, NavTab, Playlist, ProfileTab, SearchMode, SettingsTab,
+    StreamQuality, Track, User, UserProfile,
 };
 
 /// Memoized likes filter cache: `(raw_filter, likes_rev, filtered_indices)`.
 /// Recomputed only when the filter string or likes list revision changes.
 /// Stores indices rather than cloning `Track` structs on every filter keystroke/frame.
 pub type LikesFilterCache = Option<(String, u64, Vec<usize>)>;
+use crate::ui::feed_view::render_following_view;
 use crate::ui::icons::{paint_lucide, LUCIDE_REFRESH, LUCIDE_SEARCH, LUCIDE_USER, LUCIDE_X};
 use crate::ui::now_playing::{render_now_playing, NowPlayingAction, NowPlayingProps};
 use crate::ui::profile_view::{
@@ -77,6 +78,11 @@ pub struct MainViewProps<'a> {
     pub selected_discover_playlist: Option<&'a Playlist>,
     pub discover_busy: bool,
     pub discover_error: Option<&'a str>,
+    pub feed_items: &'a [FeedItem],
+    pub feed_filter: &'a mut FeedFilter,
+    pub feed_has_more: bool,
+    pub feed_busy: bool,
+    pub feed_error: Option<&'a str>,
     pub import_open: &'a mut bool,
     pub import_input: &'a mut String,
     pub import_name: &'a mut String,
@@ -140,6 +146,8 @@ pub struct MainViewAction {
     pub search_mode_changed: bool,
     pub load_more_search: bool,
     pub refresh_discover: bool,
+    pub refresh_feed: bool,
+    pub load_more_feed: bool,
     pub open_discover_playlist: Option<Playlist>,
     pub play_discover_playlist: Option<Playlist>,
     pub close_discover_playlist: bool,
@@ -361,6 +369,51 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                     lang,
                     &mut action,
                 ),
+                NavTab::Following => {
+                    let fa = render_following_view(
+                        &mut body,
+                        props.user.is_some(),
+                        props.feed_items,
+                        props.feed_filter,
+                        props.feed_has_more,
+                        props.feed_busy,
+                        props.feed_error,
+                        current_id,
+                        props.is_playing,
+                        compact,
+                        props.artwork,
+                        props.accent,
+                        props.time,
+                        lang,
+                    );
+                    if fa.play_track_in_list.is_some() {
+                        action.play_track_in_list = fa.play_track_in_list;
+                    }
+                    if fa.toggle_like.is_some() {
+                        action.toggle_like = fa.toggle_like;
+                    }
+                    if fa.enqueue_track.is_some() {
+                        action.enqueue_track = fa.enqueue_track;
+                    }
+                    if fa.play_next_track.is_some() {
+                        action.play_next_track = fa.play_next_track;
+                    }
+                    if fa.copy_track_link.is_some() {
+                        action.copy_track_link = fa.copy_track_link;
+                    }
+                    if fa.open_artist.is_some() {
+                        action.open_artist = fa.open_artist;
+                    }
+                    if fa.open_sign_in {
+                        action.open_account_settings = true;
+                    }
+                    if fa.refresh {
+                        action.refresh_feed = true;
+                    }
+                    if fa.load_more {
+                        action.load_more_feed = true;
+                    }
+                }
                 NavTab::Search => render_search_tab(
                     &mut body,
                     props.search_mode,

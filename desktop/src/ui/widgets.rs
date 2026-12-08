@@ -713,6 +713,41 @@ pub fn track_row(
     time: f64,
     lang: Language,
 ) -> TrackRowAction {
+    track_row_with_repost(
+        ui,
+        id_salt,
+        index,
+        track,
+        is_current,
+        is_playing,
+        show_remove,
+        compact,
+        artwork,
+        accent,
+        time,
+        lang,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn track_row_with_repost(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    index: usize,
+    track: &Track,
+    is_current: bool,
+    is_playing: bool,
+    show_remove: bool,
+    compact: bool,
+    artwork: &mut ArtworkCache,
+    accent: Color32,
+    time: f64,
+    lang: Language,
+    repost_badge: Option<&str>,
+    repost_by: Option<&str>,
+) -> TrackRowAction {
     let mut act = TrackRowAction::default();
     let s = tr(lang);
 
@@ -903,17 +938,19 @@ pub fn track_row(
     } else {
         rect.center().y + 2.5
     };
+    let repost_reserve = if repost_badge.is_some() { 58.0 } else { 0.0 };
     let title_rect = text_elided(
         ui,
         pos2(text_x, title_y),
         &track.title,
         semibold(if compact { 13.5 } else { 14.0 }),
         title_col,
-        text_max_w - if track.is_go_plus { 42.0 } else { 0.0 },
+        (text_max_w - if track.is_go_plus { 42.0 } else { 0.0 } - repost_reserve).max(40.0),
     );
 
+    let mut next_badge_x = title_rect.right() + 8.0;
     if track.is_go_plus {
-        let badge_pos = pos2(title_rect.right() + 8.0, title_rect.center().y);
+        let badge_pos = pos2(next_badge_x, title_rect.center().y);
         if badge_pos.x + 34.0 < extra_rect.left() {
             let b_rect = Rect::from_center_size(badge_pos + vec2(15.0, 0.0), vec2(32.0, 16.0));
             ui.painter()
@@ -925,6 +962,33 @@ pub fn track_row(
                 bold(8.5),
                 GREEN_GO,
             );
+            next_badge_x = b_rect.right() + 6.0;
+        }
+    }
+    if let Some(tag) = repost_badge {
+        let g = ui
+            .painter()
+            .layout_no_wrap(tag.to_string(), bold(8.5), accent);
+        let bw = (g.size().x + 10.0).min(56.0);
+        if next_badge_x + bw < extra_rect.left() {
+            let b_rect = Rect::from_center_size(
+                pos2(next_badge_x + bw * 0.5, title_rect.center().y),
+                vec2(bw, 16.0),
+            );
+            ui.painter()
+                .rect_filled(b_rect, CornerRadius::same(5), with_alpha(accent, 0.16));
+            ui.painter().galley(
+                pos2(
+                    b_rect.center().x - g.size().x * 0.5,
+                    b_rect.center().y - g.size().y * 0.5,
+                ),
+                g,
+                accent,
+            );
+            if let Some(by) = repost_by {
+                ui.interact(b_rect, id.with("repost_tip"), Sense::hover())
+                    .on_hover_text(format!("{tag} · {by}"));
+            }
         }
     }
 

@@ -101,10 +101,34 @@ pub enum ProfileTab {
     Likes,
 }
 
+/// Sub-tabs inside the Following Feed view (pure in-memory filter, zero extra requests).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FeedFilter {
+    #[default]
+    All,
+    UploadsOnly,
+}
+
+/// One track activity entry in the user's Following Feed (upload or repost).
+/// Activity timestamp is stored directly on `track.created_at` to avoid duplicate Strings.
+#[derive(Debug, Clone)]
+pub struct FeedItem {
+    pub track: Track,
+    pub is_repost: bool,
+    pub reposter: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FeedPage {
+    pub items: Vec<FeedItem>,
+    pub next_href: Option<String>,
+}
+
 /// Primary sidebar navigation destinations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavTab {
     Discover,
+    Following,
     Search,
     Likes,
     Playlists,
@@ -344,6 +368,15 @@ pub enum AppEvent {
         playlists: Vec<Playlist>,
     },
     DiscoverFailed {
+        gen: u64,
+        error: String,
+    },
+    FeedLoaded {
+        gen: u64,
+        append: bool,
+        page: FeedPage,
+    },
+    FeedFailed {
         gen: u64,
         error: String,
     },

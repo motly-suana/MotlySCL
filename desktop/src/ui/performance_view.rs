@@ -210,6 +210,18 @@ pub fn render_performance_tab(
         feature_switch_row(
             ui,
             action,
+            "perf_following_feed",
+            s.perf_following_title,
+            s.perf_following_sub,
+            &mut config.enable_following_feed,
+            accent,
+        );
+
+        card_divider(ui);
+
+        feature_switch_row(
+            ui,
+            action,
             "perf_radio",
             s.perf_radio_title,
             s.perf_radio_sub,

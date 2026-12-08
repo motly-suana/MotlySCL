@@ -2,6 +2,7 @@ pub mod backdrop;
 #[cfg(feature = "demo-capture")]
 pub mod demo;
 mod display_text;
+pub mod feed_view;
 pub mod icons;
 pub mod login_view;
 pub mod main_view;
@@ -28,6 +29,7 @@ use winit::window::Window;
 
 use crate::api::auth::is_unauthorized_auth_error;
 use crate::api::catalog::{is_soundcloud_url, ResolvedSoundCloudUrl};
+use crate::api::feed::{append_dedup_capped, MAX_FEED_ITEMS};
 use crate::api::importer::{
     extract_playlist_seeds, load_imported_playlists, match_seeds_on_soundcloud,
     save_imported_playlists,
@@ -193,6 +195,14 @@ pub struct MotlyApp {
     discover_busy: bool,
     discover_gen: u64,
     discover_error: Option<String>,
+
+    // Following Feed (strictly on-demand, cleared on tab leave / tray / disable)
+    feed_items: Vec<crate::models::FeedItem>,
+    feed_filter: crate::models::FeedFilter,
+    feed_next_href: Option<String>,
+    feed_busy: bool,
+    feed_gen: u64,
+    feed_error: Option<String>,
 
     // Related tracks radio
     radio_busy: bool,
@@ -511,6 +521,12 @@ impl MotlyApp {
             discover_busy: false,
             discover_gen: 0,
             discover_error: None,
+            feed_items: Vec::new(),
+            feed_filter: crate::models::FeedFilter::All,
+            feed_next_href: None,
+            feed_busy: false,
+            feed_gen: 0,
+            feed_error: None,
             radio_busy: false,
             radio_gen: 0,
             show_lyrics: false,
@@ -786,6 +802,8 @@ impl MotlyApp {
             self.discover_playlists.shrink_to_fit();
             self.selected_discover_playlist = None;
         }
+        // Always release Following Feed buffer on tray/minimize idle (zero background RAM).
+        self.clear_feed_state();
         for pl in &mut self.playlists {
             if Some(pl.id) != self.selected_playlist_id
                 && !self.imported_playlists.iter().any(|ip| ip.id == pl.id)
@@ -948,6 +966,17 @@ impl MotlyApp {
             }
         }
 
+        if !self.config.enable_following_feed {
+            self.clear_feed_state();
+            if self.active_tab == NavTab::Following {
+                self.active_tab = if self.user.is_some() {
+                    NavTab::Likes
+                } else {
+                    NavTab::Search
+                };
+            }
+        }
+
         if !self.config.enable_radio {
             self.radio_gen = self.radio_gen.wrapping_add(1);
             self.radio_busy = false;
@@ -1040,6 +1069,7 @@ impl MotlyApp {
             .chain(self.recent_history.iter())
             .chain(self.likes_tracks.iter())
             .chain(self.discover_tracks.iter())
+            .chain(self.feed_items.iter().map(|it| &it.track))
             .chain(self.search_results.iter())
         {
             mask |= detect_script_mask(&t.title) | detect_script_mask(&t.artist);
@@ -1273,6 +1303,7 @@ impl MotlyApp {
         self.likes_filtered_cache = None;
         self.likes_next_href = None;
         self.likes_busy = false;
+        self.clear_feed_state();
         self.playlists_busy = false;
         self.playlists = self.imported_playlists.clone();
         if self
@@ -1318,6 +1349,7 @@ impl MotlyApp {
         self.likes_filtered_cache = None;
         self.likes_next_href = None;
         self.likes_busy = false;
+        self.clear_feed_state();
         self.playlists_busy = false;
         self.import_cancel.store(true, Ordering::Release);
         self.import_gen = self.import_gen.wrapping_add(1);
@@ -2064,6 +2096,56 @@ impl MotlyApp {
         });
     }
 
+    fn clear_feed_state(&mut self) {
+        self.feed_gen = self.feed_gen.wrapping_add(1);
+        self.feed_busy = false;
+        self.feed_error = None;
+        self.feed_next_href = None;
+        self.feed_items.clear();
+        self.feed_items.shrink_to_fit();
+    }
+
+    fn trigger_following_feed(&mut self, load_more: bool) {
+        if !self.config.enable_following_feed || self.user.is_none() || self.feed_busy {
+            return;
+        }
+        if load_more && self.feed_items.len() >= MAX_FEED_ITEMS {
+            self.feed_next_href = None;
+            return;
+        }
+        let next_href = if load_more {
+            match self.feed_next_href.clone() {
+                Some(h) => Some(h),
+                None => return,
+            }
+        } else {
+            None
+        };
+        self.feed_gen = self.feed_gen.wrapping_add(1);
+        let gen = self.feed_gen;
+        self.feed_busy = true;
+        self.feed_error = None;
+
+        let client = self.client.clone();
+        let tx = self.event_tx.clone();
+        let wake = self.wake_ui_closure();
+        self.rt.spawn(async move {
+            match client.fetch_following_feed(next_href.as_deref()).await {
+                Ok(page) => {
+                    let _ = tx.send(AppEvent::FeedLoaded {
+                        gen,
+                        append: load_more,
+                        page,
+                    });
+                }
+                Err(error) => {
+                    let _ = tx.send(AppEvent::FeedFailed { gen, error });
+                }
+            }
+            wake();
+        });
+    }
+
     fn trigger_discover(&mut self) {
         if !self.config.enable_discover {
             return;
@@ -2329,6 +2411,11 @@ impl MotlyApp {
                 if t.id == track_id {
                     t.liked = liked;
                 }
+            }
+        }
+        for item in &mut self.feed_items {
+            if item.track.id == track_id {
+                item.track.liked = liked;
             }
         }
         for pl in self
@@ -2847,6 +2934,37 @@ impl MotlyApp {
                     }
                     self.discover_busy = false;
                     self.discover_error = Some(error.clone());
+                    self.show_toast(ctx, ToastKind::Error, error);
+                }
+                AppEvent::FeedLoaded { gen, append, mut page } => {
+                    if gen != self.feed_gen
+                        || !self.config.enable_following_feed
+                        || self.user.is_none()
+                    {
+                        continue;
+                    }
+                    self.feed_busy = false;
+                    self.feed_error = None;
+                    for item in &mut page.items {
+                        if self.likes_tracks.iter().any(|lt| lt.id == item.track.id) {
+                            item.track.liked = true;
+                        }
+                    }
+                    let new_tracks: Vec<Track> =
+                        page.items.iter().map(|it| it.track.clone()).collect();
+                    self.scan_tracks_scripts(&new_tracks);
+                    if !append {
+                        self.feed_items.clear();
+                    }
+                    let capped = append_dedup_capped(&mut self.feed_items, page.items, MAX_FEED_ITEMS);
+                    self.feed_next_href = if capped { None } else { page.next_href };
+                }
+                AppEvent::FeedFailed { gen, error } => {
+                    if gen != self.feed_gen || !self.config.enable_following_feed {
+                        continue;
+                    }
+                    self.feed_busy = false;
+                    self.feed_error = Some(error.clone());
                     self.show_toast(ctx, ToastKind::Error, error);
                 }
                 AppEvent::RelatedTracksLoaded {
@@ -3796,6 +3914,7 @@ impl NativeApp for MotlyApp {
                     opacity_mul: 1.0 - now_playing_t,
                     frameless: self.frameless,
                     enable_discover: self.config.enable_discover,
+                    enable_following_feed: self.config.enable_following_feed,
                     available_update: sidebar_update,
                     lang: self.config.language,
                 },
@@ -3812,14 +3931,21 @@ impl NativeApp for MotlyApp {
                 if tab != NavTab::Settings {
                     self.clear_profile_state();
                 }
-                if page_before_sidebar.tab == NavTab::Discover && tab != NavTab::Discover {
+                let left_discover =
+                    page_before_sidebar.tab == NavTab::Discover && tab != NavTab::Discover;
+                let left_following =
+                    page_before_sidebar.tab == NavTab::Following && tab != NavTab::Following;
+                if left_discover {
                     self.discover_tracks.clear();
                     self.discover_tracks.shrink_to_fit();
                     self.discover_playlists.clear();
                     self.discover_playlists.shrink_to_fit();
                     self.selected_discover_playlist = None;
                 }
-                if was_profile || (page_before_sidebar.tab == NavTab::Discover && tab != NavTab::Discover) {
+                if left_following {
+                    self.clear_feed_state();
+                }
+                if was_profile || left_discover || left_following {
                     #[cfg(not(target_os = "windows"))]
                     crate::platform::trim_process_memory();
                 }
@@ -3828,6 +3954,13 @@ impl NativeApp for MotlyApp {
                     && !self.discover_busy
                 {
                     self.trigger_discover();
+                } else if tab == NavTab::Following
+                    && self.config.enable_following_feed
+                    && self.user.is_some()
+                    && self.feed_items.is_empty()
+                    && !self.feed_busy
+                {
+                    self.trigger_following_feed(false);
                 } else if tab == NavTab::Search
                     && self.search_results.is_empty()
                     && self.search_users.is_empty()
@@ -3847,6 +3980,9 @@ impl NativeApp for MotlyApp {
             if let Some(pid) = side_action.open_playlist {
                 self.profile_view_open = false;
                 self.clear_profile_state();
+                if self.active_tab == NavTab::Following {
+                    self.clear_feed_state();
+                }
                 self.trigger_playlist_tracks(pid, true);
             }
             if side_action.collapsed_changed {
@@ -3909,6 +4045,12 @@ impl NativeApp for MotlyApp {
                 selected_discover_playlist: self.selected_discover_playlist.as_ref(),
                 discover_busy: self.discover_busy,
                 discover_error: self.discover_error.as_deref(),
+                feed_items: &self.feed_items,
+                feed_filter: &mut self.feed_filter,
+                feed_has_more: self.feed_next_href.is_some()
+                    && self.feed_items.len() < MAX_FEED_ITEMS,
+                feed_busy: self.feed_busy,
+                feed_error: self.feed_error.as_deref(),
                 import_open: &mut self.import_open,
                 import_input: &mut self.import_input,
                 import_name: &mut self.import_name,
@@ -3969,6 +4111,12 @@ impl NativeApp for MotlyApp {
         // Handle main view actions
         if main_action.refresh_discover {
             self.trigger_discover();
+        }
+        if main_action.refresh_feed {
+            self.trigger_following_feed(false);
+        }
+        if main_action.load_more_feed {
+            self.trigger_following_feed(true);
         }
         if let Some(pl) = main_action.open_discover_playlist {
             let pid = pl.id;
@@ -4671,6 +4819,11 @@ impl MotlyApp {
                 && self.config.enable_discover
                 && self.active_tab == NavTab::Discover
                 && self.discover_busy)
+            || (!self.now_playing_open
+                && !self.profile_view_open
+                && self.config.enable_following_feed
+                && self.active_tab == NavTab::Following
+                && self.feed_busy)
             || (!self.now_playing_open
                 && !self.profile_view_open
                 && self.active_tab == NavTab::Playlists
