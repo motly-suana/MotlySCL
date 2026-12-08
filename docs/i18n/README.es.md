@@ -12,7 +12,7 @@
 
 <p>
   <a href="https://motlysuana.org"><img src="https://img.shields.io/badge/Website-motlysuana.org-FF5C1A?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Website" /></a>
-  <a href="https://github.com/motly-suana/MotlySCL/releases/latest"><img src="../badge-release-en.svg" alt="Última versión v1.8.1" /></a>
+  <a href="https://github.com/motly-suana/MotlySCL/releases/latest"><img src="../badge-release-en.svg" alt="Última versión v1.8.2" /></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/Licencia-GPL--3.0-5B62E8?style=for-the-badge" alt="Licencia GPL-3.0" /></a>
 </p>
 
@@ -34,7 +34,7 @@ MotlySCL es un reproductor nativo de SoundCloud construido en Rust (`winit`, `gl
 
 ## Benchmarks y consumo de recursos
 
-| | **MotlySCL (`v1.8.1`)** | SoundCloud Web (Pestaña) | Wrappers Electron / WebView2 |
+| | **MotlySCL (`v1.8.2`)** | SoundCloud Web (Pestaña) | Wrappers Electron / WebView2 |
 | :--- | :--- | :--- | :--- |
 | **Memoria (Minimizado en bandeja)** | **2,0–8 MB** (`0%` CPU) | El navegador sigue residente | Chromium / WebView2 sigue residente |
 | **Memoria (Abierto / Reproduciendo)** | **< 90 MB** (típico `35–85 MB`) | Pestaña + JS VM + pila multimedia | Renderizador embebido + proceso de audio |
@@ -46,7 +46,7 @@ MotlySCL es un reproductor nativo de SoundCloud construido en Rust (`winit`, `gl
 | **Minimizado en la bandeja del sistema** (`5,2 MB` · `0%` CPU) | <img src="../ram-tray.png" alt="Consumo de RAM de MotlySCL en bandeja: 5,2 MB, 0% CPU" width="686" /> |
 | **Reproducción activa** (`35,2 MB` · `0%` CPU) | <img src="../ram-playing.png" alt="Consumo de RAM de MotlySCL reproduciendo: 35,2 MB, 0% CPU" width="685" /> |
 
-<sub>Medido en Windows 11 Pro (capturas `v1.6.0`). Las versiones oficiales `v1.8.1` incluyen Windows MSVC `motly-scl.exe`, Linux `MotlySCL-x86_64.AppImage` y macOS 11+ Universal `.dmg` / `.zip` — consulta [Última versión (`v1.8.1`)](https://github.com/motly-suana/MotlySCL/releases/latest) y [SHA256SUMS.txt](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.1/SHA256SUMS.txt) (análisis previos `v1.8.0` en VirusTotal: [Windows `.exe`](https://www.virustotal.com/gui/file/071b33c11633191af94687339f282f8dd8da033e9b394e6d15b08b50cc988ed3) · [Linux AppImage](https://www.virustotal.com/gui/file/7226685a73de5926992d95ea9b508f83decbd6993c968de0c79c0678d88f4944?nocache=1) · [macOS `.dmg`](https://www.virustotal.com/gui/file/566ad6e38dd6b3ab6c7ee7922b6c08017be6fe632812b95b44b9159069645f4?nocache=1)).</sub>
+<sub>Medido en Windows 11 Pro (capturas `v1.6.0`). Las versiones oficiales `v1.8.2` incluyen Windows MSVC `motly-scl.exe`, Linux `MotlySCL-x86_64.AppImage` y macOS 11+ Universal `.dmg` / `.zip` — consulta [Última versión (`v1.8.2`)](https://github.com/motly-suana/MotlySCL/releases/latest) y [SHA256SUMS.txt](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.2/SHA256SUMS.txt) (análisis previos `v1.8.0` en VirusTotal: [Windows `.exe`](https://www.virustotal.com/gui/file/071b33c11633191af94687339f282f8dd8da033e9b394e6d15b08b50cc988ed3) · [Linux AppImage](https://www.virustotal.com/gui/file/7226685a73de5926992d95ea9b508f83decbd6993c968de0c79c0678d88f4944?nocache=1) · [macOS `.dmg`](https://www.virustotal.com/gui/file/566ad6e38dd6b3ab6c7ee7922b6c08017be6fe632812b95b44b9159069645f4?nocache=1)).</sub>
 
 ---
 
@@ -56,7 +56,7 @@ MotlySCL es un reproductor nativo de SoundCloud construido en Rust (`winit`, `gl
 - **Controles de audio:** Ecualizador de 10 bandas con presets propios, velocidad (`0,5x–2,0x`) y tono (`-12` a `+12` semitonos), crossfade y AutoMix, normalización de volumen, bucle A–B, temporizador de apagado, cambio de dispositivo de salida y caché en disco configurable (`50 MB–5 GB`).
 - **Descubrir, biblioteca y letras:** Busca pistas y artistas, abre perfiles de artistas, explora listas Discover y radio de pistas relacionadas, pega URLs de SoundCloud directamente (`Ctrl+V`), lee letras sincronizadas con `LRCLib`, guarda las últimas 50 pistas reproducidas localmente (también en modo invitado) e importa playlists públicas de YouTube, YouTube Music, Spotify, Apple Music, Deezer, Tidal, Amazon, Resso o CSV.
 - **Casting y Discord:** Envía audio a altavoces locales Google Cast o DLNA/UPnP desde la barra del reproductor y muestra opcionalmente lo que escuchas en Discord Rich Presence.
-- **Interfaz y modo de baja RAM:** 6 temas integrados (Liquid Glass, OLED Pitch Black, Midnight Navy, Nord Arctic, Rosé Pine, Flat Minimal), 6 idiomas (English, Tiếng Việt, Deutsch, Русский, Español, 简体中文 — cero RAM heap para idiomas inactivos), soporte de texto árabe/CJK, minirreproductor flotante (`Ctrl+M`) y **Modo Ultra-Lite** con 14 interruptores individuales en **Ajustes → Rendimiento**.
+- **Interfaz y modo de baja RAM:** 6 temas integrados (Liquid Glass, OLED Pitch Black, Midnight Navy, Nord Arctic, Rosé Pine, Flat Minimal), 6 idiomas (English, Tiếng Việt, Deutsch, Русский, Español, 简体中文 — cero RAM heap para idiomas inactivos), soporte de texto árabe/CJK, minirreproductor flotante (`Ctrl+M`) y **Modo Ultra-Lite** con 15 interruptores individuales más reanudación exacta opcional estilo YouTube (Opt-in, ~4,8 KB RAM) en **Ajustes → Rendimiento**.
 - **Integración nativa con el SO:** Bandeja del sistema / barra de menú de macOS con reproducción en segundo plano, teclas multimedia (Windows SMTC, Linux MPRIS, macOS Now Playing), enfoque de instancia única y comprobación opcional única de actualizaciones (solo petición `HEAD`, nunca descarga archivos automáticamente).
 
 ---
@@ -87,7 +87,7 @@ MotlySCL es un reproductor nativo de SoundCloud construido en Rust (`winit`, `gl
 
 ## Instalación e inicio rápido
 
-Descarga el binario para tu sistema operativo desde [Releases (`v1.8.1`)](https://github.com/motly-suana/MotlySCL/releases/latest) (Windows `.exe`, Linux `x86_64.AppImage`, macOS Universal `.dmg` / `.zip`) o instala por CLI (descarga desde GitHub Releases y verifica `SHA256SUMS.txt`):
+Descarga el binario para tu sistema operativo desde [Releases (`v1.8.2`)](https://github.com/motly-suana/MotlySCL/releases/latest) (Windows `.exe`, Linux `x86_64.AppImage`, macOS Universal `.dmg` / `.zip`) o instala por CLI (descarga desde GitHub Releases y verifica `SHA256SUMS.txt`):
 
 ```bash
 # Linux / macOS
@@ -154,7 +154,7 @@ Detalles completos: [Política de privacidad](../../PRIVACY.md) · [Términos de
 ## Hoja de ruta (Roadmap)
 
 - [x] **v1.7:** Windows DPAPI y Linux Secret Service, Linux AppImage nativo (`MPRIS`, bandeja), listas Discover, Radio, letras sincronizadas, importador de playlists, 6 temas, Minirreproductor flotante, comprobador de actualizaciones.
-- [x] **v1.8:** macOS Universal `.dmg`/`.zip` nativo (Apple Silicon + Intel), Discord Rich Presence, altavoces Google Cast y DLNA, 14 controles de rendimiento, importación de playlists de YouTube, historial local y caché de biblioteca, fuentes del sistema con `mmap`, 6 idiomas con arquitectura de 0 heap RAM.
+- [x] **v1.8:** macOS Universal `.dmg`/`.zip` nativo (Apple Silicon + Intel), Discord Rich Presence, altavoces Google Cast y DLNA, 15 controles de rendimiento + reanudación opcional, Feed de Seguidos (uploads + reposts), importación de playlists de YouTube, historial local y caché de biblioteca, fuentes del sistema con `mmap`, 6 idiomas con arquitectura de 0 heap RAM.
 - [ ] **Próximamente:** Paquetes Linux `.deb` / `.rpm`, atajos globales personalizables, reordenamiento arrastrando y playlists fijadas, visualizador de audio GPU opcional, paletas `theme.conf` y más idiomas.
 
 ---

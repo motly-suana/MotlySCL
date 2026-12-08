@@ -290,6 +290,8 @@ pub(super) static STRINGS: Strings = Strings {
     perf_discover_sub: "Trending/Top-50-Charts in der Seitenleiste. Aus leert Listen und stoppt Anfragen.",
     perf_radio_title: "Ähnliche-Titel-Radio",
     perf_radio_sub: "Füllt die Warteschlange aus der Suche automatisch mit ähnlichen Titeln.",
+    perf_progress_title: "Wiedergabeposition merken (Opt-in · ~4,8 KB RAM)",
+    perf_progress_sub: "Standardmäßig aus (0 RAM, 0 Schreibzugriffe). Aktiviert merkt es sich die exakte Sekunde bei Neustarts und manuellem Klick (beendete Titel starten bei 0:00; AutoMix bleibt unberührt).",
     perf_lyrics_title: "Synchronisierte Songtexte (LRCLib)",
     perf_lyrics_sub: "Songtextsuche über lrclib.net. Aus bricht Anfragen ab und leert den Cache.",
     perf_miniplayer_title: "Schwebender Miniplayer (Ctrl+M)",

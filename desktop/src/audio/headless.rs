@@ -9,6 +9,7 @@
 //! `AudioEngine` + `MediaController` directly and marks state dirty for instant UI sync
 //! when the window is restored.
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
@@ -18,6 +19,7 @@ use crate::api::SoundCloudClient;
 use crate::audio::engine::{AudioEngine, PlayTrackRequest, PrefetchTrackHint};
 use crate::audio::media_keys::{MediaAction, MediaController};
 use crate::models::{AppEvent, RepeatMode, StreamQuality, Track};
+use crate::playback_progress::{PlaybackProgressStore, ProgressDiskSaver, MIN_SAVE_POSITION_SECS};
 use crate::platform::TraySyncFn;
 use crate::presence::PresenceController;
 
@@ -74,6 +76,7 @@ struct SharedInner {
     quality: Option<StreamQuality>,
     is_preview: bool,
     artwork_off: bool,
+    progress_enabled: bool,
     dirty: bool,
 }
 
@@ -129,6 +132,9 @@ impl HeadlessController {
         window_hidden: Arc<AtomicBool>,
         wake_ui: Arc<dyn Fn() + Send + Sync>,
         sync_tray: TraySyncFn,
+        progress: Arc<Mutex<PlaybackProgressStore>>,
+        progress_saver: ProgressDiskSaver,
+        cfg_path: PathBuf,
     ) -> Self {
         let (tx, rx): (Sender<BgAction>, Receiver<BgAction>) = crossbeam_channel::unbounded();
         let inner = Arc::new(Mutex::new(SharedInner::default()));
@@ -150,6 +156,9 @@ impl HeadlessController {
                         &window_hidden,
                         &wake_ui,
                         &sync_tray,
+                        &progress,
+                        &progress_saver,
+                        &cfg_path,
                     );
                 }
             });
@@ -171,6 +180,7 @@ impl HeadlessController {
         is_buffering: bool,
         is_preview: bool,
         artwork_off: bool,
+        progress_enabled: bool,
     ) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.queue.clear();
@@ -188,6 +198,7 @@ impl HeadlessController {
         g.is_buffering = is_buffering;
         g.is_preview = is_preview;
         g.artwork_off = artwork_off;
+        g.progress_enabled = progress_enabled;
         g.dirty = false;
     }
 
@@ -220,11 +231,72 @@ fn current_presence_state(state: &Arc<Mutex<SharedInner>>) -> (Option<Track>, bo
     (track, g.is_preview, g.artwork_off)
 }
 
+fn flush_bg_progress(
+    rt: &tokio::runtime::Handle,
+    progress: &Arc<Mutex<PlaybackProgressStore>>,
+    progress_saver: &ProgressDiskSaver,
+    cfg_path: &Path,
+    durable_fsync: bool,
+) {
+    let bytes = {
+        let g = progress.lock().unwrap_or_else(|e| e.into_inner());
+        g.serialize_bytes().ok()
+    };
+    if let Some(bytes) = bytes {
+        progress_saver.schedule(rt, cfg_path.to_path_buf(), bytes, durable_fsync);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_bg_track_position(
+    state: &Arc<Mutex<SharedInner>>,
+    rt: &tokio::runtime::Handle,
+    progress: &Arc<Mutex<PlaybackProgressStore>>,
+    progress_saver: &ProgressDiskSaver,
+    cfg_path: &Path,
+    pos_secs: f64,
+    dur_secs: f64,
+    mark_done: bool,
+    explicit_reset_if_zero: bool,
+) {
+    let (enabled, track_opt, is_preview) = {
+        let g = state.lock().unwrap_or_else(|e| e.into_inner());
+        let tr = g.queue_index.and_then(|i| g.queue.get(i)).cloned();
+        (g.progress_enabled, tr, g.is_preview)
+    };
+    if !enabled {
+        return;
+    }
+    let Some(track) = track_opt else {
+        return;
+    };
+    let effective_dur = if dur_secs > 1.0 {
+        dur_secs
+    } else {
+        track.duration_ms as f64 / 1000.0
+    };
+    let changed = {
+        let mut store = progress.lock().unwrap_or_else(|e| e.into_inner());
+        let c = if mark_done {
+            store.mark_completed(track.id, effective_dur)
+        } else if explicit_reset_if_zero && pos_secs < MIN_SAVE_POSITION_SECS {
+            store.reset_position(track.id)
+        } else {
+            store.record_position(track.id, pos_secs, effective_dur, is_preview)
+        };
+        store.set_last_session(Some(track), if mark_done { 0.0 } else { pos_secs });
+        c
+    };
+    if changed || mark_done {
+        flush_bg_progress(rt, progress, progress_saver, cfg_path, true);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_bg_action(
     action: BgAction,
     state: &Arc<Mutex<SharedInner>>,
-    _rt: &tokio::runtime::Handle,
+    rt: &tokio::runtime::Handle,
     client: &SoundCloudClient,
     audio: &AudioEngine,
     media: &MediaController,
@@ -233,6 +305,9 @@ fn handle_bg_action(
     _window_hidden: &Arc<AtomicBool>,
     _wake_ui: &Arc<dyn Fn() + Send + Sync>,
     sync_tray: &TraySyncFn,
+    progress: &Arc<Mutex<PlaybackProgressStore>>,
+    progress_saver: &ProgressDiskSaver,
+    cfg_path: &Path,
 ) {
     match action {
         BgAction::Play => {
@@ -250,6 +325,17 @@ fn handle_bg_action(
             sync_tray(current_tray_meta(state), false);
             let (track, is_preview, artwork_off) = current_presence_state(state);
             presence.update_playback(track.as_ref(), false, snap.position_secs, is_preview, artwork_off);
+            record_bg_track_position(
+                state,
+                rt,
+                progress,
+                progress_saver,
+                cfg_path,
+                snap.position_secs,
+                snap.duration_secs,
+                false,
+                false,
+            );
         }
         BgAction::Toggle => {
             let snap = audio.snapshot();
@@ -265,6 +351,19 @@ fn handle_bg_action(
                     is_preview,
                     artwork_off,
                 );
+                if !now_playing {
+                    record_bg_track_position(
+                        state,
+                        rt,
+                        progress,
+                        progress_saver,
+                        cfg_path,
+                        snap.position_secs,
+                        snap.duration_secs,
+                        false,
+                        false,
+                    );
+                }
             } else {
                 play_index_locked(state, 0, client, audio, media, presence, sync_tray);
             }
@@ -275,6 +374,17 @@ fn handle_bg_action(
             media.set_playback(snap.is_playing, secs);
             let (track, is_preview, artwork_off) = current_presence_state(state);
             presence.update_playback(track.as_ref(), snap.is_playing, secs, is_preview, artwork_off);
+            record_bg_track_position(
+                state,
+                rt,
+                progress,
+                progress_saver,
+                cfg_path,
+                secs,
+                snap.duration_secs,
+                false,
+                true,
+            );
         }
         BgAction::SeekRelative(delta) => {
             let snap = audio.snapshot();
@@ -283,8 +393,33 @@ fn handle_bg_action(
             media.set_playback(snap.is_playing, target);
             let (track, is_preview, artwork_off) = current_presence_state(state);
             presence.update_playback(track.as_ref(), snap.is_playing, target, is_preview, artwork_off);
+            record_bg_track_position(
+                state,
+                rt,
+                progress,
+                progress_saver,
+                cfg_path,
+                target,
+                snap.duration_secs,
+                false,
+                true,
+            );
         }
         BgAction::Next => {
+            let snap = audio.snapshot();
+            if snap.has_track {
+                record_bg_track_position(
+                    state,
+                    rt,
+                    progress,
+                    progress_saver,
+                    cfg_path,
+                    snap.position_secs,
+                    snap.duration_secs,
+                    false,
+                    false,
+                );
+            }
             let next_idx = {
                 let g = state.lock().unwrap_or_else(|e| e.into_inner());
                 if g.queue.is_empty() {
@@ -309,6 +444,18 @@ fn handle_bg_action(
             }
         }
         BgAction::AudioEnded => {
+            let snap = audio.snapshot();
+            record_bg_track_position(
+                state,
+                rt,
+                progress,
+                progress_saver,
+                cfg_path,
+                snap.duration_secs,
+                snap.duration_secs,
+                true,
+                false,
+            );
             let next_idx = {
                 let g = state.lock().unwrap_or_else(|e| e.into_inner());
                 if g.queue.is_empty() {
@@ -341,8 +488,9 @@ fn handle_bg_action(
             generation,
             quality,
         } => {
-            let (meta_opt, next_hint, presence_track, artwork_off) = {
+            let (meta_opt, next_hint, presence_track, artwork_off, finished_old, progress_enabled) = {
                 let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+                let prev_track = g.queue_index.and_then(|i| g.queue.get(i)).cloned();
                 let resolved_idx = if g.queue.get(queue_index).is_some_and(|t| t.id == track_id) {
                     Some(queue_index)
                 } else {
@@ -376,11 +524,35 @@ fn handle_bg_action(
                     } else {
                         None
                     };
-                    (meta, hint, tr_opt, g.artwork_off)
+                    (
+                        meta,
+                        hint,
+                        tr_opt,
+                        g.artwork_off,
+                        prev_track.filter(|p| p.id != track_id),
+                        g.progress_enabled,
+                    )
                 } else {
-                    (None, None, None, g.artwork_off)
+                    (None, None, None, g.artwork_off, None, g.progress_enabled)
                 }
             };
+            if progress_enabled {
+                let mut flush = false;
+                {
+                    let mut store = progress.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(old) = finished_old {
+                        let dur = old.duration_ms as f64 / 1000.0;
+                        flush |= store.mark_completed(old.id, dur);
+                    }
+                    if let Some(ref cur) = presence_track {
+                        store.set_last_session(Some(cur.clone()), 0.0);
+                        flush = true;
+                    }
+                }
+                if flush {
+                    flush_bg_progress(rt, progress, progress_saver, cfg_path, false);
+                }
+            }
             if let Some((title, artist, dur_secs, cover_url)) = meta_opt {
                 media.set_metadata(&title, &artist, dur_secs, cover_url.as_deref());
                 media.set_playback(true, 0.0);
@@ -404,7 +576,31 @@ fn handle_bg_action(
                     is_preview,
                     artwork_off,
                 );
+                record_bg_track_position(
+                    state,
+                    rt,
+                    progress,
+                    progress_saver,
+                    cfg_path,
+                    0.0,
+                    snap.duration_secs,
+                    false,
+                    true,
+                );
                 return;
+            }
+            if snap.has_track {
+                record_bg_track_position(
+                    state,
+                    rt,
+                    progress,
+                    progress_saver,
+                    cfg_path,
+                    snap.position_secs,
+                    snap.duration_secs,
+                    false,
+                    false,
+                );
             }
             let prev_idx = {
                 let g = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -479,6 +675,7 @@ fn play_index_locked(
             title: track.title.clone(),
             artist: track.artist.clone(),
             artwork_url: track.artwork_url.clone(),
+            start_offset_secs: 0.0,
         },
     );
     audio.set_next_track_hint(next_hint);

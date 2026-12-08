@@ -425,6 +425,8 @@ pub struct Strings {
     pub perf_discover_sub: &'static str,
     pub perf_radio_title: &'static str,
     pub perf_radio_sub: &'static str,
+    pub perf_progress_title: &'static str,
+    pub perf_progress_sub: &'static str,
     pub perf_lyrics_title: &'static str,
     pub perf_lyrics_sub: &'static str,
     pub perf_miniplayer_title: &'static str,

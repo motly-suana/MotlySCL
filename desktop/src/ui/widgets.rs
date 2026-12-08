@@ -2,6 +2,9 @@
 //! rounded specular glass panels with corner artwork refraction, frosted cards,
 //! spring-responsive buttons/toggles, pills, equalizer bars, and rounded track rows.
 
+use std::cell::RefCell;
+use std::sync::{Arc, Mutex};
+
 use egui::{
     pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Mesh, Painter, Pos2, Rect,
     Response, Sense, Shape, Stroke, StrokeKind, Ui, Vec2,
@@ -12,6 +15,7 @@ use crate::i18n::{
     back_to_tip, playlist_subtitle, tr, tracks_count, view_artist_profile_tip, Language,
 };
 use crate::models::{Playlist, StreamQuality, Track};
+use crate::playback_progress::PlaybackProgressStore;
 use crate::ui::display_text::{display_rich_text, display_text, display_tooltip, elided_text};
 use crate::ui::icons::{
     paint_heart, paint_lucide, paint_music_placeholder, paint_play, LUCIDE_PLUS, LUCIDE_X,
@@ -21,6 +25,41 @@ use crate::ui::theme::{
     shade, spring_scale, with_alpha, AMBER_PREVIEW, BG_BASE, ERROR_RED, GREEN_GO, TEXT_MUTED,
     TEXT_PRIMARY, TEXT_SECONDARY,
 };
+
+thread_local! {
+    static FRAME_PROGRESS_STORE: RefCell<Option<Arc<Mutex<PlaybackProgressStore>>>> =
+        const { RefCell::new(None) };
+}
+
+/// Scoped RAII frame binding so `track_row` paints the subtle 2px YouTube progress bar
+/// without duplicating RAM or holding any mutex across UI layout.
+pub struct FrameProgressGuard;
+
+impl FrameProgressGuard {
+    pub fn enter(store: Option<Arc<Mutex<PlaybackProgressStore>>>) -> Self {
+        FRAME_PROGRESS_STORE.with(|slot| {
+            *slot.borrow_mut() = store;
+        });
+        Self
+    }
+}
+
+impl Drop for FrameProgressGuard {
+    fn drop(&mut self) {
+        FRAME_PROGRESS_STORE.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
+fn query_track_progress(track_id: u64) -> Option<(f32, bool)> {
+    FRAME_PROGRESS_STORE.with(|slot| {
+        let borrow = slot.borrow();
+        let store = borrow.as_ref()?;
+        let g = store.lock().unwrap_or_else(|e| e.into_inner());
+        g.progress_indicator(track_id)
+    })
+}
 
 pub fn vgradient(painter: &Painter, rect: Rect, top: Color32, bottom: Color32) {
     let mut mesh = Mesh::default();
@@ -812,6 +851,24 @@ pub fn track_row_with_repost(
         art_rect,
         8.0,
     );
+    if let Some((ratio, completed)) = query_track_progress(track.id) {
+        let inset = 3.0;
+        let bar_h = 2.5;
+        let rail = Rect::from_min_max(
+            pos2(art_rect.left() + inset, art_rect.bottom() - bar_h - 1.5),
+            pos2(art_rect.right() - inset, art_rect.bottom() - 1.5),
+        );
+        ui.painter()
+            .rect_filled(rail, CornerRadius::same(1), Color32::from_black_alpha(165));
+        let fill_w = (rail.width() * ratio.clamp(0.0, 1.0)).max(2.0);
+        let fill = Rect::from_min_max(rail.min, pos2(rail.left() + fill_w, rail.max.y));
+        let fill_col = if completed {
+            with_alpha(accent, 0.72)
+        } else {
+            accent
+        };
+        ui.painter().rect_filled(fill, CornerRadius::same(1), fill_col);
+    }
     if pointer_in_row && !(is_current && is_playing) {
         ui.painter()
             .rect_filled(art_rect, CornerRadius::same(8), shade(0.42 * h));

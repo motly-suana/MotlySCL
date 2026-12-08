@@ -290,6 +290,8 @@ pub(super) static STRINGS: Strings = Strings {
     perf_discover_sub: "Listas Trending/Top 50 en la barra lateral. Apagado libera las listas y detiene solicitudes.",
     perf_radio_title: "Radio automática de pistas similares",
     perf_radio_sub: "Añade pistas similares al reproducir desde Buscar y activa el botón Radio.",
+    perf_progress_title: "Recordar tiempo de reproducción (Opt-in · ~4,8 KB RAM)",
+    perf_progress_sub: "Desactivado por defecto (0 RAM, 0 escrituras). Al activarlo, reanuda en el segundo exacto al elegir una pista o reabrir la app (las terminadas vuelven a 0:00; AutoMix no se altera).",
     perf_lyrics_title: "Letras sincronizadas (LRCLib)",
     perf_lyrics_sub: "Búsqueda de letras en lrclib.net. Apagado cancela búsquedas y limpia la caché.",
     perf_miniplayer_title: "Minireproductor flotante (Ctrl+M)",

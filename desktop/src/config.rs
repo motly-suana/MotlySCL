@@ -441,6 +441,9 @@ pub struct AppConfig {
     pub enable_wifi_cast: bool,
     #[serde(default = "default_true")]
     pub enable_discord_rpc: bool,
+    /// Opt-in per-track YouTube-style resume timestamps (~4.8 KB RAM max; OFF by default).
+    #[serde(default)]
+    pub enable_playback_progress: bool,
 
     // Discord Rich Presence
     #[serde(default)]
@@ -481,6 +484,7 @@ impl AppConfig {
         self.enable_playlist_import = false;
         self.enable_wifi_cast = false;
         self.enable_discord_rpc = false;
+        self.enable_playback_progress = false;
     }
 
     pub fn restore_all_features(&mut self) {
@@ -499,6 +503,7 @@ impl AppConfig {
         self.enable_playlist_import = true;
         self.enable_wifi_cast = true;
         self.enable_discord_rpc = true;
+        self.enable_playback_progress = false;
     }
 
     pub fn disabled_feature_count(&self) -> usize {
@@ -576,6 +581,7 @@ impl Default for AppConfig {
             enable_playlist_import: true,
             enable_wifi_cast: true,
             enable_discord_rpc: true,
+            enable_playback_progress: false,
             discord_client_id: None,
         }
     }
@@ -1129,6 +1135,15 @@ pub(crate) fn write_atomic_private(
     bytes: &[u8],
     keep_backup: bool,
 ) -> Result<(), String> {
+    write_atomic_private_opts(path, bytes, keep_backup, true)
+}
+
+pub(crate) fn write_atomic_private_opts(
+    path: &Path,
+    bytes: &[u8],
+    keep_backup: bool,
+    durable_fsync: bool,
+) -> Result<(), String> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1154,7 +1169,10 @@ pub(crate) fn write_atomic_private(
         }
         let mut file = opts.open(&tmp)?;
         file.write_all(bytes)?;
-        file.sync_all()
+        if durable_fsync {
+            file.sync_all()?;
+        }
+        Ok(())
     })();
     if let Err(e) = write_res {
         let _ = fs::remove_file(&tmp);
@@ -1654,6 +1672,22 @@ mod tests {
         assert!(parsed.enable_transitions);
         assert_eq!(parsed.disabled_feature_count(), 1);
         assert!(!parsed.is_ultra_lite());
+    }
+
+    #[test]
+    fn playback_progress_is_opt_in_by_default_and_turns_off_in_ultra_lite() {
+        let mut cfg = AppConfig::default();
+        assert!(!cfg.enable_playback_progress);
+        assert_eq!(cfg.disabled_feature_count(), 0);
+
+        cfg.enable_playback_progress = true;
+        let json = serde_json::to_string(&cfg).unwrap();
+        let parsed = AppConfig::parse_from_str(&json).unwrap();
+        assert!(parsed.enable_playback_progress);
+
+        cfg.apply_ultra_lite();
+        assert!(!cfg.enable_playback_progress);
+        assert!(cfg.is_ultra_lite());
     }
 
     #[test]

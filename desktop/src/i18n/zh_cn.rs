@@ -290,6 +290,8 @@ pub(super) static STRINGS: Strings = Strings {
     perf_discover_sub: "侧边栏中的热门/Top 50 榜单。关闭后立即释放榜单缓存。",
     perf_radio_title: "相似曲目电台自动播放",
     perf_radio_sub: "从搜索播放时自动续播相似曲目并启用电台按钮。",
+    perf_progress_title: "记住歌曲播放进度（可选 · 约 4.8 KB 内存）",
+    perf_progress_sub: "默认关闭（0 内存、0 磁盘写入）。开启后可在手动点播或重启时精准续播到上次秒数（听完的曲目从 0:00 重播；不影响 AutoMix）。",
     perf_lyrics_title: "同步歌词 (LRCLib)",
     perf_lyrics_sub: "通过 lrclib.net 获取同步歌词。关闭后取消请求并清除歌词缓存。",
     perf_miniplayer_title: "悬浮迷你播放器 (Ctrl+M)",

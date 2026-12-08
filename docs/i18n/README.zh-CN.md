@@ -12,7 +12,7 @@
 
 <p>
   <a href="https://motlysuana.org"><img src="https://img.shields.io/badge/Website-motlysuana.org-FF5C1A?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Website" /></a>
-  <a href="https://github.com/motly-suana/MotlySCL/releases/latest"><img src="../badge-release-en.svg" alt="最新版本 v1.8.1" /></a>
+  <a href="https://github.com/motly-suana/MotlySCL/releases/latest"><img src="../badge-release-en.svg" alt="最新版本 v1.8.2" /></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-5B62E8?style=for-the-badge" alt="GPL-3.0 协议" /></a>
 </p>
 
@@ -34,7 +34,7 @@ MotlySCL 是一款基于纯原生 Rust（`winit`、`glutin`、`egui`、`rodio`�
 
 ## 性能基准与内存占用
 
-| | **MotlySCL (`v1.8.1`)** | SoundCloud 网页版（浏览器标签） | Electron / WebView2 套壳应用 |
+| | **MotlySCL (`v1.8.2`)** | SoundCloud 网页版（浏览器标签） | Electron / WebView2 套壳应用 |
 | :--- | :--- | :--- | :--- |
 | **内存（最小化到托盘）** | **2.0–8 MB**（`0%` CPU） | 浏览器进程常驻内存 | Chromium / WebView2 常驻内存 |
 | **内存（打开窗口 / 播放中）** | **< 90 MB**（典型 `35–85 MB`） | 完整标签页 + JS 引擎 + 媒体栈 | 内置渲染器 + 音频进程 |
@@ -46,7 +46,7 @@ MotlySCL 是一款基于纯原生 Rust（`winit`、`glutin`、`egui`、`rodio`�
 | **最小化至系统托盘**（`5.2 MB` · `0%` CPU） | <img src="../ram-tray.png" alt="MotlySCL 系统托盘内存占用：5.2 MB，0% CPU" width="686" /> |
 | **正在播放音乐**（`35.2 MB` · `0%` CPU） | <img src="../ram-playing.png" alt="MotlySCL 播放时内存占用：35.2 MB，0% CPU" width="685" /> |
 
-<sub>于 Windows 11 Pro 实测（`v1.6.0` 截图）。`v1.8.1` 官方构建包含 Windows MSVC `motly-scl.exe`、Linux `MotlySCL-x86_64.AppImage` 与 macOS 11+ Universal `.dmg` / `.zip` —— 详见 [最新发行版 (`v1.8.1`)](https://github.com/motly-suana/MotlySCL/releases/latest) 与 [SHA256SUMS.txt](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.1/SHA256SUMS.txt)（`v1.8.0` VirusTotal 扫描记录：[Windows `.exe`](https://www.virustotal.com/gui/file/071b33c11633191af94687339f282f8dd8da033e9b394e6d15b08b50cc988ed3) · [Linux AppImage](https://www.virustotal.com/gui/file/7226685a73de5926992d95ea9b508f83decbd6993c968de0c79c0678d88f4944?nocache=1) · [macOS `.dmg`](https://www.virustotal.com/gui/file/566ad6e38dd6b3ab6c7ee7922b6c08017be6fe632812b95b44b9159069645f4?nocache=1)）。</sub>
+<sub>于 Windows 11 Pro 实测（`v1.6.0` 截图）。`v1.8.2` 官方构建包含 Windows MSVC `motly-scl.exe`、Linux `MotlySCL-x86_64.AppImage` 与 macOS 11+ Universal `.dmg` / `.zip` —— 详见 [最新发行版 (`v1.8.2`)](https://github.com/motly-suana/MotlySCL/releases/latest) 与 [SHA256SUMS.txt](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.2/SHA256SUMS.txt)（`v1.8.0` VirusTotal 扫描记录：[Windows `.exe`](https://www.virustotal.com/gui/file/071b33c11633191af94687339f282f8dd8da033e9b394e6d15b08b50cc988ed3) · [Linux AppImage](https://www.virustotal.com/gui/file/7226685a73de5926992d95ea9b508f83decbd6993c968de0c79c0678d88f4944?nocache=1) · [macOS `.dmg`](https://www.virustotal.com/gui/file/566ad6e38dd6b3ab6c7ee7922b6c08017be6fe632812b95b44b9159069645f4?nocache=1)）。</sub>
 
 ---
 
@@ -56,7 +56,7 @@ MotlySCL 是一款基于纯原生 Rust（`winit`、`glutin`、`egui`、`rodio`�
 - **音频控制：** 10 段均衡器（支持自定义预设）、变速（`0.5x–2.0x`）与变调（`-12` 至 `+12` 半音）、交叉淡入淡出与 AutoMix、响度均衡、A–B 片段循环、定时休眠、输出设备切换及可配置磁盘缓存（`50 MB–5 GB`）。
 - **发现、曲库与歌词：** 搜索单曲与艺人、查看艺人主页、浏览发现榜单与相似曲目电台、直接粘贴 SoundCloud 链接（`Ctrl+V`）、`LRCLib` 同步歌词、本地保留最近 50 首播放历史（未登录也可使用），并支持从 YouTube、YouTube Music、Spotify、Apple Music、Deezer、Tidal、Amazon、Resso 或 CSV 导入公开歌单。
 - **无线投播与 Discord：** 直接从播放栏投屏至局域网 Google Cast 或 DLNA/UPnP 音箱，并可选择通过 Discord Rich Presence 展示正在聆听的曲目。
-- **界面与极简低内存模式：** 内置 6 套主题（Liquid Glass、OLED 纯黑、Midnight Navy、Nord Arctic、Rosé Pine、Flat Minimal），支持 6 国界面语言（English、Tiếng Việt、Deutsch、Русский、Español、简体中文 —— 未选语言零堆内存，系统只读 `mmap` 加载中文字体并在切换/托盘时立即回收），支持阿拉伯语/中日韩字符、悬浮迷你播放器（`Ctrl+M`），并在 **设置 → 性能** 提供 **超轻模式** 与 14 个独立功能开关。
+- **界面与极简低内存模式：** 内置 6 套主题（Liquid Glass、OLED 纯黑、Midnight Navy、Nord Arctic、Rosé Pine、Flat Minimal），支持 6 国界面语言（English、Tiếng Việt、Deutsch、Русский、Español、简体中文 —— 未选语言零堆内存，系统只读 `mmap` 加载中文字体并在切换/托盘时立即回收），支持阿拉伯语/中日韩字符、悬浮迷你播放器（`Ctrl+M`），并在 **设置 → 性能** 提供 **超轻模式** 与 15 个独立功能开关以及可选的精准进度续播开关（Opt-in，约 4.8 KB 内存）。
 - **原生系统集成：** 系统托盘 / macOS 菜单栏常驻与后台播放、硬件媒体键支持（Windows SMTC、Linux MPRIS、macOS Now Playing）、单实例窗口唤醒以及可选的单次更新检查（仅 `HEAD` 请求，绝不自动下载）。
 
 ---
@@ -87,7 +87,7 @@ MotlySCL 是一款基于纯原生 Rust（`winit`、`glutin`、`egui`、`rodio`�
 
 ## 安装与快速上手
 
-从 [Releases (`v1.8.1`)](https://github.com/motly-suana/MotlySCL/releases/latest) 下载对应系统的安装包（Windows `.exe`、Linux `x86_64.AppImage`、macOS Universal `.dmg` / `.zip`），或通过命令行一键安装（自动从 GitHub Releases 下载并校验 `SHA256SUMS.txt`）：
+从 [Releases (`v1.8.2`)](https://github.com/motly-suana/MotlySCL/releases/latest) 下载对应系统的安装包（Windows `.exe`、Linux `x86_64.AppImage`、macOS Universal `.dmg` / `.zip`），或通过命令行一键安装（自动从 GitHub Releases 下载并校验 `SHA256SUMS.txt`）：
 
 ```bash
 # Linux / macOS
@@ -154,7 +154,7 @@ irm https://motlysuana.org/install.ps1 | iex
 ## 开发路线图（Roadmap）
 
 - [x] **v1.7：** Windows DPAPI 与 Linux Secret Service、原生 Linux AppImage（`MPRIS`、托盘）、发现榜单、电台、同步歌词、歌单导入、6 套主题、悬浮迷你播放器、更新检查。
-- [x] **v1.8：** 原生 macOS Universal `.dmg`/`.zip`（Apple Silicon + Intel）、Discord Rich Presence、Google Cast 与 DLNA 音箱、14 项性能开关、YouTube 歌单导入、本地历史与曲库缓存、系统 `mmap` 字体、6 国语言零额外堆内存架构。
+- [x] **v1.8：** 原生 macOS Universal `.dmg`/`.zip`（Apple Silicon + Intel）、Discord Rich Presence、Google Cast 与 DLNA 音箱、15 项性能开关与可选进度续播、关注动态（Following Feed）、YouTube 歌单导入、本地历史与曲库缓存、系统 `mmap` 字体、6 国语言零额外堆内存架构。
 - [ ] **下一步：** Linux `.deb` / `.rpm` 原生安装包、可自定义全局热键、拖拽排序与置顶歌单、可选 GPU 音频可视化、自定义 `theme.conf` 配色及更多界面语言。
 
 ---

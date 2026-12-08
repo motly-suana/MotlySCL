@@ -153,6 +153,7 @@ pub struct MainViewAction {
     pub close_discover_playlist: bool,
     pub start_import_playlist: Option<(String, String)>,
     pub play_track_in_list: Option<(usize, Vec<Track>)>,
+    pub play_all_list: Option<Vec<Track>>,
     pub play_shuffled_list: Option<Vec<Track>>,
     pub play_queue_index: Option<usize>,
     pub remove_queue_index: Option<usize>,
@@ -894,7 +895,7 @@ fn render_search_tab(
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if pill_button(ui, s.play_all, true, accent).clicked() {
-                action.play_track_in_list = Some((0, results.to_vec()));
+                action.play_all_list = Some(results.to_vec());
             }
         });
     });

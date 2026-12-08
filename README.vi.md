@@ -12,7 +12,7 @@
 
 <p>
   <a href="https://motlysuana.org"><img src="https://img.shields.io/badge/Website-motlysuana.org-FF5C1A?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Trang chủ" /></a>
-  <a href="https://github.com/motly-suana/MotlySCL/releases/latest"><img src="docs/badge-release-vi.svg" alt="Bản phát hành mới nhất v1.8.1" /></a>
+  <a href="https://github.com/motly-suana/MotlySCL/releases/latest"><img src="docs/badge-release-vi.svg" alt="Bản phát hành mới nhất v1.8.2" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/Gi%E1%BA%A5y_ph%C3%A9p-GPL--3.0-5B62E8?style=for-the-badge" alt="Giấy phép GPL-3.0" /></a>
 </p>
 
@@ -34,7 +34,7 @@ MotlySCL là ứng dụng nghe nhạc SoundCloud viết thuần Rust (`winit`, `
 
 ## Đo đạc tài nguyên
 
-| | **MotlySCL (`v1.8.1`)** | SoundCloud Web (Tab trình duyệt) | App Electron / WebView2 |
+| | **MotlySCL (`v1.8.2`)** | SoundCloud Web (Tab trình duyệt) | App Electron / WebView2 |
 | :--- | :--- | :--- | :--- |
 | **RAM (Ẩn xuống khay hệ thống)** | **2.0–8 MB** (`0%` CPU) | Trình duyệt vẫn chạy nền | Chromium / WebView2 vẫn chạy nền |
 | **RAM (Mở cửa sổ / Đang phát)** | **Dưới 90 MB** (thường `35–85 MB`) | Tab trình duyệt + JS VM + media | Trình duyệt nhúng + tiến trình audio |
@@ -46,7 +46,7 @@ MotlySCL là ứng dụng nghe nhạc SoundCloud viết thuần Rust (`winit`, `
 | **Ẩn xuống Khay hệ thống** (ảnh chụp `5.2 MB` · `0%` CPU) | <img src="docs/ram-tray.png" alt="Mức RAM MotlySCL khi ẩn xuống khay hệ thống: 5.2 MB, 0% CPU" width="686" /> |
 | **Đang phát nhạc** (ảnh chụp `35.2 MB` · `0%` CPU) | <img src="docs/ram-playing.png" alt="Mức RAM MotlySCL khi đang phát nhạc: 35.2 MB, 0% CPU" width="685" /> |
 
-<sub>Đo trên Windows 11 Pro (ảnh chụp từ `v1.6.0`). Bản phát hành chính thức `v1.8.1` gồm Windows MSVC `motly-scl.exe`, Linux `MotlySCL-x86_64.AppImage` và macOS 11+ Universal `.dmg` / `.zip` — xem [Bản mới nhất (`v1.8.1`)](https://github.com/motly-suana/MotlySCL/releases/latest) và [SHA256SUMS.txt](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.1/SHA256SUMS.txt) (báo cáo VirusTotal `v1.8.0`: [Windows `.exe`](https://www.virustotal.com/gui/file/071b33c11633191af94687339f282f8dd8da033e9b394e6d15b08b50cc988ed3) · [Linux AppImage](https://www.virustotal.com/gui/file/7226685a73de5926992d95ea9b508f83decbd6993c968de0c79c0678d88f4944?nocache=1) · [macOS `.dmg`](https://www.virustotal.com/gui/file/566ad6e38dd6b3ab62c7ee7922b6c08017be6fe632812b95b44b9159069645f4?nocache=1)).</sub>
+<sub>Đo trên Windows 11 Pro (ảnh chụp từ `v1.6.0`). Bản phát hành chính thức `v1.8.2` gồm Windows MSVC `motly-scl.exe`, Linux `MotlySCL-x86_64.AppImage` và macOS 11+ Universal `.dmg` / `.zip` — xem [Bản mới nhất (`v1.8.2`)](https://github.com/motly-suana/MotlySCL/releases/latest) và [SHA256SUMS.txt](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.2/SHA256SUMS.txt) (báo cáo VirusTotal `v1.8.0`: [Windows `.exe`](https://www.virustotal.com/gui/file/071b33c11633191af94687339f282f8dd8da033e9b394e6d15b08b50cc988ed3) · [Linux AppImage](https://www.virustotal.com/gui/file/7226685a73de5926992d95ea9b508f83decbd6993c968de0c79c0678d88f4944?nocache=1) · [macOS `.dmg`](https://www.virustotal.com/gui/file/566ad6e38dd6b3ab62c7ee7922b6c08017be6fe632812b95b44b9159069645f4?nocache=1)).</sub>
 
 ---
 
@@ -54,9 +54,9 @@ MotlySCL là ứng dụng nghe nhạc SoundCloud viết thuần Rust (`winit`, `
 
 - **Phát nhạc & Chất lượng:** Phát trực tiếp MP3, Ogg Opus, AAC và HLS từ SoundCloud. Hỗ trợ nhạc Go+ HQ không DRM (`256kbps` / `160kbps AAC`) khi tài khoản có Go+; các bài Go+ khóa DRM (Widevine/PlayReady) sẽ tự phát bản nghe thử 30s kèm nhãn `PREVIEW 30S`.
 - **Điều khiển âm thanh:** Equalizer 10 dải có preset tự tạo, chỉnh tốc độ (`0.5x–2.0x`) và cao độ (`-12` đến `+12` bán cung), Crossfade & AutoMix, cân bằng âm lượng, lặp đoạn A–B, hẹn giờ tắt nhạc, đổi thiết bị loa trực tiếp và tùy chỉnh bộ nhớ đệm đĩa (`50 MB–5 GB`).
-- **Khám phá, Thư viện & Lời bài hát:** Tìm bài hát và nghệ sĩ, xem trang hồ sơ nghệ sĩ, bảng xếp hạng Khám phá & Radio bài tương tự, dán link SoundCloud mở trực tiếp (`Ctrl+V`), lời bài hát đồng bộ từ `LRCLib`, lưu 50 bài nghe gần nhất cục bộ (dùng được cả khi chưa đăng nhập) và nhập playlist công khai từ YouTube, YouTube Music, Spotify, Apple Music, Deezer, Tidal, Amazon, Resso hoặc CSV.
+- **Khám phá, Thư viện & Lời bài hát:** Tìm bài hát và nghệ sĩ, xem trang hồ sơ nghệ sĩ, duyệt **Bảng tin Theo dõi** theo nhu cầu (bài đăng mới + repost), bảng xếp hạng Khám phá & Radio bài tương tự, dán link SoundCloud mở trực tiếp (`Ctrl+V`), lời bài hát đồng bộ từ `LRCLib`, lưu 50 bài nghe gần nhất cục bộ (dùng được cả khi chưa đăng nhập), tùy chọn bật **Nhớ mốc thời gian nghe kiểu YouTube** (opt-in trong **Cài đặt → Hiệu năng**, ~4.8 KB RAM, tua chính xác cả cache & HLS mà giữ nguyên 100% AutoMix) và nhập playlist công khai từ YouTube, YouTube Music, Spotify, Apple Music, Deezer, Tidal, Amazon, Resso hoặc CSV.
 - **Loa Wi-Fi & Discord:** Phát nhạc sang loa Google Cast hoặc DLNA/UPnP trong mạng nội bộ và tùy chọn hiển thị bài đang nghe qua Discord Rich Presence.
-- **Giao diện & Chế độ Siêu nhẹ:** 6 chủ đề (Liquid Glass, OLED Đen sâu, Midnight Navy, Nord Arctic, Rosé Pine, Flat Minimal), 6 ngôn ngữ (English, Tiếng Việt, Deutsch, Русский, Español, 简体中文 — 0 RAM heap cho ngôn ngữ không dùng), hỗ trợ chữ Ả Rập / CJK, Miniplayer nổi (`Ctrl+M`), cùng **Chế độ Siêu nhẹ** và 14 công tắc bật/tắt độc lập trong **Cài đặt → Hiệu năng**.
+- **Giao diện & Chế độ Siêu nhẹ:** 6 chủ đề (Liquid Glass, OLED Đen sâu, Midnight Navy, Nord Arctic, Rosé Pine, Flat Minimal), 6 ngôn ngữ (English, Tiếng Việt, Deutsch, Русский, Español, 简体中文 — 0 RAM heap cho ngôn ngữ không dùng), hỗ trợ chữ Ả Rập RTL / CJK, Miniplayer nổi (`Ctrl+M`), cùng **Chế độ Siêu nhẹ** với 15 công tắc độc lập + tùy chọn opt-in Nhớ mốc thời gian nghe trong **Cài đặt → Hiệu năng**.
 - **Tích hợp hệ điều hành:** Khay hệ thống / thanh menu macOS phát nhạc nền liên tục, phím Media phần cứng (Windows SMTC, Linux MPRIS, macOS Now Playing), mở lại không trùng cửa sổ, và kiểm tra cập nhật tùy chọn (chỉ 1 request `HEAD`, không tự tải).
 
 ---
@@ -87,7 +87,7 @@ MotlySCL là ứng dụng nghe nhạc SoundCloud viết thuần Rust (`winit`, `
 
 ## Cài đặt & Sử dụng nhanh
 
-Tải bản dựng sẵn cho hệ điều hành của bạn tại [Releases (`v1.8.1`)](https://github.com/motly-suana/MotlySCL/releases/latest) (Windows `.exe`, Linux `x86_64.AppImage`, macOS Universal `.dmg` / `.zip`), hoặc cài nhanh bằng 1 lệnh CLI (tự tải từ GitHub Releases và đối chiếu `SHA256SUMS.txt`):
+Tải bản dựng sẵn cho hệ điều hành của bạn tại [Releases (`v1.8.2`)](https://github.com/motly-suana/MotlySCL/releases/latest) (Windows `.exe`, Linux `x86_64.AppImage`, macOS Universal `.dmg` / `.zip`), hoặc cài nhanh bằng 1 lệnh CLI (tự tải từ GitHub Releases và đối chiếu `SHA256SUMS.txt`):
 
 ```bash
 # Linux / macOS
@@ -154,7 +154,7 @@ Chi tiết đầy đủ: [Quyền riêng tư (`PRIVACY.md`)](PRIVACY.md) · [Đi
 ## Lộ trình
 
 - [x] **v1.7:** Mã hóa DPAPI & Secret Service, Linux AppImage (`MPRIS`, khay hệ thống), trang Khám phá, Radio, lời bài hát đồng bộ, nhập playlist, 6 theme, Miniplayer nổi, kiểm tra cập nhật.
-- [x] **v1.8:** macOS Universal `.dmg`/`.zip` (Apple Silicon + Intel), Discord Rich Presence, loa Google Cast & DLNA, 14 công tắc Hiệu năng, nhập playlist YouTube, lưu lịch sử & cache thư viện cục bộ, nạp font hệ thống bằng `mmap`.
+- [x] **v1.8:** macOS Universal `.dmg`/`.zip` (Apple Silicon + Intel), Discord Rich Presence, loa Google Cast & DLNA, 15 công tắc Hiệu năng + tùy chọn opt-in Nhớ mốc thời gian nghe kiểu YouTube, Bảng tin Theo dõi (uploads + reposts), 6 ngôn ngữ + chữ Ả Rập RTL, nhập playlist YouTube, lưu lịch sử & cache thư viện cục bộ, nạp font hệ thống bằng `mmap`.
 - [ ] **Sắp tới:** Gói `.deb` / `.rpm` cho Linux, tùy biến phím tắt toàn cục, kéo thả & ghim playlist, visualizer âm thanh nhẹ, chỉnh màu `theme.conf` và thêm ngôn ngữ giao diện.
 
 ---

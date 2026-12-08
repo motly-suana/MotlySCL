@@ -98,6 +98,8 @@ pub struct PlayTrackRequest {
     pub title: String,
     pub artist: String,
     pub artwork_url: Option<String>,
+    /// Optional start position in seconds (`0.0` for normal start; `> 0.5` for exact resume).
+    pub start_offset_secs: f64,
 }
 
 #[derive(Clone)]
@@ -1131,17 +1133,24 @@ impl AudioEngine {
         lock_unpoisoned(&self.selected_device).clone()
     }
 
-    /// Plays a track by ID cleanly from `0.0s` (cached file first, else streaming `.part`).
+    /// Plays a track by ID cleanly from `req.start_offset_secs` (cached file first, else streaming `.part`).
     pub fn play_track(&self, client: SoundCloudClient, req: PlayTrackRequest) -> u64 {
+        let start_secs = if req.start_offset_secs.is_finite() && req.start_offset_secs > 0.5 {
+            req.start_offset_secs
+        } else {
+            0.0
+        };
         set_platform_playback_activity(true);
         if self.cast.is_active() {
             self.stop_local_only();
             if !self.device_suspended.load(Ordering::Acquire) {
                 let _ = self.audio_tx.send(AudioThreadCmd::Suspend);
             }
-            return self.cast.load_track(client, self.cache.clone(), req, 0.0);
+            return self
+                .cast
+                .load_track(client, self.cache.clone(), req, start_secs);
         }
-        self.play_track_from_offset(client, req, 0.0)
+        self.play_track_from_offset(client, req, start_secs)
     }
 
     fn play_track_from_offset(
@@ -1214,7 +1223,7 @@ impl AudioEngine {
                     return;
                 }
                 match res {
-                    Ok((player, decoded_dur, _, used_mgen)) => {
+                    Ok((player, decoded_dur, applied_seek, used_mgen)) => {
                         if is_poisoned_preview_cache(fallback_duration, decoded_dur) {
                             player.stop();
                             let _ = std::fs::remove_file(&cached);
@@ -1232,7 +1241,7 @@ impl AudioEngine {
                                     cached_path: Some(cached),
                                     part_path: None,
                                     duration_secs: dur,
-                                    base_offset_secs: clean_start,
+                                    base_offset_secs: applied_seek,
                                     last_wall_pos_secs: 0.0,
                                     prefer_hq: req.prefer_hq,
                                     cache_limit_mb: req.cache_limit_mb,
@@ -1240,7 +1249,7 @@ impl AudioEngine {
                                     live: None,
                                     download_cancel: None,
                                 },
-                                clean_start,
+                                applied_seek,
                                 used_mgen,
                             );
                             let _ = engine.event_tx.send(AppEvent::TrackLoadReady {
@@ -1267,7 +1276,7 @@ impl AudioEngine {
                     fallback_duration,
                     req.prefer_hq,
                     req.cache_limit_mb,
-                    clean_start > 0.5,
+                    false,
                     generation,
                 )
                 .await;
@@ -1545,6 +1554,12 @@ impl AudioEngine {
                         || (total > 0 && written >= total);
                     if ready {
                         let origin_secs = live.start_offset_secs();
+                        let sub_offset_secs =
+                            if seeking_mid && start_offset_secs > origin_secs + 0.25 {
+                                (start_offset_secs - origin_secs).min(14.0)
+                            } else {
+                                0.0
+                            };
                         let live_for_decode = live.clone();
                         let engine_for_decode = self.clone();
                         let built = tokio::task::spawn_blocking(move || {
@@ -1566,7 +1581,7 @@ impl AudioEngine {
                                 &mixer,
                                 vol,
                                 None,
-                                0.0,
+                                sub_offset_secs,
                                 engine_for_decode.eq_params.clone(),
                                 engine_for_decode.time_pitch.clone(),
                                 engine_for_decode.loudness.clone(),
@@ -1592,7 +1607,8 @@ impl AudioEngine {
                         }
 
                         match built {
-                            Ok((player, decoded_dur, _, used_mgen)) => {
+                            Ok((player, decoded_dur, applied_sub, used_mgen)) => {
+                                let committed_origin = origin_secs + applied_sub;
                                 let is_preview = live_ref.is_preview();
                                 if is_preview {
                                     active_quality = StreamQuality::Preview;
@@ -1615,7 +1631,7 @@ impl AudioEngine {
                                         cached_path: None,
                                         part_path: Some(part_path.clone()),
                                         duration_secs: dur,
-                                        base_offset_secs: origin_secs,
+                                        base_offset_secs: committed_origin,
                                         last_wall_pos_secs: 0.0,
                                         prefer_hq,
                                         cache_limit_mb,
@@ -1623,7 +1639,7 @@ impl AudioEngine {
                                         live: Some(live_ref.clone()),
                                         download_cancel: None,
                                     },
-                                    origin_secs,
+                                    committed_origin,
                                     used_mgen,
                                 );
                                 let _ = self.event_tx.send(AppEvent::TrackLoadReady {
@@ -1699,15 +1715,13 @@ impl AudioEngine {
                     } else {
                         part_path.clone()
                     };
+                    let live_origin = live_ref.start_offset_secs();
                     let seek_to = if outcome.is_complete_from_zero && seeking_mid {
                         start_offset_secs
+                    } else if seeking_mid && start_offset_secs > live_origin + 0.25 {
+                        (start_offset_secs - live_origin).min(14.0)
                     } else {
                         0.0
-                    };
-                    let origin = if outcome.is_complete_from_zero {
-                        seek_to
-                    } else {
-                        live_ref.start_offset_secs()
                     };
                     let engine_clone = self.clone();
                     let built = tokio::task::spawn_blocking(move || {
@@ -1732,7 +1746,12 @@ impl AudioEngine {
                     }
 
                     match built {
-                        Ok((player, decoded_dur, _, used_mgen)) => {
+                        Ok((player, decoded_dur, applied_seek, used_mgen)) => {
+                            let origin = if outcome.is_complete_from_zero {
+                                applied_seek
+                            } else {
+                                live_origin + applied_seek
+                            };
                             let dur = if outcome.quality.is_preview() {
                                 decoded_dur
                                     .or(outcome.resolved_duration_secs)

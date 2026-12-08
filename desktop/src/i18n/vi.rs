@@ -290,6 +290,8 @@ pub(super) static STRINGS: Strings = Strings {
     perf_discover_sub: "Mục bảng xếp hạng & playlist thịnh hành ở thanh bên. Tắt là ngừng tải và xả danh sách Discover.",
     perf_radio_title: "Radio tự tìm bài tương tự (Track Radio)",
     perf_radio_sub: "Tự thêm bài gợi ý khi phát 1 bài từ Tìm kiếm và hiện nút Radio trong Now Playing.",
+    perf_progress_title: "Nhớ mốc thời gian nghe bài hát (Tùy chọn · ~4.8 KB RAM)",
+    perf_progress_sub: "Mặc định tắt (0 RAM, 0 ghi đĩa). Khi bật, tự nhảy đến đúng giây nghe dở lúc mở lại app hoặc tự bấm bài đó (nghe hết bài sẽ phát lại từ 0:00; không ảnh hưởng AutoMix).",
     perf_lyrics_title: "Lời bài hát đồng bộ (Lyrics LRCLib)",
     perf_lyrics_sub: "Ẩn nút/tab Lời bài hát, hủy tìm kiếm từ lrclib.net và giải phóng bộ nhớ lời bài hát.",
     perf_miniplayer_title: "Miniplayer nổi trên cùng (Ctrl+M)",

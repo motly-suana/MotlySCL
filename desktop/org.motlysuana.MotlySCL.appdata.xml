@@ -12,12 +12,12 @@
       using winit, glutin, egui_glow (OpenGL), rodio/symphonia, and rustls with zero Electron or WebView2 bloat.
     </p>
     <p>
-      Features include Wi-Fi Speakers (Google Cast &amp; DLNA/UPnP), Discord Rich Presence, 14 modular performance toggles,
-      6 UI languages (English, Vietnamese, German, Russian, Spanish, Simplified Chinese) with zero-heap unused language storage,
+      Features include Wi-Fi Speakers (Google Cast &amp; DLNA/UPnP), Discord Rich Presence, 15 modular performance toggles plus opt-in YouTube-style Playback Progress Resume,
+      on-demand Following Feed (uploads + reposts), 6 UI languages (English, Vietnamese, German, Russian, Spanish, Simplified Chinese) with Arabic RTL shaping and zero-heap unused language storage,
       Discover charts, Related Tracks Radio, non-DRM Go+ HQ (256kbps AAC/Opus/HLS),
       10-band graphic equalizer with custom presets, AutoMix beat-sync crossfade, smart volume
       normalization, A-B loop, Sleep Timer, synced LRCLib lyrics, third-party playlist importer,
-      and Secret Service credential protection.
+      and Secret Service / ChaCha20-Poly1305 credential protection.
     </p>
   </description>
   <launchable type="desktop-id">motly-scl.desktop</launchable>
@@ -31,6 +31,12 @@
   </screenshots>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="1.8.2" date="2026-12-08">
+      <url>https://github.com/motly-suana/MotlySCL/releases/tag/v1.8.2</url>
+      <description>
+        <p>Opt-in YouTube-style Playback Progress &amp; Exact Resume (~4.8 KB RAM bounded LRU, exact cached and HLS sub-segment precision seek, coalesced SSD-friendly persistence, 2.5px vector progress indicator, AutoMix/Crossfade 100% preserved), on-demand Following Feed (uploads + reposts) with zero-leak eviction &amp; Performance toggle, 6 native UI languages (EN/VI/DE/RU/ES/zh-CN) with Arabic RTL text rendering (PR #10), OAuth 401 credential cleanup &amp; empty playlist fallback fix, and Search Play All / Track Radio / playlist queue reliability fixes.</p>
+      </description>
+    </release>
     <release version="1.8.1" date="2026-12-07">
       <url>https://github.com/motly-suana/MotlySCL/releases/tag/v1.8.1</url>
       <description>

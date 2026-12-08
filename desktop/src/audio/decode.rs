@@ -326,14 +326,35 @@ impl<R: Read + Seek> Source for OpusSource<R> {
 
 type PreparedSource<S> = (PanicSafeSource<S>, Option<f64>, f64);
 
+/// Discards `secs` of decoded PCM samples on an unseekable stream (e.g. HLS `GrowingReader`)
+/// right before `player.append(...)` on the blocking pool so mid-segment resume lands on the
+/// exact timestamp with zero extra RAM and zero real-time callback work.
+fn skip_decoded_samples<S: Source<Item = f32>>(safe: &mut PanicSafeSource<S>, secs: f64) -> f64 {
+    if !secs.is_finite() || secs <= 0.05 {
+        return 0.0;
+    }
+    let sr = safe.sample_rate().get() as f64;
+    let ch = safe.channels().get() as f64;
+    let target_samples = (secs * sr * ch).round() as usize;
+    let mut skipped = 0usize;
+    while skipped < target_samples {
+        if safe.next().is_none() {
+            break;
+        }
+        skipped += 1;
+    }
+    (skipped as f64) / (sr * ch)
+}
+
 fn open_opus_source<R: Read + Seek>(
     buffered: BufReader<R>,
+    enable_seek: bool,
     initial_seek_secs: f64,
 ) -> Result<PreparedSource<OpusSource<BufReader<R>>>, String> {
     let mut source = catch_unwind(AssertUnwindSafe(|| OpusSource::from_reader(buffered)))
         .map_err(|_| "Opus decoder init panicked".to_string())??;
     let mut applied_seek = 0.0f64;
-    if initial_seek_secs.is_finite() && initial_seek_secs > 0.05 {
+    if enable_seek && initial_seek_secs.is_finite() && initial_seek_secs > 0.05 {
         let seek_res = catch_unwind(AssertUnwindSafe(|| {
             source.try_seek(Duration::from_secs_f64(initial_seek_secs))
         }));
@@ -341,7 +362,10 @@ fn open_opus_source<R: Read + Seek>(
             applied_seek = initial_seek_secs;
         }
     }
-    let safe = PanicSafeSource::try_new(source)?;
+    let mut safe = PanicSafeSource::try_new(source)?;
+    if !enable_seek && initial_seek_secs.is_finite() && initial_seek_secs > 0.05 {
+        applied_seek = skip_decoded_samples(&mut safe, initial_seek_secs);
+    }
     let dur = safe.total_duration().map(|d| d.as_secs_f64());
     Ok((safe, dur, applied_seek))
 }
@@ -370,7 +394,10 @@ fn open_symphonia_source<R: Read + Seek + Send + Sync + 'static>(
             applied_seek = initial_seek_secs;
         }
     }
-    let safe = PanicSafeSource::try_new(source)?;
+    let mut safe = PanicSafeSource::try_new(source)?;
+    if !enable_seek && initial_seek_secs.is_finite() && initial_seek_secs > 0.05 {
+        applied_seek = skip_decoded_samples(&mut safe, initial_seek_secs);
+    }
     let dur = safe.total_duration().map(|d| d.as_secs_f64());
     Ok((safe, dur, applied_seek))
 }
@@ -416,7 +443,7 @@ pub fn open_analysis_source(path: &Path, seek_secs: f64) -> Option<Box<dyn Sourc
     let file = File::open(path).ok()?;
     let buffered = BufReader::with_capacity(READ_BUF_CAPACITY, file);
     if opus {
-        let (safe, _, _) = open_opus_source(buffered, seek_secs).ok()?;
+        let (safe, _, _) = open_opus_source(buffered, true, seek_secs).ok()?;
         Some(Box::new(safe))
     } else {
         let (safe, _, _) = open_symphonia_source(buffered, byte_len, byte_len > 0, seek_secs).ok()?;
@@ -454,7 +481,7 @@ where
     let buffered = BufReader::with_capacity(READ_BUF_CAPACITY, reader);
 
     if opus {
-        let (safe, dur, applied_seek) = open_opus_source(buffered, initial_seek_secs)?;
+        let (safe, dur, applied_seek) = open_opus_source(buffered, seekable, initial_seek_secs)?;
         let player = attach_source_to_player(
             safe,
             mixer,
@@ -589,6 +616,37 @@ mod tests {
         .expect("pre-append seek on MP3 must succeed");
         assert!(dur.unwrap_or(0.0) > 1.0);
         assert!((applied_seek - 0.4).abs() < 1e-6);
+        player.stop();
+    }
+
+    #[test]
+    fn unseekable_sub_segment_skip_advances_to_exact_offset() {
+        let mut mp3 = Vec::with_capacity(60 * 417);
+        for _ in 0..60 {
+            mp3.extend_from_slice(&[0xFF, 0xFB, 0x90, 0xC0]);
+            mp3.resize(mp3.len() + 413, 0);
+        }
+
+        let mixer = test_mixer();
+        let eq = Arc::new(EqParams::default());
+        let tp = Arc::new(TimePitchParams::default());
+        let loud = Arc::new(LoudnessParams::default());
+        let (player, _dur, applied_seek) = create_player_from_reader(
+            Cursor::new(mp3),
+            0,
+            false,
+            false,
+            &mixer,
+            0.5,
+            None,
+            0.35,
+            eq,
+            tp,
+            loud,
+            true,
+        )
+        .expect("unseekable sub-segment skip on MP3 must succeed");
+        assert!((applied_seek - 0.35).abs() < 0.02);
         player.stop();
     }
 

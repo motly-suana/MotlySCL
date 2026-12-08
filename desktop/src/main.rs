@@ -9,6 +9,7 @@ mod history;
 mod i18n;
 mod library_cache;
 mod models;
+mod playback_progress;
 mod platform;
 mod presence;
 mod time_fmt;

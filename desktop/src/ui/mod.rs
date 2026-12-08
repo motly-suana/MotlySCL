@@ -20,8 +20,8 @@ pub mod widgets;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossbeam_channel::{Receiver, Sender};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -61,6 +61,10 @@ use crate::models::{
     AppEvent, LoginBrowserTab, NavTab, Playlist, ProfileTab, RepeatMode, SearchMode, SettingsTab,
     StreamQuality, Toast, ToastKind, Track, User, UserProfile,
 };
+use crate::playback_progress::{
+    PlaybackProgressStore, ProgressDiskSaver, MIN_SAVE_POSITION_SECS,
+    PERIODIC_CHECKPOINT_MIN_DELTA_SECS, PERIODIC_CHECKPOINT_SECS,
+};
 use crate::platform::{NativeApp, TrayAction, TrayController};
 use crate::presence::discord::{
     is_valid_client_id as is_valid_discord_id, normalize_client_id as normalize_discord_id,
@@ -83,7 +87,7 @@ use crate::ui::theme::{
     GREEN_GO, TEXT_PRIMARY,
 };
 use crate::ui::titlebar::{handle_resize_edges, render_window_controls};
-use crate::ui::widgets::{ambient_backdrop, soft_shadow};
+use crate::ui::widgets::{ambient_backdrop, soft_shadow, FrameProgressGuard};
 use crate::updater::{check_latest_release_once, UpdateInfo};
 
 const SEARCH_PAGE_SIZE: usize = 25;
@@ -232,6 +236,12 @@ pub struct MotlyApp {
     queue: Vec<Track>,
     queue_index: Option<usize>,
     recent_history: Vec<Track>,
+    progress: Arc<Mutex<PlaybackProgressStore>>,
+    progress_saver: ProgressDiskSaver,
+    restored_resume_secs: Option<f64>,
+    active_track_meta: Option<(u64, f64)>,
+    last_progress_checkpoint: Instant,
+    last_checkpoint_pos_secs: f64,
     queue_drawer_open: bool,
     queue_drawer_recent_tab: bool,
     queue_page_recent_tab: bool,
@@ -372,6 +382,23 @@ impl MotlyApp {
 
         let presence = PresenceController::new(rt.clone(), &config);
 
+        let initial_progress = if config.enable_playback_progress {
+            PlaybackProgressStore::load(&cfg_path)
+        } else {
+            PlaybackProgressStore::default()
+        };
+        let (initial_queue, initial_queue_index, restored_resume_secs) =
+            match initial_progress.last_session().cloned() {
+                Some(sess) if config.enable_playback_progress => {
+                    let resume = (sess.position_secs >= MIN_SAVE_POSITION_SECS)
+                        .then_some(sess.position_secs);
+                    (vec![sess.track], Some(0), resume)
+                }
+                _ => (Vec::new(), None, None),
+            };
+        let progress = Arc::new(Mutex::new(initial_progress));
+        let progress_saver = ProgressDiskSaver::default();
+
         let headless = HeadlessController::spawn(
             rt.clone(),
             client.clone(),
@@ -382,6 +409,9 @@ impl MotlyApp {
             window_hidden.clone(),
             wake_ui.clone(),
             sync_tray,
+            progress.clone(),
+            progress_saver.clone(),
+            cfg_path.clone(),
         );
         audio.attach_headless_tx(headless.tx.clone());
         media.attach_headless_tx(headless.tx.clone());
@@ -544,9 +574,15 @@ impl MotlyApp {
             import_cancel: Arc::new(AtomicBool::new(false)),
             import_progress: None,
             import_error: None,
-            queue: Vec::new(),
-            queue_index: None,
+            queue: initial_queue,
+            queue_index: initial_queue_index,
             recent_history,
+            progress,
+            progress_saver,
+            restored_resume_secs,
+            active_track_meta: None,
+            last_progress_checkpoint: Instant::now(),
+            last_checkpoint_pos_secs: 0.0,
             queue_drawer_open: false,
             queue_drawer_recent_tab: default_recent_tab,
             queue_page_recent_tab: default_recent_tab,
@@ -615,6 +651,7 @@ impl MotlyApp {
             app.queue = d.tracks;
             let q_idx = d.queue_index.min(app.queue.len().saturating_sub(1));
             app.queue_index = Some(q_idx);
+            app.restored_resume_secs = None;
             app.active_tab = d.active_tab;
             app.settings_tab = d.settings_tab;
             app.now_playing_open = d.now_playing_open;
@@ -684,6 +721,7 @@ impl MotlyApp {
             self.is_buffering,
             self.current_quality == Some(StreamQuality::Preview),
             self.config.artwork_mode == ArtworkMode::Off,
+            self.config.enable_playback_progress,
         );
         let hint = if transitions_enabled {
             compute_next_track_hint(
@@ -860,6 +898,7 @@ impl MotlyApp {
             title: track.title.clone(),
             artist: track.artist.clone(),
             artwork_url: track.artwork_url.clone(),
+            start_offset_secs: 0.0,
         })
     }
 
@@ -896,11 +935,137 @@ impl MotlyApp {
     }
 
     fn seek_to(&mut self, secs: f64, is_playing: bool) {
-        self.audio.seek_async(self.client.clone(), secs);
-        self.media.set_playback(is_playing, secs.max(0.0));
+        let clamped = secs.max(0.0);
+        let snap = self.audio.snapshot();
+        if !snap.has_track && self.restored_resume_secs.is_some() {
+            if let Some(track) = self.current_track().cloned() {
+                let dur = track.duration_ms as f64 / 1000.0;
+                let target = if dur > 0.0 { clamped.min(dur) } else { clamped };
+                self.restored_resume_secs = (target >= MIN_SAVE_POSITION_SECS).then_some(target);
+                self.persist_track_progress(
+                    Some(track),
+                    target,
+                    dur,
+                    false,
+                    true,
+                    false,
+                );
+            }
+            return;
+        }
+        self.audio.seek_async(self.client.clone(), clamped);
+        self.media.set_playback(is_playing, clamped);
         let track = self.current_track().cloned();
         let is_preview = self.current_quality == Some(StreamQuality::Preview);
-        self.sync_presence_explicit(track.as_ref(), is_playing, secs.max(0.0), is_preview);
+        self.sync_presence_explicit(track.as_ref(), is_playing, clamped, is_preview);
+        self.last_checkpoint_pos_secs = clamped;
+        self.persist_current_progress(clamped, snap.duration_secs, false, true, false);
+    }
+
+    fn persist_track_progress(
+        &mut self,
+        track_opt: Option<Track>,
+        pos_secs: f64,
+        dur_secs: f64,
+        mark_done: bool,
+        explicit_reset_if_zero: bool,
+        durable_fsync: bool,
+    ) {
+        if !self.config.enable_playback_progress {
+            return;
+        }
+        let is_preview = self.current_quality == Some(StreamQuality::Preview);
+        let Some((track_id, effective_dur, session_track)) = track_opt
+            .map(|t| {
+                let d = if dur_secs > 1.0 {
+                    dur_secs
+                } else {
+                    t.duration_ms as f64 / 1000.0
+                };
+                (t.id, d, Some(t))
+            })
+            .or_else(|| {
+                self.active_track_meta
+                    .map(|(id, d)| (id, if dur_secs > 1.0 { dur_secs } else { d }, None))
+            })
+        else {
+            return;
+        };
+
+        let bytes_to_save = {
+            let mut store = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+            let changed = if mark_done {
+                store.mark_completed(track_id, effective_dur)
+            } else if explicit_reset_if_zero && pos_secs < MIN_SAVE_POSITION_SECS {
+                store.reset_position(track_id)
+            } else {
+                store.record_position(track_id, pos_secs, effective_dur, is_preview)
+            };
+            if let Some(tr) = session_track {
+                store.set_last_session(Some(tr), if mark_done { 0.0 } else { pos_secs });
+            }
+            if changed || mark_done || durable_fsync {
+                store.serialize_bytes().ok()
+            } else {
+                None
+            }
+        };
+        if let Some(bytes) = bytes_to_save {
+            self.progress_saver
+                .schedule(&self.rt, self.cfg_path.clone(), bytes, durable_fsync);
+        }
+    }
+
+    fn persist_current_progress(
+        &mut self,
+        pos_secs: f64,
+        dur_secs: f64,
+        mark_done: bool,
+        explicit_reset_if_zero: bool,
+        durable_fsync: bool,
+    ) {
+        let track = self.current_track().cloned();
+        self.persist_track_progress(
+            track,
+            pos_secs,
+            dur_secs,
+            mark_done,
+            explicit_reset_if_zero,
+            durable_fsync,
+        );
+    }
+
+    fn flush_progress_sync_on_exit(&mut self) {
+        if !self.config.enable_playback_progress {
+            return;
+        }
+        let snap = self.audio.snapshot();
+        let is_preview = self.current_quality == Some(StreamQuality::Preview);
+        let cur_track = self.current_track().cloned();
+        let pos_secs = if snap.has_track {
+            snap.position_secs
+        } else {
+            self.restored_resume_secs.unwrap_or(0.0)
+        };
+        let mut store = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+        if snap.has_track {
+            if let Some((tid, hint_dur)) = self.active_track_meta.or_else(|| {
+                cur_track
+                    .as_ref()
+                    .map(|t| (t.id, t.duration_ms as f64 / 1000.0))
+            }) {
+                let dur = if snap.duration_secs > 1.0 {
+                    snap.duration_secs
+                } else {
+                    hint_dur
+                };
+                store.record_position(tid, snap.position_secs, dur, is_preview);
+            }
+        }
+        if let Some(tr) = cur_track {
+            store.set_last_session(Some(tr), pos_secs);
+        }
+        let _ = store.save_sync(&self.cfg_path);
     }
 
     fn apply_feature_flags(&mut self, ctx: &egui::Context, trim_os_memory: bool) {
@@ -980,6 +1145,19 @@ impl MotlyApp {
         if !self.config.enable_radio {
             self.radio_gen = self.radio_gen.wrapping_add(1);
             self.radio_busy = false;
+        }
+
+        if !self.config.enable_playback_progress {
+            self.progress
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            self.restored_resume_secs = None;
+        } else {
+            let mut store = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+            if store.is_empty() && store.last_session().is_none() {
+                *store = PlaybackProgressStore::load(&self.cfg_path);
+            }
         }
 
         if !self.config.enable_lyrics {
@@ -1859,15 +2037,63 @@ impl MotlyApp {
     }
 
     fn play_queue_at(&mut self, index: usize) {
+        self.play_queue_at_opts(index, true);
+    }
+
+    fn play_queue_at_opts(&mut self, index: usize, allow_resume: bool) {
         let Some(track) = self.queue.get(index).cloned() else {
             return;
         };
+        let prev_snap = self.audio.snapshot();
+        let prev_active_meta = self.active_track_meta;
+        if prev_snap.has_track {
+            if let Some((old_id, old_dur)) = prev_active_meta {
+                if old_id != track.id {
+                    self.persist_track_progress(
+                        None,
+                        prev_snap.position_secs,
+                        prev_snap.duration_secs.max(old_dur),
+                        false,
+                        false,
+                        false,
+                    );
+                }
+            }
+        }
+
+        let start_offset_secs = if allow_resume
+            && self.config.enable_playback_progress
+            && !(prev_snap.has_track && prev_active_meta.is_some_and(|(id, _)| id == track.id))
+        {
+            let store = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+            store.resume_secs(track.id)
+        } else {
+            0.0
+        };
+
         let track_for_history = track.clone();
+        self.pending_play_playlist_id = None;
+        self.restored_resume_secs = None;
         self.queue_index = Some(index);
+        self.active_track_meta = Some((track.id, track.duration_ms as f64 / 1000.0));
+        self.last_progress_checkpoint = Instant::now();
+        self.last_checkpoint_pos_secs = start_offset_secs;
         self.is_buffering = true;
         self.current_quality = None;
         self.drag_seek_secs = None;
         self.last_media_playing = Some(true);
+
+        if self.config.enable_playback_progress {
+            let bytes = {
+                let mut store = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+                store.set_last_session(Some(track.clone()), start_offset_secs);
+                store.serialize_bytes().ok()
+            };
+            if let Some(bytes) = bytes {
+                self.progress_saver
+                    .schedule(&self.rt, self.cfg_path.clone(), bytes, false);
+            }
+        }
 
         self.media.set_metadata(
             &track.title,
@@ -1875,7 +2101,7 @@ impl MotlyApp {
             track.duration_ms as f64 / 1000.0,
             track.artwork_url.as_deref(),
         );
-        self.media.set_playback(true, 0.0);
+        self.media.set_playback(true, start_offset_secs);
 
         self.active_load_gen = self.audio.play_track(
             self.client.clone(),
@@ -1887,6 +2113,7 @@ impl MotlyApp {
                 title: track.title.clone(),
                 artist: track.artist.clone(),
                 artwork_url: track.artwork_url.clone(),
+                start_offset_secs,
             },
         );
         if self.config.enable_cjk_fonts {
@@ -1967,17 +2194,26 @@ impl MotlyApp {
         if idx >= self.queue.len() {
             return;
         }
+        let removing_current = self.queue_index == Some(idx);
+        if removing_current {
+            let snap = self.audio.snapshot();
+            if snap.has_track {
+                self.persist_current_progress(snap.position_secs, snap.duration_secs, false, false, false);
+            }
+        }
         self.queue.remove(idx);
         if let Some(cur) = self.queue_index {
             if idx == cur {
                 if self.queue.is_empty() {
                     self.audio.stop();
                     self.queue_index = None;
+                    self.active_track_meta = None;
+                    self.restored_resume_secs = None;
                     self.current_quality = None;
                     self.sync_presence_explicit(None, false, 0.0, false);
                 } else {
                     let next = cur.min(self.queue.len() - 1);
-                    self.play_queue_at(next);
+                    self.play_queue_at_opts(next, false);
                 }
             } else if idx < cur {
                 self.queue_index = Some(cur - 1);
@@ -1987,10 +2223,16 @@ impl MotlyApp {
     }
 
     fn clear_queue_and_stop(&mut self) {
+        let snap = self.audio.snapshot();
+        if snap.has_track {
+            self.persist_current_progress(snap.position_secs, snap.duration_secs, false, false, true);
+        }
         self.audio.stop();
         self.queue.clear();
         self.queue.shrink_to_fit();
         self.queue_index = None;
+        self.active_track_meta = None;
+        self.restored_resume_secs = None;
         self.current_quality = None;
         self.now_playing_open = false;
         self.sync_presence_explicit(None, false, 0.0, false);
@@ -2066,7 +2308,7 @@ impl MotlyApp {
     }
 
     fn trigger_related_radio(&mut self, seed_track_id: u64) {
-        if !self.config.enable_radio || self.radio_busy {
+        if !self.config.enable_radio {
             return;
         }
         self.radio_busy = true;
@@ -2323,10 +2565,14 @@ impl MotlyApp {
         if self.queue.is_empty() {
             return;
         }
-        if from_ended && self.repeat == RepeatMode::One {
-            if let Some(cur) = self.queue_index {
-                self.play_queue_at(cur);
-                return;
+        if from_ended {
+            let snap = self.audio.snapshot();
+            self.persist_current_progress(snap.duration_secs, snap.duration_secs, true, false, true);
+            if self.repeat == RepeatMode::One {
+                if let Some(cur) = self.queue_index {
+                    self.play_queue_at_opts(cur, false);
+                    return;
+                }
             }
         }
         let next_idx = match self.queue_index {
@@ -2335,7 +2581,7 @@ impl MotlyApp {
             _ => None,
         };
         if let Some(idx) = next_idx {
-            self.play_queue_at(idx);
+            self.play_queue_at_opts(idx, false);
         } else if from_ended && !self.audio.snapshot().is_playing {
             self.sync_presence_explicit(None, false, 0.0, false);
         }
@@ -2354,7 +2600,7 @@ impl MotlyApp {
             Some(i) if i > 0 => i - 1,
             _ => self.queue.len() - 1,
         };
-        self.play_queue_at(prev_idx);
+        self.play_queue_at_opts(prev_idx, false);
     }
 
     fn toggle_play_or_start(&mut self) {
@@ -2366,9 +2612,12 @@ impl MotlyApp {
             let track = self.current_track().cloned();
             let is_preview = self.current_quality == Some(StreamQuality::Preview);
             self.sync_presence_explicit(track.as_ref(), now_playing, snap.position_secs, is_preview);
+            if !now_playing {
+                self.persist_current_progress(snap.position_secs, snap.duration_secs, false, false, true);
+            }
         } else if !self.queue.is_empty() {
             let idx = self.queue_index.unwrap_or(0);
-            self.play_queue_at(idx);
+            self.play_queue_at_opts(idx, true);
         }
     }
 
@@ -2448,11 +2697,16 @@ impl MotlyApp {
                 self.current_quality = Some(q);
             }
             if synced.queue_index != prev_idx {
+                self.restored_resume_secs = None;
                 if let Some(track) = synced
                     .queue_index
                     .and_then(|idx| self.queue.get(idx))
                     .cloned()
                 {
+                    self.active_track_meta =
+                        Some((track.id, track.duration_ms as f64 / 1000.0));
+                    self.last_progress_checkpoint = Instant::now();
+                    self.last_checkpoint_pos_secs = 0.0;
                     self.record_history(track);
                 }
             }
@@ -2833,7 +3087,7 @@ impl MotlyApp {
                         self.pending_play_playlist_id = None;
                         if !tracks.is_empty() {
                             self.queue = tracks;
-                            self.play_queue_at(0);
+                            self.play_queue_at_opts(0, false);
                         }
                     }
                 }
@@ -2981,10 +3235,10 @@ impl MotlyApp {
                         self.show_toast(ctx, ToastKind::Info, msg);
                     } else if self.current_track().is_some_and(|t| t.id == seed_track_id) {
                         self.scan_tracks_scripts(&tracks);
-                        let existing: std::collections::HashSet<u64> =
+                        let mut existing: std::collections::HashSet<u64> =
                             self.queue.iter().map(|t| t.id).collect();
                         for t in tracks {
-                            if !existing.contains(&t.id) {
+                            if existing.insert(t.id) {
                                 self.queue.push(t);
                             }
                         }
@@ -3110,12 +3364,40 @@ impl MotlyApp {
                     };
                     if let Some(idx) = resolved_idx {
                         let track = self.queue[idx].clone();
+                        let prev_active_meta = self.active_track_meta;
                         self.queue_index = Some(idx);
+                        self.active_track_meta =
+                            Some((track.id, track.duration_ms as f64 / 1000.0));
+                        self.restored_resume_secs = None;
+                        self.last_progress_checkpoint = Instant::now();
+                        self.last_checkpoint_pos_secs = 0.0;
                         self.active_load_gen = generation;
                         self.is_buffering = false;
                         self.current_quality = Some(quality);
                         self.drag_seek_secs = None;
                         self.last_media_playing = Some(true);
+
+                        if self.config.enable_playback_progress {
+                            let bytes = {
+                                let mut store =
+                                    self.progress.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some((old_id, old_dur)) = prev_active_meta {
+                                    if old_id != track.id {
+                                        store.mark_completed(old_id, old_dur);
+                                    }
+                                }
+                                store.set_last_session(Some(track.clone()), 0.0);
+                                store.serialize_bytes().ok()
+                            };
+                            if let Some(bytes) = bytes {
+                                self.progress_saver.schedule(
+                                    &self.rt,
+                                    self.cfg_path.clone(),
+                                    bytes,
+                                    false,
+                                );
+                            }
+                        }
 
                         self.media.set_metadata(
                             &track.title,
@@ -3190,11 +3472,13 @@ impl MotlyApp {
                 }
                 AppEvent::SleepTimerTriggered => {
                     self.last_media_playing = Some(false);
-                    let pos = self.audio.snapshot().position_secs;
+                    let snap = self.audio.snapshot();
+                    let pos = snap.position_secs;
                     self.media.set_playback(false, pos);
                     let track = self.current_track().cloned();
                     let is_preview = self.current_quality == Some(StreamQuality::Preview);
                     self.sync_presence_explicit(track.as_ref(), false, pos, is_preview);
+                    self.persist_current_progress(pos, snap.duration_secs, false, false, true);
                     self.sync_headless();
                     let msg = tr(self.config.language).sleep_triggered_toast;
                     self.show_toast(ctx, ToastKind::Info, msg);
@@ -3269,11 +3553,26 @@ impl MotlyApp {
         while let Ok(action) = self.media_rx.try_recv() {
             match action {
                 MediaAction::Play => {
-                    self.audio.play();
-                    self.sync_presence();
+                    if self.audio.snapshot().has_track {
+                        self.audio.play();
+                        self.sync_presence();
+                    } else if !self.queue.is_empty() {
+                        let idx = self.queue_index.unwrap_or(0);
+                        self.play_queue_at_opts(idx, true);
+                    }
                 }
                 MediaAction::Pause => {
                     self.audio.pause();
+                    let snap = self.audio.snapshot();
+                    if snap.has_track {
+                        self.persist_current_progress(
+                            snap.position_secs,
+                            snap.duration_secs,
+                            false,
+                            false,
+                            true,
+                        );
+                    }
                     self.sync_presence();
                 }
                 MediaAction::Toggle => self.toggle_play_or_start(),
@@ -3307,6 +3606,7 @@ impl MotlyApp {
                 TrayAction::Previous => self.play_prev(),
                 TrayAction::Quit => {
                     self.explicit_quit = true;
+                    self.flush_progress_sync_on_exit();
                     self.presence.shutdown();
                     self.audio.disconnect_cast(None, None);
                     self.audio.stop();
@@ -3474,6 +3774,10 @@ impl NativeApp for MotlyApp {
     }
 
     fn on_hide_to_tray(&mut self, ctx: &egui::Context, _window: &Window) {
+        let snap = self.audio.snapshot();
+        if snap.has_track {
+            self.persist_current_progress(snap.position_secs, snap.duration_secs, false, false, false);
+        }
         self.release_idle_ui_resources(ctx);
         if let Some(ref tray) = self.tray {
             tray.hide_now();
@@ -3519,6 +3823,7 @@ impl NativeApp for MotlyApp {
     }
 
     fn on_exit(&mut self) {
+        self.flush_progress_sync_on_exit();
         self.presence.shutdown();
         self.audio.stop();
         #[cfg(target_os = "macos")]
@@ -3547,7 +3852,6 @@ impl NativeApp for MotlyApp {
         }
         self.artwork.drain_ready(ctx);
 
-        #[cfg_attr(not(feature = "demo-capture"), allow(unused_mut))]
         let mut snap = self.audio.snapshot();
         #[cfg(feature = "demo-capture")]
         if let Some(d_snap) = demo::demo_snap_fields() {
@@ -3562,6 +3866,35 @@ impl NativeApp for MotlyApp {
             }
         }
         let current_track_cloned = self.current_track().cloned();
+        if !snap.has_track {
+            if let (Some(resume_s), Some(tr)) = (self.restored_resume_secs, &current_track_cloned) {
+                snap.position_secs = resume_s;
+                snap.duration_secs = tr.duration_ms as f64 / 1000.0;
+            }
+        } else if self.config.enable_playback_progress
+            && snap.is_playing
+            && self.last_progress_checkpoint.elapsed()
+                >= Duration::from_secs(PERIODIC_CHECKPOINT_SECS)
+        {
+            self.last_progress_checkpoint = Instant::now();
+            if (snap.position_secs - self.last_checkpoint_pos_secs).abs()
+                >= PERIODIC_CHECKPOINT_MIN_DELTA_SECS
+            {
+                self.last_checkpoint_pos_secs = snap.position_secs;
+                self.persist_current_progress(
+                    snap.position_secs,
+                    snap.duration_secs,
+                    false,
+                    false,
+                    false,
+                );
+            }
+        }
+        let _frame_progress_guard = FrameProgressGuard::enter(
+            self.config
+                .enable_playback_progress
+                .then(|| self.progress.clone()),
+        );
 
         if snap.has_track && self.last_media_playing != Some(snap.is_playing) {
             self.last_media_playing = Some(snap.is_playing);
@@ -4202,6 +4535,12 @@ impl NativeApp for MotlyApp {
                 self.play_queue_at(idx);
             }
         }
+        if let Some(list) = main_action.play_all_list {
+            if !list.is_empty() {
+                self.queue = list;
+                self.play_queue_at_opts(0, false);
+            }
+        }
         if let Some(list) = main_action
             .play_shuffled_list
             .or(main_action.profile.play_shuffled_list)
@@ -4211,7 +4550,7 @@ impl NativeApp for MotlyApp {
                 self.queue_index = None;
                 self.shuffle = true;
                 self.shuffle_upcoming_queue();
-                self.play_queue_at(0);
+                self.play_queue_at_opts(0, false);
             }
         }
         if let Some(idx) = main_action
@@ -4283,7 +4622,7 @@ impl NativeApp for MotlyApp {
                 .unwrap_or_default();
             if !loaded.is_empty() {
                 self.queue = loaded;
-                self.play_queue_at(0);
+                self.play_queue_at_opts(0, false);
             } else {
                 self.pending_play_playlist_id = Some(pid);
                 self.trigger_playlist_tracks(pid, false);

@@ -234,6 +234,18 @@ pub fn render_performance_tab(
         feature_switch_row(
             ui,
             action,
+            "perf_playback_progress",
+            s.perf_progress_title,
+            s.perf_progress_sub,
+            &mut config.enable_playback_progress,
+            accent,
+        );
+
+        card_divider(ui);
+
+        feature_switch_row(
+            ui,
+            action,
             "perf_lyrics",
             s.perf_lyrics_title,
             s.perf_lyrics_sub,
