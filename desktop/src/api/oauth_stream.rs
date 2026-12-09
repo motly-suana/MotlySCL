@@ -161,123 +161,122 @@ pub(crate) async fn try_stream_oauth_endpoint(
         &[("quality=sq", StreamQuality::Standard)]
     };
 
-    for &host in sc.active_oauth_hosts().await {
-        for (q_str, default_quality) in tiers {
-            let url = format!("{host}/tracks/{urn_encoded}/stream?{q_str}");
-            let Ok(resp) = sc
-                .no_redirect_http_client()
-                .get(&url)
-                .header("x-session-id", &sid)
-                .timeout(Duration::from_secs(8))
-                .send()
-                .await
-            else {
+    let host = sc.active_oauth_host().await;
+    for (q_str, default_quality) in tiers {
+        let url = format!("{host}/tracks/{urn_encoded}/stream?{q_str}");
+        let Ok(resp) = sc
+            .no_redirect_http_client()
+            .get(&url)
+            .header("x-session-id", &sid)
+            .timeout(Duration::from_secs(8))
+            .send()
+            .await
+        else {
+            break;
+        };
+
+        let status = resp.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            return None;
+        }
+        if status == reqwest::StatusCode::NOT_FOUND {
+            break;
+        }
+        // 403 on the hq tier (HQ gated for this account) must fall through
+        // to the sq tier on this host instead of skipping it everywhere.
+        if status == reqwest::StatusCode::FORBIDDEN {
+            if *q_str == "quality=sq" {
                 break;
+            }
+            continue;
+        }
+
+        if status.is_redirection() {
+            let Some(loc) = resp.headers().get(LOCATION).and_then(|v| v.to_str().ok()) else {
+                continue;
             };
-
-            let status = resp.status();
-            if status == reqwest::StatusCode::UNAUTHORIZED {
-                return None;
-            }
-            if status == reqwest::StatusCode::NOT_FOUND {
+            let target_url = Url::parse(&url)
+                .ok()
+                .and_then(|base| base.join(loc).ok())
+                .map(|u| u.to_string())
+                .unwrap_or_else(|| loc.to_string());
+            if is_preview_url(&target_url) {
                 break;
             }
-            // 403 on the hq tier (HQ gated for this account) must fall through
-            // to the sq tier on this host instead of skipping it everywhere.
-            if status == reqwest::StatusCode::FORBIDDEN {
-                if *q_str == "quality=sq" {
-                    break;
-                }
-                continue;
-            }
-
-            if status.is_redirection() {
-                let Some(loc) = resp.headers().get(LOCATION).and_then(|v| v.to_str().ok()) else {
-                    continue;
-                };
-                let target_url = Url::parse(&url)
-                    .ok()
-                    .and_then(|base| base.join(loc).ok())
-                    .map(|u| u.to_string())
-                    .unwrap_or_else(|| loc.to_string());
-                if is_preview_url(&target_url) {
-                    break;
-                }
-                let detected_quality = infer_oauth_stream_quality(&target_url, *default_quality);
-                if target_url.to_ascii_lowercase().contains(".m3u8") {
-                    if let Ok((_, complete, hls_dur)) = stream_hls_from_offset(
-                        sc,
-                        &target_url,
-                        start_offset_secs,
-                        duration_hint_secs,
-                        sink,
-                    )
-                    .await
-                    {
-                        return Some(OffsetStreamOutcome {
-                            quality: detected_quality,
-                            is_complete_from_zero: complete,
-                            resolved_duration_secs: hls_dur,
-                        });
-                    }
-                    continue;
-                }
-                // A mid-track seek on a progressive (non-HLS) redirect
-                // must issue a Range request instead of re-downloading
-                // the whole file from byte 0; the helper degrades to a
-                // full download when the server ignores Range.
-                if start_offset_secs > 0.5 {
-                    if let Ok((_, complete)) = stream_progressive_from_offset(
-                        &sc.media_http,
-                        &target_url,
-                        start_offset_secs,
-                        duration_hint_secs,
-                        sink,
-                    )
-                    .await
-                    {
-                        return Some(OffsetStreamOutcome {
-                            quality: detected_quality,
-                            is_complete_from_zero: complete,
-                            resolved_duration_secs: None,
-                        });
-                    }
-                    continue;
-                }
-                if let Ok(media_resp) = sc.media_http.get(&target_url).send().await {
-                    if media_resp.status().is_success() {
-                        if let Some(outcome) = consume_oauth_media_response(
-                            sc,
-                            media_resp,
-                            detected_quality,
-                            start_offset_secs,
-                            duration_hint_secs,
-                            sink,
-                        )
-                        .await
-                        {
-                            return Some(outcome);
-                        }
-                    }
-                }
-                continue;
-            }
-
-            if status.is_success() {
-                let final_url = resp.url().to_string();
-                let detected_quality = infer_oauth_stream_quality(&final_url, *default_quality);
-                if let Some(outcome) = consume_oauth_media_response(
+            let detected_quality = infer_oauth_stream_quality(&target_url, *default_quality);
+            if target_url.to_ascii_lowercase().contains(".m3u8") {
+                if let Ok((_, complete, hls_dur)) = stream_hls_from_offset(
                     sc,
-                    resp,
-                    detected_quality,
+                    &target_url,
                     start_offset_secs,
                     duration_hint_secs,
                     sink,
                 )
                 .await
                 {
-                    return Some(outcome);
+                    return Some(OffsetStreamOutcome {
+                        quality: detected_quality,
+                        is_complete_from_zero: complete,
+                        resolved_duration_secs: hls_dur,
+                    });
                 }
+                continue;
+            }
+            // A mid-track seek on a progressive (non-HLS) redirect
+            // must issue a Range request instead of re-downloading
+            // the whole file from byte 0; the helper degrades to a
+            // full download when the server ignores Range.
+            if start_offset_secs > 0.5 {
+                if let Ok((_, complete)) = stream_progressive_from_offset(
+                    &sc.media_http,
+                    &target_url,
+                    start_offset_secs,
+                    duration_hint_secs,
+                    sink,
+                )
+                .await
+                {
+                    return Some(OffsetStreamOutcome {
+                        quality: detected_quality,
+                        is_complete_from_zero: complete,
+                        resolved_duration_secs: None,
+                    });
+                }
+                continue;
+            }
+            if let Ok(media_resp) = sc.media_http.get(&target_url).send().await {
+                if media_resp.status().is_success() {
+                    if let Some(outcome) = consume_oauth_media_response(
+                        sc,
+                        media_resp,
+                        detected_quality,
+                        start_offset_secs,
+                        duration_hint_secs,
+                        sink,
+                    )
+                    .await
+                    {
+                        return Some(outcome);
+                    }
+                }
+            }
+            continue;
+        }
+
+        if status.is_success() {
+            let final_url = resp.url().to_string();
+            let detected_quality = infer_oauth_stream_quality(&final_url, *default_quality);
+            if let Some(outcome) = consume_oauth_media_response(
+                sc,
+                resp,
+                detected_quality,
+                start_offset_secs,
+                duration_hint_secs,
+                sink,
+            )
+            .await
+            {
+                return Some(outcome);
             }
         }
     }

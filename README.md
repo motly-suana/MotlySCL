@@ -4,11 +4,13 @@
 
 # MotlySCL
 
-**A lightweight SoundCloud desktop client for Windows, Linux, and macOS — written in Rust.**
+**SoundCloud on your desktop — without the browser tab.**
+
+<sub>Unofficial open-source SoundCloud desktop client for Windows, Linux, and macOS (GPL-3.0). Not affiliated with or endorsed by SoundCloud.</sub>
 
 **English** · [Tiếng Việt](README.vi.md) · [Deutsch](docs/i18n/README.de.md) · [Русский](docs/i18n/README.ru.md) · [Español](docs/i18n/README.es.md) · [简体中文](docs/i18n/README.zh-CN.md)
 
-[Website](https://motlysuana.org) · [Download](https://github.com/motly-suana/MotlySCL/releases/latest) · [Privacy](PRIVACY.md) · [Security](SECURITY.md) · [Auth API](https://github.com/motly-suana/motly-auth-api)
+[Website](https://motlysuana.org) · [Downloads](https://github.com/motly-suana/MotlySCL/releases/latest) · [Benchmarks](docs/BENCHMARKS.md) · [Privacy](PRIVACY.md) · [Security](SECURITY.md) · [Auth Gateway Source](https://github.com/motly-suana/motly-auth-api)
 
 <p>
   <a href="https://motlysuana.org"><img src="https://img.shields.io/badge/Website-motlysuana.org-FF5C1A?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Website" /></a>
@@ -28,36 +30,64 @@
   <img src="docs/showcase-hero.png" alt="MotlySCL desktop interface" width="100%" />
 </p>
 
-MotlySCL is a native SoundCloud player built with Rust (`winit`, `glutin`, `egui`, `rodio`, `symphonia`, `rustls`). There is no Electron, Chromium, or WebView inside — just a single ~10 MB executable that stays out of your way while you work or game.
+MotlySCL is a standalone desktop SoundCloud player with no Electron, Chromium, or WebView bundled inside. It ships as a ~10 MiB executable, drops to a few megabytes in the system tray at 0% CPU while playing, and lets you search and listen to public tracks immediately without signing in.
 
 ---
 
-## Benchmarks & Footprint
+## Download (`v1.8.2`)
 
-| | **MotlySCL (`v1.8.2`)** | SoundCloud Web (Browser Tab) | Electron / WebView2 Wrappers |
+| Platform | Direct Download | Size | Notes |
 | :--- | :--- | :--- | :--- |
-| **Memory (Minimized to Tray)** | **2.0–8 MB** (`0%` CPU) | Browser stays resident | Chromium / WebView2 stays resident |
-| **Memory (Open / Playing)** | **< 90 MB** (typically `35–85 MB`) | Browser tab + JS VM + media stack | Embedded renderer + audio process |
-| **Download Size** | **10.93 MiB** (`.exe`) · **9.18 MiB** (AppImage) · **11.62 MiB** (`.dmg`) | Browser required | Full runtime installer |
-| **Runs a Browser Inside** | **No** (Native Rust + OpenGL) | Yes | Yes |
+| **Windows (x64)** | [`motly-scl.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.2/motly-scl.exe) | `10.93 MiB` | Standalone executable (create an empty `config.json` beside it for portable mode) |
+| **macOS (11+ Universal)** | [`MotlySCL-macos.dmg`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.2/MotlySCL-macos.dmg) · [`.zip`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.2/MotlySCL-macos.zip) | `11.62 MiB` | Apple Silicon (`arm64`) + Intel (`x86_64`) |
+| **Linux (`x86_64`)** | [`MotlySCL-x86_64.AppImage`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.2/MotlySCL-x86_64.AppImage) | `9.18 MiB` | Portable AppImage (`GLIBC >= 2.30`) |
 
-| State | Windows Task Manager Capture |
-| :--- | :--- |
-| **Minimized to System Tray** (`5.2 MB` capture · `0%` CPU) | <img src="docs/ram-tray.png" alt="MotlySCL Task Manager RAM usage in system tray: 5.2 MB, 0% CPU" width="686" /> |
-| **Active Song Playback** (`35.2 MB` capture · `0%` CPU) | <img src="docs/ram-playing.png" alt="MotlySCL Task Manager RAM usage during playback: 35.2 MB, 0% CPU" width="685" /> |
+All release files are published with [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.2/SHA256SUMS.txt) on [GitHub Releases](https://github.com/motly-suana/MotlySCL/releases/latest).
 
-<sub>Measured on Windows 11 Pro (`v1.6.0` captures). Official `v1.8.2` releases include Windows MSVC `motly-scl.exe`, Linux `MotlySCL-x86_64.AppImage`, and macOS 11+ Universal `.dmg` / `.zip` — see [Latest Release (`v1.8.2`)](https://github.com/motly-suana/MotlySCL/releases/latest) and [SHA256SUMS.txt](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.2/SHA256SUMS.txt) (prior `v1.8.0` VirusTotal scans: [Windows `.exe`](https://www.virustotal.com/gui/file/071b33c11633191af94687339f282f8dd8da033e9b394e6d15b08b50cc988ed3) · [Linux AppImage](https://www.virustotal.com/gui/file/7226685a73de5926992d95ea9b508f83decbd6993c968de0c79c0678d88f4944?nocache=1) · [macOS `.dmg`](https://www.virustotal.com/gui/file/566ad6e38dd6b3ab62c7ee7922b6c08017be6fe632812b95b44b9159069645f4?nocache=1)).</sub>
+<details>
+<summary>Prefer CLI install? (downloads from GitHub Releases and verifies SHA256SUMS.txt)</summary>
+
+```bash
+# Linux / macOS
+curl -fsSL https://motlysuana.org/install.sh | sh
+```
+
+```powershell
+# Windows PowerShell
+irm https://motlysuana.org/install.ps1 | iex
+```
+
+</details>
 
 ---
 
-## What It Does
+## Memory & Footprint
 
-- **Playback & Audio:** Streams MP3, Ogg Opus, AAC, and HLS directly from SoundCloud. Supports non-DRM Go+ HQ (`256kbps` / `160kbps AAC`) when your account has Go+; DRM-encrypted Go+ tracks (Widevine/PlayReady) fall back cleanly to SoundCloud's 30-second preview with a `PREVIEW 30S` badge.
-- **Audio Controls:** 10-band equalizer with custom presets, speed (`0.5x–2.0x`) and pitch (`-12` to `+12` semitones) controls, crossfade & AutoMix, volume normalization, A–B section loop, sleep timer, output device switching, and configurable disk cache (`50 MB–5 GB`).
-- **Discovery, Library & Lyrics:** Search tracks and artists, open artist profiles, browse your on-demand **Following Feed** (uploads + reposts), Discover charts and Related Tracks radio, paste SoundCloud URLs directly (`Ctrl+V`), view synced lyrics from `LRCLib`, keep your last 50 played tracks locally (works in guest mode too), optionally enable **YouTube-style Playback Progress Resume** (opt-in in **Settings → Performance**, ~4.8 KB RAM, exact cached & HLS sub-segment seek while keeping AutoMix untouched), and import public playlists from YouTube, YouTube Music, Spotify, Apple Music, Deezer, Tidal, Amazon, Resso, or CSV.
-- **Casting & Discord:** Cast to local Google Cast or DLNA/UPnP speakers right from the player bar, and optionally show what you're listening to via Discord Rich Presence.
-- **UI & Low-RAM Mode:** 6 built-in themes (Liquid Glass, OLED Pitch Black, Midnight Navy, Nord Arctic, Rosé Pine, Flat Minimal), 6 languages (English, Tiếng Việt, Deutsch, Русский, Español, 简体中文 — zero heap RAM for unused languages), Arabic RTL & CJK text support, floating miniplayer (`Ctrl+M`), and an **Ultra-Lite Mode** with 15 individual toggles plus opt-in Playback Progress Resume in **Settings → Performance** to turn off any feature you don't use.
-- **Native OS Integration:** System tray / macOS menu bar with background playback, hardware media keys (Windows SMTC, Linux MPRIS, macOS Now Playing), single-instance window focus, and an optional one-shot update check (`HEAD` request only, never auto-downloads).
+| Metric | **MotlySCL (`v1.8.2`)** | Chrome (1 SoundCloud Tab) | Electron / WebView2 Wrappers |
+| :--- | :--- | :--- | :--- |
+| **Playing (Minimized to Tray) — Private Working Set** | **~5 MB** (`0%` CPU) *(fresh `v1.8.x` median: `[NEEDS FRESH v1.8.x MEASUREMENT]`)* | `[NEEDS FRESH v1.8.x MEASUREMENT]` | `[NEEDS FRESH v1.8.x MEASUREMENT]` |
+| **Playing (Window Open) — Private Working Set** | **~35–85 MB** *(fresh `v1.8.x` median: `[NEEDS FRESH v1.8.x MEASUREMENT]`)* | `[NEEDS FRESH v1.8.x MEASUREMENT]` | `[NEEDS FRESH v1.8.x MEASUREMENT]` |
+| **Playing (Minimized to Tray) — Private Bytes (Commit Size)** | `[NEEDS FRESH v1.8.x MEASUREMENT]` | `[NEEDS FRESH v1.8.x MEASUREMENT]` | `[NEEDS FRESH v1.8.x MEASUREMENT]` |
+| **Download Size** | **9.18–11.62 MiB** | Full browser | ~80–150+ MiB |
+| **Embedded Browser Engine** | **No** | Yes | Yes |
+
+| State | Windows Task Manager Capture *(v1.6.0 baseline — fresh `v1.8.x` capture pending)* |
+| :--- | :--- |
+| **Playing (Minimized to Tray)** (`5.2 MB` · `0%` CPU) | <img src="docs/ram-tray.png" alt="MotlySCL Task Manager RAM while playing minimized to tray: 5.2 MB, 0% CPU" width="686" /> |
+| **Playing (Window Open)** (`35.2 MB` · `0%` CPU) | <img src="docs/ram-playing.png" alt="MotlySCL Task Manager RAM while playing with window open: 35.2 MB, 0% CPU" width="685" /> |
+
+> **Methodology & honesty note:** Windows Task Manager's *Memory* column displays **Private Working Set**, not **Private Bytes (Commit Size)**. When hidden to the tray, MotlySCL frees all GPU textures, icons, and heavy font atlases, parks the UI thread, and trims its OS working set — which brings Private Working Set down to ~5 MB while Private Commit remains higher until memory is actually reclaimed. Full methodology and the reproducible Windows benchmark script live in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) and [`scripts/bench-memory.ps1`](scripts/bench-memory.ps1).
+
+---
+
+## Features
+
+- **Streaming & Playback:** Plays SoundCloud MP3, Ogg Opus, AAC, and HLS streams directly from SoundCloud's servers. Supports non-DRM Go+ HQ (`256kbps` / `160kbps`) when your account has Go+. Tracks locked with SoundCloud's browser DRM (Widevine/PlayReady) fall back cleanly to SoundCloud's official 30-second preview with a `PREVIEW 30S` badge.
+- **Audio Controls:** 10-band equalizer with custom presets, speed (`0.5x–2.0x`) and pitch (`-12` to `+12` semitones) adjustment, crossfade & AutoMix, volume normalization, A–B section loop, sleep timer, output device switching, and a configurable local audio cache (`50 MB–5 GB`).
+- **Discovery, Library & Lyrics:** Search tracks and artists, open artist profiles, browse your **Following Feed** (recent uploads and reposts), explore Discover charts and Related Tracks radio, paste SoundCloud links directly (`Ctrl+V`), follow synced lyrics via `LRCLib`, keep a local history of your last 50 played tracks (including in guest mode), optionally enable **Playback Progress Resume** in **Settings → Performance**, and import public playlists from YouTube, YouTube Music, Spotify, Apple Music, Deezer, Tidal, Amazon Music, Resso, or CSV.
+- **Wi-Fi Speakers & Discord:** Cast directly from the player bar to local Google Cast or DLNA/UPnP speakers on your LAN, and optionally display your active track in Discord Rich Presence.
+- **Themes, Languages & Performance Controls:** 6 built-in themes (Liquid Glass, OLED Pitch Black, Midnight Navy, Nord Arctic, Rosé Pine, Flat Minimal), 6 UI languages (English, Tiếng Việt, Deutsch, Русский, Español, 简体中文) with Arabic RTL and CJK text support, a floating miniplayer (`Ctrl+M`, including compact shade mode), and **Ultra-Lite Mode** with 15 individual toggles in **Settings → Performance**.
+- **Desktop Integration:** System tray / macOS menu bar with background playback, hardware media keys (Windows SMTC, Linux MPRIS, macOS Now Playing), single-instance window focus, and an optional one-shot update check (`HEAD` request only, never downloads binaries automatically).
 
 ---
 
@@ -85,47 +115,28 @@ MotlySCL is a native SoundCloud player built with Rust (`winit`, `glutin`, `egui
 
 ---
 
-## Install & Quick Start
+## How Sign-In & Privacy Work
 
-Download the binary for your OS from [Releases (`v1.8.2`)](https://github.com/motly-suana/MotlySCL/releases/latest) (Windows `.exe`, Linux `x86_64.AppImage`, macOS Universal `.dmg` / `.zip`), or install via CLI (downloads from GitHub Releases and checks `SHA256SUMS.txt`):
+You can search and play public SoundCloud tracks right away with no account. When you want your likes, playlists, and Following Feed, choose whichever trust model you prefer in **Settings → Account**:
 
-```bash
-# Linux / macOS
-curl -fsSL https://motlysuana.org/install.sh | sh
-```
+### Option A — Direct Mode (No Gateway Server)
+Talks **only** to SoundCloud directly from your PC — `motlysuana.org` is never contacted:
+- **Firefox / Zen / LibreWolf / Floorp / Waterfox:** Reads a private `0600` temporary copy of your local browser `cookies.sqlite` to extract `oauth_token`, then deletes the temp file immediately.
+- **Manual Token (`F12`):** Paste your SoundCloud `oauth_token` (or a Cookie header / cURL snippet) from [soundcloud.com](https://soundcloud.com).
 
-```powershell
-# Windows PowerShell
-irm https://motlysuana.org/install.ps1 | iex
-```
+### Option B — 1-Click Browser Sign-In (`motlysuana.org` or Self-Hosted)
+Because SoundCloud's OAuth 2.1 + PKCE flow requires a server-side `client_secret`, one-click sign-in uses the open-source Go gateway [`motly-auth-api`](https://github.com/motly-suana/motly-auth-api) (GPL-3.0):
+1. **Your password stays with SoundCloud:** Your browser opens SoundCloud's official login and permission page directly.
+2. **Encrypted session exchange:** After you click **Allow**, `motlysuana.org` completes the OAuth code exchange and stores your session encrypted with AES-256-GCM behind an opaque `session_id`.
+3. **Audio never transits the gateway:** Playback requests return an HTTP `302` redirect straight to SoundCloud's CDN.
+4. **Immediate revocation & no third-party fallbacks:** Clicking **Sign Out** deletes the server session immediately. MotlySCL ships **zero third-party fallback OAuth hosts** — it only connects to `https://motlysuana.org` or your own self-hosted HTTPS instance (set `"custom_oauth_api_host": "https://your-gateway.example"` in `config.json` or `MOTLY_AUTH_API_HOST`).
 
-You can search and play public SoundCloud tracks immediately without an account.
+### Privacy Guarantees
+Full policy: [Privacy Policy](PRIVACY.md) · [Terms of Use](TERMS.md) · [Security Policy](SECURITY.md)
 
-### Signing In
-
-Open **Settings → Account** (or click **Sign in with SoundCloud**):
-
-1. **Browser Allow (Recommended):** One-click SoundCloud OAuth via [`motlysuana.org`](https://motlysuana.org) (open-source Go server at [`motly-auth-api`](https://github.com/motly-suana/motly-auth-api)).
-2. **Firefox / Zen / LibreWolf Cookie Import:** Reads your active browser `oauth_token` cookie directly without locking the browser.
-3. **Manual Token (`F12`):** Paste `oauth_token` (or a Cookie header / cURL snippet) from [soundcloud.com](https://soundcloud.com) to talk directly to SoundCloud with no intermediary server.
-
-Config paths:
-- **Windows:** `%APPDATA%\MotlySCL\MotlySCL\config\config.json`
-- **Linux:** `~/.config/MotlySCL/config.json` *(on Wayland, defaults to XWayland for resizing; set `MOTLY_FORCE_WAYLAND=1` to force native Wayland)*
-- **macOS:** `~/Library/Application Support/org.motlysuana.MotlySCL/config.json`
-- **Portable mode:** Create an empty `config.json` next to the binary.
-
----
-
-## Privacy & Security
-
-Full details: [Privacy Policy](PRIVACY.md) · [Terms of Use](TERMS.md) · [Security Policy](SECURITY.md)
-
-- **No telemetry or tracking:** Zero analytics, zero crash uploaders, zero background auto-updaters.
-- **Open-source OAuth gateway:** SoundCloud OAuth requires a server-side `client_secret`, handled by [`motly-auth-api`](https://github.com/motly-suana/motly-auth-api) (pure Go stdlib, GPL-3.0). Audio streams redirect (`302`) straight to SoundCloud's CDN and never pass through `motlysuana.org`. Signing out deletes your session on the server immediately, or you can self-host the gateway.
-- **Direct mode:** Using Firefox cookie import or manual token paste talks only to SoundCloud and never contacts `motlysuana.org`.
-- **Encrypted local credentials:** Saved tokens are never stored in plaintext — encrypted via Windows DPAPI on Windows, Secret Service (with `ChaCha20-Poly1305` fallback) on Linux, and `ChaCha20-Poly1305` on macOS.
-- **Optional third-party calls:** Lyrics (`lrclib.net`), playlist import (allowlisted music sites), Discord RPC (local IPC only), and LAN Cast/DLNA never receive your SoundCloud credentials.
+- **No telemetry or analytics:** No usage tracking, no crash uploaders, no background auto-downloaders.
+- **Encrypted local credentials:** Saved credentials are never written to `config.json` in plaintext.
+- **Isolated optional features:** Lyrics (`lrclib.net`), playlist import (strictly allowlisted public music URLs), Discord Rich Presence (local IPC), and LAN Cast/DLNA never receive your SoundCloud credentials.
 
 ---
 
@@ -153,15 +164,30 @@ Full details: [Privacy Policy](PRIVACY.md) · [Terms of Use](TERMS.md) · [Secur
 
 ## Roadmap
 
-- [x] **v1.7:** Windows DPAPI & Linux Secret Service, native Linux AppImage (`MPRIS`, tray), Discover charts, Radio, synced lyrics, playlist importer, 6 themes, Floating Miniplayer, update checker.
-- [x] **v1.8:** Native macOS Universal `.dmg`/`.zip` (Apple Silicon + Intel), Discord Rich Presence, Google Cast & DLNA speakers, 15 Performance toggles + opt-in YouTube-style Playback Progress Resume, on-demand Following Feed (uploads + reposts), 6 UI languages + Arabic RTL shaping, YouTube playlist import, local history & library cache, `mmap` system fonts.
-- [ ] **Next:** Linux `.deb` / `.rpm` packages, remappable global hotkeys, drag-and-drop playlist ordering & pinned playlists, optional GPU audio visualizer, custom `theme.conf` palettes, and more UI languages.
+- [x] **v1.7:** Windows DPAPI & Linux Secret Service credential storage, Linux AppImage (`MPRIS`, tray), Discover charts, Radio, synced lyrics, playlist importer, 6 themes, Floating Miniplayer, update checker.
+- [x] **v1.8:** macOS Universal `.dmg`/`.zip` (Apple Silicon + Intel), Discord Rich Presence, Google Cast & DLNA speakers, 15 Performance toggles + opt-in Playback Progress Resume, on-demand Following Feed, 6 UI languages + Arabic RTL shaping, YouTube playlist import, local history & library cache, `mmap` system fonts.
+- [ ] **Next:** Windows per-user installer + Winget/Scoop, Linux `.deb` / `.rpm` packages, opt-in in-app updater with `SHA256SUMS.txt` verification, remappable global hotkeys, drag-and-drop playlist ordering & pinned playlists, and a shareable listening recap / visualizer.
 
 ---
 
-## Building from Source
+## Under the Hood
 
-Uses pure-Rust dependencies (`rustls`, no OpenSSL) and a committed `desktop/Cargo.lock`.
+For systems engineers and contributors curious about the internals:
+
+- **UI & Event Loop:** Written in Rust using `winit`, `glutin`, and `egui_glow` directly (custom runner in `desktop/src/platform/runner.rs`, never using `ControlFlow::Poll`). Picks a minimal OpenGL framebuffer (`num_samples=0, depth=0, stencil=0`).
+- **Audio Pipeline:** `rodio`, `cpal`, `symphonia`, `ogg`, `opus-decoder`, a 10-band RBJ biquad equalizer with Auto-Headroom, WSOLA pitch/speed DSP, and `panic = "unwind"` (`catch_unwind`) decoder fault isolation.
+- **Networking & TLS:** `reqwest` + `rustls` (no OpenSSL / `native-tls` C dependency). Pure-Rust AES-128-CBC HLS decryption (`api/hls_crypto.rs`).
+- **Memory Management:** System fonts loaded via read-only OS memory maps (`platform/font_mmap.rs`); heavy CJK/symbol atlases, GPU textures, and inactive tab buffers are evicted on tray/minimize before `K32EmptyWorkingSet` (Windows), `malloc_zone_pressure_relief` (macOS), or `malloc_trim(0)` (Linux). Background playback runs on a sleeping `bg-playback` thread (`audio/headless.rs`).
+- **Credential Encryption:** Windows DPAPI (`CryptProtectData`), Linux Secret Service (`org.motlysuana.MotlySCL`) with `ChaCha20-Poly1305` (`local:v1:` + `0600` `secrets.key`) fallback, and `ChaCha20-Poly1305` on macOS.
+- **Config Locations:**
+  - **Windows:** `%APPDATA%\MotlySCL\MotlySCL\config\config.json`
+  - **Linux:** `~/.config/MotlySCL/config.json` *(defaults to XWayland for resizing; set `MOTLY_FORCE_WAYLAND=1` for native Wayland)*
+  - **macOS:** `~/Library/Application Support/org.motlysuana.MotlySCL/config.json`
+  - **Portable mode:** Create an empty `config.json` next to the binary.
+
+### Building from Source
+
+Uses a committed `desktop/Cargo.lock` with `--locked` builds:
 
 **Windows (MSVC):**
 ```powershell
@@ -205,11 +231,9 @@ cargo build --release --locked --target x86_64-pc-windows-gnu
 
 ---
 
-## Disclaimer & License
+## License & Attributions
 
-MotlySCL (and [`motly-auth-api`](https://github.com/motly-suana/motly-auth-api) / `motlysuana.org`) is an independent, unofficial open-source project and is not affiliated with or endorsed by SoundCloud Global Limited & Co. KG. Users are responsible for complying with SoundCloud's Terms of Use.
-
-Released under **[GPL-3.0](LICENSE)**. Core SoundCloud API foundations adapted from [`LazerProOk1/soundcloud_mod`](https://github.com/LazerProOk1/soundcloud_mod). Full third-party attributions are in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+Released under **[GPL-3.0](LICENSE)**. Core SoundCloud API foundations adapted from [`LazerProOk1/soundcloud_mod`](https://github.com/LazerProOk1/soundcloud_mod). Full third-party notices live in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md). Users are responsible for complying with SoundCloud's Terms of Use.
 
 ---
 

@@ -77,6 +77,9 @@ pub struct ArtworkCache {
     rx: Receiver<LoadedArtwork>,
     http: reqwest::Client,
     sem: Arc<Semaphore>,
+    /// Dedicated priority lane for the active track's Player Bar thumb and Now Playing
+    /// hero cover so restoring from tray never queues behind 18 list thumbnails.
+    hero_sem: Arc<Semaphore>,
     rt: tokio::runtime::Handle,
     window_hidden: Arc<AtomicBool>,
     mode: ArtworkMode,
@@ -104,6 +107,7 @@ impl ArtworkCache {
             rx,
             http: shared_http,
             sem: Arc::new(Semaphore::new(MAX_CONCURRENT_DOWNLOADS)),
+            hero_sem: Arc::new(Semaphore::new(2)),
             rt,
             window_hidden,
             mode: ArtworkMode::Full,
@@ -159,6 +163,8 @@ impl ArtworkCache {
         self.release_hero();
         self.inflight.clear();
         self.inflight.shrink_to_fit();
+        self.failed.clear();
+        self.failed.shrink_to_fit();
         while self.rx.try_recv().is_ok() {}
     }
 
@@ -250,6 +256,15 @@ impl ArtworkCache {
 
     /// Returns a cached `96×96` texture handle (promoting it in the LRU) or schedules async download.
     pub fn get_or_request(&mut self, ctx: &Context, raw_url: &str) -> Option<&TextureHandle> {
+        self.get_or_request_thumb(ctx, raw_url, false)
+    }
+
+    fn get_or_request_thumb(
+        &mut self,
+        ctx: &Context,
+        raw_url: &str,
+        priority: bool,
+    ) -> Option<&TextureHandle> {
         if self.mode != ArtworkMode::Full {
             return None;
         }
@@ -259,13 +274,13 @@ impl ArtworkCache {
         }
         if self.is_in_failed_cooldown(&url)
             || self.inflight.contains(&url)
-            || self.inflight.len() >= MAX_INFLIGHT_DOWNLOADS
+            || (!priority && self.inflight.len() >= MAX_INFLIGHT_DOWNLOADS)
         {
             return None;
         }
 
         self.inflight.insert(url.clone());
-        self.spawn_fetch(ctx.clone(), url, THUMB_SIZE_PX, false);
+        self.spawn_fetch(ctx.clone(), url, THUMB_SIZE_PX, false, priority);
         None
     }
 
@@ -283,27 +298,46 @@ impl ArtworkCache {
         {
             self.hero_gen.fetch_add(1, Ordering::AcqRel);
             self.hero_inflight = Some(hero_url.clone());
-            self.spawn_fetch(ctx.clone(), hero_url, HERO_SIZE_PX, true);
+            self.spawn_fetch(ctx.clone(), hero_url, HERO_SIZE_PX, true, true);
         }
         if self.mode == ArtworkMode::Full {
-            self.get_or_request(ctx, raw_url)
+            self.get_or_request_thumb(ctx, raw_url, true)
         } else {
             None
         }
     }
 
     /// Returns a texture handle for the currently playing track in Player Bar / Miniplayer:
-    /// uses thumbnail LRU in `Full` mode, reuses/fetches hero cover in `NowPlayingOnly` mode,
-    /// and returns `None` in `Off` mode.
+    /// uses priority-scheduled thumbnail LRU in `Full` mode, reuses/fetches hero cover in
+    /// `NowPlayingOnly` mode, and returns `None` in `Off` mode.
     pub fn get_or_request_active_thumb(
         &mut self,
         ctx: &Context,
         raw_url: &str,
     ) -> Option<&TextureHandle> {
         match self.mode {
-            ArtworkMode::Full => self.get_or_request(ctx, raw_url),
+            ArtworkMode::Full => self.get_or_request_thumb(ctx, raw_url, true),
             ArtworkMode::NowPlayingOnly => self.get_or_request_hero(ctx, raw_url),
             ArtworkMode::Off => None,
+        }
+    }
+
+    /// Kicks off priority fetch for the active track's artwork immediately upon restoring
+    /// from tray/minimize (before the first frame's track list schedules bulk thumbnails).
+    /// Adds zero background RAM while hidden.
+    pub fn prefetch_active_on_restore(
+        &mut self,
+        ctx: &Context,
+        raw_url: &str,
+        now_playing_open: bool,
+    ) {
+        if self.mode == ArtworkMode::Off || self.window_hidden.load(Ordering::Acquire) {
+            return;
+        }
+        if now_playing_open || self.mode == ArtworkMode::NowPlayingOnly {
+            let _ = self.get_or_request_hero(ctx, raw_url);
+        } else {
+            let _ = self.get_or_request_active_thumb(ctx, raw_url);
         }
     }
 
@@ -331,10 +365,14 @@ impl ArtworkCache {
         self.palettes.get(&hero).copied()
     }
 
-    fn spawn_fetch(&self, ctx: Context, url: String, size_px: u32, is_hero: bool) {
+    fn spawn_fetch(&self, ctx: Context, url: String, size_px: u32, is_hero: bool, priority: bool) {
         let tx = self.tx.clone();
         let http = self.http.clone();
-        let sem = self.sem.clone();
+        let sem = if is_hero || priority {
+            self.hero_sem.clone()
+        } else {
+            self.sem.clone()
+        };
         let hidden = self.window_hidden.clone();
         let mode_atomic = self.mode_atomic.clone();
         let fetch_gen = self.fetch_gen.clone();
@@ -869,6 +907,7 @@ mod tests {
         assert!(cache.fetch_gen.load(Ordering::Acquire) > gen_before);
         assert!(cache.inflight.is_empty());
         assert!(cache.hero_inflight.is_none());
+        assert!(cache.failed.is_empty());
         assert!(cache.rx.is_empty());
 
         let _ = cache.tx.send(LoadedArtwork {
@@ -902,5 +941,32 @@ mod tests {
         );
         assert_eq!(hero[0], "https://i1.sndcdn.com/artworks-123-t500x500.jpg");
         assert!(hero.contains(&"https://i1.sndcdn.com/artworks-123-large.jpg".to_string()));
+    }
+
+    #[test]
+    fn priority_hero_lane_is_isolated_from_saturated_list_thumbnail_semaphore() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let http = reqwest::Client::new();
+        let hidden = Arc::new(AtomicBool::new(false));
+        let mut cache = ArtworkCache::new(rt.handle().clone(), http, hidden.clone());
+        let ctx = Context::default();
+
+        // Saturate all bulk thumbnail permits as if 18 list rows were queued on restore.
+        let _held: Vec<_> = (0..MAX_CONCURRENT_DOWNLOADS)
+            .map(|_| cache.sem.clone().try_acquire_owned().expect("bulk permit"))
+            .collect();
+        assert_eq!(cache.sem.available_permits(), 0);
+        // Priority hero/active-track lane still has full capacity immediately.
+        assert!(cache.hero_sem.available_permits() >= 1);
+
+        // Hidden window must never pre-warm artwork (0 background tray RAM/network).
+        hidden.store(true, Ordering::Release);
+        cache.prefetch_active_on_restore(
+            &ctx,
+            "https://i1.sndcdn.com/artworks-999-large.jpg",
+            true,
+        );
+        assert!(cache.hero_inflight.is_none());
+        assert!(cache.inflight.is_empty());
     }
 }

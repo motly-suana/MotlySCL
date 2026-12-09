@@ -25,27 +25,22 @@ use crate::config::{normalize_oauth_api_host, normalize_oauth_token};
 pub const SC_BASE_URL: &str = "https://soundcloud.com";
 pub const SC_API_V2: &str = "https://api-v2.soundcloud.com";
 pub const MOTLY_AUTH_API_HOST: &str = "https://motlysuana.org";
-pub const FALLBACK_OAUTH_API_HOSTS: &[&str] =
-    &["https://api.scdinternal.site", "https://api.scnative.space"];
 pub const SC_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 const CLIENT_ID_MIN_REFRESH: Duration = Duration::from_secs(30);
 
-/// Resolves the strict OAuth API host list for an active session so credentials
-/// are only ever sent to the exact gateway that issued the session. A legacy
-/// config without a pinned host (issuer unknown) falls back to the known list.
-pub fn resolve_session_hosts(pinned_host: Option<&str>) -> &'static [&'static str] {
-    match pinned_host.and_then(normalize_oauth_api_host).as_deref() {
-        Some(MOTLY_AUTH_API_HOST) => &[MOTLY_AUTH_API_HOST],
-        Some("https://api.scnative.space") => &["https://api.scnative.space"],
-        Some("https://api.scdinternal.site") => &["https://api.scdinternal.site"],
-        None | Some(_) => FALLBACK_OAUTH_API_HOSTS,
-    }
+/// Resolves the single OAuth gateway host for an active session so credentials
+/// are only ever sent to `https://motlysuana.org` or an explicitly configured
+/// self-hosted HTTPS gateway — never to third-party fallback hosts.
+pub fn resolve_session_host(pinned_host: Option<&str>) -> String {
+    pinned_host
+        .and_then(normalize_oauth_api_host)
+        .unwrap_or_else(|| MOTLY_AUTH_API_HOST.to_string())
 }
 
 /// Direct SoundCloud API v2 client supporting both `oauth_token` (direct api-v2 non-DRM HQ)
-/// and one-click `oauth_session_id` (OAuth Allow flow via `motlysuana.org` or backup hosts).
+/// and one-click `oauth_session_id` (OAuth Allow flow via `motlysuana.org` or self-hosted gateway).
 #[derive(Clone)]
 pub struct SoundCloudClient {
     pub(crate) http: Client,
@@ -165,9 +160,9 @@ impl SoundCloudClient {
         *self.oauth_api_host.write().await = clean;
     }
 
-    pub(crate) async fn active_oauth_hosts(&self) -> &'static [&'static str] {
+    pub(crate) async fn active_oauth_host(&self) -> String {
         let guard = self.oauth_api_host.read().await;
-        resolve_session_hosts(guard.as_deref())
+        resolve_session_host(guard.as_deref())
     }
 
     /// Best-effort server-side session revocation (`POST /auth/logout` on `motly-auth-api`).
@@ -176,25 +171,14 @@ impl SoundCloudClient {
         session_id: String,
         pinned_host: Option<String>,
     ) {
-        for &host in resolve_session_hosts(pinned_host.as_deref()) {
-            let url = format!("{host}/auth/logout");
-            match http
-                .post(&url)
-                .header("x-session-id", &session_id)
-                .timeout(Duration::from_secs(6))
-                .send()
-                .await
-            {
-                Ok(resp)
-                    if resp.status().is_success()
-                        || resp.status() == StatusCode::UNAUTHORIZED
-                        || resp.status() == StatusCode::NOT_FOUND =>
-                {
-                    break;
-                }
-                _ => {}
-            }
-        }
+        let host = resolve_session_host(pinned_host.as_deref());
+        let url = format!("{host}/auth/logout");
+        let _ = http
+            .post(&url)
+            .header("x-session-id", &session_id)
+            .timeout(Duration::from_secs(6))
+            .send()
+            .await;
     }
 
     pub async fn set_user_id(&self, id: Option<u64>) {
@@ -363,41 +347,24 @@ impl SoundCloudClient {
             .current_session_id()
             .await
             .ok_or_else(|| "Missing OAuth session".to_string())?;
-        let mut last_err = "OAuth API unreachable".to_string();
-
-        for &host in self.active_oauth_hosts().await {
-            let url = format!("{host}{path}");
-            let mut req = self
-                .http
-                .request(method.clone(), &url)
-                .header("x-session-id", &sid)
-                .timeout(Duration::from_secs(12));
-            if let Some(ref b) = body {
-                req = req.header(CONTENT_TYPE, "application/json").json(b);
-            }
-            match req.send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    return resp
-                        .json::<T>()
-                        .await
-                        .map_err(|e| format!("JSON decode error: {e}"));
-                }
-                Ok(resp) => {
-                    let st = resp.status();
-                    last_err = format!("HTTP {st}");
-                    if st == StatusCode::UNAUTHORIZED || st == StatusCode::NOT_FOUND {
-                        return Err(last_err);
-                    }
-                }
-                Err(e) => {
-                    last_err = format!("Network error: {e}");
-                }
-            }
-            if method != Method::GET {
-                break;
-            }
+        let host = self.active_oauth_host().await;
+        let url = format!("{host}{path}");
+        let mut req = self
+            .http
+            .request(method, &url)
+            .header("x-session-id", &sid)
+            .timeout(Duration::from_secs(12));
+        if let Some(ref b) = body {
+            req = req.header(CONTENT_TYPE, "application/json").json(b);
         }
-        Err(last_err)
+        match req.send().await {
+            Ok(resp) if resp.status().is_success() => resp
+                .json::<T>()
+                .await
+                .map_err(|e| format!("JSON decode error: {e}")),
+            Ok(resp) => Err(format!("HTTP {}", resp.status())),
+            Err(e) => Err(format!("Network error: {e}")),
+        }
     }
 
     pub(crate) async fn scnative_send_empty(
@@ -409,33 +376,20 @@ impl SoundCloudClient {
             .current_session_id()
             .await
             .ok_or_else(|| "Missing OAuth session".to_string())?;
-        let mut last_err = "OAuth API unreachable".to_string();
-
-        for &host in self.active_oauth_hosts().await {
-            let url = format!("{host}{path}");
-            match self
-                .http
-                .request(method.clone(), &url)
-                .header("x-session-id", &sid)
-                .timeout(Duration::from_secs(10))
-                .send()
-                .await
-            {
-                Ok(resp) if resp.status().is_success() => return Ok(()),
-                Ok(resp) => {
-                    let st = resp.status();
-                    last_err = format!("HTTP {st}");
-                    if st == StatusCode::UNAUTHORIZED {
-                        return Err(last_err);
-                    }
-                }
-                Err(e) => last_err = format!("Network error: {e}"),
-            }
-            if method != Method::GET {
-                break;
-            }
+        let host = self.active_oauth_host().await;
+        let url = format!("{host}{path}");
+        match self
+            .http
+            .request(method, &url)
+            .header("x-session-id", &sid)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => Ok(()),
+            Ok(resp) => Err(format!("HTTP {}", resp.status())),
+            Err(e) => Err(format!("Network error: {e}")),
         }
-        Err(last_err)
     }
 }
 
@@ -493,23 +447,19 @@ mod tests {
     }
 
     #[test]
-    fn resolve_session_hosts_pins_motly_strictly_and_preserves_legacy_fallback() {
+    fn resolve_session_host_defaults_to_motly_and_supports_self_hosted_https() {
         assert_eq!(
-            resolve_session_hosts(Some("https://motlysuana.org")),
-            &["https://motlysuana.org"]
+            resolve_session_host(Some("https://motlysuana.org")),
+            "https://motlysuana.org"
         );
         assert_eq!(
-            resolve_session_hosts(Some("https://api.scnative.space")),
-            &["https://api.scnative.space"]
+            resolve_session_host(Some("https://auth.example.com/")),
+            "https://auth.example.com"
         );
+        assert_eq!(resolve_session_host(None), MOTLY_AUTH_API_HOST);
         assert_eq!(
-            resolve_session_hosts(Some("https://api.scdinternal.site")),
-            &["https://api.scdinternal.site"]
-        );
-        assert_eq!(resolve_session_hosts(None), FALLBACK_OAUTH_API_HOSTS);
-        assert_eq!(
-            resolve_session_hosts(Some("https://untrusted.example.com")),
-            FALLBACK_OAUTH_API_HOSTS
+            resolve_session_host(Some("http://insecure.example.com")),
+            MOTLY_AUTH_API_HOST
         );
     }
 

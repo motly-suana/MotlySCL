@@ -35,9 +35,7 @@ use crate::api::importer::{
     save_imported_playlists,
 };
 use crate::api::lyrics::{fetch_lyrics_for_track, TrackLyrics};
-use crate::api::oauth_login::{
-    import_firefox_oauth_token, run_browser_oauth_flow, OAuthLoginMode,
-};
+use crate::api::oauth_login::{import_firefox_oauth_token, run_browser_oauth_flow};
 use crate::api::{SoundCloudClient, MOTLY_AUTH_API_HOST};
 use crate::artwork::{ArtworkCache, ArtworkPalette};
 use crate::audio::headless::compute_next_track_hint;
@@ -1378,7 +1376,7 @@ impl MotlyApp {
         });
     }
 
-    fn start_browser_oauth(&mut self, ctx: &egui::Context, mode: OAuthLoginMode) {
+    fn start_browser_oauth(&mut self, ctx: &egui::Context) {
         self.oauth_cancel.store(true, Ordering::Release);
         let cancel = Arc::new(AtomicBool::new(false));
         self.oauth_cancel = cancel.clone();
@@ -1392,15 +1390,17 @@ impl MotlyApp {
         self.oauth_waiting_host = None;
 
         let http = self.client.http_client();
+        let custom_host = self.config.custom_oauth_api_host.clone();
         let tx = self.event_tx.clone();
         let wake = self.wake_ui_closure();
         self.rt.spawn(async move {
-            run_browser_oauth_flow(http, mode, cancel, flow_gen, auth_gen, tx, wake).await;
+            run_browser_oauth_flow(http, custom_host, cancel, flow_gen, auth_gen, tx, wake).await;
         });
         let s = tr(self.config.language);
-        let msg = match mode {
-            OAuthLoginMode::PrimaryWithFallback => s.toast_opening_browser,
-            OAuthLoginMode::FallbackOnly => s.toast_opening_backup_browser,
+        let msg = if self.config.custom_oauth_api_host.is_some() {
+            s.toast_opening_custom_browser
+        } else {
+            s.toast_opening_browser
         };
         self.show_toast(ctx, ToastKind::Info, msg);
     }
@@ -3822,6 +3822,17 @@ impl NativeApp for MotlyApp {
             self.config.language.prefers_chinese_font(),
         );
         self.scan_loaded_scripts();
+        if let Some(art_url) = self
+            .current_track()
+            .and_then(|t| t.artwork_url.as_deref().or(t.artist_avatar_url.as_deref()))
+            .map(str::to_string)
+        {
+            self.artwork.prefetch_active_on_restore(
+                &self.egui_ctx,
+                &art_url,
+                self.now_playing_open,
+            );
+        }
     }
 
     fn on_minimize_to_taskbar(&mut self, ctx: &egui::Context) {
@@ -3841,6 +3852,17 @@ impl NativeApp for MotlyApp {
             self.config.language.prefers_chinese_font(),
         );
         self.scan_loaded_scripts();
+        if let Some(art_url) = self
+            .current_track()
+            .and_then(|t| t.artwork_url.as_deref().or(t.artist_avatar_url.as_deref()))
+            .map(str::to_string)
+        {
+            self.artwork.prefetch_active_on_restore(
+                &self.egui_ctx,
+                &art_url,
+                self.now_playing_open,
+            );
+        }
     }
 
     fn on_headless_tray_sync(&mut self, track: Option<(&str, &str)>, playing: bool) {
@@ -4701,7 +4723,7 @@ impl NativeApp for MotlyApp {
         if main_action.start_browser_oauth {
             self.enter_settings(SettingsTab::Account);
             self.login_browser_tab = LoginBrowserTab::ChromiumAndAll;
-            self.start_browser_oauth(ctx, OAuthLoginMode::PrimaryWithFallback);
+            self.start_browser_oauth(ctx);
         }
         if let Some(aid) = main_action
             .open_artist
@@ -4845,10 +4867,7 @@ impl NativeApp for MotlyApp {
             self.cache_tracks = c;
         }
         if st.start_browser_oauth {
-            self.start_browser_oauth(ctx, OAuthLoginMode::PrimaryWithFallback);
-        }
-        if st.start_browser_oauth_fallback {
-            self.start_browser_oauth(ctx, OAuthLoginMode::FallbackOnly);
+            self.start_browser_oauth(ctx);
         }
         if st.cancel_browser_oauth {
             self.cancel_browser_oauth(ctx);

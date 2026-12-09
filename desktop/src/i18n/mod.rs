@@ -322,11 +322,10 @@ pub struct Strings {
     pub chromium_desc: &'static str,
     pub signin_browser_allow_btn: &'static str,
     pub connecting_btn: &'static str,
-    pub use_backup_server_btn: &'static str,
     pub gateway_hint: &'static str,
     pub waiting_browser_allow: &'static str,
     pub server_motly_badge: &'static str,
-    pub server_backup_badge: &'static str,
+    pub server_custom_badge: &'static str,
     pub open_link_btn: &'static str,
     pub copy_link_btn: &'static str,
     pub cancel_btn: &'static str,
@@ -350,12 +349,12 @@ pub struct Strings {
     pub standard_account: &'static str,
     pub mode_direct_api: &'static str,
     pub mode_motly_oauth: &'static str,
-    pub mode_backup_oauth: &'static str,
+    pub mode_custom_oauth: &'static str,
     pub mode_signed_in: &'static str,
 
     // Toasts & Errors
     pub toast_opening_browser: &'static str,
-    pub toast_opening_backup_browser: &'static str,
+    pub toast_opening_custom_browser: &'static str,
     pub toast_oauth_cancelled: &'static str,
     pub toast_cookie_imported: &'static str,
     pub toast_cookie_not_found: &'static str,
@@ -753,36 +752,36 @@ pub fn signed_in_oauth_toast(lang: Language, username: &str, is_primary: bool) -
         (Language::English, true) => {
             format!("Signed in via Motly Auth (motlysuana.org) as {username}")
         }
-        (Language::English, false) => format!("Signed in via backup OAuth as {username}"),
+        (Language::English, false) => format!("Signed in via self-hosted OAuth as {username}"),
         (Language::Vietnamese, true) => {
             format!("Đã đăng nhập qua motlysuana.org với tên {username}")
         }
         (Language::Vietnamese, false) => {
-            format!("Đã đăng nhập qua máy chủ dự phòng với tên {username}")
+            format!("Đã đăng nhập qua máy chủ OAuth tự host với tên {username}")
         }
         (Language::German, true) => {
             format!("Über Motly Auth (motlysuana.org) angemeldet als {username}")
         }
         (Language::German, false) => {
-            format!("Über Backup-OAuth angemeldet als {username}")
+            format!("Über selbst gehostetes OAuth angemeldet als {username}")
         }
         (Language::Russian, true) => {
             format!("Вход через motlysuana.org выполнен как {username}")
         }
         (Language::Russian, false) => {
-            format!("Вход через резервный OAuth выполнен как {username}")
+            format!("Вход через собственный OAuth-сервер выполнен как {username}")
         }
         (Language::Spanish, true) => {
             format!("Sesión iniciada vía motlysuana.org como {username}")
         }
         (Language::Spanish, false) => {
-            format!("Sesión iniciada vía OAuth de respaldo como {username}")
+            format!("Sesión iniciada vía OAuth autoalojado como {username}")
         }
         (Language::ChineseSimplified, true) => {
             format!("已通过 motlysuana.org 登录为 {username}")
         }
         (Language::ChineseSimplified, false) => {
-            format!("已通过备用 OAuth 登录为 {username}")
+            format!("已通过自托管 OAuth 服务器登录为 {username}")
         }
     }
 }

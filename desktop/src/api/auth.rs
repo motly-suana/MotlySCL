@@ -303,22 +303,10 @@ impl SoundCloudClient {
         }
 
         if let Some(sid) = self.current_session_id().await {
-            let mut last_err = "OAuth session expired".to_string();
-            for &host in self.active_oauth_hosts().await {
-                match crate::api::oauth_login::fetch_scnative_me(&self.http, host, &sid).await {
-                    Ok(user) => {
-                        self.set_user_id(Some(user.id)).await;
-                        return Ok(user);
-                    }
-                    Err(e) => {
-                        last_err = e;
-                        if last_err.contains("401") {
-                            break;
-                        }
-                    }
-                }
-            }
-            return Err(last_err);
+            let host = self.active_oauth_host().await;
+            let user = crate::api::oauth_login::fetch_scnative_me(&self.http, &host, &sid).await?;
+            self.set_user_id(Some(user.id)).await;
+            return Ok(user);
         }
 
         Err("Missing oauth_token or OAuth session".to_string())

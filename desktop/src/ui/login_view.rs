@@ -1,5 +1,5 @@
 //! Browser-guided Account & Sign-In UI card extracted for modularity:
-//! - Tab 1: Chrome / Edge / Brave & All Browsers (1-click Browser Allow via `motlysuana.org` primary + hybrid backup fallback)
+//! - Tab 1: Chrome / Edge / Brave & All Browsers (1-click Browser Allow via `motlysuana.org` or self-hosted `motly-auth-api`)
 //! - Tab 2: Firefox / Zen / LibreWolf (1-click safe temporary cookie import for Direct `api-v2` non-DRM 256kbps HQ)
 //! - Tab 3: Manual Token (F12 DevTools `oauth_token` / Cookie / cURL / JSON Smart Paste)
 
@@ -107,10 +107,12 @@ fn render_signed_in_profile(
             let mode_tag = if props.config.oauth_token.is_some() {
                 s.mode_direct_api
             } else if props.has_session_auth {
-                if props.config.oauth_api_host.as_deref() == Some(MOTLY_AUTH_API_HOST) {
+                if props.config.oauth_api_host.as_deref().is_none()
+                    || props.config.oauth_api_host.as_deref() == Some(MOTLY_AUTH_API_HOST)
+                {
                     s.mode_motly_oauth
                 } else {
-                    s.mode_backup_oauth
+                    s.mode_custom_oauth
                 }
             } else {
                 s.mode_signed_in
@@ -234,7 +236,7 @@ fn render_chromium_tab(ui: &mut Ui, action: &mut SettingsAction, props: &LoginVi
         let server_badge = if is_primary_host {
             s.server_motly_badge
         } else {
-            s.server_backup_badge
+            s.server_custom_badge
         };
 
         ui.horizontal_wrapped(|ui| {
@@ -299,11 +301,6 @@ fn render_chromium_tab(ui: &mut Ui, action: &mut SettingsAction, props: &LoginVi
             };
             if pill_button(ui, primary_lbl, true, props.accent).clicked() && !props.auth_busy {
                 action.start_browser_oauth = true;
-            }
-            if pill_button(ui, s.use_backup_server_btn, false, props.accent).clicked()
-                && !props.auth_busy
-            {
-                action.start_browser_oauth_fallback = true;
             }
         });
         ui.add_space(8.0);

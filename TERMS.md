@@ -30,7 +30,7 @@ By downloading, running, or accessing `MotlySCL` or `https://motlysuana.org`, yo
 
 - **Best-Effort Public Service (Zero SLA):** `https://motlysuana.org` is provided free of charge for 1-click OAuth 2.1 + PKCE convenience without any uptime guarantee or Service Level Agreement.
 - **Rate Limits & Suspension:** The gateway enforces per-IP and per-session rate limits (`AuthLimiter`, `StatusLimiter`, `SessionLimiter`). The operator reserves the right to throttle abusive clients, purge inactive sessions (default `SESSION_TTL_DAYS = 3650`), rotate keys, or shut down/modify the hosted service at any time without prior notice.
-- **Alternatives Always Available:** Because `motly-auth-api` is open source (GPL-3.0), you can self-host your own OAuth gateway or use MotlySCL without any hosted gateway. If you choose backup fallback OAuth hosts during sign-in (`api.scdinternal.site`, `api.scnative.space`), please note they are independent external endpoints.
+- **Alternatives Always Available:** Because `motly-auth-api` is open source (GPL-3.0), you can self-host your own OAuth gateway (via `custom_oauth_api_host` or `MOTLY_AUTH_API_HOST`) or use MotlySCL without any hosted gateway via Direct Mode. MotlySCL ships zero third-party fallback OAuth hosts.
 
 ## 5. No Warranty (GPL-3.0 Sections 15–16)
 

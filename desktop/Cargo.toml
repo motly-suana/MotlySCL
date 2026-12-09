@@ -5,7 +5,7 @@ edition = "2021"
 license = "GPL-3.0"
 repository = "https://github.com/motly-suana/MotlySCL"
 homepage = "https://motlysuana.org"
-description = "Ultra-lightweight pure Native Rust SoundCloud desktop client for Windows, Linux, and macOS"
+description = "Desktop SoundCloud client for Windows, Linux, and macOS written in Rust"
 
 [features]
 demo-capture = []

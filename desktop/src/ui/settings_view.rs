@@ -77,7 +77,6 @@ pub struct SettingsAction {
     pub cache_limit_changed: bool,
     pub refresh_cache_stats: bool,
     pub start_browser_oauth: bool,
-    pub start_browser_oauth_fallback: bool,
     pub cancel_browser_oauth: bool,
     pub import_browser_cookie: bool,
     pub sign_in_token: Option<String>,

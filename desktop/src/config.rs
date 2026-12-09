@@ -361,6 +361,11 @@ pub struct AppConfig {
     pub oauth_session_id: Option<String>,
     #[serde(default)]
     pub oauth_api_host: Option<String>,
+    /// Optional user-configured self-hosted `motly-auth-api` HTTPS origin
+    /// (e.g. `"https://auth.example.com"`). When unset, browser OAuth uses
+    /// only `https://motlysuana.org` with zero third-party fallback hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_oauth_api_host: Option<String>,
     pub client_id: Option<String>,
     pub volume: f32,
     pub prefer_hq: bool,
@@ -540,6 +545,7 @@ impl Default for AppConfig {
             oauth_token: None,
             oauth_session_id: None,
             oauth_api_host: None,
+            custom_oauth_api_host: None,
             client_id: None,
             volume: DEFAULT_VOLUME,
             prefer_hq: true,
@@ -596,16 +602,60 @@ pub fn normalize_discord_client_id(raw: &str) -> Option<String> {
     }
 }
 
-/// Validates and canonicalizes a persisted OAuth gateway host against our strict allowlist
-/// so `x-session-id` credentials can never be steered to an untrusted third-party host.
+/// Validates and canonicalizes an OAuth gateway origin (`https://<domain>[:port]`).
+///
+/// Enforces HTTPS, rejects IP literals, userinfo, paths, queries, fragments, and malformed
+/// hostnames so `x-session-id` credentials can only be sent to `https://motlysuana.org` or
+/// an explicitly configured self-hosted `motly-auth-api` HTTPS origin.
 pub fn normalize_oauth_api_host(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().trim_end_matches('/').to_ascii_lowercase();
-    match trimmed.as_str() {
-        "https://motlysuana.org" => Some("https://motlysuana.org".to_string()),
-        "https://api.scdinternal.site" => Some("https://api.scdinternal.site".to_string()),
-        "https://api.scnative.space" => Some("https://api.scnative.space".to_string()),
-        _ => None,
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
     }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    let path = parsed.path();
+    if !path.is_empty() && path != "/" {
+        return None;
+    }
+    let url::Host::Domain(domain_raw) = parsed.host()? else {
+        return None;
+    };
+    let domain = domain_raw.trim_end_matches('.').to_ascii_lowercase();
+    if domain.is_empty()
+        || !domain.contains('.')
+        || domain.starts_with('.')
+        || domain.starts_with('-')
+        || domain.ends_with('-')
+        || domain.contains("..")
+    {
+        return None;
+    }
+    match parsed.port() {
+        Some(port) => Some(format!("https://{domain}:{port}")),
+        None => Some(format!("https://{domain}")),
+    }
+}
+
+/// Validates a persisted session's pinned OAuth host against the official gateway
+/// (`https://motlysuana.org`) or the user's explicitly configured `custom_oauth_api_host`.
+pub fn sanitize_pinned_oauth_host(
+    pinned: Option<&str>,
+    custom_host: Option<&str>,
+) -> Option<String> {
+    let candidate = pinned.and_then(normalize_oauth_api_host)?;
+    if candidate == crate::api::MOTLY_AUTH_API_HOST {
+        return Some(candidate);
+    }
+    let custom = custom_host.and_then(normalize_oauth_api_host)?;
+    (candidate == custom).then_some(candidate)
 }
 
 /// Smart extractor that pulls a SoundCloud `oauth_token` out of raw tokens,
@@ -1009,10 +1059,14 @@ impl AppConfig {
             &mut needs_secret_migration,
             cfg_dir,
         );
-        cfg.oauth_api_host = cfg
-            .oauth_api_host
+        cfg.custom_oauth_api_host = cfg
+            .custom_oauth_api_host
             .as_deref()
             .and_then(normalize_oauth_api_host);
+        cfg.oauth_api_host = sanitize_pinned_oauth_host(
+            cfg.oauth_api_host.as_deref(),
+            cfg.custom_oauth_api_host.as_deref(),
+        );
         cfg.discord_client_id = cfg
             .discord_client_id
             .as_deref()
@@ -1495,21 +1549,68 @@ mod tests {
     }
 
     #[test]
-    fn normalize_oauth_api_host_allows_only_known_gateways() {
+    fn normalize_oauth_api_host_accepts_https_origins_and_rejects_unsafe_urls() {
         assert_eq!(
             normalize_oauth_api_host("  https://motlysuana.org/  ").as_deref(),
             Some("https://motlysuana.org")
         );
         assert_eq!(
-            normalize_oauth_api_host("HTTPS://API.SCDINTERNAL.SITE/").as_deref(),
-            Some("https://api.scdinternal.site")
+            normalize_oauth_api_host("HTTPS://Auth.Example.COM:8443/").as_deref(),
+            Some("https://auth.example.com:8443")
         );
         assert_eq!(
-            normalize_oauth_api_host("https://api.scnative.space").as_deref(),
-            Some("https://api.scnative.space")
+            normalize_oauth_api_host("https://auth.example.com:443").as_deref(),
+            Some("https://auth.example.com")
         );
         assert_eq!(normalize_oauth_api_host("http://motlysuana.org"), None);
-        assert_eq!(normalize_oauth_api_host("https://evil.example.com"), None);
+        assert_eq!(normalize_oauth_api_host("https://127.0.0.1:8443"), None);
+        assert_eq!(normalize_oauth_api_host("https://localhost"), None);
+        assert_eq!(
+            normalize_oauth_api_host("https://user:pass@auth.example.com"),
+            None
+        );
+        assert_eq!(
+            normalize_oauth_api_host("https://auth.example.com/extra"),
+            None
+        );
+        assert_eq!(
+            normalize_oauth_api_host("https://auth.example.com?x=1"),
+            None
+        );
+        assert_eq!(
+            normalize_oauth_api_host("https://auth.example.com#frag"),
+            None
+        );
+
+        // Pinned session hosts without an explicit custom_oauth_api_host are restricted
+        // strictly to motlysuana.org so legacy third-party hosts can never remain active.
+        assert_eq!(
+            sanitize_pinned_oauth_host(Some("https://motlysuana.org"), None).as_deref(),
+            Some("https://motlysuana.org")
+        );
+        assert_eq!(
+            sanitize_pinned_oauth_host(Some("https://api.scdinternal.site"), None),
+            None
+        );
+        assert_eq!(
+            sanitize_pinned_oauth_host(Some("https://api.scnative.space"), None),
+            None
+        );
+        assert_eq!(
+            sanitize_pinned_oauth_host(
+                Some("https://auth.example.com"),
+                Some("https://auth.example.com/")
+            )
+            .as_deref(),
+            Some("https://auth.example.com")
+        );
+        assert_eq!(
+            sanitize_pinned_oauth_host(
+                Some("https://other.example.com"),
+                Some("https://auth.example.com")
+            ),
+            None
+        );
     }
 
     #[test]

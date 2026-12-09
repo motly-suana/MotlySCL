@@ -11,30 +11,34 @@ use reqwest::{Client, Method};
 use serde::Deserialize;
 
 use crate::api::auth::map_scnative_me;
-use crate::api::{FALLBACK_OAUTH_API_HOSTS, MOTLY_AUTH_API_HOST};
+use crate::api::MOTLY_AUTH_API_HOST;
+use crate::config::normalize_oauth_api_host;
 use crate::models::{AppEvent, User};
 
 const OAUTH_POLL_INTERVAL_MS: u64 = 800;
 const OAUTH_TIMEOUT_SECS: u64 = 180;
-const PRIMARY_WITH_FALLBACK_HOSTS: &[&str] = &[
-    MOTLY_AUTH_API_HOST,
-    "https://api.scdinternal.site",
-    "https://api.scnative.space",
-];
 
-/// Controls whether browser OAuth starts with `motlysuana.org` (+ auto-fallback)
-/// or skips straight to legacy backup OAuth servers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OAuthLoginMode {
-    PrimaryWithFallback,
-    FallbackOnly,
+/// Resolves the single OAuth gateway host for browser sign-in.
+///
+/// Uses the user's explicitly configured self-hosted HTTPS gateway (via `custom_host`
+/// or `MOTLY_AUTH_API_HOST` env override) when valid, otherwise strictly uses
+/// `https://motlysuana.org` with zero undocumented third-party fallback hosts.
+pub fn resolve_login_host(custom_host: Option<&str>) -> String {
+    custom_host
+        .and_then(normalize_oauth_api_host)
+        .or_else(|| {
+            std::env::var("MOTLY_AUTH_API_HOST")
+                .ok()
+                .as_deref()
+                .and_then(normalize_oauth_api_host)
+        })
+        .unwrap_or_else(|| MOTLY_AUTH_API_HOST.to_string())
 }
 
-pub fn login_candidate_hosts(mode: OAuthLoginMode) -> &'static [&'static str] {
-    match mode {
-        OAuthLoginMode::PrimaryWithFallback => PRIMARY_WITH_FALLBACK_HOSTS,
-        OAuthLoginMode::FallbackOnly => FALLBACK_OAUTH_API_HOSTS,
-    }
+/// Returns the candidate host list used by browser OAuth (always length 1:
+/// either `https://motlysuana.org` or the user's explicit self-hosted HTTPS URL).
+pub fn login_candidate_hosts(custom_host: Option<&str>) -> [String; 1] {
+    [resolve_login_host(custom_host)]
 }
 
 #[derive(Debug, Deserialize)]
@@ -53,21 +57,23 @@ struct LoginStatusResponse {
 }
 
 /// Runs the one-click SoundCloud browser OAuth flow:
-/// fetches an authorize URL (trying `motlysuana.org` first unless `FallbackOnly`),
-/// opens the user's browser so they can click "Allow", and polls for completion before `/me`.
+/// fetches an authorize URL from `https://motlysuana.org` (or the user's configured
+/// self-hosted `motly-auth-api` HTTPS URL), opens the user's browser so they can click
+/// "Allow", and polls for completion before `/me`.
 pub async fn run_browser_oauth_flow(
     http: Client,
-    mode: OAuthLoginMode,
+    custom_host: Option<String>,
     cancel: Arc<AtomicBool>,
     flow_gen: u64,
     auth_gen: u64,
     event_tx: CbSender<AppEvent>,
     wake: Arc<dyn Fn() + Send + Sync>,
 ) {
-    let mut started: Option<(&'static str, StartLoginResponse)> = None;
+    let candidates = login_candidate_hosts(custom_host.as_deref());
+    let mut started: Option<(String, StartLoginResponse)> = None;
     let mut last_err = "Could not reach OAuth login endpoint".to_string();
 
-    for &host in login_candidate_hosts(mode) {
+    for host in candidates {
         if cancel.load(Ordering::Acquire) {
             return;
         }
@@ -120,7 +126,7 @@ pub async fn run_browser_oauth_flow(
     let _ = webbrowser::open(&login.url);
     let _ = event_tx.send(AppEvent::OAuthLoginUrlReady {
         auth_url: login.url,
-        api_host: active_host.to_string(),
+        api_host: active_host.clone(),
         flow_gen,
     });
     wake();
@@ -174,11 +180,11 @@ pub async fn run_browser_oauth_flow(
                     wake();
                     return;
                 };
-                match fetch_scnative_me(&http, active_host, &session_id).await {
+                match fetch_scnative_me(&http, &active_host, &session_id).await {
                     Ok(user) => {
                         let _ = event_tx.send(AppEvent::OAuthSessionCompleted {
                             session_id,
-                            api_host: active_host.to_string(),
+                            api_host: active_host,
                             user,
                             flow_gen,
                         });
@@ -399,13 +405,22 @@ mod tests {
     }
 
     #[test]
-    fn login_candidate_hosts_prioritizes_motly_primary_and_supports_manual_fallback() {
-        let primary = login_candidate_hosts(OAuthLoginMode::PrimaryWithFallback);
-        assert_eq!(primary[0], MOTLY_AUTH_API_HOST);
-        assert!(primary.len() >= 3);
+    fn default_oauth_hosts_never_include_third_party_fallbacks() {
+        let default_hosts = login_candidate_hosts(None);
+        assert_eq!(default_hosts.as_slice(), &[MOTLY_AUTH_API_HOST.to_string()]);
+        for host in &default_hosts {
+            assert_eq!(host, MOTLY_AUTH_API_HOST);
+            assert!(!host.contains("scdinternal"));
+            assert!(!host.contains("scnative"));
+        }
 
-        let fallback = login_candidate_hosts(OAuthLoginMode::FallbackOnly);
-        assert_eq!(fallback, FALLBACK_OAUTH_API_HOSTS);
-        assert!(!fallback.contains(&MOTLY_AUTH_API_HOST));
+        let custom = login_candidate_hosts(Some("https://auth.my-server.org/"));
+        assert_eq!(
+            custom.as_slice(),
+            &["https://auth.my-server.org".to_string()]
+        );
+
+        let unsafe_custom = login_candidate_hosts(Some("http://auth.my-server.org"));
+        assert_eq!(unsafe_custom.as_slice(), &[MOTLY_AUTH_API_HOST.to_string()]);
     }
 }
