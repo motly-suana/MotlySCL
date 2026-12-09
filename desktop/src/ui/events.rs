@@ -1,0 +1,925 @@
+//! Background `AppEvent`, `MediaAction`, and `TrayAction` dispatcher for [`MotlyApp`].
+
+use super::*;
+
+impl MotlyApp {
+    pub(super) fn drain_events(&mut self, ctx: &egui::Context) {
+        if let Some(synced) = self.headless.take_ui_sync() {
+            let prev_idx = self.queue_index;
+            self.queue_index = synced.queue_index;
+            self.active_load_gen = synced.active_load_gen;
+            self.is_buffering = synced.is_buffering;
+            if let Some(q) = synced.quality {
+                self.current_quality = Some(q);
+            }
+            if synced.queue_index != prev_idx {
+                self.restored_resume_secs = None;
+                if let Some(track) = synced
+                    .queue_index
+                    .and_then(|idx| self.queue.get(idx))
+                    .cloned()
+                {
+                    self.active_track_meta = Some((track.id, track.duration_ms as f64 / 1000.0));
+                    self.last_progress_checkpoint = Instant::now();
+                    self.last_checkpoint_pos_secs = 0.0;
+                    self.record_history(track);
+                }
+            }
+            self.sync_headless();
+        }
+
+        while let Ok(ev) = self.event_rx.try_recv() {
+            match ev {
+                AppEvent::AuthVerified {
+                    auth_gen,
+                    user,
+                    client_id,
+                } => {
+                    if auth_gen != self.auth_session_gen {
+                        continue;
+                    }
+                    self.auth_busy = false;
+                    self.auth_error = None;
+                    if let Some(cid) = client_id {
+                        if self.config.client_id.as_deref() != Some(cid.as_str()) {
+                            self.config.client_id = Some(cid);
+                            self.save_config();
+                        }
+                    }
+                    if self.token_pending_persist {
+                        // Token verified: safe to persist now.
+                        self.token_pending_persist = false;
+                        self.save_config();
+                    }
+                    let welcome = signed_in_toast(self.config.language, &user.username);
+                    if self.user.as_ref().is_some_and(|prev| prev.id != user.id) {
+                        self.likes_tracks.clear();
+                        self.playlists = self.imported_playlists.clone();
+                        clear_library_cache(&self.cfg_path);
+                    }
+                    self.user = Some(user);
+                    self.persist_library_cache();
+                    self.show_toast(ctx, ToastKind::Success, welcome);
+                    self.trigger_likes(false);
+                    self.trigger_playlists();
+                }
+                AppEvent::AuthFailed { auth_gen, error } => {
+                    if auth_gen != self.auth_session_gen {
+                        continue;
+                    }
+                    self.auth_busy = false;
+                    self.oauth_waiting_url = None;
+                    self.oauth_waiting_host = None;
+                    if self.token_pending_persist {
+                        // The manually entered token is invalid: drop it
+                        // from config, client and disk so the next start
+                        // does not auto-login with a dead token.
+                        self.token_pending_persist = false;
+                        self.config.oauth_token = None;
+                        self.config.oauth_session_id = None;
+                        self.config.oauth_api_host = None;
+                        self.save_config();
+                        let client = self.client.clone();
+                        self.rt.block_on(async {
+                            client.set_oauth_token(None).await;
+                            client.set_oauth_session_id(None).await;
+                            client.set_oauth_api_host(None).await;
+                        });
+                        self.auth_error = Some(error.clone());
+                        self.show_toast(ctx, ToastKind::Error, error);
+                    } else if is_unauthorized_auth_error(&error) {
+                        // Saved credentials were definitively rejected (HTTP 401):
+                        // clear them and the cached account snapshot once so the app
+                        // does not repeat 401 on every relaunch while looking signed in.
+                        // Transient errors (offline / 5xx / timeout) preserve saved auth.
+                        self.clear_expired_auth_session();
+                        let msg = tr(self.config.language).toast_session_expired.to_string();
+                        self.auth_error = Some(msg.clone());
+                        self.show_toast(ctx, ToastKind::Error, msg);
+                    } else {
+                        self.auth_error = Some(error.clone());
+                        self.show_toast(ctx, ToastKind::Error, error);
+                    }
+                }
+                AppEvent::OAuthLoginUrlReady {
+                    auth_url,
+                    api_host,
+                    flow_gen,
+                } => {
+                    if flow_gen == self.oauth_flow_gen {
+                        self.oauth_waiting_url = Some(auth_url);
+                        self.oauth_waiting_host = Some(api_host);
+                    }
+                }
+                AppEvent::OAuthSessionCompleted {
+                    session_id,
+                    api_host,
+                    user,
+                    flow_gen,
+                } => {
+                    if flow_gen == self.oauth_flow_gen {
+                        self.auth_session_gen = self.auth_session_gen.wrapping_add(1);
+                        self.auth_busy = false;
+                        self.oauth_waiting_url = None;
+                        self.oauth_waiting_host = None;
+                        self.auth_error = None;
+                        self.has_session_auth = true;
+                        self.config.oauth_token = None;
+                        self.config.oauth_session_id = Some(session_id.clone());
+                        self.config.oauth_api_host = Some(api_host.clone());
+                        self.save_config();
+                        let client = self.client.clone();
+                        let host_owned = api_host.clone();
+                        self.rt.block_on(async {
+                            client.set_oauth_token(None).await;
+                            client.set_oauth_api_host(Some(host_owned)).await;
+                            client.set_oauth_session_id(Some(session_id)).await;
+                        });
+                        let welcome = signed_in_oauth_toast(
+                            self.config.language,
+                            &user.username,
+                            api_host == MOTLY_AUTH_API_HOST,
+                        );
+                        self.user = Some(user);
+                        self.persist_library_cache();
+                        self.show_toast(ctx, ToastKind::Success, welcome);
+                        self.trigger_likes(false);
+                        self.trigger_playlists();
+                    }
+                }
+                AppEvent::SearchResults {
+                    gen,
+                    query,
+                    tracks,
+                    has_more,
+                    append,
+                } => {
+                    if gen != self.search_gen {
+                        continue;
+                    }
+                    self.search_busy = false;
+                    self.search_tracks_query = query;
+                    self.search_has_more = has_more;
+                    self.scan_tracks_scripts(&tracks);
+                    if append {
+                        self.search_results.extend(tracks);
+                    } else {
+                        self.search_results = tracks;
+                    }
+                }
+                AppEvent::SearchFailed { gen, error } => {
+                    if gen != self.search_gen {
+                        continue;
+                    }
+                    self.search_busy = false;
+                    self.search_error = Some(error.clone());
+                    self.show_toast(ctx, ToastKind::Error, error);
+                }
+                AppEvent::UserSearchResults {
+                    gen,
+                    query,
+                    users,
+                    has_more,
+                    append,
+                } => {
+                    if gen != self.search_gen {
+                        continue;
+                    }
+                    self.search_busy = false;
+                    self.search_users_query = query;
+                    self.search_users_has_more = has_more;
+                    if self.config.enable_cjk_fonts {
+                        let mut mask = 0u8;
+                        for u in &users {
+                            mask |=
+                                detect_script_mask(&u.username) | detect_script_mask(&u.full_name);
+                        }
+                        ensure_script_fonts(
+                            &self.egui_ctx,
+                            &mut self.loaded_script_fonts,
+                            mask,
+                            self.config.language.prefers_chinese_font(),
+                        );
+                    }
+                    if append {
+                        self.search_users.extend(users);
+                    } else {
+                        self.search_users = users;
+                    }
+                }
+                AppEvent::UserSearchFailed { gen, error } => {
+                    if gen != self.search_gen {
+                        continue;
+                    }
+                    self.search_busy = false;
+                    self.search_error = Some(error.clone());
+                    self.show_toast(ctx, ToastKind::Error, error);
+                }
+                AppEvent::CookieImported(tok) => {
+                    let s = tr(self.config.language);
+                    if let Some(tok) = tok {
+                        self.show_toast(ctx, ToastKind::Info, s.toast_cookie_imported);
+                        self.sign_in_with_token(&tok);
+                    } else {
+                        self.show_toast(ctx, ToastKind::Info, s.toast_cookie_not_found);
+                    }
+                }
+                AppEvent::ProfileLoaded {
+                    gen,
+                    profile,
+                    popular,
+                    tracks,
+                    tracks_next,
+                    playlists,
+                } => {
+                    if gen == self.profile_load_gen {
+                        self.scan_tracks_scripts(&popular);
+                        self.scan_tracks_scripts(&tracks);
+                        self.scan_playlists_scripts(&playlists);
+                        self.profile_busy = false;
+                        self.profile_error = None;
+                        self.active_profile = Some(*profile);
+                        self.profile_popular = popular;
+                        self.profile_tracks = tracks;
+                        self.profile_tracks_next = tracks_next;
+                        self.profile_playlists = playlists;
+                    }
+                }
+                AppEvent::ProfileFailed { gen, error } => {
+                    if gen == self.profile_load_gen {
+                        self.profile_busy = false;
+                        self.profile_error = Some(error.clone());
+                        self.show_toast(ctx, ToastKind::Error, error);
+                    }
+                }
+                AppEvent::ProfileTracksPage {
+                    gen,
+                    tracks,
+                    next_href,
+                } => {
+                    if gen == self.profile_load_gen {
+                        self.scan_tracks_scripts(&tracks);
+                        self.profile_tracks_busy = false;
+                        self.profile_tracks.extend(tracks);
+                        self.profile_tracks_next = next_href;
+                    }
+                }
+                AppEvent::ProfileTracksFailed { gen, error } => {
+                    if gen == self.profile_load_gen {
+                        self.profile_tracks_busy = false;
+                        self.show_toast(ctx, ToastKind::Error, error);
+                    }
+                }
+                AppEvent::ProfileLikesPage {
+                    gen,
+                    user_id,
+                    tracks,
+                    next_href,
+                    append,
+                } => {
+                    if gen == self.profile_load_gen
+                        && self
+                            .active_profile
+                            .as_ref()
+                            .is_some_and(|p| p.id == user_id)
+                    {
+                        self.scan_tracks_scripts(&tracks);
+                        self.profile_likes_busy = false;
+                        if append {
+                            self.profile_likes.extend(tracks);
+                        } else {
+                            self.profile_likes = tracks;
+                        }
+                        self.profile_likes_next = next_href;
+                    }
+                }
+                AppEvent::FollowToggleResult {
+                    user_id,
+                    is_following,
+                    error,
+                } => {
+                    self.profile_follow_busy = false;
+                    if let Some(err) = error {
+                        if let Some(ref mut prof) = self.active_profile {
+                            if prof.id == user_id {
+                                prof.is_following = !is_following;
+                                if !is_following {
+                                    prof.followers_count = prof.followers_count.saturating_add(1);
+                                } else {
+                                    prof.followers_count = prof.followers_count.saturating_sub(1);
+                                }
+                            }
+                        }
+                        self.show_toast(ctx, ToastKind::Error, err);
+                    }
+                }
+                AppEvent::LikesLoaded {
+                    auth_gen,
+                    tracks,
+                    next_href,
+                    append,
+                } => {
+                    if auth_gen != self.auth_session_gen {
+                        continue;
+                    }
+                    self.likes_busy = false;
+                    self.likes_next_href = next_href;
+                    self.scan_tracks_scripts(&tracks);
+                    self.likes_rev = self.likes_rev.wrapping_add(1);
+                    self.likes_filtered_cache = None;
+                    if append {
+                        self.likes_tracks.extend(tracks);
+                    } else {
+                        self.likes_tracks = tracks;
+                    }
+                    self.persist_library_cache();
+                }
+                AppEvent::LikesFailed { auth_gen, error } => {
+                    if auth_gen != self.auth_session_gen {
+                        continue;
+                    }
+                    self.likes_busy = false;
+                    self.likes_error = Some(error.clone());
+                    self.show_toast(ctx, ToastKind::Error, error);
+                }
+                AppEvent::PlaylistsLoaded {
+                    auth_gen,
+                    playlists,
+                } => {
+                    if auth_gen != self.auth_session_gen {
+                        continue;
+                    }
+                    self.playlists_busy = false;
+                    self.scan_playlists_scripts(&playlists);
+                    let mut merged = self.imported_playlists.clone();
+                    merged.extend(playlists);
+                    self.playlists = merged;
+                    self.persist_library_cache();
+                }
+                AppEvent::PlaylistsFailed { auth_gen, error } => {
+                    if auth_gen != self.auth_session_gen {
+                        continue;
+                    }
+                    self.playlists_busy = false;
+                    self.playlists_error = Some(error.clone());
+                    self.show_toast(ctx, ToastKind::Error, error);
+                }
+                AppEvent::PlaylistTracksLoaded {
+                    auth_gen,
+                    playlist_id,
+                    tracks,
+                } => {
+                    if auth_gen != self.auth_session_gen {
+                        continue;
+                    }
+                    self.playlists_busy = false;
+                    self.profile_busy = false;
+                    self.scan_tracks_scripts(&tracks);
+                    for pl in self
+                        .playlists
+                        .iter_mut()
+                        .chain(self.discover_playlists.iter_mut())
+                        .chain(self.selected_discover_playlist.iter_mut())
+                        .chain(self.profile_playlists.iter_mut())
+                        .chain(self.profile_selected_playlist.iter_mut())
+                    {
+                        if pl.id == playlist_id {
+                            pl.tracks = tracks.clone();
+                        }
+                    }
+                    self.persist_library_cache();
+                    if self.pending_play_playlist_id == Some(playlist_id) {
+                        self.pending_play_playlist_id = None;
+                        if !tracks.is_empty() {
+                            self.queue = tracks;
+                            self.play_queue_at_opts(0, false);
+                        }
+                    }
+                }
+                AppEvent::PlaylistTracksFailed { auth_gen, error } => {
+                    if auth_gen != self.auth_session_gen {
+                        continue;
+                    }
+                    self.playlists_busy = false;
+                    self.pending_play_playlist_id = None;
+                    self.playlists_error = Some(error.clone());
+                    self.show_toast(ctx, ToastKind::Error, error);
+                }
+                AppEvent::LikeToggleFailed {
+                    track_id,
+                    revert_to,
+                    error,
+                } => {
+                    self.apply_like_state(track_id, revert_to);
+                    self.show_toast(ctx, ToastKind::Error, error);
+                }
+                AppEvent::TrackBuffering {
+                    generation,
+                    buffering,
+                } => {
+                    if generation >= self.active_load_gen {
+                        self.active_load_gen = generation;
+                        self.is_buffering = buffering;
+                    }
+                }
+                AppEvent::TrackLoadReady {
+                    generation,
+                    quality,
+                } => {
+                    if generation == self.active_load_gen {
+                        let entered_preview = quality.is_preview()
+                            && self.current_quality != Some(StreamQuality::Preview);
+                        self.is_buffering = false;
+                        self.current_quality = Some(quality);
+                        let (b, c) = self.audio.cache_stats();
+                        self.cache_bytes = b;
+                        self.cache_tracks = c;
+                        if let Some(track) = self.current_track().cloned() {
+                            let snap = self.audio.snapshot();
+                            if entered_preview {
+                                self.media.set_metadata(
+                                    &track.title,
+                                    &track.artist,
+                                    snap.duration_secs,
+                                    track.artwork_url.as_deref(),
+                                );
+                                self.media.set_playback(snap.is_playing, snap.position_secs);
+                                self.show_toast(
+                                    ctx,
+                                    ToastKind::Info,
+                                    tr(self.config.language).preview_toast,
+                                );
+                            }
+                            self.sync_presence_explicit(
+                                Some(&track),
+                                snap.is_playing,
+                                snap.position_secs,
+                                quality.is_preview(),
+                            );
+                        }
+                        if entered_preview {
+                            self.sync_headless();
+                        }
+                    }
+                }
+                AppEvent::TrackLoadFailed { generation, error } => {
+                    if generation == self.active_load_gen {
+                        self.is_buffering = false;
+                        if !self.audio.snapshot().has_track {
+                            self.sync_presence_explicit(None, false, 0.0, false);
+                        }
+                        let msg = playback_failed_toast(self.config.language, &error);
+                        self.show_toast(ctx, ToastKind::Error, msg);
+                    }
+                }
+                AppEvent::DiscoverLoaded {
+                    gen,
+                    tracks,
+                    playlists,
+                } => {
+                    if gen != self.discover_gen || !self.config.enable_discover {
+                        continue;
+                    }
+                    self.discover_busy = false;
+                    self.discover_error = None;
+                    self.scan_tracks_scripts(&tracks);
+                    self.scan_playlists_scripts(&playlists);
+                    self.discover_tracks = tracks;
+                    self.discover_playlists = playlists;
+                }
+                AppEvent::DiscoverFailed { gen, error } => {
+                    if gen != self.discover_gen || !self.config.enable_discover {
+                        continue;
+                    }
+                    self.discover_busy = false;
+                    self.discover_error = Some(error.clone());
+                    self.show_toast(ctx, ToastKind::Error, error);
+                }
+                AppEvent::FeedLoaded {
+                    gen,
+                    append,
+                    mut page,
+                } => {
+                    if gen != self.feed_gen
+                        || !self.config.enable_following_feed
+                        || self.user.is_none()
+                    {
+                        continue;
+                    }
+                    self.feed_busy = false;
+                    self.feed_error = None;
+                    for item in &mut page.items {
+                        if self.likes_tracks.iter().any(|lt| lt.id == item.track.id) {
+                            item.track.liked = true;
+                        }
+                    }
+                    let new_tracks: Vec<Track> =
+                        page.items.iter().map(|it| it.track.clone()).collect();
+                    self.scan_tracks_scripts(&new_tracks);
+                    if !append {
+                        self.feed_items.clear();
+                    }
+                    let capped =
+                        append_dedup_capped(&mut self.feed_items, page.items, MAX_FEED_ITEMS);
+                    self.feed_next_href = if capped { None } else { page.next_href };
+                }
+                AppEvent::FeedFailed { gen, error } => {
+                    if gen != self.feed_gen || !self.config.enable_following_feed {
+                        continue;
+                    }
+                    self.feed_busy = false;
+                    self.feed_error = Some(error.clone());
+                    self.show_toast(ctx, ToastKind::Error, error);
+                }
+                AppEvent::RelatedTracksLoaded {
+                    gen,
+                    seed_track_id,
+                    tracks,
+                } => {
+                    if gen != self.radio_gen || !self.config.enable_radio {
+                        continue;
+                    }
+                    self.radio_busy = false;
+                    if tracks.is_empty() {
+                        let msg = tr(self.config.language).radio_empty;
+                        self.show_toast(ctx, ToastKind::Info, msg);
+                    } else if self.current_track().is_some_and(|t| t.id == seed_track_id) {
+                        self.scan_tracks_scripts(&tracks);
+                        let mut existing: std::collections::HashSet<u64> =
+                            self.queue.iter().map(|t| t.id).collect();
+                        for t in tracks {
+                            if existing.insert(t.id) {
+                                self.queue.push(t);
+                            }
+                        }
+                        self.sync_headless();
+                    }
+                }
+                AppEvent::RelatedTracksFailed {
+                    gen,
+                    seed_track_id,
+                    error,
+                } => {
+                    if gen != self.radio_gen || !self.config.enable_radio {
+                        continue;
+                    }
+                    self.radio_busy = false;
+                    if self.current_track().is_some_and(|t| t.id == seed_track_id) {
+                        self.show_toast(ctx, ToastKind::Error, error);
+                    }
+                }
+                AppEvent::LyricsLoaded { gen, lyrics } => {
+                    if gen != self.lyrics_gen || !self.config.enable_lyrics {
+                        continue;
+                    }
+                    if self
+                        .current_track()
+                        .is_some_and(|t| t.id == lyrics.track_id)
+                    {
+                        self.lyrics_busy = false;
+                        self.lyrics_error = None;
+                        self.scan_lyrics_scripts(&lyrics);
+                        self.lyrics = Some(lyrics);
+                    }
+                }
+                AppEvent::LyricsFailed {
+                    gen,
+                    track_id,
+                    error,
+                } => {
+                    if gen != self.lyrics_gen || !self.config.enable_lyrics {
+                        continue;
+                    }
+                    if self.current_track().is_some_and(|t| t.id == track_id) {
+                        self.lyrics_busy = false;
+                        self.lyrics_error = Some(error);
+                    }
+                }
+                AppEvent::ImportProgress {
+                    import_gen,
+                    current,
+                    total,
+                } => {
+                    if import_gen != self.import_gen || !self.config.enable_playlist_import {
+                        continue;
+                    }
+                    self.import_progress = Some((current, total));
+                }
+                AppEvent::ImportCompleted {
+                    auth_gen,
+                    import_gen,
+                    playlist,
+                } => {
+                    if auth_gen != self.auth_session_gen
+                        || import_gen != self.import_gen
+                        || !self.config.enable_playlist_import
+                    {
+                        continue;
+                    }
+                    self.import_busy = false;
+                    self.import_progress = None;
+                    self.import_error = None;
+                    self.import_open = false;
+                    self.import_input.clear();
+                    self.import_input.shrink_to_fit();
+                    self.import_name.clear();
+                    self.import_name.shrink_to_fit();
+                    self.scan_playlists_scripts(std::slice::from_ref(&playlist));
+                    let msg = imported_playlist_toast(
+                        self.config.language,
+                        &playlist.title,
+                        playlist.tracks.len(),
+                    );
+                    self.imported_playlists.insert(0, playlist.clone());
+                    if let Err(e) =
+                        save_imported_playlists(&self.cfg_path, &self.imported_playlists)
+                    {
+                        let warn = format!(
+                            "{} ({e})",
+                            tr(self.config.language).toast_import_save_failed
+                        );
+                        self.show_toast(ctx, ToastKind::Error, warn);
+                    } else {
+                        self.show_toast(ctx, ToastKind::Success, msg);
+                    }
+                    self.playlists.insert(0, playlist);
+                }
+                AppEvent::ImportFailed {
+                    auth_gen,
+                    import_gen,
+                    error,
+                } => {
+                    if auth_gen != self.auth_session_gen
+                        || import_gen != self.import_gen
+                        || !self.config.enable_playlist_import
+                    {
+                        continue;
+                    }
+                    self.import_busy = false;
+                    self.import_progress = None;
+                    self.import_error = Some(error.clone());
+                    self.show_toast(ctx, ToastKind::Error, error);
+                }
+                AppEvent::TrackCrossfaded {
+                    queue_index,
+                    track_id,
+                    generation,
+                    quality,
+                } => {
+                    let resolved_idx = if self
+                        .queue
+                        .get(queue_index)
+                        .is_some_and(|t| t.id == track_id)
+                    {
+                        Some(queue_index)
+                    } else {
+                        self.queue.iter().position(|t| t.id == track_id)
+                    };
+                    if let Some(idx) = resolved_idx {
+                        let track = self.queue[idx].clone();
+                        let prev_active_meta = self.active_track_meta;
+                        self.queue_index = Some(idx);
+                        self.active_track_meta =
+                            Some((track.id, track.duration_ms as f64 / 1000.0));
+                        self.restored_resume_secs = None;
+                        self.last_progress_checkpoint = Instant::now();
+                        self.last_checkpoint_pos_secs = 0.0;
+                        self.active_load_gen = generation;
+                        self.is_buffering = false;
+                        self.current_quality = Some(quality);
+                        self.drag_seek_secs = None;
+                        self.last_media_playing = Some(true);
+
+                        if self.config.enable_playback_progress {
+                            let bytes = {
+                                let mut store =
+                                    self.progress.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some((old_id, old_dur)) = prev_active_meta {
+                                    if old_id != track.id {
+                                        store.mark_completed(old_id, old_dur);
+                                    }
+                                }
+                                store.set_last_session(Some(track.clone()), 0.0);
+                                store.serialize_bytes().ok()
+                            };
+                            if let Some(bytes) = bytes {
+                                self.progress_saver.schedule(
+                                    &self.rt,
+                                    self.cfg_path.clone(),
+                                    bytes,
+                                    false,
+                                );
+                            }
+                        }
+
+                        self.media.set_metadata(
+                            &track.title,
+                            &track.artist,
+                            track.duration_ms as f64 / 1000.0,
+                            track.artwork_url.as_deref(),
+                        );
+                        self.media.set_playback(true, 0.0);
+
+                        if self.config.enable_cjk_fonts {
+                            let mask = detect_script_mask(&track.title)
+                                | detect_script_mask(&track.artist);
+                            ensure_script_fonts(
+                                &self.egui_ctx,
+                                &mut self.loaded_script_fonts,
+                                mask,
+                                self.config.language.prefers_chinese_font(),
+                            );
+                        }
+
+                        self.lyrics = None;
+                        self.lyrics_error = None;
+                        self.lyrics_busy = false;
+                        self.lyrics_gen = self.lyrics_gen.wrapping_add(1);
+                        if self.config.enable_lyrics && self.show_lyrics {
+                            self.trigger_lyrics();
+                        }
+                        self.record_history(track.clone());
+                        self.sync_presence_explicit(Some(&track), true, 0.0, quality.is_preview());
+                        self.sync_headless();
+                    }
+                }
+                AppEvent::UrlResolved(res) => {
+                    self.url_resolve_busy = false;
+                    match res {
+                        ResolvedSoundCloudUrl::Track(t) => {
+                            let seed_id = t.id;
+                            self.queue = vec![t];
+                            self.play_queue_at(0);
+                            self.trigger_related_radio(seed_id);
+                        }
+                        ResolvedSoundCloudUrl::Playlist(pl) => {
+                            if self.config.enable_discover {
+                                let pid = pl.id;
+                                let need_fetch = pl.tracks.is_empty();
+                                self.active_tab = NavTab::Discover;
+                                self.profile_view_open = false;
+                                self.now_playing_open = false;
+                                self.selected_discover_playlist = Some(pl);
+                                if need_fetch {
+                                    self.playlists_busy = true;
+                                    self.trigger_playlist_tracks(pid, false);
+                                }
+                            } else if !pl.tracks.is_empty() {
+                                self.queue = pl.tracks;
+                                self.play_queue_at(0);
+                            }
+                        }
+                        ResolvedSoundCloudUrl::User(u) => {
+                            self.open_profile(u.id, false);
+                        }
+                    }
+                }
+                AppEvent::UrlResolveFailed(error) => {
+                    self.url_resolve_busy = false;
+                    self.show_toast(ctx, ToastKind::Error, error);
+                }
+                AppEvent::SleepTimerTriggered => {
+                    self.last_media_playing = Some(false);
+                    let snap = self.audio.snapshot();
+                    let pos = snap.position_secs;
+                    self.media.set_playback(false, pos);
+                    let track = self.current_track().cloned();
+                    let is_preview = self.current_quality == Some(StreamQuality::Preview);
+                    self.sync_presence_explicit(track.as_ref(), false, pos, is_preview);
+                    self.persist_current_progress(pos, snap.duration_secs, false, false, true);
+                    self.sync_headless();
+                    let msg = tr(self.config.language).sleep_triggered_toast;
+                    self.show_toast(ctx, ToastKind::Info, msg);
+                }
+                AppEvent::UpdateCheckFinished { manual, result } => {
+                    self.update_check_busy = false;
+                    match result {
+                        Ok(Some(info)) => {
+                            let tag = info.tag.clone();
+                            self.available_update = Some(info);
+                            self.update_status_msg = None;
+                            if manual {
+                                if self.config.dismissed_update_tag.as_deref() == Some(tag.as_str())
+                                {
+                                    self.config.dismissed_update_tag = None;
+                                    self.save_config();
+                                }
+                                let msg = update_available_label(self.config.language, &tag);
+                                self.show_toast(ctx, ToastKind::Info, msg);
+                            }
+                        }
+                        Ok(None) => {
+                            self.available_update = None;
+                            if manual {
+                                self.update_status_msg =
+                                    Some(tr(self.config.language).update_up_to_date.to_string());
+                            }
+                        }
+                        Err(_) => {
+                            if manual {
+                                self.update_status_msg =
+                                    Some(tr(self.config.language).update_check_failed.to_string());
+                            }
+                        }
+                    }
+                }
+                AppEvent::CastDevicesDiscovered { scan_gen, devices } => {
+                    if scan_gen == self.cast_scan_gen && self.config.enable_wifi_cast {
+                        self.cast_scan_busy = false;
+                        if self.cast_popover_open || self.audio.is_casting() {
+                            self.cast_devices = devices;
+                        }
+                    }
+                }
+                AppEvent::CastConnected(dev) => {
+                    let msg = cast_connected_toast(self.config.language, &dev.name);
+                    self.show_toast(ctx, ToastKind::Success, msg);
+                }
+                AppEvent::CastConnectFailed { device_name, error } => {
+                    let msg = cast_connect_failed_toast(self.config.language, &device_name, &error);
+                    self.show_toast(ctx, ToastKind::Error, msg);
+                }
+                AppEvent::CastDisconnected { reason } => {
+                    if !self.cast_popover_open {
+                        self.cast_devices.clear();
+                        self.cast_devices.shrink_to_fit();
+                    }
+                    if let Some(r) = reason {
+                        self.show_toast(ctx, ToastKind::Info, r);
+                    }
+                }
+                AppEvent::CastFirewallHint => {
+                    let msg = tr(self.config.language).cast_firewall_toast;
+                    self.show_toast(ctx, ToastKind::Info, msg);
+                }
+                AppEvent::AudioEnded => {
+                    self.play_next(true);
+                }
+            }
+        }
+
+        while let Ok(action) = self.media_rx.try_recv() {
+            match action {
+                MediaAction::Play => {
+                    if self.audio.snapshot().has_track {
+                        self.audio.play();
+                        self.sync_presence();
+                    } else if !self.queue.is_empty() {
+                        let idx = self.queue_index.unwrap_or(0);
+                        self.play_queue_at_opts(idx, true);
+                    }
+                }
+                MediaAction::Pause => {
+                    self.audio.pause();
+                    let snap = self.audio.snapshot();
+                    if snap.has_track {
+                        self.persist_current_progress(
+                            snap.position_secs,
+                            snap.duration_secs,
+                            false,
+                            false,
+                            true,
+                        );
+                    }
+                    self.sync_presence();
+                }
+                MediaAction::Toggle => self.toggle_play_or_start(),
+                MediaAction::Next => self.play_next(false),
+                MediaAction::Previous => self.play_prev(),
+                MediaAction::SeekTo(secs) => {
+                    let playing = self.audio.snapshot().is_playing;
+                    self.seek_to(secs, playing);
+                }
+                MediaAction::SeekRelative(delta) => {
+                    let snap = self.audio.snapshot();
+                    self.seek_to((snap.position_secs + delta).max(0.0), snap.is_playing);
+                }
+            }
+        }
+
+        while let Ok(action) = self.tray_rx.try_recv() {
+            match action {
+                TrayAction::HideRequested => {
+                    if self.tray.is_some() {
+                        self.hide_requested = true;
+                    }
+                }
+                TrayAction::ShowRequested => {
+                    if let Some(ref tray) = self.tray {
+                        tray.mark_shown();
+                    }
+                }
+                TrayAction::PlayPause => self.toggle_play_or_start(),
+                TrayAction::Next => self.play_next(false),
+                TrayAction::Previous => self.play_prev(),
+                TrayAction::Quit => {
+                    self.explicit_quit = true;
+                    self.flush_progress_sync_on_exit();
+                    self.presence.shutdown();
+                    self.audio.disconnect_cast(None, None);
+                    self.audio.stop();
+                }
+            }
+        }
+    }
+}

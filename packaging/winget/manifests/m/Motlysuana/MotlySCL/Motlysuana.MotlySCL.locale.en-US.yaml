@@ -1,0 +1,24 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+PackageIdentifier: Motlysuana.MotlySCL
+PackageVersion: 1.8.2
+PackageLocale: en-US
+Publisher: Motlysuana
+PublisherUrl: https://motlysuana.org
+PublisherSupportUrl: https://github.com/motly-suana/MotlySCL/issues
+PrivacyUrl: https://github.com/motly-suana/MotlySCL/blob/main/PRIVACY.md
+PackageName: MotlySCL
+PackageUrl: https://github.com/motly-suana/MotlySCL
+License: GPL-3.0-only
+LicenseUrl: https://github.com/motly-suana/MotlySCL/blob/main/LICENSE
+ShortDescription: Desktop SoundCloud client for Windows written in Rust
+Description: MotlySCL is a desktop SoundCloud client written in Rust (winit, glutin, egui_glow, rodio) without embedded Chromium or WebView2. Supports 10-band EQ, synced lyrics, Google Cast/DLNA, Discord Rich Presence, and low background tray memory usage.
+Moniker: motlyscl
+Tags:
+  - audio
+  - music
+  - rust
+  - soundcloud
+  - streaming
+ReleaseNotesUrl: https://github.com/motly-suana/MotlySCL/releases/tag/v1.8.2
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

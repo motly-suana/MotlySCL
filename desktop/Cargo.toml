@@ -22,6 +22,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util", "process", "net"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "gzip"] }
+# Already compiled for rustls on all platforms; used for encrypted local keystore and release SHA-256 verification.
+ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 rustls-pki-types = "1"
@@ -56,18 +58,12 @@ winit = { version = "0.30", default-features = false, features = ["x11", "waylan
 souvlaki = "0.8"
 tray-icon = { version = "0.25.1", default-features = false, features = ["ksni"] }
 keyring = { version = "2.3", default-features = false, features = ["linux-secret-service"] }
-# Fallback encrypted local keystore when a Linux desktop has no unlocked Secret Service daemon.
-# `ring` is already compiled for rustls, so this adds zero extra crate build cost.
-ring = "0.17"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Status bar (menu bar extra) item — NSStatusItem via tray-icon.
 tray-icon = { version = "0.25.1", default-features = false }
 # Now Playing / Control Center integration + hardware media keys.
 souvlaki = "0.8"
-# Credentials are sealed with ChaCha20-Poly1305 before touching config.json.
-# `ring` is already compiled for rustls, so this adds no extra build cost.
-ring = "0.17"
 # Native AppKit glue: app menu, About panel, activation policy, Dock behavior.
 objc2 = { version = "0.6", features = ["exception"] }
 objc2-foundation = { version = "0.3", default-features = false, features = [
@@ -122,3 +118,40 @@ strip = true
 # Unwind, never abort: catch_unwind must recover from decoder/demuxer panics
 # on malformed or streaming tracks instead of terminating the app.
 panic = "unwind"
+
+[package.metadata.deb]
+name = "motly-scl"
+maintainer = "Motlysuana <saoluutatca1@gmail.com>"
+copyright = "2026, Motlysuana"
+license-file = ["../LICENSE", "0"]
+extended-description = """\
+MotlySCL is a native desktop SoundCloud client written in Rust (winit, glutin, \
+egui_glow, and rodio) with no embedded Chromium or WebView2 runtime."""
+depends = "$auto, libasound2, libdbus-1-3, libxkbcommon0, libxkbcommon-x11-0, libxcursor1, libxi6, libxrandr2, libx11-xcb1, libwayland-cursor0, libwayland-egl1"
+section = "sound"
+priority = "optional"
+assets = [
+    ["target/release/motly-scl", "usr/bin/motly-scl", "755"],
+    ["motly-scl.desktop", "usr/share/applications/motly-scl.desktop", "644"],
+    ["org.motlysuana.MotlySCL.appdata.xml", "usr/share/metainfo/org.motlysuana.MotlySCL.appdata.xml", "644"],
+    ["assets/icon.png", "usr/share/icons/hicolor/256x256/apps/motly-scl.png", "644"],
+    ["../LICENSE", "usr/share/doc/motly-scl/LICENSE", "644"],
+    ["../THIRD_PARTY_NOTICES.md", "usr/share/doc/motly-scl/THIRD_PARTY_NOTICES.md", "644"],
+]
+
+[package.metadata.generate-rpm]
+name = "motly-scl"
+assets = [
+    { source = "target/release/motly-scl", dest = "/usr/bin/motly-scl", mode = "755" },
+    { source = "motly-scl.desktop", dest = "/usr/share/applications/motly-scl.desktop", mode = "644" },
+    { source = "org.motlysuana.MotlySCL.appdata.xml", dest = "/usr/share/metainfo/org.motlysuana.MotlySCL.appdata.xml", mode = "644" },
+    { source = "assets/icon.png", dest = "/usr/share/icons/hicolor/256x256/apps/motly-scl.png", mode = "644" },
+    { source = "../LICENSE", dest = "/usr/share/licenses/motly-scl/LICENSE", mode = "644", doc = true },
+    { source = "../THIRD_PARTY_NOTICES.md", dest = "/usr/share/licenses/motly-scl/THIRD_PARTY_NOTICES.md", mode = "644", doc = true },
+]
+
+[package.metadata.generate-rpm.requires]
+alsa-lib = "*"
+dbus-libs = "*"
+libxkbcommon = "*"
+libxkbcommon-x11 = "*"

@@ -9,8 +9,8 @@ mod history;
 mod i18n;
 mod library_cache;
 mod models;
-mod playback_progress;
 mod platform;
+mod playback_progress;
 mod presence;
 mod time_fmt;
 mod ui;
@@ -99,7 +99,37 @@ fn select_linux_window_backend() {
 #[cfg(not(target_os = "linux"))]
 fn select_linux_window_backend() {}
 
+fn try_run_verify_sha256_cli() -> Option<i32> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() != Some(std::ffi::OsStr::new("--verify-sha256")) {
+        return None;
+    }
+    let (Some(asset), Some(sums)) = (args.next(), args.next()) else {
+        eprintln!("Usage: motly-scl --verify-sha256 <asset-file> <SHA256SUMS.txt>");
+        return Some(2);
+    };
+    match updater::verify_downloaded_asset(
+        std::path::Path::new(&asset),
+        std::path::Path::new(&sums),
+    ) {
+        Ok(hash) => {
+            println!("OK: {hash}");
+            Some(0)
+        }
+        Err(err) => {
+            eprintln!("ERROR: {err}");
+            Some(1)
+        }
+    }
+}
+
 fn main() -> Result<(), String> {
+    if let Some(code) = try_run_verify_sha256_cli() {
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return Ok(());
+    }
     restore_appimage_preload_env();
     select_linux_window_backend();
     // macOS: claim the display name and Dark Aqua chrome before AppKit builds

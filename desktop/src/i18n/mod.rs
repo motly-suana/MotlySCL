@@ -58,11 +58,7 @@ impl Language {
     pub const fn required_script_mask(self) -> u8 {
         match self {
             Self::ChineseSimplified => crate::ui::theme::SCRIPT_CN,
-            Self::English
-            | Self::Vietnamese
-            | Self::German
-            | Self::Russian
-            | Self::Spanish => 0,
+            Self::English | Self::Vietnamese | Self::German | Self::Russian | Self::Spanish => 0,
         }
     }
 
@@ -929,6 +925,70 @@ pub fn update_available_label(lang: Language, tag: &str) -> String {
         Language::Russian => format!("Доступно обновление {tag}"),
         Language::Spanish => format!("Actualización {tag} disponible"),
         Language::ChineseSimplified => format!("有新版本 {tag}"),
+    }
+}
+
+pub fn update_channel_hint(lang: Language, channel: crate::updater::InstallChannel) -> String {
+    if let Some(cmd) = channel.package_manager_command() {
+        return match lang {
+            Language::English => format!("Managed install detected — update via: {cmd}"),
+            Language::Vietnamese => {
+                format!("Phát hiện cài qua trình quản lý gói — cập nhật bằng: {cmd}")
+            }
+            Language::German => format!("Paketmanager-Installation erkannt — Update via: {cmd}"),
+            Language::Russian => {
+                format!("Установлено через пакетный менеджер — обновите командой: {cmd}")
+            }
+            Language::Spanish => format!("Instalación gestionada detectada — actualiza con: {cmd}"),
+            Language::ChineseSimplified => format!("检测到由包管理器安装 — 请运行命令更新：{cmd}"),
+        };
+    }
+    if let Some(asset) = channel.release_asset_name() {
+        return match lang {
+            Language::English => {
+                format!("Manual update: download {asset} from GitHub Releases and verify SHA256SUMS.txt.")
+            }
+            Language::Vietnamese => {
+                format!("Cập nhật thủ công: tải {asset} từ GitHub Releases và đối chiếu SHA256SUMS.txt.")
+            }
+            Language::German => {
+                format!("Manuelles Update: {asset} von GitHub Releases laden und SHA256SUMS.txt prüfen.")
+            }
+            Language::Russian => {
+                format!("Ручное обновление: скачайте {asset} из GitHub Releases и проверьте SHA256SUMS.txt.")
+            }
+            Language::Spanish => {
+                format!("Actualización manual: descarga {asset} desde GitHub Releases y verifica SHA256SUMS.txt.")
+            }
+            Language::ChineseSimplified => {
+                format!("手动更新：从 GitHub Releases 下载 {asset} 并校验 SHA256SUMS.txt。")
+            }
+        };
+    }
+    match lang {
+        Language::English => {
+            "Manual update: download the package for your OS from GitHub Releases and verify SHA256SUMS.txt."
+                .to_string()
+        }
+        Language::Vietnamese => {
+            "Cập nhật thủ công: tải gói cho hệ điều hành của bạn từ GitHub Releases và đối chiếu SHA256SUMS.txt."
+                .to_string()
+        }
+        Language::German => {
+            "Manuelles Update: Paket für dein System von GitHub Releases laden und SHA256SUMS.txt prüfen."
+                .to_string()
+        }
+        Language::Russian => {
+            "Ручное обновление: скачайте пакет для вашей ОС из GitHub Releases и проверьте SHA256SUMS.txt."
+                .to_string()
+        }
+        Language::Spanish => {
+            "Actualización manual: descarga el paquete de tu sistema desde GitHub Releases y verifica SHA256SUMS.txt."
+                .to_string()
+        }
+        Language::ChineseSimplified => {
+            "手动更新：从 GitHub Releases 下载对应系统安装包并校验 SHA256SUMS.txt。".to_string()
+        }
     }
 }
 

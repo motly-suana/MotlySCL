@@ -17,7 +17,7 @@ use crate::config::{
 };
 use crate::i18n::{
     brightness_label, cache_folder_label, cache_used_label, eq_preset_label, playback_speed_label,
-    tr, transition_duration_label, Language,
+    tr, transition_duration_label, update_channel_hint, Language,
 };
 use crate::models::{LoginBrowserTab, SettingsTab, User};
 use crate::presence::discord::DEFAULT_DISCORD_APP_ID;
@@ -30,7 +30,7 @@ use crate::ui::theme::{
 use crate::ui::widgets::{
     card_divider, chip_toggle, liquid_glass_card_frame, pill_button, toggle_switch,
 };
-use crate::updater::UpdateInfo;
+use crate::updater::{InstallChannel, UpdateInfo};
 
 pub struct SettingsViewProps<'a> {
     pub active_tab: &'a mut SettingsTab,
@@ -53,6 +53,7 @@ pub struct SettingsViewProps<'a> {
     pub cache_path: &'a str,
     pub crash_log_path: &'a str,
     pub available_update: Option<&'a UpdateInfo>,
+    pub install_channel: InstallChannel,
     pub update_check_busy: bool,
     pub update_status_msg: Option<&'a str>,
     pub accent: Color32,
@@ -229,6 +230,7 @@ pub fn render_settings_view(ui: &mut Ui, props: SettingsViewProps<'_>) -> Settin
                     props.cache_path,
                     props.crash_log_path,
                     props.available_update,
+                    props.install_channel,
                     props.update_check_busy,
                     props.update_status_msg,
                     props.accent,
@@ -565,9 +567,12 @@ fn render_audio_tab(
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
                     ui.label(
-                        egui::RichText::new(transition_duration_label(lang, config.transition_secs))
-                            .font(semibold(13.5))
-                            .color(TEXT_PRIMARY),
+                        egui::RichText::new(transition_duration_label(
+                            lang,
+                            config.transition_secs,
+                        ))
+                        .font(semibold(13.5))
+                        .color(TEXT_PRIMARY),
                     );
                     for &preset in &[3.0f32, 5.0, 8.0] {
                         let active = (config.transition_secs - preset).abs() < 0.05;
@@ -667,11 +672,7 @@ fn render_equalizer_tab(
                 );
             }
         });
-        let name_taken = |name: &str| {
-            PRESETS.iter().any(|(built_in, _)| {
-                *built_in == name
-            })
-        };
+        let name_taken = |name: &str| PRESETS.iter().any(|(built_in, _)| *built_in == name);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
             let mut save_clicked = false;
@@ -686,10 +687,7 @@ fn render_equalizer_tab(
             if ui
                 .add_enabled(
                     !eq_preset_name.trim().is_empty(),
-                    egui::Button::new(
-                        egui::RichText::new(s.eq_save_preset)
-                            .font(regular(12.0)),
-                    ),
+                    egui::Button::new(egui::RichText::new(s.eq_save_preset).font(regular(12.0))),
                 )
                 .clicked()
             {
@@ -701,14 +699,14 @@ fn render_equalizer_tab(
                     action.eq_preset_name_taken = true;
                 } else {
                     let gains = config.eq_gains;
-                    if let Some(existing) = config
-                        .custom_eq_presets
-                        .iter_mut()
-                        .find(|p| p.name == name)
+                    if let Some(existing) =
+                        config.custom_eq_presets.iter_mut().find(|p| p.name == name)
                     {
                         existing.gains = gains;
                     } else {
-                        config.custom_eq_presets.push(CustomEqPreset { name, gains });
+                        config
+                            .custom_eq_presets
+                            .push(CustomEqPreset { name, gains });
                     }
                     eq_preset_name.clear();
                     action.eq_preset_saved = true;
@@ -982,10 +980,9 @@ fn render_appearance_tab(
             "Tema y estilo de diseño",
             "Elige el estilo de paneles y colores, incluido OLED Negro puro",
         ),
-        Language::ChineseSimplified => (
-            "主题与界面风格",
-            "选择面板材质与配色主题（包含 OLED 纯黑）",
-        ),
+        Language::ChineseSimplified => {
+            ("主题与界面风格", "选择面板材质与配色主题（包含 OLED 纯黑）")
+        }
         Language::English => (
             "Theme & Layout Style",
             "Choose panel surface style and color theme including OLED Pitch Black",
@@ -1360,6 +1357,7 @@ fn render_about_tab(
     cache_path: &str,
     crash_log_path: &str,
     available_update: Option<&UpdateInfo>,
+    install_channel: InstallChannel,
     update_check_busy: bool,
     update_status_msg: Option<&str>,
     accent: Color32,
@@ -1452,6 +1450,14 @@ fn render_about_tab(
                 {
                     action.open_external_url = Some(upd.release_url.clone());
                 }
+                if pill_button(ui, "SHA256SUMS.txt", false, accent).clicked() {
+                    action.open_external_url = Some(upd.sha256_sums_url.clone());
+                }
+                if let Some(cmd) = install_channel.package_manager_command() {
+                    if pill_button(ui, cmd, false, accent).clicked() {
+                        action.copy_text = Some(cmd.to_string());
+                    }
+                }
             } else if let Some(msg) = update_status_msg {
                 ui.add_space(6.0);
                 ui.label(
@@ -1461,5 +1467,11 @@ fn render_about_tab(
                 );
             }
         });
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new(update_channel_hint(lang, install_channel))
+                .font(regular(11.5))
+                .color(TEXT_MUTED),
+        );
     });
 }

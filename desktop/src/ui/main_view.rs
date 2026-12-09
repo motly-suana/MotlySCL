@@ -40,7 +40,7 @@ use crate::ui::widgets::{
     chip_toggle, empty_state, paint_liquid_glass_panel, paint_spinner, pill_button, playlist_card,
     render_playlist_detail, track_row,
 };
-use crate::updater::UpdateInfo;
+use crate::updater::{InstallChannel, UpdateInfo};
 
 pub struct MainViewProps<'a> {
     pub active_tab: NavTab,
@@ -131,6 +131,7 @@ pub struct MainViewProps<'a> {
     pub recent_history: &'a [Track],
     pub queue_page_recent: &'a mut bool,
     pub available_update: Option<&'a UpdateInfo>,
+    pub install_channel: InstallChannel,
     pub update_check_busy: bool,
     pub update_status_msg: Option<&'a str>,
     pub accent: Color32,
@@ -245,7 +246,10 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
             ui,
             Rect::from_min_size(
                 stage.min,
-                vec2((stage.width() - right_win_w - 8.0).max(80.0), TITLEBAR_HEIGHT),
+                vec2(
+                    (stage.width() - right_win_w - 8.0).max(80.0),
+                    TITLEBAR_HEIGHT,
+                ),
             ),
             "main_top",
             props.frameless,
@@ -519,6 +523,7 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                             cache_path: props.cache_path,
                             crash_log_path: props.crash_log_path,
                             available_update: props.available_update,
+                            install_channel: props.install_channel,
                             update_check_busy: props.update_check_busy,
                             update_status_msg: props.update_status_msg,
                             accent: props.accent,
@@ -921,7 +926,11 @@ fn render_search_tab(
                     ui.add_space(20.0);
                 });
         } else {
-            empty_state(ui, s.search_empty_title, &crate::i18n::keys(s.search_empty_sub));
+            empty_state(
+                ui,
+                s.search_empty_title,
+                &crate::i18n::keys(s.search_empty_sub),
+            );
         }
         return;
     }
@@ -1082,8 +1091,10 @@ fn render_likes_tab(
 
     ui.add_space(8.0);
     // Sleek pill-styled inline filter box
-    let (fr, fclick) =
-        ui.allocate_exact_size(vec2(ui.available_width().clamp(160.0, 280.0), 32.0), Sense::click());
+    let (fr, fclick) = ui.allocate_exact_size(
+        vec2(ui.available_width().clamp(160.0, 280.0), 32.0),
+        Sense::click(),
+    );
     let fclick = fclick.on_hover_cursor(CursorIcon::Text);
     let fid = Id::new("motly_likes_filter_input");
     let f_focused = ui.ctx().memory(|m| m.has_focus(fid));
@@ -1111,7 +1122,11 @@ fn render_likes_tab(
         LUCIDE_SEARCH,
         pos2(fr.left() + 16.0, fr.center().y),
         14.0,
-        if f_focused { TEXT_PRIMARY } else { TEXT_SECONDARY },
+        if f_focused {
+            TEXT_PRIMARY
+        } else {
+            TEXT_SECONDARY
+        },
     );
     let f_inner = Rect::from_min_max(
         pos2(fr.left() + 32.0, fr.top() + 4.0),
@@ -1313,7 +1328,11 @@ fn render_discover_tab(
 
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-        ui.label(egui::RichText::new(title).font(bold(22.0)).color(TEXT_PRIMARY));
+        ui.label(
+            egui::RichText::new(title)
+                .font(bold(22.0))
+                .color(TEXT_PRIMARY),
+        );
         ui.add_space(4.0);
         let (trend_lbl, top_lbl) = match lang {
             Language::Vietnamese => ("Thịnh hành", "Top 50"),
@@ -1347,7 +1366,14 @@ fn render_discover_tab(
             15.0,
             glass(if rresp.hovered() { 0.14 } else { 0.06 }),
         );
-        paint_lucide(ui.ctx(), ui.painter(), LUCIDE_REFRESH, rr.center(), 15.0, TEXT_PRIMARY);
+        paint_lucide(
+            ui.ctx(),
+            ui.painter(),
+            LUCIDE_REFRESH,
+            rr.center(),
+            15.0,
+            TEXT_PRIMARY,
+        );
         if rresp.clicked() && !busy {
             action.refresh_discover = true;
         }
@@ -1387,7 +1413,11 @@ fn render_discover_tab(
 
     if let Some(err) = error {
         ui.add_space(6.0);
-        ui.label(egui::RichText::new(err).font(regular(13.0)).color(ERROR_RED));
+        ui.label(
+            egui::RichText::new(err)
+                .font(regular(13.0))
+                .color(ERROR_RED),
+        );
     }
     ui.add_space(8.0);
 
@@ -1719,11 +1749,7 @@ fn render_playlists_tab(
 
     if user.is_none() && playlists.is_empty() {
         ui.add_space(16.0);
-        empty_state(
-            ui,
-            s.playlists_signin_title,
-            s.playlists_signin_sub,
-        );
+        empty_state(ui, s.playlists_signin_title, s.playlists_signin_sub);
         ui.add_space(14.0);
         ui.vertical_centered(|ui| {
             ui.horizontal(|ui| {

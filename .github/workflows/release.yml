@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   windows:
-    name: Build Native MSVC Windows Binary
+    name: Build Native MSVC Windows Binary & Installer
     runs-on: windows-latest
 
     steps:
@@ -43,7 +43,7 @@ jobs:
         working-directory: desktop
         run: cargo build --release --locked --target x86_64-pc-windows-msvc
 
-      - name: Prepare Windows release files
+      - name: Prepare Windows portable release files
         shell: bash
         run: |
           mkdir -p release-dist
@@ -51,12 +51,36 @@ jobs:
           cp THIRD_PARTY_NOTICES.md release-dist/THIRD_PARTY_NOTICES.md
           cp LICENSE release-dist/LICENSE
 
-      - name: Upload Windows artifact
+      - name: Build per-user Windows installer (Inno Setup 6)
+        shell: pwsh
+        run: |
+          $tag = "${{ inputs.tag || github.ref_name }}"
+          $appVersion = $tag.TrimStart('v', 'V')
+          if ($appVersion -notmatch '^\d+\.\d+\.\d+$') {
+            $appVersion = (Select-String -Path desktop/Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          }
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          if (-not (Test-Path $iscc)) {
+            $iscc = (Get-Command iscc.exe -ErrorAction Stop).Source
+          }
+          & $iscc "/DAppVersion=$appVersion" "packaging\windows\motlyscl.iss"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Inno Setup compiler failed with exit code $LASTEXITCODE"
+          }
+          if (-not (Test-Path "release-dist\MotlySCL-Setup-x64.exe")) {
+            throw "Expected release-dist\MotlySCL-Setup-x64.exe was not produced"
+          }
+
+      - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
           name: MotlySCL-windows-msvc
           path: |
             release-dist/motly-scl.exe
+            release-dist/MotlySCL-Setup-x64.exe
             release-dist/THIRD_PARTY_NOTICES.md
             release-dist/LICENSE
 
@@ -65,6 +89,104 @@ jobs:
     uses: ./.github/workflows/appimage.yml
     with:
       ref: ${{ inputs.tag || github.ref_name }}
+
+  linux-packages:
+    name: Build & Verify Linux x86_64 .deb & .rpm
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+
+      - name: Cache Cargo registry & packaging tools
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/cargo-linux-pkg/registry
+            ${{ runner.temp }}/cargo-linux-pkg/git
+            ${{ runner.temp }}/cargo-linux-pkg/bin
+            ${{ runner.temp }}/target-linux-pkg
+          key: focal-rust-deb-rpm-${{ hashFiles('desktop/Cargo.lock') }}
+          restore-keys: |
+            focal-rust-deb-rpm-
+
+      - name: Build .deb & .rpm inside ubuntu:20.04 (GLIBC 2.31)
+        run: |
+          mkdir -p "${{ runner.temp }}/cargo-linux-pkg/registry" \
+                   "${{ runner.temp }}/cargo-linux-pkg/git" \
+                   "${{ runner.temp }}/cargo-linux-pkg/bin" \
+                   "${{ runner.temp }}/target-linux-pkg" \
+                   release-linux-pkg
+          HOST_UID="$(id -u)"
+          HOST_GID="$(id -g)"
+          cat <<'DOCKER_EOF' > "${{ runner.temp }}/build-linux-packages.sh"
+          set -euo pipefail
+          trap "chown -R $HOST_UID:$HOST_GID /cargo /target-linux-pkg /work/release-linux-pkg 2>/dev/null || true" EXIT
+          export DEBIAN_FRONTEND=noninteractive
+          export CARGO_HOME=/cargo
+          export RUSTUP_HOME=/tmp/rustup
+          export CARGO_TARGET_DIR=/target-linux-pkg
+
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            curl ca-certificates build-essential pkg-config \
+            libasound2-dev libdbus-1-dev dpkg-dev rpm cpio desktop-file-utils
+
+          curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          export PATH="/tmp/rustup/bin:$CARGO_HOME/bin:$PATH"
+
+          if ! command -v cargo-deb >/dev/null 2>&1; then
+            cargo install --locked cargo-deb
+          fi
+          if ! command -v cargo-generate-rpm >/dev/null 2>&1; then
+            cargo install --locked cargo-generate-rpm
+          fi
+
+          cd /work/desktop
+          cargo build --release --locked
+          mkdir -p target/release
+          cp /target-linux-pkg/release/motly-scl target/release/motly-scl
+
+          cargo deb --no-build --no-strip --output /work/release-linux-pkg/MotlySCL-x86_64.deb
+          cargo generate-rpm --output /work/release-linux-pkg
+          mv /work/release-linux-pkg/motly-scl-*.rpm /work/release-linux-pkg/MotlySCL-x86_64.rpm
+          rm -rf /work/desktop/target
+
+          echo "=== Verify .deb contents ==="
+          dpkg-deb -I /work/release-linux-pkg/MotlySCL-x86_64.deb
+          DEB_LIST="$(dpkg-deb -c /work/release-linux-pkg/MotlySCL-x86_64.deb)"
+          echo "$DEB_LIST"
+          echo "$DEB_LIST" | grep -q "usr/bin/motly-scl"
+          echo "$DEB_LIST" | grep -q "usr/share/applications/motly-scl.desktop"
+          echo "$DEB_LIST" | grep -q "usr/share/icons/hicolor/256x256/apps/motly-scl.png"
+
+          echo "=== Verify .rpm contents ==="
+          rpm -qpi /work/release-linux-pkg/MotlySCL-x86_64.rpm
+          RPM_LIST="$(rpm -qpl /work/release-linux-pkg/MotlySCL-x86_64.rpm)"
+          echo "$RPM_LIST"
+          echo "$RPM_LIST" | grep -q "/usr/bin/motly-scl"
+          echo "$RPM_LIST" | grep -q "/usr/share/applications/motly-scl.desktop"
+          echo "$RPM_LIST" | grep -q "/usr/share/icons/hicolor/256x256/apps/motly-scl.png"
+          DOCKER_EOF
+          bash -n "${{ runner.temp }}/build-linux-packages.sh"
+          docker run --rm \
+            -e HOST_UID="$HOST_UID" \
+            -e HOST_GID="$HOST_GID" \
+            -v "$PWD:/work" \
+            -v "${{ runner.temp }}/cargo-linux-pkg:/cargo" \
+            -v "${{ runner.temp }}/target-linux-pkg:/target-linux-pkg" \
+            -v "${{ runner.temp }}/build-linux-packages.sh:/tmp/build-linux-packages.sh:ro" \
+            ubuntu:20.04 bash /tmp/build-linux-packages.sh
+
+      - name: Upload Linux .deb & .rpm artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: MotlySCL-linux-packages
+          path: |
+            release-linux-pkg/MotlySCL-x86_64.deb
+            release-linux-pkg/MotlySCL-x86_64.rpm
 
   macos:
     name: Build macOS Universal App & DMG
@@ -114,11 +236,11 @@ jobs:
 
   publish:
     name: Publish Combined GitHub Release
-    needs: [windows, appimage, macos]
+    needs: [windows, appimage, linux-packages, macos]
     runs-on: ubuntu-latest
 
     steps:
-      - name: Download Windows artifact
+      - name: Download Windows artifacts
         uses: actions/download-artifact@v4
         with:
           name: MotlySCL-windows-msvc
@@ -129,6 +251,12 @@ jobs:
         with:
           name: MotlySCL-x86_64-AppImage
           path: release-appimage
+
+      - name: Download Linux .deb & .rpm artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: MotlySCL-linux-packages
+          path: release-dist
 
       - name: Download macOS artifact
         uses: actions/download-artifact@v4
@@ -161,18 +289,50 @@ jobs:
             }
           done
           test -s release-dist/motly-scl.exe
+          test -s release-dist/MotlySCL-Setup-x64.exe
+          test -s release-dist/MotlySCL-x86_64.deb
+          test -s release-dist/MotlySCL-x86_64.rpm
           test -s release-dist/MotlySCL-macos.dmg
           test -s release-dist/MotlySCL-macos.zip
           rm -rf release-verify release-appimage
-          (cd release-dist && sha256sum -b motly-scl.exe MotlySCL-x86_64.AppImage MotlySCL-macos.dmg MotlySCL-macos.zip > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt && cat SHA256SUMS.txt)
+          (
+            cd release-dist &&
+            sha256sum -b \
+              motly-scl.exe \
+              MotlySCL-Setup-x64.exe \
+              MotlySCL-x86_64.AppImage \
+              MotlySCL-x86_64.deb \
+              MotlySCL-x86_64.rpm \
+              MotlySCL-macos.dmg \
+              MotlySCL-macos.zip > SHA256SUMS.txt &&
+            sha256sum -c SHA256SUMS.txt &&
+            cat SHA256SUMS.txt
+          )
 
-      - name: Checkout repository for release notes
+      - name: Checkout repository for release notes & package manifests
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag || github.ref_name }}
           path: release-notes-repo
           sparse-checkout: |
             docs/releases
+            packaging
+            scripts
+
+      - name: Render Scoop & Winget manifests from SHA256SUMS.txt
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          python3 release-notes-repo/scripts/update-package-manifests.py \
+            --tag "$TAG" \
+            --sums release-dist/SHA256SUMS.txt \
+            --repo-root release-notes-repo \
+            --output-dir release-manifests
+
+      - name: Upload rendered Scoop & Winget manifests
+        uses: actions/upload-artifact@v4
+        with:
+          name: MotlySCL-package-manifests
+          path: release-manifests
 
       - name: Publish or update GitHub Release
         env:
@@ -183,7 +343,10 @@ jobs:
           if gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload "$TAG" -R "${{ github.repository }}" \
               release-dist/motly-scl.exe \
+              release-dist/MotlySCL-Setup-x64.exe \
               release-dist/MotlySCL-x86_64.AppImage \
+              release-dist/MotlySCL-x86_64.deb \
+              release-dist/MotlySCL-x86_64.rpm \
               release-dist/MotlySCL-macos.dmg \
               release-dist/MotlySCL-macos.zip \
               release-dist/SHA256SUMS.txt \
@@ -197,7 +360,10 @@ jobs:
             if [ -f "$NOTES_FILE" ]; then
               gh release create "$TAG" -R "${{ github.repository }}" \
                 release-dist/motly-scl.exe \
+                release-dist/MotlySCL-Setup-x64.exe \
                 release-dist/MotlySCL-x86_64.AppImage \
+                release-dist/MotlySCL-x86_64.deb \
+                release-dist/MotlySCL-x86_64.rpm \
                 release-dist/MotlySCL-macos.dmg \
                 release-dist/MotlySCL-macos.zip \
                 release-dist/SHA256SUMS.txt \
@@ -208,7 +374,10 @@ jobs:
             else
               gh release create "$TAG" -R "${{ github.repository }}" \
                 release-dist/motly-scl.exe \
+                release-dist/MotlySCL-Setup-x64.exe \
                 release-dist/MotlySCL-x86_64.AppImage \
+                release-dist/MotlySCL-x86_64.deb \
+                release-dist/MotlySCL-x86_64.rpm \
                 release-dist/MotlySCL-macos.dmg \
                 release-dist/MotlySCL-macos.zip \
                 release-dist/SHA256SUMS.txt \

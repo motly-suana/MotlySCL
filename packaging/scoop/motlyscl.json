@@ -1,0 +1,37 @@
+{
+    "version": "1.8.2",
+    "description": "Desktop SoundCloud client for Windows written in Rust (zero Chromium/WebView2)",
+    "homepage": "https://motlysuana.org",
+    "license": "GPL-3.0-only",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/motly-suana/MotlySCL/releases/download/v1.8.2/motly-scl.exe",
+            "hash": "8205affe919589591a998c32e3b996a16ecbcbe911d80f28cc4f11231b0664cc"
+        }
+    },
+    "bin": [
+        [
+            "motly-scl.exe",
+            "motly-scl"
+        ]
+    ],
+    "shortcuts": [
+        [
+            "motly-scl.exe",
+            "MotlySCL"
+        ]
+    ],
+    "checkver": {
+        "github": "https://github.com/motly-suana/MotlySCL"
+    },
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/motly-suana/MotlySCL/releases/download/v$version/motly-scl.exe"
+            }
+        },
+        "hash": {
+            "url": "$baseurl/SHA256SUMS.txt"
+        }
+    }
+}

@@ -1,0 +1,712 @@
+//! Search, profile, library, discover, lyrics, radio, and playlist-import actions for [`MotlyApp`].
+
+use super::*;
+
+impl MotlyApp {
+    pub(super) fn trigger_search(&mut self, query: String, append: bool) {
+        let trimmed = query.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        if append && self.search_busy {
+            return;
+        }
+        if !append && is_soundcloud_url(&trimmed) {
+            let ctx = self.egui_ctx.clone();
+            self.resolve_and_open_url(&ctx, trimmed);
+            return;
+        }
+        self.active_tab = NavTab::Search;
+        self.profile_view_open = false;
+        self.now_playing_open = false;
+
+        let mode = self.search_mode;
+        let active_query = if append {
+            let committed = match mode {
+                SearchMode::Tracks => &self.search_tracks_query,
+                SearchMode::Users => &self.search_users_query,
+            };
+            if committed.trim().is_empty() {
+                trimmed
+            } else {
+                committed.trim().to_string()
+            }
+        } else {
+            // Invalidate any stale results on the other tab (or on query change) and trim RAM
+            // so switching between Tracks and Artists always syncs to the latest query.
+            if self.search_tracks_query != trimmed || mode == SearchMode::Tracks {
+                self.search_results.clear();
+                self.search_results.shrink_to_fit();
+                self.search_has_more = false;
+                self.search_tracks_query.clear();
+            }
+            if self.search_users_query != trimmed || mode == SearchMode::Users {
+                self.search_users.clear();
+                self.search_users.shrink_to_fit();
+                self.search_users_has_more = false;
+                self.search_users_query.clear();
+            }
+            trimmed
+        };
+
+        self.search_gen = self.search_gen.wrapping_add(1);
+        let gen = self.search_gen;
+        self.search_busy = true;
+        self.search_error = None;
+        let offset = match mode {
+            SearchMode::Tracks => {
+                if append {
+                    self.search_results.len()
+                } else {
+                    0
+                }
+            }
+            SearchMode::Users => {
+                if append {
+                    self.search_users.len()
+                } else {
+                    0
+                }
+            }
+        };
+        let client = self.client.clone();
+        let tx = self.event_tx.clone();
+        let wake = self.wake_ui_closure();
+        self.rt.spawn(async move {
+            match mode {
+                SearchMode::Tracks => {
+                    match client
+                        .search_tracks(&active_query, SEARCH_PAGE_SIZE, offset)
+                        .await
+                    {
+                        Ok((tracks, has_more)) => {
+                            let _ = tx.send(AppEvent::SearchResults {
+                                gen,
+                                query: active_query,
+                                tracks,
+                                has_more,
+                                append,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = tx.send(AppEvent::SearchFailed { gen, error: e });
+                        }
+                    }
+                }
+                SearchMode::Users => {
+                    match client
+                        .search_users(&active_query, SEARCH_PAGE_SIZE, offset)
+                        .await
+                    {
+                        Ok((users, has_more)) => {
+                            let _ = tx.send(AppEvent::UserSearchResults {
+                                gen,
+                                query: active_query,
+                                users,
+                                has_more,
+                                append,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = tx.send(AppEvent::UserSearchFailed { gen, error: e });
+                        }
+                    }
+                }
+            }
+            wake();
+        });
+    }
+
+    pub(super) fn open_profile(&mut self, user_id: u64, force_refresh: bool) {
+        if user_id == 0 {
+            return;
+        }
+        self.now_playing_open = false;
+        self.profile_view_open = true;
+        self.profile_selected_playlist = None;
+        if !force_refresh
+            && self
+                .active_profile
+                .as_ref()
+                .is_some_and(|p| p.id == user_id)
+        {
+            return;
+        }
+        let switching = self.active_profile.as_ref().is_none_or(|p| p.id != user_id);
+        if switching {
+            self.active_profile = None;
+            self.profile_tab = ProfileTab::Popular;
+            self.profile_popular.clear();
+            self.profile_popular.shrink_to_fit();
+            self.profile_tracks.clear();
+            self.profile_tracks.shrink_to_fit();
+            self.profile_tracks_next = None;
+            self.profile_playlists.clear();
+            self.profile_playlists.shrink_to_fit();
+            self.profile_likes.clear();
+            self.profile_likes.shrink_to_fit();
+            self.profile_likes_next = None;
+        }
+        self.profile_busy = true;
+        self.profile_tracks_busy = false;
+        self.profile_likes_busy = false;
+        self.profile_error = None;
+        self.profile_load_gen += 1;
+        let gen = self.profile_load_gen;
+
+        let client = self.client.clone();
+        let tx = self.event_tx.clone();
+        let wake = self.wake_ui_closure();
+        self.rt.spawn(async move {
+            let (prof_res, top_res, tracks_res, pls_res) = tokio::join!(
+                client.fetch_user_profile(user_id),
+                client.fetch_user_top_tracks(user_id),
+                client.fetch_user_tracks(user_id, None),
+                client.fetch_user_playlists(user_id),
+            );
+            match prof_res {
+                Ok(profile) => {
+                    let popular = top_res.unwrap_or_default();
+                    let (tracks, tracks_next) = tracks_res.unwrap_or_default();
+                    let playlists = pls_res.unwrap_or_default();
+                    let _ = tx.send(AppEvent::ProfileLoaded {
+                        gen,
+                        profile: Box::new(profile),
+                        popular,
+                        tracks,
+                        tracks_next,
+                        playlists,
+                    });
+                }
+                Err(error) => {
+                    let _ = tx.send(AppEvent::ProfileFailed { gen, error });
+                }
+            }
+            wake();
+        });
+    }
+
+    pub(super) fn load_more_profile_tracks(&mut self) {
+        let Some(uid) = self.active_profile.as_ref().map(|p| p.id) else {
+            return;
+        };
+        if self.profile_tracks_busy {
+            return;
+        }
+        let Some(next) = self.profile_tracks_next.clone() else {
+            return;
+        };
+        self.profile_tracks_busy = true;
+        let gen = self.profile_load_gen;
+        let client = self.client.clone();
+        let tx = self.event_tx.clone();
+        let wake = self.wake_ui_closure();
+        self.rt.spawn(async move {
+            match client.fetch_user_tracks(uid, Some(&next)).await {
+                Ok((tracks, next_href)) => {
+                    let _ = tx.send(AppEvent::ProfileTracksPage {
+                        gen,
+                        tracks,
+                        next_href,
+                    });
+                }
+                Err(error) => {
+                    let _ = tx.send(AppEvent::ProfileTracksFailed { gen, error });
+                }
+            }
+            wake();
+        });
+    }
+
+    pub(super) fn load_profile_likes(&mut self, append: bool) {
+        let Some(uid) = self.active_profile.as_ref().map(|p| p.id) else {
+            return;
+        };
+        if self.profile_likes_busy {
+            return;
+        }
+        let next = if append {
+            let Some(n) = self.profile_likes_next.clone() else {
+                return;
+            };
+            Some(n)
+        } else {
+            None
+        };
+        self.profile_likes_busy = true;
+        let gen = self.profile_load_gen;
+        let client = self.client.clone();
+        let tx = self.event_tx.clone();
+        let wake = self.wake_ui_closure();
+        self.rt.spawn(async move {
+            match client.fetch_user_likes(uid, next.as_deref()).await {
+                Ok((tracks, next_href)) => {
+                    let _ = tx.send(AppEvent::ProfileLikesPage {
+                        gen,
+                        user_id: uid,
+                        tracks,
+                        next_href,
+                        append,
+                    });
+                }
+                Err(_) => {
+                    let _ = tx.send(AppEvent::ProfileLikesPage {
+                        gen,
+                        user_id: uid,
+                        tracks: Vec::new(),
+                        next_href: None,
+                        append,
+                    });
+                }
+            }
+            wake();
+        });
+    }
+
+    pub(super) fn enter_settings(&mut self, tab: SettingsTab) {
+        if self.active_tab != NavTab::Settings {
+            self.return_page = Some(ReturnPage {
+                tab: self.active_tab,
+                now_playing_open: self.now_playing_open,
+                profile_view_open: self.profile_view_open,
+            });
+        }
+        self.now_playing_open = false;
+        self.profile_view_open = false;
+        self.active_tab = NavTab::Settings;
+        self.settings_tab = tab;
+    }
+
+    pub(super) fn toggle_settings(&mut self, tab: SettingsTab) {
+        if !self.now_playing_open
+            && !self.profile_view_open
+            && self.active_tab == NavTab::Settings
+            && (self.settings_tab == tab
+                || (tab == SettingsTab::Equalizer && self.settings_tab == SettingsTab::Audio))
+        {
+            if let Some(page) = self.return_page.take() {
+                self.active_tab = page.tab;
+                self.now_playing_open = page.now_playing_open;
+                self.profile_view_open = page.profile_view_open;
+                return;
+            }
+        }
+        self.enter_settings(tab);
+    }
+
+    pub(super) fn toggle_follow_profile(
+        &mut self,
+        ctx: &egui::Context,
+        target_id: u64,
+        follow: bool,
+    ) {
+        let Some(my_id) = self.user.as_ref().map(|u| u.id) else {
+            self.enter_settings(SettingsTab::Account);
+            let msg = tr(self.config.language).toast_signin_to_follow;
+            self.show_toast(ctx, ToastKind::Info, msg);
+            return;
+        };
+        if self.profile_follow_busy {
+            return;
+        }
+        self.profile_follow_busy = true;
+        if let Some(ref mut prof) = self.active_profile {
+            if prof.id == target_id {
+                prof.is_following = follow;
+                if follow {
+                    prof.followers_count = prof.followers_count.saturating_add(1);
+                } else {
+                    prof.followers_count = prof.followers_count.saturating_sub(1);
+                }
+            }
+        }
+        let client = self.client.clone();
+        let tx = self.event_tx.clone();
+        let wake = self.wake_ui_closure();
+        self.rt.spawn(async move {
+            let res = client.set_user_followed(my_id, target_id, follow).await;
+            let _ = tx.send(AppEvent::FollowToggleResult {
+                user_id: target_id,
+                is_following: follow,
+                error: res.err(),
+            });
+            wake();
+        });
+    }
+
+    pub(super) fn trigger_likes(&mut self, append: bool) {
+        let Some(uid) = self.user.as_ref().map(|u| u.id) else {
+            return;
+        };
+        if self.likes_busy {
+            return;
+        }
+        let next = if append {
+            self.likes_next_href.clone()
+        } else {
+            None
+        };
+        if append && next.is_none() {
+            return;
+        }
+        self.likes_busy = true;
+        self.likes_error = None;
+        let auth_gen = self.auth_session_gen;
+        let client = self.client.clone();
+        let tx = self.event_tx.clone();
+        let wake = self.wake_ui_closure();
+        self.rt.spawn(async move {
+            match client.fetch_likes(uid, next.as_deref()).await {
+                Ok((tracks, next_href)) => {
+                    let _ = tx.send(AppEvent::LikesLoaded {
+                        auth_gen,
+                        tracks,
+                        next_href,
+                        append,
+                    });
+                }
+                Err(error) => {
+                    let _ = tx.send(AppEvent::LikesFailed { auth_gen, error });
+                }
+            }
+            wake();
+        });
+    }
+
+    pub(super) fn trigger_playlists(&mut self) {
+        let Some(uid) = self.user.as_ref().map(|u| u.id) else {
+            return;
+        };
+        if self.playlists_busy {
+            return;
+        }
+        self.playlists_busy = true;
+        self.playlists_error = None;
+        let auth_gen = self.auth_session_gen;
+        let client = self.client.clone();
+        let tx = self.event_tx.clone();
+        let wake = self.wake_ui_closure();
+        self.rt.spawn(async move {
+            match client.fetch_playlists(uid).await {
+                Ok(playlists) => {
+                    let _ = tx.send(AppEvent::PlaylistsLoaded {
+                        auth_gen,
+                        playlists,
+                    });
+                }
+                Err(error) => {
+                    let _ = tx.send(AppEvent::PlaylistsFailed { auth_gen, error });
+                }
+            }
+            wake();
+        });
+    }
+
+    pub(super) fn trigger_playlist_tracks(&mut self, playlist_id: u64, open_view: bool) {
+        if open_view {
+            self.active_tab = NavTab::Playlists;
+            self.now_playing_open = false;
+            self.selected_playlist_id = Some(playlist_id);
+        }
+        if self.imported_playlists.iter().any(|p| p.id == playlist_id) {
+            self.playlists_busy = false;
+            return;
+        }
+        self.playlists_busy = true;
+        let auth_gen = self.auth_session_gen;
+        let client = self.client.clone();
+        let tx = self.event_tx.clone();
+        let wake = self.wake_ui_closure();
+        self.rt.spawn(async move {
+            match client.fetch_playlist_tracks(playlist_id).await {
+                Ok(tracks) => {
+                    let _ = tx.send(AppEvent::PlaylistTracksLoaded {
+                        auth_gen,
+                        playlist_id,
+                        tracks,
+                    });
+                }
+                Err(error) => {
+                    let _ = tx.send(AppEvent::PlaylistTracksFailed { auth_gen, error });
+                }
+            }
+            wake();
+        });
+    }
+
+    pub(super) fn resolve_and_open_url(&mut self, ctx: &egui::Context, url: String) {
+        if self.url_resolve_busy {
+            return;
+        }
+        self.url_resolve_busy = true;
+        let msg = tr(self.config.language).toast_url_resolving;
+        self.show_toast(ctx, ToastKind::Info, msg);
+        let client = self.client.clone();
+        let tx = self.event_tx.clone();
+        let wake = self.wake_ui_closure();
+        self.rt.spawn(async move {
+            match client.resolve_soundcloud_url(&url).await {
+                Ok(res) => {
+                    let _ = tx.send(AppEvent::UrlResolved(res));
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::UrlResolveFailed(e));
+                }
+            }
+            wake();
+        });
+    }
+
+    /// Runs a single isolated 0-byte `HEAD` request against GitHub Releases and exits
+    /// immediately (zero background threads, zero polling timers, zero retained sockets).
+    pub(super) fn trigger_update_check(&mut self, manual: bool) {
+        if self.update_check_busy {
+            return;
+        }
+        self.update_check_busy = true;
+        if manual {
+            self.update_status_msg = None;
+        }
+        let tx = self.event_tx.clone();
+        let wake = self.wake_ui_closure();
+        self.rt.spawn(async move {
+            let result = check_latest_release_once().await;
+            let _ = tx.send(AppEvent::UpdateCheckFinished { manual, result });
+            wake();
+        });
+    }
+
+    pub(super) fn trigger_related_radio(&mut self, seed_track_id: u64) {
+        if !self.config.enable_radio {
+            return;
+        }
+        self.radio_busy = true;
+        self.radio_gen = self.radio_gen.wrapping_add(1);
+        let gen = self.radio_gen;
+        let client = self.client.clone();
+        let tx = self.event_tx.clone();
+        let wake = self.wake_ui_closure();
+        self.rt.spawn(async move {
+            match client.fetch_related_tracks(seed_track_id, 25).await {
+                Ok(tracks) => {
+                    let _ = tx.send(AppEvent::RelatedTracksLoaded {
+                        gen,
+                        seed_track_id,
+                        tracks,
+                    });
+                }
+                Err(error) => {
+                    let _ = tx.send(AppEvent::RelatedTracksFailed {
+                        gen,
+                        seed_track_id,
+                        error,
+                    });
+                }
+            }
+            wake();
+        });
+    }
+
+    pub(super) fn clear_feed_state(&mut self) {
+        self.feed_gen = self.feed_gen.wrapping_add(1);
+        self.feed_busy = false;
+        self.feed_error = None;
+        self.feed_next_href = None;
+        self.feed_items.clear();
+        self.feed_items.shrink_to_fit();
+    }
+
+    pub(super) fn trigger_following_feed(&mut self, load_more: bool) {
+        if !self.config.enable_following_feed || self.user.is_none() || self.feed_busy {
+            return;
+        }
+        if load_more && self.feed_items.len() >= MAX_FEED_ITEMS {
+            self.feed_next_href = None;
+            return;
+        }
+        let next_href = if load_more {
+            match self.feed_next_href.clone() {
+                Some(h) => Some(h),
+                None => return,
+            }
+        } else {
+            None
+        };
+        self.feed_gen = self.feed_gen.wrapping_add(1);
+        let gen = self.feed_gen;
+        self.feed_busy = true;
+        self.feed_error = None;
+
+        let client = self.client.clone();
+        let tx = self.event_tx.clone();
+        let wake = self.wake_ui_closure();
+        self.rt.spawn(async move {
+            match client.fetch_following_feed(next_href.as_deref()).await {
+                Ok(page) => {
+                    let _ = tx.send(AppEvent::FeedLoaded {
+                        gen,
+                        append: load_more,
+                        page,
+                    });
+                }
+                Err(error) => {
+                    let _ = tx.send(AppEvent::FeedFailed { gen, error });
+                }
+            }
+            wake();
+        });
+    }
+
+    pub(super) fn trigger_discover(&mut self) {
+        if !self.config.enable_discover {
+            return;
+        }
+        self.discover_busy = true;
+        self.discover_error = None;
+        self.discover_gen = self.discover_gen.wrapping_add(1);
+        let gen = self.discover_gen;
+        let client = self.client.clone();
+        let kind = self.discover_kind.clone();
+        let genre = self.discover_genre.clone();
+        let tx = self.event_tx.clone();
+        let wake = self.wake_ui_closure();
+        self.rt.spawn(async move {
+            let (tracks_res, pls_res) = tokio::join!(
+                client.fetch_discover_charts(&kind, &genre, 35),
+                client.fetch_discover_playlists(&genre, 12),
+            );
+            match tracks_res {
+                Ok(tracks) => {
+                    let playlists = pls_res.unwrap_or_default();
+                    let _ = tx.send(AppEvent::DiscoverLoaded {
+                        gen,
+                        tracks,
+                        playlists,
+                    });
+                }
+                Err(error) => {
+                    let playlists = pls_res.unwrap_or_default();
+                    if !playlists.is_empty() {
+                        let _ = tx.send(AppEvent::DiscoverLoaded {
+                            gen,
+                            tracks: Vec::new(),
+                            playlists,
+                        });
+                    } else {
+                        let _ = tx.send(AppEvent::DiscoverFailed { gen, error });
+                    }
+                }
+            }
+            wake();
+        });
+    }
+
+    pub(super) fn trigger_lyrics(&mut self) {
+        if !self.config.enable_lyrics {
+            return;
+        }
+        let Some(track) = self.current_track().cloned() else {
+            return;
+        };
+        if self.lyrics.as_ref().is_some_and(|l| l.track_id == track.id) {
+            return;
+        }
+        self.lyrics_busy = true;
+        self.lyrics_error = None;
+        self.lyrics_gen = self.lyrics_gen.wrapping_add(1);
+        let gen = self.lyrics_gen;
+        let http = self.client.media_http_client();
+        let tx = self.event_tx.clone();
+        let wake = self.wake_ui_closure();
+        self.rt.spawn(async move {
+            let dur_secs = track.duration_ms as f64 / 1000.0;
+            match fetch_lyrics_for_track(&http, track.id, &track.title, &track.artist, dur_secs)
+                .await
+            {
+                Ok(lyrics) => {
+                    let _ = tx.send(AppEvent::LyricsLoaded { gen, lyrics });
+                }
+                Err(error) => {
+                    let _ = tx.send(AppEvent::LyricsFailed {
+                        gen,
+                        track_id: track.id,
+                        error,
+                    });
+                }
+            }
+            wake();
+        });
+    }
+
+    pub(super) fn trigger_import_playlist(&mut self, input: String, custom_name: String) {
+        if !self.config.enable_playlist_import {
+            return;
+        }
+        self.import_cancel.store(true, Ordering::Release);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.import_cancel = cancel.clone();
+        self.import_gen = self.import_gen.wrapping_add(1);
+        let import_gen = self.import_gen;
+        self.import_busy = true;
+        self.import_progress = None;
+        self.import_error = None;
+        let auth_gen = self.auth_session_gen;
+        let no_matches_msg = tr(self.config.language).import_no_matches.to_string();
+        let client = self.client.clone();
+        let no_redirect_http = client.no_redirect_http_client();
+        let tx = self.event_tx.clone();
+        let wake = self.wake_ui_closure();
+        self.rt.spawn(async move {
+            let custom = (!custom_name.trim().is_empty()).then_some(custom_name.as_str());
+            match extract_playlist_seeds(&no_redirect_http, &input, custom).await {
+                Ok(extracted) => {
+                    if cancel.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let tx_prog = tx.clone();
+                    let wake_prog = wake.clone();
+                    let pl = match_seeds_on_soundcloud(
+                        &client,
+                        extracted,
+                        &cancel,
+                        move |current, total| {
+                            let _ = tx_prog.send(AppEvent::ImportProgress {
+                                import_gen,
+                                current,
+                                total,
+                            });
+                            wake_prog();
+                        },
+                    )
+                    .await;
+                    if cancel.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if pl.tracks.is_empty() {
+                        let _ = tx.send(AppEvent::ImportFailed {
+                            auth_gen,
+                            import_gen,
+                            error: no_matches_msg,
+                        });
+                    } else {
+                        let _ = tx.send(AppEvent::ImportCompleted {
+                            auth_gen,
+                            import_gen,
+                            playlist: pl,
+                        });
+                    }
+                }
+                Err(error) => {
+                    if !cancel.load(Ordering::Acquire) {
+                        let _ = tx.send(AppEvent::ImportFailed {
+                            auth_gen,
+                            import_gen,
+                            error,
+                        });
+                    }
+                }
+            }
+            wake();
+        });
+    }
+}
