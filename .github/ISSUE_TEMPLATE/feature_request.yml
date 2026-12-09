@@ -1,0 +1,37 @@
+name: Feature Request
+description: Suggest a new capability or UX improvement for MotlySCL
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        MotlySCL prioritizes native performance, privacy, and low background tray memory (~3.9 MB / 0% CPU).
+        Optional visual or social features should be toggleable in Settings -> Performance.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What are you trying to do today that feels clunky or missing?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe how you would expect this feature to work.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: optionality
+    attributes:
+      label: Should this be optional / toggleable in Settings -> Performance?
+      options:
+        - Yes, opt-in or toggleable so Ultra-Lite / tray RAM stays unaffected
+        - Core playback / UI fix (zero extra background RAM/CPU)
+        - Not sure
+    validations:
+      required: false

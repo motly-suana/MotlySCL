@@ -11,8 +11,9 @@ use egui::{
 
 use crate::api::lyrics::TrackLyrics;
 use crate::artwork::ArtworkCache;
+use crate::audio::SPECTRUM_BANDS;
 use crate::config::AppConfig;
-use crate::i18n::{import_matching_label, tr, tracks_count, Language};
+use crate::i18n::{import_matching_label, tr, tracks_count, wrapped_export_btn_label, Language};
 use crate::models::{
     FeedFilter, FeedItem, LoginBrowserTab, NavTab, Playlist, ProfileTab, SearchMode, SettingsTab,
     StreamQuality, Track, User, UserProfile,
@@ -136,6 +137,8 @@ pub struct MainViewProps<'a> {
     pub update_status_msg: Option<&'a str>,
     pub accent: Color32,
     pub dominant_tint: Color32,
+    pub spectrum_bands: Option<&'a [f32; SPECTRUM_BANDS]>,
+    pub spectrum_energy: f32,
     pub now_playing_t: f32,
     pub sidebar_hidden: bool,
     pub time: f64,
@@ -163,6 +166,7 @@ pub struct MainViewAction {
     pub shuffle_queue: bool,
     pub clear_queue: bool,
     pub clear_recent_history: bool,
+    pub export_wrapped: bool,
     pub enqueue_track: Option<Track>,
     pub play_next_track: Option<Track>,
     pub move_queue_item: Option<(usize, isize)>,
@@ -226,6 +230,8 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                     show_lyrics: props.show_lyrics,
                     enable_lyrics: props.config.enable_lyrics,
                     enable_radio: props.config.enable_radio,
+                    spectrum_bands: props.spectrum_bands,
+                    spectrum_energy: props.spectrum_energy,
                     lyrics: props.lyrics,
                     lyrics_busy: props.lyrics_busy,
                     lyrics_error: props.lyrics_error,
@@ -1865,6 +1871,9 @@ fn render_queue_tab(
                     && pill_button(ui, s.clear_history_btn, false, accent).clicked()
                 {
                     action.clear_recent_history = true;
+                }
+                if pill_button(ui, wrapped_export_btn_label(lang), true, accent).clicked() {
+                    action.export_wrapped = true;
                 }
             } else if !queue.is_empty() {
                 if pill_button(ui, s.clear_btn, false, accent).clicked() {

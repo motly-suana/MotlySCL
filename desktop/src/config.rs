@@ -449,6 +449,9 @@ pub struct AppConfig {
     /// Opt-in per-track YouTube-style resume timestamps (~4.8 KB RAM max; OFF by default).
     #[serde(default)]
     pub enable_playback_progress: bool,
+    /// Opt-in real-time Now Playing audio spectrum visualizer (0 RAM / 0% CPU when off or hidden).
+    #[serde(default)]
+    pub enable_audio_spectrum: bool,
 
     // Discord Rich Presence
     #[serde(default)]
@@ -490,6 +493,7 @@ impl AppConfig {
         self.enable_wifi_cast = false;
         self.enable_discord_rpc = false;
         self.enable_playback_progress = false;
+        self.enable_audio_spectrum = false;
     }
 
     pub fn restore_all_features(&mut self) {
@@ -509,6 +513,7 @@ impl AppConfig {
         self.enable_wifi_cast = true;
         self.enable_discord_rpc = true;
         self.enable_playback_progress = false;
+        self.enable_audio_spectrum = false;
     }
 
     pub fn disabled_feature_count(&self) -> usize {
@@ -588,6 +593,7 @@ impl Default for AppConfig {
             enable_wifi_cast: true,
             enable_discord_rpc: true,
             enable_playback_progress: false,
+            enable_audio_spectrum: false,
             discord_client_id: None,
         }
     }
@@ -1779,15 +1785,19 @@ mod tests {
     fn playback_progress_is_opt_in_by_default_and_turns_off_in_ultra_lite() {
         let mut cfg = AppConfig::default();
         assert!(!cfg.enable_playback_progress);
+        assert!(!cfg.enable_audio_spectrum);
         assert_eq!(cfg.disabled_feature_count(), 0);
 
         cfg.enable_playback_progress = true;
+        cfg.enable_audio_spectrum = true;
         let json = serde_json::to_string(&cfg).unwrap();
         let parsed = AppConfig::parse_from_str(&json).unwrap();
         assert!(parsed.enable_playback_progress);
+        assert!(parsed.enable_audio_spectrum);
 
         cfg.apply_ultra_lite();
         assert!(!cfg.enable_playback_progress);
+        assert!(!cfg.enable_audio_spectrum);
         assert!(cfg.is_ultra_lite());
     }
 

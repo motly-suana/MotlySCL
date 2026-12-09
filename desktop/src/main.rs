@@ -15,6 +15,7 @@ mod presence;
 mod time_fmt;
 mod ui;
 mod updater;
+mod wrapped;
 
 use std::io::Write;
 use std::path::PathBuf;

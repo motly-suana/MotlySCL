@@ -27,6 +27,7 @@ use crate::audio::output::{
     should_poll_default_output_route,
 };
 use crate::audio::pitch::TimePitchParams;
+use crate::audio::spectrum::{SpectrumTap, SPECTRUM_BANDS};
 use crate::audio::transition::{
     analyze_head_profile, analyze_tail_profile, equal_power_gains, glide_speed_ratio,
     plan_transition, TransitionPlan, MIN_TRACK_SECS_FOR_TRANSITION,
@@ -229,6 +230,7 @@ pub struct AudioEngine {
     eq_params: Arc<EqParams>,
     time_pitch: Arc<TimePitchParams>,
     loudness: Arc<LoudnessParams>,
+    spectrum: Arc<SpectrumTap>,
     sleep_timer: Arc<Mutex<Option<SleepTimerState>>>,
     ab_loop: Arc<Mutex<AbLoopRange>>,
     automix_badge: Arc<Mutex<Option<AutoMixBadge>>>,
@@ -509,6 +511,7 @@ impl AudioEngine {
             eq_params,
             time_pitch,
             loudness: Arc::new(LoudnessParams::default()),
+            spectrum: Arc::new(SpectrumTap::new()),
             sleep_timer,
             ab_loop: Arc::new(Mutex::new(None)),
             automix_badge: Arc::new(Mutex::new(None)),
@@ -1070,6 +1073,7 @@ impl AudioEngine {
             self.eq_params.clone(),
             self.time_pitch.clone(),
             self.loudness.clone(),
+            self.spectrum.clone(),
             start_paused,
         )?;
         Ok((player, dur, applied, mgen))
@@ -1109,6 +1113,14 @@ impl AudioEngine {
 
     pub fn eq_active(&self) -> bool {
         self.eq_params.is_active()
+    }
+
+    pub fn set_spectrum_enabled(&self, enabled: bool) {
+        self.spectrum.set_enabled(enabled);
+    }
+
+    pub fn spectrum_snapshot(&self, out: &mut [f32; SPECTRUM_BANDS]) -> f32 {
+        self.spectrum.snapshot(out)
     }
 
     pub fn active_track_id(&self) -> Option<u64> {
@@ -1585,6 +1597,7 @@ impl AudioEngine {
                                 engine_for_decode.eq_params.clone(),
                                 engine_for_decode.time_pitch.clone(),
                                 engine_for_decode.loudness.clone(),
+                                engine_for_decode.spectrum.clone(),
                                 start_paused,
                             )?;
                             Ok((player, dur, applied, used_mgen))
@@ -2611,6 +2624,7 @@ impl AudioEngine {
                         eng_build.eq_params.clone(),
                         eng_build.time_pitch.clone(),
                         eng_build.loudness.clone(),
+                        eng_build.spectrum.clone(),
                         false,
                     )?;
                     Ok((p, d, a, used_mgen))

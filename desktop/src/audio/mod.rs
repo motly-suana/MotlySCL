@@ -7,6 +7,7 @@ pub mod loudness;
 pub mod media_keys;
 pub mod output;
 pub mod pitch;
+pub mod spectrum;
 pub mod transition;
 
 pub use engine::{
@@ -15,3 +16,4 @@ pub use engine::{
 pub use eq::EqParams;
 pub use headless::HeadlessController;
 pub use media_keys::{MediaAction, MediaController};
+pub use spectrum::SPECTRUM_BANDS;

@@ -1,5 +1,6 @@
 //! Offline demo state injector compiled ONLY with `--features demo-capture` so we can
-//! capture real OpenGL framebuffer screenshots of MotlySCL v1.7.9 across every view and theme.
+//! capture crisp OpenGL framebuffer screenshots of MotlySCL across every view, theme,
+//! and visual showcase state (including Now Playing Spectrum and Wrapped).
 
 use egui::{Color32, ColorImage};
 use image::imageops::FilterType;
@@ -7,7 +8,7 @@ use std::path::Path;
 
 use crate::api::lyrics::{LyricLine, TrackLyrics};
 use crate::artwork::{extract_accent_color, extract_artwork_palette, ArtworkCache};
-use crate::audio::SleepTimerStatus;
+use crate::audio::{SleepTimerStatus, SPECTRUM_BANDS};
 use crate::config::{AccentMode, BackdropStyle, ThemePreset, TransitionMode};
 use crate::i18n::Language;
 use crate::models::{NavTab, Playlist, SettingsTab, StreamQuality, Track, User};
@@ -56,7 +57,7 @@ pub struct DemoSnapFields {
 pub fn demo_snap_fields() -> Option<DemoSnapFields> {
     let view = std::env::var("MOTLY_DEMO_VIEW").ok()?;
     let (pos, dur) = match view.as_str() {
-        "lyrics" => (79.5, 217.0),
+        "lyrics" | "spectrum" | "hero" => (79.5, 217.0),
         "import" => (112.0, 235.0),
         "quickaudio" => (108.0, 251.0),
         "equalizer" => (246.0, 578.0),
@@ -69,6 +70,15 @@ pub fn demo_snap_fields() -> Option<DemoSnapFields> {
         ab_loop: (view == "quickaudio" || view == "nowplaying").then_some((64.0, Some(128.0))),
         sleep_timer: (view == "quickaudio").then_some(SleepTimerStatus::RemainingSecs(900)),
     })
+}
+
+/// Deterministic, visually balanced 24-band spectrum levels for `demo-capture` screenshots.
+pub fn demo_spectrum_bands() -> ([f32; SPECTRUM_BANDS], f32) {
+    let bands: [f32; SPECTRUM_BANDS] = [
+        0.58, 0.74, 0.88, 0.94, 0.82, 0.76, 0.85, 0.72, 0.64, 0.79, 0.91, 0.84, 0.68, 0.73, 0.61,
+        0.54, 0.62, 0.49, 0.42, 0.36, 0.31, 0.25, 0.20, 0.16,
+    ];
+    (bands, 0.72)
 }
 
 pub struct DemoBundle {
@@ -89,6 +99,8 @@ pub struct DemoBundle {
     pub quick_audio_open: bool,
     pub queue_drawer_open: bool,
     pub queue_drawer_recent_tab: bool,
+    pub queue_page_recent_tab: bool,
+    pub enable_audio_spectrum: bool,
     pub shortcuts_open: bool,
     pub profile: Option<crate::models::UserProfile>,
     pub profile_popular: Vec<Track>,
@@ -581,7 +593,7 @@ pub fn build_demo(ctx: &egui::Context, artwork: &mut ArtworkCache) -> Option<Dem
     });
 
     // Real LRCLib synced lyrics for ILLENIUM - Good Things Fall Apart (With Jon Bellion)
-    let demo_lyrics = (view == "lyrics").then(|| TrackLyrics {
+    let demo_lyrics = matches!(view.as_str(), "lyrics" | "spectrum" | "hero").then(|| TrackLyrics {
         track_id: 620_131_050,
         synced: vec![
             LyricLine {
@@ -654,7 +666,8 @@ pub fn build_demo(ctx: &egui::Context, artwork: &mut ArtworkCache) -> Option<Dem
     let (active_tab, settings_tab, now_playing_open) = match view.as_str() {
         "discover" => (NavTab::Discover, SettingsTab::Audio, false),
         "import" => (NavTab::Playlists, SettingsTab::Audio, false),
-        "nowplaying" | "lyrics" => (NavTab::Likes, SettingsTab::Audio, true),
+        "nowplaying" | "lyrics" | "spectrum" | "hero" => (NavTab::Likes, SettingsTab::Audio, true),
+        "wrapped" => (NavTab::Queue, SettingsTab::Audio, false),
         "equalizer" => (NavTab::Settings, SettingsTab::Equalizer, false),
         "performance" => (NavTab::Settings, SettingsTab::Performance, false),
         "account" => (NavTab::Settings, SettingsTab::Account, false),
@@ -690,7 +703,7 @@ pub fn build_demo(ctx: &egui::Context, artwork: &mut ArtworkCache) -> Option<Dem
         active_tab,
         settings_tab,
         now_playing_open,
-        show_lyrics: view == "lyrics",
+        show_lyrics: matches!(view.as_str(), "lyrics" | "spectrum" | "hero"),
         lyrics: demo_lyrics,
         import_open: view == "import",
         import_name: "ILLENIUM & ODESZA Mix".to_string(),
@@ -698,6 +711,8 @@ pub fn build_demo(ctx: &egui::Context, artwork: &mut ArtworkCache) -> Option<Dem
         quick_audio_open: view == "quickaudio",
         queue_drawer_open: view == "queuedrawer",
         queue_drawer_recent_tab: view == "queuedrawer",
+        queue_page_recent_tab: view == "wrapped",
+        enable_audio_spectrum: matches!(view.as_str(), "spectrum" | "hero" | "nowplaying"),
         shortcuts_open: view == "shortcuts",
         profile,
         profile_popular,

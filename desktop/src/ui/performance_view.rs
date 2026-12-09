@@ -8,7 +8,7 @@
 use egui::{pos2, vec2, Color32, CornerRadius, Sense, Ui};
 
 use crate::config::{AppConfig, ArtworkMode};
-use crate::i18n::{perf_custom_status_label, tr};
+use crate::i18n::{perf_custom_status_label, perf_spectrum_labels, tr};
 use crate::ui::settings_view::{section_card, setting_toggle_row, SettingsAction};
 use crate::ui::theme::{regular, semibold, with_alpha, GREEN_GO, TEXT_PRIMARY, TEXT_SECONDARY};
 use crate::ui::widgets::{card_divider, chip_toggle, pill_button};
@@ -97,6 +97,19 @@ pub fn render_performance_tab(
             s.perf_backdrop_title,
             s.perf_backdrop_sub,
             &mut config.enable_backdrop_effects,
+            accent,
+        );
+
+        card_divider(ui);
+
+        let (spec_title, spec_sub) = perf_spectrum_labels(lang);
+        feature_switch_row(
+            ui,
+            action,
+            "perf_audio_spectrum",
+            spec_title,
+            spec_sub,
+            &mut config.enable_audio_spectrum,
             accent,
         );
 

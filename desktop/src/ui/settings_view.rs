@@ -17,7 +17,7 @@ use crate::config::{
 };
 use crate::i18n::{
     brightness_label, cache_folder_label, cache_used_label, eq_preset_label, playback_speed_label,
-    tr, transition_duration_label, update_channel_hint, Language,
+    tr, transition_duration_label, update_channel_hint, wrapped_export_btn_label, Language,
 };
 use crate::models::{LoginBrowserTab, SettingsTab, User};
 use crate::presence::discord::DEFAULT_DISCORD_APP_ID;
@@ -86,6 +86,7 @@ pub struct SettingsAction {
     pub open_external_url: Option<String>,
     pub copy_text: Option<String>,
     pub open_shortcuts: bool,
+    pub export_wrapped: bool,
     pub check_for_updates: bool,
     pub view_my_profile: Option<u64>,
     pub features_changed: bool,
@@ -1413,9 +1414,14 @@ fn render_about_tab(
                 .color(TEXT_MUTED),
         );
         ui.add_space(12.0);
-        if pill_button(ui, &format!("{} (?)", s.shortcuts_title), false, accent).clicked() {
-            action.open_shortcuts = true;
-        }
+        ui.horizontal_wrapped(|ui| {
+            if pill_button(ui, &format!("{} (?)", s.shortcuts_title), false, accent).clicked() {
+                action.open_shortcuts = true;
+            }
+            if pill_button(ui, wrapped_export_btn_label(lang), true, accent).clicked() {
+                action.export_wrapped = true;
+            }
+        });
     });
 
     section_card(ui, s.update_card_title, "", |ui| {

@@ -992,6 +992,68 @@ pub fn update_channel_hint(lang: Language, channel: crate::updater::InstallChann
     }
 }
 
+pub fn perf_spectrum_labels(lang: Language) -> (&'static str, &'static str) {
+    match lang {
+        Language::English => (
+            "Now Playing Audio Spectrum (Opt-In)",
+            "Lock-free 24-band visualizer and reactive cover glow in Now Playing. Automatically drops to 0% CPU / 0 RAM when minimized or hidden to tray.",
+        ),
+        Language::Vietnamese => (
+            "Phổ sóng âm thanh Now Playing (Tùy chọn)",
+            "Hiển thị 24 dải sóng lock-free và quầng sáng theo nhạc trong Now Playing. Tự tắt hoàn toàn (0% CPU / 0 RAM) khi thu gọn xuống khay hệ thống.",
+        ),
+        Language::German => (
+            "Now-Playing-Audiospektrum (Opt-In)",
+            "Lock-freier 24-Band-Visualizer und reaktiver Cover-Glow in Now Playing. Fällt minimiert oder im Tray auf 0 % CPU / 0 RAM zurück.",
+        ),
+        Language::Russian => (
+            "Спектр звука в Now Playing (Опция)",
+            "24-полосный lock-free визуализатор и подсветка обложки в Now Playing. Автоматически отключается (0% CPU / 0 RAM) в трее.",
+        ),
+        Language::Spanish => (
+            "Espectro de audio en Now Playing (Opcional)",
+            "Visualizador lock-free de 24 bandas y halo reactivo en Now Playing. Se detiene por completo (0% CPU / 0 RAM) al minimizar a la bandeja.",
+        ),
+        Language::ChineseSimplified => (
+            "正在播放频谱可视化（可选）",
+            "在正在播放界面显示 24 段无锁频谱与封面光晕。最小化到托盘时自动归零（0% CPU / 0 RAM）。",
+        ),
+    }
+}
+
+pub fn wrapped_export_btn_label(lang: Language) -> &'static str {
+    match lang {
+        Language::English => "Export Wrapped Card (PNG)",
+        Language::Vietnamese => "Xuất thẻ Wrapped (PNG)",
+        Language::German => "Wrapped-Karte exportieren (PNG)",
+        Language::Russian => "Экспорт карточки Wrapped (PNG)",
+        Language::Spanish => "Exportar tarjeta Wrapped (PNG)",
+        Language::ChineseSimplified => "导出 Wrapped 听歌卡片 (PNG)",
+    }
+}
+
+pub fn wrapped_export_saved_toast(lang: Language, path: &str) -> String {
+    match lang {
+        Language::English => format!("Saved Wrapped receipt PNG: {path}"),
+        Language::Vietnamese => format!("Đã lưu thẻ Wrapped PNG: {path}"),
+        Language::German => format!("Wrapped-PNG gespeichert: {path}"),
+        Language::Russian => format!("Карточка Wrapped PNG сохранена: {path}"),
+        Language::Spanish => format!("Tarjeta Wrapped PNG guardada: {path}"),
+        Language::ChineseSimplified => format!("已保存 Wrapped 卡片 PNG：{path}"),
+    }
+}
+
+pub fn wrapped_export_failed_toast(lang: Language, err: &str) -> String {
+    match lang {
+        Language::English => format!("Wrapped PNG export failed: {err}"),
+        Language::Vietnamese => format!("Xuất thẻ Wrapped PNG thất bại: {err}"),
+        Language::German => format!("Wrapped-PNG-Export fehlgeschlagen: {err}"),
+        Language::Russian => format!("Ошибка экспорта Wrapped PNG: {err}"),
+        Language::Spanish => format!("Error al exportar Wrapped PNG: {err}"),
+        Language::ChineseSimplified => format!("导出 Wrapped PNG 失败：{err}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

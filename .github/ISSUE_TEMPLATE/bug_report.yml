@@ -1,0 +1,60 @@
+name: Bug Report
+description: Report a bug, crash, playback issue, or memory regression in MotlySCL
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue. Please fill in the details below so we can reproduce and fix it quickly.
+        Never paste OAuth tokens, cookies, or `secrets.key` contents in public issues.
+
+  - type: input
+    id: version
+    attributes:
+      label: MotlySCL Version
+      description: Found in Settings -> About (or the release filename).
+      placeholder: "e.g. v1.8.2"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System & Package Format
+      options:
+        - Windows 11 / 10 (Portable .exe)
+        - Windows 11 / 10 (Per-User Installer / Winget)
+        - Windows 11 / 10 (Scoop)
+        - Linux (AppImage)
+        - Linux (.deb / .rpm)
+        - macOS (Universal .dmg / .zip)
+        - Built from source (cargo)
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear summary of the bug and what you expected to happen instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open MotlySCL
+        2. ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Crash log or diagnostics (optional)
+      description: Check Settings -> About for the crash.log path. Redact any personal paths or tokens.
+      render: text
