@@ -679,6 +679,7 @@ fn render_equalizer_tab(
             ui.add(
                 egui::TextEdit::singleline(eq_preset_name)
                     .hint_text(s.eq_preset_name_ph)
+                    .text_color(TEXT_PRIMARY)
                     .desired_width(160.0)
                     .margin(egui::Margin::symmetric(10, 5))
                     .font(egui::TextStyle::Small),
@@ -1229,10 +1230,11 @@ fn framed_text_input(
             .frame(false)
             .password(password)
             .font(regular(13.0))
+            .text_color(TEXT_PRIMARY)
             .hint_text(
                 egui::RichText::new(hint)
                     .font(regular(13.0))
-                    .color(TEXT_MUTED),
+                    .color(TEXT_SECONDARY),
             ),
     );
     if click.clicked() {

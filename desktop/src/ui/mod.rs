@@ -73,7 +73,7 @@ use crate::presence::discord::{
 use crate::presence::PresenceController;
 use crate::ui::backdrop::DynamicBackdrop;
 use crate::ui::main_view::{render_main_view, LikesFilterCache, MainViewProps};
-use crate::ui::miniplayer::{render_miniplayer, MiniplayerProps};
+use crate::ui::miniplayer::{render_miniplayer, MiniplayerLayout, MiniplayerProps};
 use crate::ui::overlays::{
     render_cast_popover, render_queue_drawer, render_quick_audio_popover, render_shortcuts_modal,
     CastPopoverProps, QueueDrawerProps, QuickAudioProps,
@@ -221,6 +221,7 @@ pub struct MotlyApp {
 
     // Floating Miniplayer
     miniplayer_mode: bool,
+    miniplayer_layout: MiniplayerLayout,
     prev_window_size: [f32; 2],
 
     // 3rd-party Playlist Importer
@@ -565,6 +566,7 @@ impl MotlyApp {
             lyrics_gen: 0,
             lyrics_error: None,
             miniplayer_mode: false,
+            miniplayer_layout: MiniplayerLayout::Card,
             prev_window_size: [1180.0, 760.0],
             import_open: false,
             import_input: String::new(),
@@ -2547,18 +2549,44 @@ impl MotlyApp {
             if cur.x >= 600.0 && cur.y >= 400.0 {
                 self.prev_window_size = [cur.x, cur.y];
             }
+            let (min_sz, def_sz) = self.miniplayer_layout.window_sizes();
             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(320.0, 124.0)));
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(380.0, 134.0)));
-            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+            if !self.frameless {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(min_sz));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(def_sz));
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                egui::WindowLevel::AlwaysOnTop,
+            ));
         } else {
-            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
-            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(620.0, 400.0)));
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                egui::WindowLevel::Normal,
+            ));
+            if !self.frameless {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
+                MiniplayerLayout::FULL_MIN_SIZE[0],
+                MiniplayerLayout::FULL_MIN_SIZE[1],
+            )));
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
                 self.prev_window_size[0],
                 self.prev_window_size[1],
             )));
         }
+        ctx.clear_animations();
+    }
+
+    fn toggle_miniplayer_shade(&mut self, ctx: &egui::Context) {
+        if !self.miniplayer_mode {
+            return;
+        }
+        self.miniplayer_layout = self.miniplayer_layout.toggled();
+        let (min_sz, def_sz) = self.miniplayer_layout.window_sizes();
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(min_sz));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(def_sz));
+        ctx.clear_animations();
     }
 
     fn play_next(&mut self, from_ended: bool) {
@@ -4028,7 +4056,7 @@ impl NativeApp for MotlyApp {
             }
         }
 
-        // Compact Floating Miniplayer Mode
+        // Compact Floating Miniplayer Mode (Card + Winamp Windowshade strip)
         if self.miniplayer_mode {
             let _ = self.paint_backdrop(ctx, now, snap.is_playing, window_focused, art_url, 0.0);
             let mini_action = render_miniplayer(
@@ -4037,6 +4065,8 @@ impl NativeApp for MotlyApp {
                     artwork: &mut self.artwork,
                     current_track: current_track_cloned.as_ref(),
                     snap: &snap,
+                    volume: self.config.volume,
+                    layout: self.miniplayer_layout,
                     accent: self.accent_color,
                     dominant_tint: self.dominant_tint,
                     lang: self.config.language,
@@ -4054,8 +4084,19 @@ impl NativeApp for MotlyApp {
             if let Some(secs) = mini_action.seek_secs {
                 self.seek_to(secs, snap.is_playing);
             }
+            if let Some(vol) = mini_action.volume_changed {
+                self.config.volume = vol;
+                if vol > 0.0 {
+                    self.muted_restore = None;
+                }
+                self.audio.set_volume(vol);
+                self.save_config();
+            }
             if let Some((tid, liked)) = mini_action.toggle_like {
                 self.toggle_like(ctx, tid, liked);
+            }
+            if mini_action.toggle_shade {
+                self.toggle_miniplayer_shade(ctx);
             }
             if mini_action.exit_miniplayer {
                 self.toggle_miniplayer(ctx);
@@ -4653,6 +4694,9 @@ impl NativeApp for MotlyApp {
         }
         if main_action.open_account_settings {
             self.toggle_settings(SettingsTab::Account);
+        }
+        if main_action.toggle_miniplayer {
+            self.toggle_miniplayer(ctx);
         }
         if main_action.start_browser_oauth {
             self.enter_settings(SettingsTab::Account);

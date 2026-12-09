@@ -23,7 +23,9 @@ use crate::models::{
 /// Stores indices rather than cloning `Track` structs on every filter keystroke/frame.
 pub type LikesFilterCache = Option<(String, u64, Vec<usize>)>;
 use crate::ui::feed_view::render_following_view;
-use crate::ui::icons::{paint_lucide, LUCIDE_REFRESH, LUCIDE_SEARCH, LUCIDE_USER, LUCIDE_X};
+use crate::ui::icons::{
+    paint_lucide, LUCIDE_PIP, LUCIDE_REFRESH, LUCIDE_SEARCH, LUCIDE_USER, LUCIDE_X,
+};
 use crate::ui::now_playing::{render_now_playing, NowPlayingAction, NowPlayingProps};
 use crate::ui::profile_view::{
     render_profile_view, user_card, ProfileViewAction, ProfileViewProps,
@@ -172,6 +174,7 @@ pub struct MainViewAction {
     pub close_playlist: bool,
     pub refresh_playlists: bool,
     pub open_account_settings: bool,
+    pub toggle_miniplayer: bool,
     pub start_browser_oauth: bool,
     pub open_artist: Option<u64>,
     pub copy_track_link: Option<String>,
@@ -259,6 +262,7 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
             props.search_query,
             props.search_busy,
             props.user,
+            props.config.enable_miniplayer,
             props.accent,
             props.time,
             props.config.language,
@@ -536,13 +540,15 @@ fn render_top_bar(
     search_query: &mut String,
     search_busy: bool,
     user: Option<&User>,
+    enable_miniplayer: bool,
     accent: Color32,
     time: f64,
     lang: Language,
     action: &mut MainViewAction,
 ) {
     let s = tr(lang);
-    let pill_w = (rect.width() - 56.0).clamp(180.0, 480.0);
+    let right_btns_w = if enable_miniplayer { 94.0 } else { 56.0 };
+    let pill_w = (rect.width() - right_btns_w).clamp(110.0, 480.0);
     let pill_rect = Rect::from_min_size(rect.min, vec2(pill_w, 36.0));
     let pill_r = 18.0;
 
@@ -557,14 +563,14 @@ fn render_top_bar(
     ui.painter().rect_filled(
         pill_rect,
         CornerRadius::same(pill_r as u8),
-        glass(0.075 + 0.045 * fh),
+        glass(0.085 + 0.045 * fh),
     );
     ui.painter().rect_stroke(
         pill_rect,
         CornerRadius::same(pill_r as u8),
         Stroke::new(
             1.0_f32,
-            lerp_color(glass(0.09), with_alpha(accent, 0.72), fh),
+            lerp_color(glass(0.13), with_alpha(accent, 0.72), fh),
         ),
         StrokeKind::Inside,
     );
@@ -575,7 +581,7 @@ fn render_top_bar(
         LUCIDE_SEARCH,
         pos2(pill_rect.left() + 18.0, pill_rect.center().y),
         15.5,
-        lerp_color(TEXT_MUTED, TEXT_PRIMARY, fh),
+        lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, fh),
     );
 
     let clearable = !search_query.is_empty();
@@ -590,10 +596,11 @@ fn render_top_bar(
             .id(edit_id)
             .frame(false)
             .font(regular(13.5))
+            .text_color(TEXT_PRIMARY)
             .hint_text(
                 egui::RichText::new(s.search_placeholder)
                     .font(regular(13.5))
-                    .color(TEXT_MUTED),
+                    .color(TEXT_SECONDARY),
             ),
     );
 
@@ -639,6 +646,38 @@ fn render_top_bar(
             search_query.clear();
             action.clear_search = true;
             edit.request_focus();
+        }
+    }
+
+    // Always-visible Compact / Miniplayer toggle right next to the Account avatar
+    if enable_miniplayer {
+        let mini_center = pos2(rect.right() - 60.0, pill_rect.center().y);
+        let mini_rect = Rect::from_center_size(mini_center, Vec2::splat(34.0));
+        let mini_tip = crate::i18n::keys(match lang {
+            Language::Vietnamese => "Chế độ cửa sổ gọn / Miniplayer (Ctrl+M)",
+            Language::German => "Kompaktmodus / Miniplayer (Ctrl+M)",
+            Language::Russian => "Компактный режим / Мини-плеер (Ctrl+M)",
+            Language::Spanish => "Modo compacto / Minireproductor (Ctrl+M)",
+            Language::ChineseSimplified => "精简窗口 / 迷你播放器 (Ctrl+M)",
+            Language::English => "Compact view / Miniplayer (Ctrl+M)",
+        });
+        let mini_resp = ui
+            .interact(mini_rect, Id::new("motly_top_miniplayer"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(&mini_tip);
+        let mh = anim_bool(ui.ctx(), mini_resp.id.with("h"), mini_resp.hovered(), 0.14);
+        ui.painter()
+            .circle_filled(mini_center, 16.5, glass(0.08 + 0.08 * mh));
+        paint_lucide(
+            ui.ctx(),
+            ui.painter(),
+            LUCIDE_PIP,
+            mini_center,
+            15.5,
+            lerp_color(TEXT_SECONDARY, Color32::WHITE, mh),
+        );
+        if mini_resp.clicked() {
+            action.toggle_miniplayer = true;
         }
     }
 
@@ -1072,7 +1111,7 @@ fn render_likes_tab(
         LUCIDE_SEARCH,
         pos2(fr.left() + 16.0, fr.center().y),
         14.0,
-        if f_focused { TEXT_PRIMARY } else { TEXT_MUTED },
+        if f_focused { TEXT_PRIMARY } else { TEXT_SECONDARY },
     );
     let f_inner = Rect::from_min_max(
         pos2(fr.left() + 32.0, fr.top() + 4.0),
@@ -1084,10 +1123,11 @@ fn render_likes_tab(
             .id(fid)
             .frame(false)
             .font(regular(13.0))
+            .text_color(TEXT_PRIMARY)
             .hint_text(
                 egui::RichText::new(s.likes_filter_hint)
                     .font(regular(13.0))
-                    .color(TEXT_MUTED),
+                    .color(TEXT_SECONDARY),
             ),
     );
     if fclick.clicked() {
@@ -1630,6 +1670,7 @@ fn render_playlists_tab(
                     );
                     ui.add(
                         egui::TextEdit::singleline(import_name)
+                            .text_color(TEXT_PRIMARY)
                             .desired_width(ui.available_width().clamp(140.0, 240.0))
                             .hint_text(s.import_name_hint),
                     );
@@ -1637,6 +1678,7 @@ fn render_playlists_tab(
                 ui.add_space(6.0);
                 ui.add(
                     egui::TextEdit::multiline(import_input)
+                        .text_color(TEXT_PRIMARY)
                         .desired_rows(3)
                         .desired_width(ui.available_width())
                         .hint_text(s.import_hint_text),

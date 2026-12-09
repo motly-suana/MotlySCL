@@ -409,10 +409,11 @@ fn render_manual_tab(ui: &mut Ui, action: &mut SettingsAction, props: &mut Login
                 .frame(false)
                 .password(!*props.show_token)
                 .font(regular(13.0))
+                .text_color(TEXT_PRIMARY)
                 .hint_text(
                     egui::RichText::new("2-xxxxxx-xxxxxxxx-xxxxxxxxxxxxxx")
                         .font(regular(13.0))
-                        .color(TEXT_MUTED),
+                        .color(TEXT_SECONDARY),
                 ),
         );
         if tclick.clicked() {

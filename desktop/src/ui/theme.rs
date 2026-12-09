@@ -242,7 +242,10 @@ pub fn apply_theme(ctx: &egui::Context) {
     style.spacing.scroll.floating = true;
     style.spacing.scroll.floating_allocated_width = 0.0;
 
-    ctx.set_style(style);
+    let style = Arc::new(style);
+    ctx.set_theme(egui::Theme::Dark);
+    ctx.set_style_of(egui::Theme::Dark, Arc::clone(&style));
+    ctx.set_style_of(egui::Theme::Light, style);
 }
 
 fn insert_deduped_font(
@@ -754,5 +757,34 @@ mod tests {
         assert_eq!(defs.font_data.len(), base_len + 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_theme_stays_dark_and_readable_under_os_light_mode() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+
+        let input = egui::RawInput {
+            system_theme: Some(egui::Theme::Light),
+            ..Default::default()
+        };
+        let mut observed_text_color = None;
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let tc = ui
+                    .visuals()
+                    .override_text_color
+                    .unwrap_or_else(|| ui.visuals().widgets.inactive.text_color());
+                observed_text_color = Some(tc);
+            });
+        });
+
+        assert_eq!(ctx.theme(), egui::Theme::Dark);
+        assert!(ctx.style().visuals.dark_mode);
+        assert_eq!(observed_text_color, Some(TEXT_PRIMARY));
+        assert_eq!(
+            ctx.style_of(egui::Theme::Light).visuals.override_text_color,
+            Some(TEXT_PRIMARY)
+        );
     }
 }
