@@ -63,12 +63,16 @@ irm https://motlysuana.org/install.ps1 | iex
 
 ## Bộ nhớ & Hiệu năng
 
-| Chỉ số | **MotlySCL (`v1.8.2`)** | Chrome (1 tab SoundCloud) | Ứng dụng Electron / WebView2 |
+<p align="center">
+  <img src="docs/ram-comparison.png" alt="MotlySCL dùng ít hơn 73 lần RAM so với tab trình duyệt — 3.9 MB ở khay / 34.9 MB mở cửa sổ so với 246+ MB WebView2 và 286 MB tab trình duyệt" width="100%" />
+</p>
+
+| Chỉ số | **MotlySCL (`v1.8.2`)** | Ứng dụng SoundCloud WebView2 | SoundCloud Web (Tab trình duyệt) |
 | :--- | :--- | :--- | :--- |
-| **Đang phát nhạc (Thu gọn xuống Tray) — Private Working Set** | **3.9 MB** (`0%` CPU) | Trình duyệt vẫn thường trực *(xem [`BENCHMARKS.md`](docs/BENCHMARKS.md))* | Runtime nhúng vẫn chạy nền |
-| **Đang phát nhạc (Mở cửa sổ) — Private Working Set** | **34.9 MB** (`0%` CPU · thường `35–85 MB`) | Tab web + JS VM + media stack | Chromium nhúng + tiến trình âm thanh |
-| **Dung lượng tải về** | **9.18–11.62 MiB** | Cần cả trình duyệt | ~80–150+ MiB |
-| **Chạy nhân trình duyệt bên trong** | **Không** | Có | Có |
+| **Đang phát nhạc (Thu gọn xuống Tray) — Private Working Set** | **3.9 MB** (`0%` CPU) | **246+ MB** *(riêng tiến trình WebView2)* | **286 MB** |
+| **Đang phát nhạc (Mở cửa sổ) — Private Working Set** | **34.9 MB** (`0%` CPU · thường `35–85 MB`) | **246+ MB** *(riêng tiến trình WebView2)* | **286 MB** |
+| **Dung lượng tải về / gói cài** | **10.9 MiB** (`.exe`) · **9.18 MiB** (AppImage) · **11.62 MiB** (`.dmg`) | **~43 MB** portable · **~220 MB** bộ cài | Cần cả trình duyệt |
+| **Chạy nhân trình duyệt bên trong** | **Không** | Có (WebView2 / Chromium) | Có |
 
 | Trạng thái | Windows 11 Task Manager (`v1.8.2` · cột Memory / Private Working Set) |
 | :--- | :--- |

@@ -1,0 +1,277 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 900" width="1600" height="900" role="img" aria-labelledby="title desc">
+  <title id="title">MotlySCL Memory &amp; Size Comparison — 73x less RAM than a browser tab</title>
+  <desc id="desc">Active SoundCloud playback memory (Private Working Set) on Windows 11: MotlySCL 3.9 MB in tray and 34.9 MB open window vs 246+ MB WebView2 client and 286 MB browser tab.</desc>
+  <defs>
+    <style>
+      .display { font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; }
+      .sans { font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; }
+    </style>
+    <radialGradient id="topRightGlow" cx="84%" cy="10%" r="58%" fx="86%" fy="8%">
+      <stop offset="0%" stop-color="#ff5500" stop-opacity="0.24" />
+      <stop offset="42%" stop-color="#ff5500" stop-opacity="0.08" />
+      <stop offset="100%" stop-color="#ff5500" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="bottomLeftGlow" cx="12%" cy="92%" r="36%">
+      <stop offset="0%" stop-color="#ff5500" stop-opacity="0.06" />
+      <stop offset="100%" stop-color="#ff5500" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="orangeBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#ff6b1a" />
+      <stop offset="100%" stop-color="#ff5500" />
+    </linearGradient>
+    <filter id="orangeGlow" x="-15%" y="-40%" width="130%" height="180%">
+      <feDropShadow dx="0" dy="0" stdDeviation="4" flood-color="#ff5500" flood-opacity="0.34" />
+    </filter>
+  </defs>
+
+  <rect width="1600" height="900" fill="#09090b" />
+  <rect width="1600" height="900" fill="url(#topRightGlow)" />
+  <rect width="1600" height="900" fill="url(#bottomLeftGlow)" />
+  <rect x="0.5" y="0.5" width="1599" height="899" fill="none" stroke="#ffffff" stroke-opacity="0.06" />
+
+  <g transform="translate(72, 48)">
+    <rect x="0" y="0" width="38" height="38" rx="10" fill="#18181b" stroke="#27272a" stroke-width="1" />
+    <rect x="7.5"  y="14.5" width="3.2" height="9.0"  rx="1.6" fill="#ff5500" opacity="0.88" />
+    <rect x="12.5" y="11.0" width="3.2" height="16.0" rx="1.6" fill="#ff5500" />
+    <rect x="17.5" y="7.5"  width="3.2" height="23.0" rx="1.6" fill="#ff6b1a" />
+    <rect x="22.5" y="11.0" width="3.2" height="16.0" rx="1.6" fill="#ff5500" />
+    <rect x="27.5" y="14.5" width="3.2" height="9.0"  rx="1.6" fill="#ff5500" opacity="0.88" />
+    <text x="50" y="26.5" class="display" font-size="22" font-weight="700" fill="#ffffff" letter-spacing="-0.02em">MotlySCL</text>
+  </g>
+
+  <text x="72" y="152" class="display" font-size="54" font-weight="800" letter-spacing="-0.03em">
+    <tspan fill="#ffffff">Uses </tspan><tspan fill="#ff5500">73× less RAM</tspan><tspan fill="#ffffff"> than a browser tab</tspan>
+  </text>
+  <text x="72" y="192" class="sans" font-size="19.5" font-weight="400" fill="#9ca3af">
+    Active SoundCloud playback on Windows 11. Same music, without keeping Chromium alive.
+  </text>
+
+  <text x="72" y="254" class="sans" font-size="12" font-weight="700" fill="#71717a" letter-spacing="1.5">
+    PLAYING SOUNDCLOUD · MEMORY (PRIVATE WORKING SET, LOWER IS BETTER)
+  </text>
+  <line x1="72" y1="268" x2="976" y2="268" stroke="#1f1f24" stroke-width="1" />
+  <!-- MotlySCL (Tray) -->
+  <text x="72" y="303.5" class="sans" font-size="15.5" font-weight="600" fill="#ffffff">MotlySCL (Tray)</text>
+  <rect x="274" y="288" width="408" height="20" rx="10" fill="#1c1c20" stroke="#27272a" stroke-width="1" />
+  <rect x="274" y="288" width="20.0" height="20" rx="10" fill="url(#orangeBar)" filter="url(#orangeGlow)" />
+  <text x="700" y="303.5" class="sans" font-size="15.5">
+    <tspan font-weight="700" fill="#ff5500">3.9 MB</tspan><tspan dx="7" fill="#52525b">·</tspan><tspan dx="7" font-weight="500" fill="#8e8e98" font-size="13.5">0% CPU</tspan>
+  </text>
+  <!-- MotlySCL (Window) -->
+  <text x="72" y="357.5" class="sans" font-size="15.5" font-weight="600" fill="#ffffff">MotlySCL (Window)</text>
+  <rect x="274" y="342" width="408" height="20" rx="10" fill="#1c1c20" stroke="#27272a" stroke-width="1" />
+  <rect x="274" y="342" width="49.8" height="20" rx="10" fill="url(#orangeBar)" filter="url(#orangeGlow)" />
+  <text x="700" y="357.5" class="sans" font-size="15.5">
+    <tspan font-weight="700" fill="#ff5500">34.9 MB</tspan><tspan dx="7" fill="#52525b">·</tspan><tspan dx="7" font-weight="500" fill="#8e8e98" font-size="13.5">0% CPU</tspan>
+  </text>
+  <!-- WebView2 Client -->
+  <text x="72" y="411.5" class="sans" font-size="15.5" font-weight="500" fill="#d4d4d8">WebView2 Client</text>
+  <rect x="274" y="396" width="408" height="20" rx="10" fill="#1c1c20" stroke="#27272a" stroke-width="1" />
+  <rect x="274" y="396" width="350.9" height="20" rx="10" fill="#52525b" />
+  <text x="700" y="411.5" class="sans" font-size="15.5">
+    <tspan font-weight="700" fill="#f4f4f5">246+ MB</tspan><tspan dx="7" fill="#52525b">·</tspan><tspan dx="7" font-weight="500" fill="#8e8e98" font-size="13.5">WebView2 only</tspan>
+  </text>
+  <!-- Browser Tab -->
+  <text x="72" y="465.5" class="sans" font-size="15.5" font-weight="500" fill="#d4d4d8">Browser Tab</text>
+  <rect x="274" y="450" width="408" height="20" rx="10" fill="#1c1c20" stroke="#27272a" stroke-width="1" />
+  <rect x="274" y="450" width="408.0" height="20" rx="10" fill="#52525b" />
+  <text x="700" y="465.5" class="sans" font-size="15.5">
+    <tspan font-weight="700" fill="#f4f4f5">286 MB</tspan><tspan dx="7" fill="#52525b">·</tspan><tspan dx="7" font-weight="500" fill="#8e8e98" font-size="13.5">SoundCloud web</tspan>
+  </text>
+
+  <text x="72" y="534" class="sans" font-size="12" font-weight="700" fill="#71717a" letter-spacing="1.5">
+    WINDOWS BINARY / PACKAGE SIZE
+  </text>
+  <line x1="72" y1="548" x2="976" y2="548" stroke="#1f1f24" stroke-width="1" />
+  <!-- MotlySCL (.exe) -->
+  <text x="72" y="583.5" class="sans" font-size="15.5" font-weight="600" fill="#ffffff">MotlySCL (.exe)</text>
+  <rect x="274" y="568" width="408" height="20" rx="10" fill="#1c1c20" stroke="#27272a" stroke-width="1" />
+  <rect x="274" y="568" width="20.2" height="20" rx="10" fill="url(#orangeBar)" filter="url(#orangeGlow)" />
+  <text x="700" y="583.5" class="sans" font-size="15.5">
+    <tspan font-weight="700" fill="#ff5500">10.9 MB</tspan><tspan dx="7" fill="#52525b">·</tspan><tspan dx="7" font-weight="500" fill="#8e8e98" font-size="13.5">Native Rust</tspan>
+  </text>
+  <!-- WebView2 Portable -->
+  <text x="72" y="637.5" class="sans" font-size="15.5" font-weight="500" fill="#d4d4d8">WebView2 Portable</text>
+  <rect x="274" y="622" width="408" height="20" rx="10" fill="#1c1c20" stroke="#27272a" stroke-width="1" />
+  <rect x="274" y="622" width="79.7" height="20" rx="10" fill="#52525b" />
+  <text x="700" y="637.5" class="sans" font-size="15.5">
+    <tspan font-weight="700" fill="#f4f4f5">~43 MB</tspan><tspan dx="7" fill="#52525b">·</tspan><tspan dx="7" font-weight="500" fill="#8e8e98" font-size="13.5">Tauri + WebView2</tspan>
+  </text>
+  <!-- WebView2 Installer -->
+  <text x="72" y="691.5" class="sans" font-size="15.5" font-weight="500" fill="#d4d4d8">WebView2 Installer</text>
+  <rect x="274" y="676" width="408" height="20" rx="10" fill="#1c1c20" stroke="#27272a" stroke-width="1" />
+  <rect x="274" y="676" width="408.0" height="20" rx="10" fill="#52525b" />
+  <text x="700" y="691.5" class="sans" font-size="15.5">
+    <tspan font-weight="700" fill="#f4f4f5">~220 MB</tspan><tspan dx="7" fill="#52525b">·</tspan><tspan dx="7" font-weight="500" fill="#8e8e98" font-size="13.5">Bundled installer</tspan>
+  </text>
+
+  <rect x="1016" y="238" width="512" height="486" rx="16" fill="#111114" fill-opacity="0.78" stroke="#27272a" stroke-width="1" />
+  <text x="1050" y="276" class="sans" font-size="12" font-weight="700" fill="#71717a" letter-spacing="1.8">
+    BY THE NUMBERS
+  </text>
+  <text x="1050" y="308" class="sans" font-size="15" font-weight="400" fill="#a1a1aa">
+    Compared against a standard SoundCloud
+  </text>
+  <text x="1050" y="330" class="sans" font-size="15" font-weight="400" fill="#a1a1aa">
+    browser tab during active playback.
+  </text>
+  <line x1="1050" y1="354" x2="1494" y2="354" stroke="#222228" stroke-width="1" />
+
+  <g aria-label="73x less RAM playing in tray vs. browser tab">
+    <rect x="1050.0" y="384.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1058.0" y="384.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1066.0" y="384.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1074.0" y="384.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1082.0" y="384.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1082.0" y="392.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1074.0" y="400.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1066.0" y="408.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1058.0" y="416.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1058.0" y="424.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1058.0" y="432.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1098.0" y="384.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1106.0" y="384.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1114.0" y="384.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1122.0" y="384.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1130.0" y="392.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1130.0" y="400.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1106.0" y="408.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1114.0" y="408.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1122.0" y="408.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1130.0" y="416.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1130.0" y="424.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1098.0" y="432.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1106.0" y="432.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1114.0" y="432.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1122.0" y="432.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1146.0" y="392.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1178.0" y="392.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1154.0" y="400.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1170.0" y="400.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1162.0" y="408.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1154.0" y="416.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1170.0" y="416.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1146.0" y="424.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1178.0" y="424.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <text x="1244" y="407" class="display" font-size="21" font-weight="700" fill="#ffffff" letter-spacing="-0.02em">less RAM</text>
+    <text x="1244" y="431" class="sans" font-size="14" font-weight="400" fill="#a1a1aa">playing in tray vs. browser tab</text>
+  </g>
+  <line x1="1050" y1="466" x2="1494" y2="466" stroke="#1e1e24" stroke-width="1" />
+
+  <g aria-label="8.2x less RAM window open vs. browser tab">
+    <rect x="1058.0" y="496.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1066.0" y="496.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1074.0" y="496.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1050.0" y="504.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1082.0" y="504.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1050.0" y="512.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1082.0" y="512.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1058.0" y="520.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1066.0" y="520.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1074.0" y="520.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1050.0" y="528.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1082.0" y="528.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1050.0" y="536.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1082.0" y="536.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1058.0" y="544.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1066.0" y="544.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1074.0" y="544.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1098.0" y="536.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1106.0" y="536.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1098.0" y="544.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1106.0" y="544.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1130.0" y="496.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1138.0" y="496.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1146.0" y="496.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1122.0" y="504.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1154.0" y="504.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1154.0" y="512.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1138.0" y="520.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1146.0" y="520.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1130.0" y="528.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1122.0" y="536.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1122.0" y="544.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1130.0" y="544.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1138.0" y="544.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1146.0" y="544.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1154.0" y="544.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1170.0" y="504.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1202.0" y="504.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1178.0" y="512.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1194.0" y="512.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1186.0" y="520.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1178.0" y="528.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1194.0" y="528.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1170.0" y="536.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1202.0" y="536.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <text x="1244" y="519" class="display" font-size="21" font-weight="700" fill="#ffffff" letter-spacing="-0.02em">less RAM</text>
+    <text x="1244" y="543" class="sans" font-size="14" font-weight="400" fill="#a1a1aa">window open vs. browser tab</text>
+  </g>
+  <line x1="1050" y1="578" x2="1494" y2="578" stroke="#1e1e24" stroke-width="1" />
+
+  <g aria-label="89% RAM freed when minimized to system tray">
+    <rect x="1058.0" y="608.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1066.0" y="608.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1074.0" y="608.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1050.0" y="616.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1082.0" y="616.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1050.0" y="624.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1082.0" y="624.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1058.0" y="632.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1066.0" y="632.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1074.0" y="632.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1050.0" y="640.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1082.0" y="640.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1050.0" y="648.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1082.0" y="648.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1058.0" y="656.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1066.0" y="656.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1074.0" y="656.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1106.0" y="608.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1114.0" y="608.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1122.0" y="608.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1098.0" y="616.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1130.0" y="616.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1098.0" y="624.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1130.0" y="624.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1106.0" y="632.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1114.0" y="632.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1122.0" y="632.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1130.0" y="632.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1130.0" y="640.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1122.0" y="648.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1106.0" y="656.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1114.0" y="656.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1146.0" y="608.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1154.0" y="608.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1178.0" y="608.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1146.0" y="616.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1154.0" y="616.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1170.0" y="616.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1170.0" y="624.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1162.0" y="632.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1154.0" y="640.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1154.0" y="648.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1170.0" y="648.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1178.0" y="648.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1146.0" y="656.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1170.0" y="656.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <rect x="1178.0" y="656.0" width="6.4" height="6.4" rx="1.4" fill="#ff5500" />
+    <text x="1244" y="631" class="display" font-size="21" font-weight="700" fill="#ffffff" letter-spacing="-0.02em">RAM freed</text>
+    <text x="1244" y="655" class="sans" font-size="14" font-weight="400" fill="#a1a1aa">when minimized to system tray</text>
+  </g>
+
+  <text x="72" y="776" class="sans" font-size="13.5" font-weight="400" fill="#71717a">
+    Measured on Windows 11 Task Manager (Private Working Set) during active audio playback. Lower is better.
+  </text>
+  <text x="72" y="798" class="sans" font-size="13.5" font-weight="400" fill="#71717a">
+    WebView2 bar counts WebView2 renderer processes alone (246 MB), excluding the host app process.
+  </text>
+  <line x1="72" y1="822" x2="1528" y2="822" stroke="#1f1f24" stroke-width="1" />
+  <text x="72" y="856" class="sans" font-size="15.5" font-weight="700" fill="#ffffff" letter-spacing="-0.01em">
+    github.com/motly-suana/MotlySCL
+  </text>
+  <text x="1528" y="856" text-anchor="end" class="sans" font-size="15" font-weight="500" fill="#9ca3af">
+    Free · GPL-3.0 open source
+  </text>
+</svg>

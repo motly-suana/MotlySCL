@@ -63,12 +63,16 @@ irm https://motlysuana.org/install.ps1 | iex
 
 ## 内存与资源占用
 
-| 指标 | **MotlySCL (`v1.8.2`)** | Chrome（单个 SoundCloud 标签页） | Electron / WebView2 封装应用 |
+<p align="center">
+  <img src="../ram-comparison.png" alt="MotlySCL 内存占用比浏览器标签页低 73 倍 — 托盘播放 3.9 MB / 窗口播放 34.9 MB，对比 WebView2 客户端 246+ MB 与浏览器标签页 286 MB" width="100%" />
+</p>
+
+| 指标 | **MotlySCL (`v1.8.2`)** | WebView2 SoundCloud 客户端 | SoundCloud Web（浏览器标签页） |
 | :--- | :--- | :--- | :--- |
-| **正在播放（最小化至托盘）— Private Working Set** | **3.9 MB** (`0%` CPU) | 浏览器进程常驻后台 *（详见 [`BENCHMARKS.md`](../BENCHMARKS.md)）* | 内嵌运行时常驻后台 |
-| **正在播放（窗口打开）— Private Working Set** | **34.9 MB** (`0%` CPU · 典型 `35–85 MB`) | 网页标签 + JS 引擎 + 媒体栈 | 内嵌 Chromium + 音频进程 |
-| **下载体积** | **9.18–11.62 MiB** | 完整浏览器 | ~80–150+ MiB |
-| **内嵌浏览器内核** | **否** | 是 | 是 |
+| **正在播放（最小化至托盘）— Private Working Set** | **3.9 MB** (`0%` CPU) | **246+ MB** *（仅计 WebView2 进程）* | **286 MB** |
+| **正在播放（窗口打开）— Private Working Set** | **34.9 MB** (`0%` CPU · 典型 `35–85 MB`) | **246+ MB** *（仅计 WebView2 进程）* | **286 MB** |
+| **下载 / 安装包体积** | **10.9 MiB** (`.exe`) · **9.18 MiB** (AppImage) · **11.62 MiB** (`.dmg`) | **~43 MB** 便携版 · **~220 MB** 安装包 | 完整浏览器 |
+| **内嵌浏览器内核** | **否** | 是（WebView2 / Chromium） | 是 |
 
 | 状态 | Windows 11 任务管理器（`v1.8.2` · 内存列 / Private Working Set） |
 | :--- | :--- |

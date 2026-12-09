@@ -64,10 +64,15 @@ Record these fields alongside any published benchmark table:
 
 ## 4. Measured Results Table
 
-> **Status:** MotlySCL `v1.8.2` **Private Working Set** figures below are verified Windows 11 Task Manager captures (`docs/ram-tray.png`, `docs/ram-playing.png`). **Private Bytes (Commit Size)** and side-by-side **Chrome** medians remain marked `[NEEDS FRESH v1.8.x MEASUREMENT]` pending a full 3-run `.\scripts\bench-memory.ps1` capture on the same Windows 11 host.
+<p align="center">
+  <img src="ram-comparison.png" alt="MotlySCL memory and binary size comparison chart (3.9 MB tray / 34.9 MB window vs 246+ MB WebView2 and 286 MB browser tab)" width="100%" />
+</p>
 
-| App & Scenario | Private Working Set (Task Manager) | Private Bytes (Commit Size) | Avg CPU | Process Count |
+> **Status:** All **Private Working Set** figures below are measured directly on the same Windows 11 PC via Task Manager (*Memory* column) during active SoundCloud playback (`docs/ram-tray.png`, `docs/ram-playing.png`, `docs/ram-comparison.png`). **Private Bytes (Commit Size)** remain marked `[NEEDS FRESH v1.8.x MEASUREMENT]` pending a full 3-run `.\scripts\bench-memory.ps1` CSV run.
+
+| App & Scenario | Private Working Set (Task Manager) | Private Bytes (Commit Size) | Avg CPU | Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| **MotlySCL (`v1.8.2`) — Playing (Minimized to Tray)** | **3.9 MB** *(Windows 11 Task Manager capture)* | `[NEEDS FRESH v1.8.x MEASUREMENT]` | `0%` | `1` |
-| **MotlySCL (`v1.8.2`) — Playing (Window Open)** | **34.9 MB** *(Windows 11 Task Manager capture)* | `[NEEDS FRESH v1.8.x MEASUREMENT]` | `0%` | `1` |
-| **Chrome (1 SoundCloud Tab) — Playing** | `[NEEDS FRESH v1.8.x MEASUREMENT]` | `[NEEDS FRESH v1.8.x MEASUREMENT]` | `[NEEDS FRESH v1.8.x MEASUREMENT]` | `[NEEDS FRESH v1.8.x MEASUREMENT]` |
+| **MotlySCL (`v1.8.2`) — Playing (Minimized to Tray)** | **3.9 MB** *(73× less than browser tab; 89% freed vs open window)* | `[NEEDS FRESH v1.8.x MEASUREMENT]` | `0%` | Single native process (`10.9 MiB` `.exe`) |
+| **MotlySCL (`v1.8.2`) — Playing (Window Open)** | **34.9 MB** *(8.2× less than browser tab)* | `[NEEDS FRESH v1.8.x MEASUREMENT]` | `0%` | Single native process |
+| **WebView2-based SoundCloud Client — Playing** | **246+ MB** *(WebView2 renderer processes only)* | `[NEEDS FRESH v1.8.x MEASUREMENT]` | — | Excludes host app process (~43 MB portable / ~220 MB installer) |
+| **SoundCloud Web Tab (Browser) — Playing** | **286 MB** | `[NEEDS FRESH v1.8.x MEASUREMENT]` | — | Standard browser tab playing SoundCloud |

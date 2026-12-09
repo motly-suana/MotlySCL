@@ -63,12 +63,16 @@ irm https://motlysuana.org/install.ps1 | iex
 
 ## Speicherverbrauch & Footprint
 
-| Kennzahl | **MotlySCL (`v1.8.2`)** | Chrome (1 SoundCloud-Tab) | Electron- / WebView2-Wrapper |
+<p align="center">
+  <img src="../ram-comparison.png" alt="MotlySCL verbraucht 73× weniger RAM als ein Browser-Tab — 3.9 MB im Tray / 34.9 MB geöffnet vs. 246+ MB WebView2 und 286 MB Browser-Tab" width="100%" />
+</p>
+
+| Kennzahl | **MotlySCL (`v1.8.2`)** | WebView2-SoundCloud-Client | SoundCloud Web (Browser-Tab) |
 | :--- | :--- | :--- | :--- |
-| **Wiedergabe (Im System-Tray minimiert) — Private Working Set** | **3.9 MB** (`0%` CPU) | Browser bleibt im Speicher *(siehe [`BENCHMARKS.md`](../BENCHMARKS.md))* | Eingebettete Runtime bleibt aktiv |
-| **Wiedergabe (Fenster geöffnet) — Private Working Set** | **34.9 MB** (`0%` CPU · typisch `35–85 MB`) | Browser-Tab + JS-VM + Media-Stack | Eingebettetes Chromium + Audio-Prozess |
-| **Download-Größe** | **9.18–11.62 MiB** | Vollständiger Browser | ~80–150+ MiB |
-| **Eingebettete Browser-Engine** | **Nein** | Ja | Ja |
+| **Wiedergabe (Im System-Tray minimiert) — Private Working Set** | **3.9 MB** (`0%` CPU) | **246+ MB** *(nur WebView2-Prozesse)* | **286 MB** |
+| **Wiedergabe (Fenster geöffnet) — Private Working Set** | **34.9 MB** (`0%` CPU · typisch `35–85 MB`) | **246+ MB** *(nur WebView2-Prozesse)* | **286 MB** |
+| **Download- / Paketgröße** | **10.9 MiB** (`.exe`) · **9.18 MiB** (AppImage) · **11.62 MiB** (`.dmg`) | **~43 MB** portabel · **~220 MB** Installer | Vollständiger Browser |
+| **Eingebettete Browser-Engine** | **Nein** | Ja (WebView2 / Chromium) | Ja |
 
 | Zustand | Windows 11 Task-Manager (`v1.8.2` · Arbeitsspeicher / Private Working Set) |
 | :--- | :--- |

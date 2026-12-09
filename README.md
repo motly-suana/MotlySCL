@@ -63,12 +63,16 @@ irm https://motlysuana.org/install.ps1 | iex
 
 ## Memory & Footprint
 
-| Metric | **MotlySCL (`v1.8.2`)** | Chrome (1 SoundCloud Tab) | Electron / WebView2 Wrappers |
+<p align="center">
+  <img src="docs/ram-comparison.png" alt="MotlySCL uses 73x less RAM than a browser tab — 3.9 MB tray / 34.9 MB open vs 246+ MB WebView2 and 286 MB browser tab" width="100%" />
+</p>
+
+| Metric | **MotlySCL (`v1.8.2`)** | WebView2 SoundCloud Client | SoundCloud Web (Browser Tab) |
 | :--- | :--- | :--- | :--- |
-| **Playing (Minimized to Tray) — Private Working Set** | **3.9 MB** (`0%` CPU) | Browser stays resident *(see [`BENCHMARKS.md`](docs/BENCHMARKS.md))* | Embedded runtime stays resident |
-| **Playing (Window Open) — Private Working Set** | **34.9 MB** (`0%` CPU · typically `35–85 MB`) | Browser tab + JS VM + media stack | Embedded Chromium + audio process |
-| **Download Size** | **9.18–11.62 MiB** | Full browser | ~80–150+ MiB |
-| **Embedded Browser Engine** | **No** | Yes | Yes |
+| **Playing (Minimized to Tray) — Private Working Set** | **3.9 MB** (`0%` CPU) | **246+ MB** *(WebView2 renderer only)* | **286 MB** |
+| **Playing (Window Open) — Private Working Set** | **34.9 MB** (`0%` CPU · typically `35–85 MB`) | **246+ MB** *(WebView2 renderer only)* | **286 MB** |
+| **Download / Package Size** | **10.9 MiB** (`.exe`) · **9.18 MiB** (AppImage) · **11.62 MiB** (`.dmg`) | **~43 MB** portable · **~220 MB** installer | Full browser |
+| **Embedded Browser Engine** | **No** | Yes (WebView2 / Chromium) | Yes |
 
 | State | Windows 11 Task Manager (`v1.8.2` · Memory / Private Working Set) |
 | :--- | :--- |
