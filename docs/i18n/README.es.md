@@ -65,18 +65,17 @@ irm https://motlysuana.org/install.ps1 | iex
 
 | Métrica | **MotlySCL (`v1.8.2`)** | Chrome (1 pestaña SoundCloud) | Apps Electron / WebView2 |
 | :--- | :--- | :--- | :--- |
-| **Reproduciendo (Minimizado en bandeja) — Private Working Set** | **~5 MB** (`0%` CPU) *(mediana `v1.8.x`: `[NEEDS FRESH v1.8.x MEASUREMENT]`)* | `[NEEDS FRESH v1.8.x MEASUREMENT]` | `[NEEDS FRESH v1.8.x MEASUREMENT]` |
-| **Reproduciendo (Ventana abierta) — Private Working Set** | **~35–85 MB** *(mediana `v1.8.x`: `[NEEDS FRESH v1.8.x MEASUREMENT]`)* | `[NEEDS FRESH v1.8.x MEASUREMENT]` | `[NEEDS FRESH v1.8.x MEASUREMENT]` |
-| **Reproduciendo (Minimizado en bandeja) — Private Bytes (Commit Size)** | `[NEEDS FRESH v1.8.x MEASUREMENT]` | `[NEEDS FRESH v1.8.x MEASUREMENT]` | `[NEEDS FRESH v1.8.x MEASUREMENT]` |
+| **Reproduciendo (Minimizado en bandeja) — Private Working Set** | **3.9 MB** (`0%` CPU) | El navegador sigue residente *(ver [`BENCHMARKS.md`](../BENCHMARKS.md))* | Runtime embebido en segundo plano |
+| **Reproduciendo (Ventana abierta) — Private Working Set** | **34.9 MB** (`0%` CPU · típico `35–85 MB`) | Pestaña web + JS VM + pila multimedia | Chromium embebido + proceso de audio |
 | **Tamaño de descarga** | **9.18–11.62 MiB** | Navegador completo | ~80–150+ MiB |
 | **Motor de navegador embebido** | **No** | Sí | Sí |
 
-| Estado | Captura del Administrador de tareas de Windows *(referencia `v1.6.0` — medición `v1.8.x` pendiente)* |
+| Estado | Administrador de tareas de Windows 11 (`v1.8.2` · Memoria / Private Working Set) |
 | :--- | :--- |
-| **Reproduciendo (Minimizado en bandeja)** (`5.2 MB` · `0%` CPU) | <img src="../ram-tray.png" alt="Uso de RAM de MotlySCL reproduciendo minimizado en bandeja: 5.2 MB, 0% CPU" width="686" /> |
-| **Reproduciendo (Ventana abierta)** (`35.2 MB` · `0%` CPU) | <img src="../ram-playing.png" alt="Uso de RAM de MotlySCL reproduciendo con ventana abierta: 35.2 MB, 0% CPU" width="685" /> |
+| **Reproduciendo (Minimizado en bandeja)** (`3.9 MB` · `0%` CPU) | <img src="../ram-tray.png" alt="Uso de RAM de MotlySCL reproduciendo minimizado en bandeja: 3.9 MB, 0% CPU" width="713" /> |
+| **Reproduciendo (Ventana abierta)** (`34.9 MB` · `0%` CPU) | <img src="../ram-playing.png" alt="Uso de RAM de MotlySCL reproduciendo con ventana abierta: 34.9 MB, 0% CPU" width="723" /> |
 
-> **Nota sobre la metodología:** La columna *Memoria* del Administrador de tareas de Windows muestra el **Private Working Set**, no los **Private Bytes (Commit Size)**. Al ocultarse en la bandeja, MotlySCL libera todas las texturas GPU, iconos y atlas de fuentes pesadas, duerme el hilo de interfaz y recorta el working set del sistema — reduciendo el Private Working Set a ~5 MB mientras el Private Commit permanece más alto. Metodología completa y script reproducible en [`docs/BENCHMARKS.md`](../BENCHMARKS.md) y [`scripts/bench-memory.ps1`](../../scripts/bench-memory.ps1).
+> **Nota sobre la medición:** Las cifras provienen del Administrador de tareas de Windows 11 (*Memoria* = **Private Working Set**). Los **Private Bytes (Commit Size)** permanecen más altos tras recortar el working set; la metodología completa, el desglose de Private Commit y el script reproducible frente a navegadores están en [`docs/BENCHMARKS.md`](../BENCHMARKS.md) y [`scripts/bench-memory.ps1`](../../scripts/bench-memory.ps1).
 
 ---
 

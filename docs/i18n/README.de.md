@@ -65,18 +65,17 @@ irm https://motlysuana.org/install.ps1 | iex
 
 | Kennzahl | **MotlySCL (`v1.8.2`)** | Chrome (1 SoundCloud-Tab) | Electron- / WebView2-Wrapper |
 | :--- | :--- | :--- | :--- |
-| **Wiedergabe (Im System-Tray minimiert) — Private Working Set** | **~5 MB** (`0%` CPU) *(neuer `v1.8.x`-Median: `[NEEDS FRESH v1.8.x MEASUREMENT]`)* | `[NEEDS FRESH v1.8.x MEASUREMENT]` | `[NEEDS FRESH v1.8.x MEASUREMENT]` |
-| **Wiedergabe (Fenster geöffnet) — Private Working Set** | **~35–85 MB** *(neuer `v1.8.x`-Median: `[NEEDS FRESH v1.8.x MEASUREMENT]`)* | `[NEEDS FRESH v1.8.x MEASUREMENT]` | `[NEEDS FRESH v1.8.x MEASUREMENT]` |
-| **Wiedergabe (Im System-Tray minimiert) — Private Bytes (Commit Size)** | `[NEEDS FRESH v1.8.x MEASUREMENT]` | `[NEEDS FRESH v1.8.x MEASUREMENT]` | `[NEEDS FRESH v1.8.x MEASUREMENT]` |
+| **Wiedergabe (Im System-Tray minimiert) — Private Working Set** | **3.9 MB** (`0%` CPU) | Browser bleibt im Speicher *(siehe [`BENCHMARKS.md`](../BENCHMARKS.md))* | Eingebettete Runtime bleibt aktiv |
+| **Wiedergabe (Fenster geöffnet) — Private Working Set** | **34.9 MB** (`0%` CPU · typisch `35–85 MB`) | Browser-Tab + JS-VM + Media-Stack | Eingebettetes Chromium + Audio-Prozess |
 | **Download-Größe** | **9.18–11.62 MiB** | Vollständiger Browser | ~80–150+ MiB |
 | **Eingebettete Browser-Engine** | **Nein** | Ja | Ja |
 
-| Zustand | Windows Task-Manager-Aufnahme *(Baseline `v1.6.0` — neue `v1.8.x`-Messung ausstehend)* |
+| Zustand | Windows 11 Task-Manager (`v1.8.2` · Arbeitsspeicher / Private Working Set) |
 | :--- | :--- |
-| **Wiedergabe (Im System-Tray minimiert)** (`5.2 MB` · `0%` CPU) | <img src="../ram-tray.png" alt="MotlySCL Task Manager RAM bei Wiedergabe im System-Tray: 5.2 MB, 0% CPU" width="686" /> |
-| **Wiedergabe (Fenster geöffnet)** (`35.2 MB` · `0%` CPU) | <img src="../ram-playing.png" alt="MotlySCL Task Manager RAM bei Wiedergabe mit geöffnetem Fenster: 35.2 MB, 0% CPU" width="685" /> |
+| **Wiedergabe (Im System-Tray minimiert)** (`3.9 MB` · `0%` CPU) | <img src="../ram-tray.png" alt="MotlySCL Task Manager RAM bei Wiedergabe im System-Tray: 3.9 MB, 0% CPU" width="713" /> |
+| **Wiedergabe (Fenster geöffnet)** (`34.9 MB` · `0%` CPU) | <img src="../ram-playing.png" alt="MotlySCL Task Manager RAM bei Wiedergabe mit geöffnetem Fenster: 34.9 MB, 0% CPU" width="723" /> |
 
-> **Transparenz-Hinweis zur Messung:** Die Spalte *Arbeitsspeicher* im Windows Task-Manager zeigt das **Private Working Set**, nicht die **Private Bytes (Commit Size)**. Beim Minimieren in den Tray gibt MotlySCL alle GPU-Texturen, Icons und großen Schrift-Atlanten frei, legt den UI-Thread schlafen und trimmt das OS-Working-Set — dadurch sinkt das Private Working Set auf ~5 MB, während der Private Commit höher bleibt. Vollständige Methodik und das reproduzierbare Windows-Skript findest du in [`docs/BENCHMARKS.md`](../BENCHMARKS.md) und [`scripts/bench-memory.ps1`](../../scripts/bench-memory.ps1).
+> **Hinweis zur Messung:** Die Werte stammen aus dem Windows 11 Task-Manager (*Arbeitsspeicher* = **Private Working Set**). **Private Bytes (Commit Size)** bleiben nach dem OS-Working-Set-Trim höher; vollständige Methodik, Private-Commit-Aufschlüsselung und das reproduzierbare Vergleichsskript stehen in [`docs/BENCHMARKS.md`](../BENCHMARKS.md) und [`scripts/bench-memory.ps1`](../../scripts/bench-memory.ps1).
 
 ---
 

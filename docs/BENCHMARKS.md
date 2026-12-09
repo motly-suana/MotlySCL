@@ -64,10 +64,10 @@ Record these fields alongside any published benchmark table:
 
 ## 4. Measured Results Table
 
-> **[NEEDS FRESH v1.8.x MEASUREMENT]:** Run `.\scripts\bench-memory.ps1` on a Windows 11 test machine and paste the verified medians below (replacing the legacy `v1.6.0` Task Manager captures).
+> **Status:** MotlySCL `v1.8.2` **Private Working Set** figures below are verified Windows 11 Task Manager captures (`docs/ram-tray.png`, `docs/ram-playing.png`). **Private Bytes (Commit Size)** and side-by-side **Chrome** medians remain marked `[NEEDS FRESH v1.8.x MEASUREMENT]` pending a full 3-run `.\scripts\bench-memory.ps1` capture on the same Windows 11 host.
 
 | App & Scenario | Private Working Set (Task Manager) | Private Bytes (Commit Size) | Avg CPU | Process Count |
 | :--- | :--- | :--- | :--- | :--- |
-| **MotlySCL (`v1.8.x`) — Playing (Minimized to Tray)** | `[NEEDS FRESH v1.8.x MEASUREMENT]` *(v1.6.0 capture: 5.2 MB)* | `[NEEDS FRESH v1.8.x MEASUREMENT]` | `0.0%` | `1` |
-| **MotlySCL (`v1.8.x`) — Playing (Window Open)** | `[NEEDS FRESH v1.8.x MEASUREMENT]` *(v1.6.0 capture: 35.2 MB)* | `[NEEDS FRESH v1.8.x MEASUREMENT]` | `[NEEDS FRESH v1.8.x MEASUREMENT]` | `1` |
+| **MotlySCL (`v1.8.2`) — Playing (Minimized to Tray)** | **3.9 MB** *(Windows 11 Task Manager capture)* | `[NEEDS FRESH v1.8.x MEASUREMENT]` | `0%` | `1` |
+| **MotlySCL (`v1.8.2`) — Playing (Window Open)** | **34.9 MB** *(Windows 11 Task Manager capture)* | `[NEEDS FRESH v1.8.x MEASUREMENT]` | `0%` | `1` |
 | **Chrome (1 SoundCloud Tab) — Playing** | `[NEEDS FRESH v1.8.x MEASUREMENT]` | `[NEEDS FRESH v1.8.x MEASUREMENT]` | `[NEEDS FRESH v1.8.x MEASUREMENT]` | `[NEEDS FRESH v1.8.x MEASUREMENT]` |

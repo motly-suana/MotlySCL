@@ -65,18 +65,17 @@ irm https://motlysuana.org/install.ps1 | iex
 
 | 指标 | **MotlySCL (`v1.8.2`)** | Chrome（单个 SoundCloud 标签页） | Electron / WebView2 封装应用 |
 | :--- | :--- | :--- | :--- |
-| **正在播放（最小化至托盘）— Private Working Set** | **~5 MB** (`0%` CPU) *（`v1.8.x` 新实测：`[NEEDS FRESH v1.8.x MEASUREMENT]`）* | `[NEEDS FRESH v1.8.x MEASUREMENT]` | `[NEEDS FRESH v1.8.x MEASUREMENT]` |
-| **正在播放（窗口打开）— Private Working Set** | **~35–85 MB** *（`v1.8.x` 新实测：`[NEEDS FRESH v1.8.x MEASUREMENT]`）* | `[NEEDS FRESH v1.8.x MEASUREMENT]` | `[NEEDS FRESH v1.8.x MEASUREMENT]` |
-| **正在播放（最小化至托盘）— Private Bytes（提交大小）** | `[NEEDS FRESH v1.8.x MEASUREMENT]` | `[NEEDS FRESH v1.8.x MEASUREMENT]` | `[NEEDS FRESH v1.8.x MEASUREMENT]` |
+| **正在播放（最小化至托盘）— Private Working Set** | **3.9 MB** (`0%` CPU) | 浏览器进程常驻后台 *（详见 [`BENCHMARKS.md`](../BENCHMARKS.md)）* | 内嵌运行时常驻后台 |
+| **正在播放（窗口打开）— Private Working Set** | **34.9 MB** (`0%` CPU · 典型 `35–85 MB`) | 网页标签 + JS 引擎 + 媒体栈 | 内嵌 Chromium + 音频进程 |
 | **下载体积** | **9.18–11.62 MiB** | 完整浏览器 | ~80–150+ MiB |
 | **内嵌浏览器内核** | **否** | 是 | 是 |
 
-| 状态 | Windows 任务管理器实测截图 *（`v1.6.0` 基线 — 待补采 `v1.8.x` 新图）* |
+| 状态 | Windows 11 任务管理器（`v1.8.2` · 内存列 / Private Working Set） |
 | :--- | :--- |
-| **正在播放（最小化至托盘）** (`5.2 MB` · `0%` CPU) | <img src="../ram-tray.png" alt="MotlySCL 正在播放（最小化至托盘）内存占用：5.2 MB，0% CPU" width="686" /> |
-| **正在播放（窗口打开）** (`35.2 MB` · `0%` CPU) | <img src="../ram-playing.png" alt="MotlySCL 正在播放（窗口打开）内存占用：35.2 MB，0% CPU" width="685" /> |
+| **正在播放（最小化至托盘）** (`3.9 MB` · `0%` CPU) | <img src="../ram-tray.png" alt="MotlySCL 正在播放（最小化至托盘）内存占用：3.9 MB，0% CPU" width="713" /> |
+| **正在播放（窗口打开）** (`34.9 MB` · `0%` CPU) | <img src="../ram-playing.png" alt="MotlySCL 正在播放（窗口打开）内存占用：34.9 MB，0% CPU" width="723" /> |
 
-> **测试方法透明说明：** Windows 任务管理器的「内存」列显示的是 **Private Working Set（专用工作集）**，而不是 **Private Bytes（提交大小）**。最小化到托盘时，MotlySCL 会释放全部 GPU 纹理、图标和大型字体图集，挂起界面线程并整理系统工作集 —— 使 Private Working Set 降至约 ~5 MB，而 Private Commit 仍会高于此值。完整测试方法与可复现的 Windows 测量脚本见 [`docs/BENCHMARKS.md`](../BENCHMARKS.md) 和 [`scripts/bench-memory.ps1`](../../scripts/bench-memory.ps1)。
+> **测量说明：** 以上数据均来自 Windows 11 任务管理器（*内存*列 = **Private Working Set**）。操作系统修剪工作集后，**Private Bytes（提交大小）**仍会高于 Private Working Set；完整测试方法、Private Commit 说明及与浏览器的可复现对比脚本见 [`docs/BENCHMARKS.md`](../BENCHMARKS.md) 和 [`scripts/bench-memory.ps1`](../../scripts/bench-memory.ps1)。
 
 ---
 

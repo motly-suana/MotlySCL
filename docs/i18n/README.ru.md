@@ -65,18 +65,17 @@ irm https://motlysuana.org/install.ps1 | iex
 
 | Показатель | **MotlySCL (`v1.8.2`)** | Chrome (1 вкладка SoundCloud) | Обёртки Electron / WebView2 |
 | :--- | :--- | :--- | :--- |
-| **Воспроизведение (Свёрнут в трей) — Private Working Set** | **~5 МБ** (`0%` CPU) *(свежая медиана `v1.8.x`: `[NEEDS FRESH v1.8.x MEASUREMENT]`)* | `[NEEDS FRESH v1.8.x MEASUREMENT]` | `[NEEDS FRESH v1.8.x MEASUREMENT]` |
-| **Воспроизведение (Окно открыто) — Private Working Set** | **~35–85 МБ** *(свежая медиана `v1.8.x`: `[NEEDS FRESH v1.8.x MEASUREMENT]`)* | `[NEEDS FRESH v1.8.x MEASUREMENT]` | `[NEEDS FRESH v1.8.x MEASUREMENT]` |
-| **Воспроизведение (Свёрнут в трей) — Private Bytes (Commit Size)** | `[NEEDS FRESH v1.8.x MEASUREMENT]` | `[NEEDS FRESH v1.8.x MEASUREMENT]` | `[NEEDS FRESH v1.8.x MEASUREMENT]` |
+| **Воспроизведение (Свёрнут в трей) — Private Working Set** | **3.9 МБ** (`0%` CPU) | Браузер остаётся в памяти *(см. [`BENCHMARKS.md`](../BENCHMARKS.md))* | Встроенный runtime работает в фоне |
+| **Воспроизведение (Окно открыто) — Private Working Set** | **34.9 МБ** (`0%` CPU · обычно `35–85 МБ`) | Вкладка + JS VM + медиастек | Встроенный Chromium + аудиопроцесс |
 | **Размер загрузки** | **9.18–11.62 MiB** | Полный браузер | ~80–150+ MiB |
 | **Встроенный движок браузера** | **Нет** | Да | Да |
 
-| Состояние | Скриншот Диспетчера задач Windows *(замер `v1.6.0` — обновлённый замер `v1.8.x` ожидается)* |
+| Состояние | Диспетчер задач Windows 11 (`v1.8.2` · Память / Private Working Set) |
 | :--- | :--- |
-| **Воспроизведение (Свёрнут в трей)** (`5.2 MB` · `0%` CPU) | <img src="../ram-tray.png" alt="Память MotlySCL при воспроизведении в трее: 5.2 MB, 0% CPU" width="686" /> |
-| **Воспроизведение (Окно открыто)** (`35.2 MB` · `0%` CPU) | <img src="../ram-playing.png" alt="Память MotlySCL при воспроизведении с открытым окном: 35.2 MB, 0% CPU" width="685" /> |
+| **Воспроизведение (Свёрнут в трей)** (`3.9 MB` · `0%` CPU) | <img src="../ram-tray.png" alt="Память MotlySCL при воспроизведении в трее: 3.9 MB, 0% CPU" width="713" /> |
+| **Воспроизведение (Окно открыто)** (`34.9 MB` · `0%` CPU) | <img src="../ram-playing.png" alt="Память MotlySCL при воспроизведении с открытым окном: 34.9 MB, 0% CPU" width="723" /> |
 
-> **Честное примечание о методике:** Столбец *Память* в Диспетчере задач Windows показывает **Private Working Set**, а не **Private Bytes (Commit Size)**. При сворачивании в трей MotlySCL освобождает все GPU-текстуры, иконки и тяжёлые атласы шрифтов, усыпляет UI-поток и сокращает рабочий набор ОС — благодаря чему Private Working Set падает до ~5 МБ, тогда как Private Commit остаётся выше. Полная методика и воспроизводимый скрипт для Windows находятся в [`docs/BENCHMARKS.md`](../BENCHMARKS.md) и [`scripts/bench-memory.ps1`](../../scripts/bench-memory.ps1).
+> **Примечание о замере:** Значения выше сняты в Диспетчере задач Windows 11 (столбец *Память* = **Private Working Set**). **Private Bytes (Commit Size)** остаются выше после сжатия рабочего набора ОС; полная методика, таблица Private Commit и воспроизводимый скрипт сравнения с браузером находятся в [`docs/BENCHMARKS.md`](../BENCHMARKS.md) и [`scripts/bench-memory.ps1`](../../scripts/bench-memory.ps1).
 
 ---
 

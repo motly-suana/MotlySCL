@@ -65,18 +65,17 @@ irm https://motlysuana.org/install.ps1 | iex
 
 | Chỉ số | **MotlySCL (`v1.8.2`)** | Chrome (1 tab SoundCloud) | Ứng dụng Electron / WebView2 |
 | :--- | :--- | :--- | :--- |
-| **Đang phát nhạc (Thu gọn xuống Tray) — Private Working Set** | **~5 MB** (`0%` CPU) *(số đo mới `v1.8.x`: `[NEEDS FRESH v1.8.x MEASUREMENT]`)* | `[NEEDS FRESH v1.8.x MEASUREMENT]` | `[NEEDS FRESH v1.8.x MEASUREMENT]` |
-| **Đang phát nhạc (Mở cửa sổ) — Private Working Set** | **~35–85 MB** *(số đo mới `v1.8.x`: `[NEEDS FRESH v1.8.x MEASUREMENT]`)* | `[NEEDS FRESH v1.8.x MEASUREMENT]` | `[NEEDS FRESH v1.8.x MEASUREMENT]` |
-| **Đang phát nhạc (Thu gọn xuống Tray) — Private Bytes (Commit Size)** | `[NEEDS FRESH v1.8.x MEASUREMENT]` | `[NEEDS FRESH v1.8.x MEASUREMENT]` | `[NEEDS FRESH v1.8.x MEASUREMENT]` |
+| **Đang phát nhạc (Thu gọn xuống Tray) — Private Working Set** | **3.9 MB** (`0%` CPU) | Trình duyệt vẫn thường trực *(xem [`BENCHMARKS.md`](docs/BENCHMARKS.md))* | Runtime nhúng vẫn chạy nền |
+| **Đang phát nhạc (Mở cửa sổ) — Private Working Set** | **34.9 MB** (`0%` CPU · thường `35–85 MB`) | Tab web + JS VM + media stack | Chromium nhúng + tiến trình âm thanh |
 | **Dung lượng tải về** | **9.18–11.62 MiB** | Cần cả trình duyệt | ~80–150+ MiB |
 | **Chạy nhân trình duyệt bên trong** | **Không** | Có | Có |
 
-| Trạng thái | Ảnh chụp Task Manager Windows *(mốc `v1.6.0` — chờ cập nhật bản đo `v1.8.x`)* |
+| Trạng thái | Windows 11 Task Manager (`v1.8.2` · cột Memory / Private Working Set) |
 | :--- | :--- |
-| **Đang phát nhạc (Thu gọn xuống Tray)** (`5.2 MB` · `0%` CPU) | <img src="docs/ram-tray.png" alt="MotlySCL Task Manager RAM khi đang phát nhạc (thu gọn xuống Tray): 5.2 MB, 0% CPU" width="686" /> |
-| **Đang phát nhạc (Mở cửa sổ)** (`35.2 MB` · `0%` CPU) | <img src="docs/ram-playing.png" alt="MotlySCL Task Manager RAM khi đang phát nhạc (mở cửa sổ): 35.2 MB, 0% CPU" width="685" /> |
+| **Đang phát nhạc (Thu gọn xuống Tray)** (`3.9 MB` · `0%` CPU) | <img src="docs/ram-tray.png" alt="MotlySCL Task Manager RAM khi đang phát nhạc (thu gọn xuống Tray): 3.9 MB, 0% CPU" width="713" /> |
+| **Đang phát nhạc (Mở cửa sổ)** (`34.9 MB` · `0%` CPU) | <img src="docs/ram-playing.png" alt="MotlySCL Task Manager RAM khi đang phát nhạc (mở cửa sổ): 34.9 MB, 0% CPU" width="723" /> |
 
-> **Ghi chú minh bạch về cách đo:** Cột *Memory* của Windows Task Manager hiển thị **Private Working Set**, không phải **Private Bytes (Commit Size)**. Khi ẩn xuống khay hệ thống, MotlySCL giải phóng toàn bộ texture GPU, icon và font atlas nặng, đưa luồng UI vào trạng thái ngủ và cắt gọn working set — giúp Private Working Set giảm xuống ~5 MB trong khi Private Commit vẫn lớn hơn cho tới khi hệ điều hành thu hồi. Xem chi tiết phương pháp đo và script tự kiểm chứng tại [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) và [`scripts/bench-memory.ps1`](scripts/bench-memory.ps1).
+> **Ghi chú cách đo:** Số liệu trên đo trực tiếp bằng Windows 11 Task Manager (cột *Memory* = **Private Working Set**). **Private Bytes (Commit Size)** sẽ cao hơn Private Working Set sau khi hệ điều hành cắt gọn working set; phương pháp đo đầy đủ, bảng Private Commit và script so sánh với trình duyệt nằm tại [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) và [`scripts/bench-memory.ps1`](scripts/bench-memory.ps1).
 
 ---
 
