@@ -1,13 +1,14 @@
-//! Lock-free, zero-allocation real-time audio spectrum analyzer for Now Playing.
+//! Lock-free, lazy-allocated real-time audio spectrum analyzer for Now Playing.
 //!
 //! Design guardrails:
-//! - Opt-in via Settings -> Performance (`enable_audio_spectrum`).
+//! - Enabled by default in Full Experience and disabled in Ultra-Lite Mode.
 //! - Automatically disabled whenever the window is hidden to tray, minimized,
-//!   or Now Playing is closed: when `enabled == false`, [`SpectrumSource::next`]
-//!   is a bit-exact passthrough with 0 allocations and ~0% CPU overhead, and
-//!   all band atomics are cleared to `0.0`.
-//! - Uses a stack-inline 256-sample mono window and a 24-band log-spaced Goertzel
-//!   filter bank (`45 Hz .. 14 kHz`) updated every 256 frames (~5.8 ms at 44.1 kHz).
+//!   unfocused, paused, or Now Playing is closed: when `enabled == false`,
+//!   [`SpectrumSource`] drops its internal [`AnalyzerState`] (`Option::None` =
+//!   0 bytes of analysis buffers, 0 trig calls), passes samples through bit-exact
+//!   at ~0% CPU, and clears all published band atomics to `0.0`.
+//! - When active, uses a 256-sample mono Hann window and a 24-band log-spaced
+//!   Goertzel filter bank (`45 Hz .. 14 kHz`) updated every 256 frames (~5.8 ms).
 
 use std::f32::consts::TAU;
 use std::num::NonZero;
@@ -104,11 +105,7 @@ impl SpectrumTap {
     }
 }
 
-/// Real-time zero-allocation `rodio::Source` wrapper that taps audio samples into a [`SpectrumTap`].
-pub struct SpectrumSource<S: Source> {
-    inner: S,
-    tap: Arc<SpectrumTap>,
-    channels: usize,
+struct AnalyzerState {
     channel_idx: usize,
     frame_accum: f32,
     window: [f32; WINDOW_SIZE],
@@ -117,15 +114,11 @@ pub struct SpectrumSource<S: Source> {
     goertzel_coeff: [f32; SPECTRUM_BANDS],
     smoothed: [f32; SPECTRUM_BANDS],
     smoothed_energy: f32,
-    cached_enabled: bool,
-    check_counter: u8,
 }
 
-impl<S: Source> SpectrumSource<S> {
-    pub fn new(inner: S, tap: Arc<SpectrumTap>) -> Self {
-        let channels = inner.channels().get().max(1) as usize;
-        let sample_rate = inner.sample_rate().get().max(8_000) as f32;
-
+impl AnalyzerState {
+    fn new(sample_rate: u32) -> Self {
+        let sr = sample_rate.max(8_000) as f32;
         let mut hann = [0.0f32; WINDOW_SIZE];
         let denom = (WINDOW_SIZE - 1) as f32;
         for (i, slot) in hann.iter_mut().enumerate() {
@@ -133,18 +126,14 @@ impl<S: Source> SpectrumSource<S> {
         }
 
         let mut goertzel_coeff = [0.0f32; SPECTRUM_BANDS];
-        let nyquist = sample_rate * 0.48;
+        let nyquist = sr * 0.48;
         for (slot, &freq) in goertzel_coeff.iter_mut().zip(BAND_FREQS_HZ.iter()) {
             let f = freq.min(nyquist);
-            let omega = TAU * f / sample_rate;
+            let omega = TAU * f / sr;
             *slot = 2.0 * omega.cos();
         }
 
-        let cached_enabled = tap.is_enabled();
         Self {
-            inner,
-            tap,
-            channels,
             channel_idx: 0,
             frame_accum: 0.0,
             window: [0.0; WINDOW_SIZE],
@@ -153,18 +142,21 @@ impl<S: Source> SpectrumSource<S> {
             goertzel_coeff,
             smoothed: [0.0; SPECTRUM_BANDS],
             smoothed_energy: 0.0,
-            cached_enabled,
-            check_counter: 0,
         }
     }
 
-    fn analyze_window(&mut self) {
+    fn reset_window(&mut self) {
+        self.window_pos = 0;
+        self.channel_idx = 0;
+        self.frame_accum = 0.0;
+    }
+
+    fn analyze_window(&mut self, tap: &SpectrumTap) {
         let mut sum_sq = 0.0f32;
         for &s in &self.window {
             sum_sq += s * s;
         }
         let rms = (sum_sq / WINDOW_SIZE as f32).sqrt();
-        // Map RMS (~0.005 .. 0.35) to perceptual energy [0.0..1.0].
         let target_energy = ((rms * 3.2).powf(0.75)).clamp(0.0, 1.0);
         let e_alpha = if target_energy > self.smoothed_energy {
             0.35
@@ -186,16 +178,43 @@ impl<S: Source> SpectrumSource<S> {
             }
             let power = (s1 * s1 + s2 * s2 - coeff * s1 * s2).max(0.0);
             let mag = power.sqrt() * inv_n;
-            // Subtle high-frequency tilt so upper bands stay visually lively without clipping bass.
             let tilt = 1.0 + (b as f32 / SPECTRUM_BANDS as f32) * 1.4;
             let db = 20.0 * (mag * tilt + 1e-6).log10();
-            // Map -56 dB .. -6 dB -> 0.0 .. 1.0
             let norm = ((db + 56.0) / 50.0).clamp(0.0, 1.0);
             let alpha = if norm > self.smoothed[b] { 0.42 } else { 0.14 };
             self.smoothed[b] += alpha * (norm - self.smoothed[b]);
         }
 
-        self.tap.publish(&self.smoothed, self.smoothed_energy);
+        tap.publish(&self.smoothed, self.smoothed_energy);
+    }
+}
+
+/// Real-time `rodio::Source` wrapper that lazily allocates analysis state only while enabled
+/// and drops it immediately (`0 bytes`, bit-exact passthrough) whenever disabled or hidden.
+pub struct SpectrumSource<S: Source> {
+    inner: S,
+    tap: Arc<SpectrumTap>,
+    channels: usize,
+    sample_rate: u32,
+    analyzer: Option<Box<AnalyzerState>>,
+    cached_enabled: bool,
+    check_counter: u8,
+}
+
+impl<S: Source> SpectrumSource<S> {
+    pub fn new(inner: S, tap: Arc<SpectrumTap>) -> Self {
+        let channels = inner.channels().get().max(1) as usize;
+        let sample_rate = inner.sample_rate().get().max(8_000);
+        let cached_enabled = tap.is_enabled();
+        Self {
+            inner,
+            tap,
+            channels,
+            sample_rate,
+            analyzer: None,
+            cached_enabled,
+            check_counter: 0,
+        }
     }
 }
 
@@ -208,12 +227,8 @@ impl<S: Source> Iterator for SpectrumSource<S> {
 
         if self.check_counter == 0 {
             let now_enabled = self.tap.is_enabled();
-            if self.cached_enabled && !now_enabled {
-                self.smoothed.fill(0.0);
-                self.smoothed_energy = 0.0;
-                self.window_pos = 0;
-                self.channel_idx = 0;
-                self.frame_accum = 0.0;
+            if !now_enabled && self.analyzer.is_some() {
+                self.analyzer = None;
             }
             self.cached_enabled = now_enabled;
         }
@@ -223,18 +238,23 @@ impl<S: Source> Iterator for SpectrumSource<S> {
             return Some(s);
         }
 
+        let sr = self.sample_rate;
+        let state = self
+            .analyzer
+            .get_or_insert_with(|| Box::new(AnalyzerState::new(sr)));
+
         let clean = if s.is_finite() { s } else { 0.0 };
-        self.frame_accum += clean;
-        self.channel_idx += 1;
-        if self.channel_idx >= self.channels {
-            let mono = self.frame_accum / self.channels as f32;
-            self.frame_accum = 0.0;
-            self.channel_idx = 0;
-            self.window[self.window_pos] = mono;
-            self.window_pos += 1;
-            if self.window_pos >= WINDOW_SIZE {
-                self.window_pos = 0;
-                self.analyze_window();
+        state.frame_accum += clean;
+        state.channel_idx += 1;
+        if state.channel_idx >= self.channels {
+            let mono = state.frame_accum / self.channels as f32;
+            state.frame_accum = 0.0;
+            state.channel_idx = 0;
+            state.window[state.window_pos] = mono;
+            state.window_pos += 1;
+            if state.window_pos >= WINDOW_SIZE {
+                state.window_pos = 0;
+                state.analyze_window(&self.tap);
             }
         }
 
@@ -260,9 +280,9 @@ impl<S: Source> Source for SpectrumSource<S> {
     }
 
     fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
-        self.window_pos = 0;
-        self.channel_idx = 0;
-        self.frame_accum = 0.0;
+        if let Some(ref mut state) = self.analyzer {
+            state.reset_window();
+        }
         self.inner.try_seek(pos)
     }
 }
@@ -318,13 +338,18 @@ mod tests {
     }
 
     #[test]
-    fn disabled_spectrum_is_bit_exact_passthrough_with_zero_output() {
+    fn disabled_spectrum_is_bit_exact_passthrough_with_zero_allocation() {
         let tap = Arc::new(SpectrumTap::new());
         assert!(!tap.is_enabled());
 
         let expected: Vec<f32> = SineSource::new(440.0, 44_100, 1024).collect();
-        let src = SpectrumSource::new(SineSource::new(440.0, 44_100, 1024), tap.clone());
-        let actual: Vec<f32> = src.collect();
+        let mut src = SpectrumSource::new(SineSource::new(440.0, 44_100, 1024), tap.clone());
+        assert!(src.analyzer.is_none());
+        let actual: Vec<f32> = src.by_ref().collect();
+        assert!(
+            src.analyzer.is_none(),
+            "disabled source must never allocate analyzer"
+        );
         assert_eq!(actual, expected);
 
         let mut bands = [1.0f32; SPECTRUM_BANDS];
@@ -334,13 +359,14 @@ mod tests {
     }
 
     #[test]
-    fn enabled_spectrum_distinguishes_bass_from_treble_and_clears_on_disable() {
+    fn enabled_spectrum_distinguishes_bass_from_treble_and_drops_state_on_disable() {
         let tap = Arc::new(SpectrumTap::new());
         tap.set_enabled(true);
 
-        // Low 110 Hz sine should energize low bands (0..6) much more than high bands (16..24)
-        let bass_src = SpectrumSource::new(SineSource::new(110.0, 44_100, 4096), tap.clone());
-        for _ in bass_src {}
+        let mut bass_src = SpectrumSource::new(SineSource::new(110.0, 44_100, 4096), tap.clone());
+        for _ in bass_src.by_ref().take(3072) {}
+        assert!(bass_src.analyzer.is_some());
+
         let mut bass_bands = [0.0f32; SPECTRUM_BANDS];
         let bass_energy = tap.snapshot(&mut bass_bands);
         let low_avg: f32 = bass_bands[0..6].iter().sum::<f32>() / 6.0;
@@ -354,7 +380,19 @@ mod tests {
             "expected bass bands ({low_avg}) > high bands ({high_avg})"
         );
 
-        // High 6900 Hz sine (exact center of band 19) should strongly energize band 19 while sub-bass stays near 0
+        // Disabling drops the analyzer state on the next check interval and clears published bands
+        tap.set_enabled(false);
+        for _ in bass_src.by_ref().take(128) {}
+        assert!(
+            bass_src.analyzer.is_none(),
+            "disabling must free AnalyzerState immediately"
+        );
+        let energy_after = tap.snapshot(&mut bass_bands);
+        assert_eq!(energy_after, 0.0);
+        assert!(bass_bands.iter().all(|&b| b == 0.0));
+
+        // High 6900 Hz sine (exact center of band 19) should strongly energize band 19
+        tap.set_enabled(true);
         let treble_src = SpectrumSource::new(SineSource::new(6_900.0, 44_100, 4096), tap.clone());
         for _ in treble_src {}
         let mut treble_bands = [0.0f32; SPECTRUM_BANDS];
@@ -365,11 +403,5 @@ mod tests {
             peak_6900 > 0.7 && peak_6900 > t_low + 0.5,
             "expected 6.9 kHz band ({peak_6900}) >> low bands ({t_low})"
         );
-
-        // Disabling immediately clears all published levels
-        tap.set_enabled(false);
-        let energy_after = tap.snapshot(&mut treble_bands);
-        assert_eq!(energy_after, 0.0);
-        assert!(treble_bands.iter().all(|&b| b == 0.0));
     }
 }

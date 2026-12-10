@@ -143,13 +143,16 @@ impl MotlyApp {
     }
 
     pub(super) fn record_history(&mut self, track: Track) {
-        let wrapped_track = track.clone();
+        let should_log_wrapped = !self.config.is_ultra_lite();
+        let wrapped_track = should_log_wrapped.then(|| track.clone());
         record_recent_track(&mut self.recent_history, track);
         let _ = save_recent_history(&self.cfg_path, &self.recent_history);
-        let cfg_path = self.cfg_path.clone();
-        self.rt.spawn_blocking(move || {
-            crate::wrapped::record_play_on_disk(&cfg_path, &wrapped_track);
-        });
+        if let Some(wrapped_track) = wrapped_track {
+            let cfg_path = self.cfg_path.clone();
+            self.rt.spawn_blocking(move || {
+                crate::wrapped::record_play_on_disk(&cfg_path, &wrapped_track);
+            });
+        }
     }
 
     pub(super) fn persist_library_cache(&self) {
