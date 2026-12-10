@@ -235,6 +235,22 @@ impl GlState {
     }
 }
 
+const STARTUP_TRIM_DELAY: Duration = Duration::from_secs(4);
+
+fn compute_wait_deadline(
+    next_repaint: Option<Instant>,
+    startup_trim_at: Option<Instant>,
+    now: Instant,
+) -> Option<Instant> {
+    let earliest = match (next_repaint, startup_trim_at) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    earliest.map(|t| t.max(now + Duration::from_millis(8)))
+}
+
 struct ActiveRunner {
     // Declare `painter` BEFORE `gl_state` so Rust drops OpenGL resources before the GL context.
     painter: egui_glow::Painter,
@@ -244,6 +260,10 @@ struct ActiveRunner {
     viewport_info: ViewportInfo,
     app: Box<dyn NativeApp>,
     next_repaint: Option<Instant>,
+    /// One-shot post-startup working-set trim deadline (~4s after first frame) that evicts
+    /// one-shot OpenGL shader compiler, TLS cert setup, and startup JSON pages from the OS
+    /// working set without releasing visible textures or causing flicker.
+    startup_trim_at: Option<Instant>,
     redraw_queued: bool,
     first_frame_shown: bool,
     is_maximized: bool,
@@ -317,6 +337,7 @@ impl MotlyRunner {
         st.occluded = false;
         hidden.store(true, Ordering::Release);
         st.next_repaint = None;
+        st.startup_trim_at = None;
         st.redraw_queued = false;
 
         // Hide window first, release caches & trim RAM before parking at 0% CPU.
@@ -338,6 +359,7 @@ impl MotlyRunner {
         st.occluded = false;
         hidden.store(true, Ordering::Release);
         st.next_repaint = None;
+        st.startup_trim_at = None;
         st.redraw_queued = false;
 
         // Release GPU textures, heavy CJK fonts, and trim working set while keeping
@@ -599,6 +621,7 @@ impl MotlyRunner {
 
             if !st.first_frame_shown {
                 st.first_frame_shown = true;
+                st.startup_trim_at = Some(Instant::now() + STARTUP_TRIM_DELAY);
                 win.set_visible(true);
             }
 
@@ -730,6 +753,7 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             viewport_info,
             app,
             next_repaint: Some(Instant::now()),
+            startup_trim_at: None,
             redraw_queued: true,
             first_frame_shown: false,
             is_maximized: false,
@@ -755,16 +779,25 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             return;
         }
         if matches!(cause, StartCause::ResumeTimeReached { .. }) {
-            if st.occluded {
-                // macOS ignores/defers `window.request_redraw()` while occluded;
-                // arm an immediate non-GPU step for `about_to_wait` instead so
-                // background track auto-advance and async events never stall.
-                st.next_repaint = Some(Instant::now());
-            } else {
-                st.next_repaint = None;
-                if !st.redraw_queued {
-                    st.redraw_queued = true;
-                    st.gl_state.window.request_redraw();
+            let now = Instant::now();
+            let trim_only = st
+                .startup_trim_at
+                .is_some_and(|t| t <= now + Duration::from_millis(5))
+                && st
+                    .next_repaint
+                    .is_none_or(|r| r > now + Duration::from_millis(5));
+            if !trim_only {
+                if st.occluded {
+                    // macOS ignores/defers `window.request_redraw()` while occluded;
+                    // arm an immediate non-GPU step for `about_to_wait` instead so
+                    // background track auto-advance and async events never stall.
+                    st.next_repaint = Some(now);
+                } else {
+                    st.next_repaint = None;
+                    if !st.redraw_queued {
+                        st.redraw_queued = true;
+                        st.gl_state.window.request_redraw();
+                    }
                 }
             }
         }
@@ -955,8 +988,15 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             return;
         }
 
+        let now = Instant::now();
+        if let Some(trim_at) = st.startup_trim_at {
+            if now >= trim_at {
+                st.startup_trim_at = None;
+                crate::platform::trim_process_memory();
+            }
+        }
+
         if let Some(when) = st.next_repaint {
-            let now = Instant::now();
             if when <= now {
                 st.next_repaint = None;
                 if st.occluded {
@@ -968,13 +1008,18 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
                     st.gl_state.window.request_redraw();
                 }
                 if !event_loop.exiting() {
-                    event_loop.set_control_flow(ControlFlow::Wait);
+                    if let Some(target) = compute_wait_deadline(None, st.startup_trim_at, now) {
+                        event_loop.set_control_flow(ControlFlow::WaitUntil(target));
+                    } else {
+                        event_loop.set_control_flow(ControlFlow::Wait);
+                    }
                 }
-            } else {
-                // Keep reasonable minimum gap so tiny floating timers never hot-spin.
-                let target = when.max(now + Duration::from_millis(8));
-                event_loop.set_control_flow(ControlFlow::WaitUntil(target));
+                return;
             }
+        }
+
+        if let Some(target) = compute_wait_deadline(st.next_repaint, st.startup_trim_at, now) {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(target));
         } else {
             event_loop.set_control_flow(ControlFlow::Wait);
         }
@@ -1022,4 +1067,35 @@ pub fn run_native_app(
         return Err(err);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wait_deadline_picks_earliest_and_clamps_minimum_gap() {
+        let now = Instant::now();
+        assert_eq!(compute_wait_deadline(None, None, now), None);
+
+        let trim = now + Duration::from_secs(4);
+        assert_eq!(compute_wait_deadline(None, Some(trim), now), Some(trim));
+
+        let repaint = now + Duration::from_millis(250);
+        assert_eq!(
+            compute_wait_deadline(Some(repaint), Some(trim), now),
+            Some(repaint)
+        );
+
+        let trim_soon = now + Duration::from_millis(20);
+        assert_eq!(
+            compute_wait_deadline(Some(repaint), Some(trim_soon), now),
+            Some(trim_soon)
+        );
+
+        // Tiny sub-8ms timer is clamped so the event loop never hot-spins.
+        let tiny = now + Duration::from_millis(1);
+        let clamped = compute_wait_deadline(Some(tiny), None, now).unwrap();
+        assert!(clamped >= now + Duration::from_millis(8));
+    }
 }

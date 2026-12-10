@@ -48,7 +48,7 @@ use crate::artwork::{ArtworkCache, ArtworkPalette};
 use crate::audio::headless::compute_next_track_hint;
 use crate::audio::{
     list_output_devices, AudioEngine, EqParams, HeadlessController, MediaAction, MediaController,
-    PlayTrackRequest, SPECTRUM_BANDS,
+    PlayTrackRequest,
 };
 use crate::cast::{CastConnectionState, CastDevice, CastManager};
 use crate::config::{
@@ -682,7 +682,6 @@ impl MotlyApp {
             app.queue_drawer_open = d.queue_drawer_open;
             app.queue_drawer_recent_tab = d.queue_drawer_recent_tab;
             app.queue_page_recent_tab = d.queue_page_recent_tab;
-            app.config.enable_audio_spectrum = d.enable_audio_spectrum;
             app.shortcuts_open = d.shortcuts_open;
             app.current_quality = Some(d.quality);
             app.config.eq_enabled = d.eq_enabled;
@@ -825,7 +824,6 @@ impl MotlyApp {
     }
 
     fn release_idle_ui_resources(&mut self, ctx: &egui::Context) {
-        self.audio.set_spectrum_enabled(false);
         self.sync_headless();
         self.quick_audio_open = false;
         self.queue_drawer_open = false;
@@ -1087,9 +1085,6 @@ impl MotlyApp {
         set_backdrop_effects_enabled(self.config.enable_backdrop_effects);
         if !self.config.enable_backdrop_effects {
             self.backdrop.release_texture();
-        }
-        if !self.config.enable_audio_spectrum {
-            self.audio.set_spectrum_enabled(false);
         }
 
         self.artwork.set_mode(self.config.artwork_mode);
@@ -1612,7 +1607,10 @@ impl NativeApp for MotlyApp {
                 } else if self.queue_drawer_open {
                     self.queue_drawer_open = false;
                 } else if self.now_playing_open {
-                    self.now_playing_open = false;
+                    if self.now_playing_open && self.config.artwork_mode == ArtworkMode::Full {
+                    self.artwork.release_hero();
+                }
+                self.now_playing_open = false;
                 }
             } else if ctx.input(|i| {
                 i.key_pressed(egui::Key::Questionmark)
@@ -1681,7 +1679,6 @@ impl NativeApp for MotlyApp {
 
         // Compact Floating Miniplayer Mode (Card + Winamp Windowshade strip)
         if self.miniplayer_mode {
-            self.audio.set_spectrum_enabled(false);
             let _ = self.paint_backdrop(ctx, now, snap.is_playing, window_focused, art_url, 0.0);
             let mini_action = render_miniplayer(
                 ctx,
@@ -1842,6 +1839,9 @@ impl NativeApp for MotlyApp {
         }
         if bar_action.toggle_lyrics && self.config.enable_lyrics {
             if self.now_playing_open && self.show_lyrics {
+                if self.now_playing_open && self.config.artwork_mode == ArtworkMode::Full {
+                    self.artwork.release_hero();
+                }
                 self.now_playing_open = false;
             } else {
                 self.now_playing_open = true;
@@ -1924,6 +1924,9 @@ impl NativeApp for MotlyApp {
                 } else if tab != NavTab::Settings {
                     self.return_page = None;
                 }
+                if self.now_playing_open && self.config.artwork_mode == ArtworkMode::Full {
+                    self.artwork.release_hero();
+                }
                 self.now_playing_open = false;
                 let was_profile = self.profile_view_open;
                 self.profile_view_open = false;
@@ -2001,39 +2004,6 @@ impl NativeApp for MotlyApp {
         let can_delete_selected_playlist = self
             .selected_playlist_id
             .is_some_and(|id| self.imported_playlists.iter().any(|p| p.id == id));
-
-        let spectrum_live = self.config.enable_audio_spectrum
-            && self.now_playing_open
-            && snap.is_playing
-            && !self.audio.is_casting()
-            && window_focused;
-        self.audio.set_spectrum_enabled(spectrum_live);
-
-        let mut spectrum_buf = [0.0f32; SPECTRUM_BANDS];
-        let mut spectrum_energy = 0.0f32;
-        let spectrum_visible = if spectrum_live {
-            spectrum_energy = self.audio.spectrum_snapshot(&mut spectrum_buf);
-            true
-        } else {
-            #[cfg(feature = "demo-capture")]
-            {
-                if self.config.enable_audio_spectrum
-                    && self.now_playing_open
-                    && std::env::var_os("MOTLY_DEMO_VIEW").is_some()
-                {
-                    let (demo_b, demo_e) = demo::demo_spectrum_bands();
-                    spectrum_buf = demo_b;
-                    spectrum_energy = demo_e;
-                    true
-                } else {
-                    false
-                }
-            }
-            #[cfg(not(feature = "demo-capture"))]
-            {
-                false
-            }
-        };
 
         let main_action = render_main_view(
             ctx,
@@ -2132,8 +2102,6 @@ impl NativeApp for MotlyApp {
                 update_status_msg: self.update_status_msg.as_deref(),
                 accent: self.accent_color,
                 dominant_tint: self.dominant_tint,
-                spectrum_bands: spectrum_visible.then_some(&spectrum_buf),
-                spectrum_energy,
                 now_playing_t,
                 sidebar_hidden,
                 time: now,
@@ -2420,6 +2388,9 @@ impl NativeApp for MotlyApp {
         }
         if main_action.now_playing.close {
             self.now_playing_open = false;
+            if self.config.artwork_mode == ArtworkMode::Full {
+                self.artwork.release_hero();
+            }
         }
         if let Some(secs) = main_action.now_playing.seek_secs {
             self.seek_to(secs, snap.is_playing);
@@ -2862,7 +2833,6 @@ impl NativeApp for MotlyApp {
             synced_lyrics_active: self.now_playing_open
                 && self.show_lyrics
                 && self.config.enable_lyrics,
-            spectrum_active: spectrum_live,
         }) {
             ctx.request_repaint_after(delay);
         }
@@ -2923,7 +2893,6 @@ struct FramePacingInput {
     animating_ui: bool,
     kawarp_backdrop: bool,
     synced_lyrics_active: bool,
-    spectrum_active: bool,
 }
 
 fn compute_repaint_delay(p: FramePacingInput) -> Option<Duration> {
@@ -2940,9 +2909,7 @@ fn compute_repaint_delay(p: FramePacingInput) -> Option<Duration> {
     } else if p.animating_ui {
         Some(Duration::from_millis(33))
     } else if p.is_playing {
-        if p.spectrum_active {
-            Some(Duration::from_millis(33))
-        } else if p.kawarp_backdrop {
+        if p.kawarp_backdrop {
             Some(Duration::from_millis(120))
         } else if p.synced_lyrics_active {
             Some(Duration::from_millis(250))
@@ -2986,21 +2953,8 @@ mod tests {
             animating_ui: false,
             kawarp_backdrop: false,
             synced_lyrics_active: false,
-            spectrum_active: false,
         });
         assert_eq!(spinner_delay, Some(Duration::from_millis(16)));
-
-        let spectrum_delay = compute_repaint_delay(FramePacingInput {
-            window_focused: true,
-            is_playing: true,
-            toast_active: false,
-            visible_spinner: false,
-            animating_ui: false,
-            kawarp_backdrop: true,
-            synced_lyrics_active: true,
-            spectrum_active: true,
-        });
-        assert_eq!(spectrum_delay, Some(Duration::from_millis(33)));
 
         let idle_delay = compute_repaint_delay(FramePacingInput {
             window_focused: true,
@@ -3010,7 +2964,6 @@ mod tests {
             animating_ui: false,
             kawarp_backdrop: false,
             synced_lyrics_active: false,
-            spectrum_active: false,
         });
         assert_eq!(idle_delay, None);
 
@@ -3022,7 +2975,6 @@ mod tests {
             animating_ui: true,
             kawarp_backdrop: true,
             synced_lyrics_active: true,
-            spectrum_active: true,
         });
         assert_eq!(unfocused_idle, None);
     }

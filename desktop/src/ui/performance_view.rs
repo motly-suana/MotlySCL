@@ -1,6 +1,6 @@
 //! Modular Performance & Feature Toggles Settings tab:
-//! - Preserves ALL 17 features enabled by default (`Full Experience`).
-//! - Gives low-RAM / battery-conscious users a 1-click **Ultra-Lite Mode** or 17 granular
+//! - Preserves ALL 16 features enabled by default (`Full Experience`).
+//! - Gives low-RAM / battery-conscious users a 1-click **Ultra-Lite Mode** or 16 granular
 //!   per-feature switches organized across Graphics/Fonts, Audio Processing, and Optional Modules.
 //! - Toggling any switch takes effect immediately ("tắt là tắt, không chạy ngầm"),
 //!   cancels background tasks, releases RAM/GPU buffers, and persists across restarts.
@@ -8,7 +8,7 @@
 use egui::{pos2, vec2, Color32, CornerRadius, Sense, Ui};
 
 use crate::config::{AppConfig, ArtworkMode};
-use crate::i18n::{perf_custom_status_label, perf_spectrum_labels, tr};
+use crate::i18n::{perf_custom_status_label, tr};
 use crate::ui::settings_view::{section_card, setting_toggle_row, SettingsAction};
 use crate::ui::theme::{regular, semibold, with_alpha, GREEN_GO, TEXT_PRIMARY, TEXT_SECONDARY};
 use crate::ui::widgets::{card_divider, chip_toggle, pill_button};
@@ -97,19 +97,6 @@ pub fn render_performance_tab(
             s.perf_backdrop_title,
             s.perf_backdrop_sub,
             &mut config.enable_backdrop_effects,
-            accent,
-        );
-
-        card_divider(ui);
-
-        let (spec_title, spec_sub) = perf_spectrum_labels(lang);
-        feature_switch_row(
-            ui,
-            action,
-            "perf_audio_spectrum",
-            spec_title,
-            spec_sub,
-            &mut config.enable_audio_spectrum,
             accent,
         );
 

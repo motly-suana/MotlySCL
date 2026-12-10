@@ -992,35 +992,6 @@ pub fn update_channel_hint(lang: Language, channel: crate::updater::InstallChann
     }
 }
 
-pub fn perf_spectrum_labels(lang: Language) -> (&'static str, &'static str) {
-    match lang {
-        Language::English => (
-            "Now Playing Audio Spectrum",
-            "Lock-free 24-band visualizer and reactive cover glow in Now Playing. Automatically drops to 0% CPU / 0 B buffer when minimized, unfocused, or hidden to tray.",
-        ),
-        Language::Vietnamese => (
-            "Phổ sóng âm thanh Now Playing",
-            "Hiển thị 24 dải sóng lock-free và quầng sáng theo nhạc trong Now Playing. Tự tắt hoàn toàn (0% CPU / 0 B buffer) khi thu gọn xuống khay, mất focus hoặc đóng Now Playing.",
-        ),
-        Language::German => (
-            "Now-Playing-Audiospektrum",
-            "Lock-freier 24-Band-Visualizer und reaktiver Cover-Glow in Now Playing. Fällt minimiert, ohne Fokus oder im Tray auf 0 % CPU / 0 B Puffer zurück.",
-        ),
-        Language::Russian => (
-            "Спектр звука в Now Playing",
-            "24-полосный lock-free визуализатор и подсветка обложки в Now Playing. Автоматически отключается (0% CPU / 0 Б буфера) в трее или без фокуса.",
-        ),
-        Language::Spanish => (
-            "Espectro de audio en Now Playing",
-            "Visualizador lock-free de 24 bandas y halo reactivo en Now Playing. Se libera por completo (0% CPU / 0 B) al minimizar, perder foco o ir a la bandeja.",
-        ),
-        Language::ChineseSimplified => (
-            "正在播放频谱可视化",
-            "在正在播放界面显示 24 段无锁频谱与封面光晕。最小化到托盘或失焦时自动释放（0% CPU / 0 B 缓冲）。",
-        ),
-    }
-}
-
 pub fn wrapped_export_btn_label(lang: Language) -> &'static str {
     match lang {
         Language::English => "Export Wrapped Card (PNG)",

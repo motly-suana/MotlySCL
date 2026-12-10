@@ -12,7 +12,7 @@
       using winit, glutin, egui_glow (OpenGL), rodio/symphonia, and rustls with no embedded Chromium or WebView2 runtime.
     </p>
     <p>
-      Features include Wi-Fi Speakers (Google Cast &amp; DLNA/UPnP), Discord Rich Presence, 17 modular performance toggles (including YouTube-style Playback Progress Resume and lazy-drop Now Playing Audio Spectrum),
+      Features include Wi-Fi Speakers (Google Cast &amp; DLNA/UPnP), Discord Rich Presence, 16 modular performance toggles (including YouTube-style Playback Progress Resume),
       local-only Motly Wrapped PNG receipt export, on-demand Following Feed (uploads + reposts), 6 UI languages (English, Vietnamese, German, Russian, Spanish, Simplified Chinese) with Arabic RTL shaping,
       Discover charts, Related Tracks Radio, non-DRM Go+ HQ (256kbps AAC/Opus/HLS),
       10-band graphic equalizer with custom presets, AutoMix beat-sync crossfade, smart volume
@@ -34,7 +34,7 @@
     <release version="1.8.3" date="2026-12-10">
       <url>https://github.com/motly-suana/MotlySCL/releases/tag/v1.8.3</url>
       <description>
-        <p>Windows per-user Inno Setup installer (no admin required), native Linux .deb and .rpm packages alongside AppImage, Scoop/Winget manifests, Now Playing 24-band Audio Spectrum visualizer (lazy-drop 0-byte when hidden/minimized), local Motly Wrapped PNG listening receipt export, Playback Progress Resume enabled by default (17 modular toggles), removed third-party OAuth fallback hosts, faster tray-restore hero cover priority, and built-in --verify-sha256 release verification.</p>
+        <p>Windows per-user Inno Setup installer (no admin required), native Linux .deb and .rpm packages alongside AppImage, Scoop/Winget manifests, local Motly Wrapped PNG listening receipt export, Playback Progress Resume enabled by default (16 modular toggles), full album/playlist track hydration beyond SoundCloud's 5-track preview, post-startup working-set RAM trim and lower open-window memory spikes, removed third-party OAuth fallback hosts, faster tray-restore hero cover priority, and built-in --verify-sha256 release verification.</p>
       </description>
     </release>
     <release version="1.8.2" date="2026-12-08">

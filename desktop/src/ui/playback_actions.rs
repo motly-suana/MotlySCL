@@ -296,7 +296,6 @@ impl MotlyApp {
         }
         self.miniplayer_mode = !self.miniplayer_mode;
         if self.miniplayer_mode {
-            self.audio.set_spectrum_enabled(false);
             let cur = ctx.content_rect().size();
             if cur.x >= 600.0 && cur.y >= 400.0 {
                 self.prev_window_size = [cur.x, cur.y];

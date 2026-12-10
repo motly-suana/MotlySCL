@@ -11,7 +11,6 @@ use egui::{
 
 use crate::api::lyrics::TrackLyrics;
 use crate::artwork::ArtworkCache;
-use crate::audio::SPECTRUM_BANDS;
 use crate::config::AppConfig;
 use crate::i18n::{import_matching_label, tr, tracks_count, wrapped_export_btn_label, Language};
 use crate::models::{
@@ -137,8 +136,6 @@ pub struct MainViewProps<'a> {
     pub update_status_msg: Option<&'a str>,
     pub accent: Color32,
     pub dominant_tint: Color32,
-    pub spectrum_bands: Option<&'a [f32; SPECTRUM_BANDS]>,
-    pub spectrum_energy: f32,
     pub now_playing_t: f32,
     pub sidebar_hidden: bool,
     pub time: f64,
@@ -230,8 +227,6 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                     show_lyrics: props.show_lyrics,
                     enable_lyrics: props.config.enable_lyrics,
                     enable_radio: props.config.enable_radio,
-                    spectrum_bands: props.spectrum_bands,
-                    spectrum_energy: props.spectrum_energy,
                     lyrics: props.lyrics,
                     lyrics_busy: props.lyrics_busy,
                     lyrics_error: props.lyrics_error,

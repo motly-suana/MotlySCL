@@ -16,7 +16,6 @@ use rodio::{Decoder, Player, Source};
 use crate::audio::eq::{EqParams, EqSource};
 use crate::audio::loudness::{LoudnessParams, LoudnessSource};
 use crate::audio::pitch::{TimePitchParams, TimePitchSource};
-use crate::audio::spectrum::{SpectrumSource, SpectrumTap};
 
 const READ_BUF_CAPACITY: usize = 32 * 1024;
 const OPUS_SAMPLE_RATE: u32 = 48_000;
@@ -412,7 +411,6 @@ fn attach_source_to_player<S>(
     eq_params: Arc<EqParams>,
     time_pitch: Arc<TimePitchParams>,
     loudness: Arc<LoudnessParams>,
-    spectrum: Arc<SpectrumTap>,
     start_paused: bool,
 ) -> Player
 where
@@ -428,8 +426,7 @@ where
         Some(nudge) => TimePitchSource::with_nudge(eq_src, time_pitch, Some(nudge)),
         None => TimePitchSource::new(eq_src, time_pitch),
     };
-    let loud_src = LoudnessSource::new(pitch_src, loudness);
-    player.append(SpectrumSource::new(loud_src, spectrum));
+    player.append(LoudnessSource::new(pitch_src, loudness));
     player
 }
 
@@ -476,7 +473,6 @@ pub fn create_player_from_reader<R>(
     eq_params: Arc<EqParams>,
     time_pitch: Arc<TimePitchParams>,
     loudness: Arc<LoudnessParams>,
-    spectrum: Arc<SpectrumTap>,
     start_paused: bool,
 ) -> Result<(Player, Option<f64>, f64), String>
 where
@@ -494,7 +490,6 @@ where
             eq_params,
             time_pitch,
             loudness,
-            spectrum,
             start_paused,
         );
         Ok((player, dur, applied_seek))
@@ -510,7 +505,6 @@ where
             eq_params,
             time_pitch,
             loudness,
-            spectrum,
             start_paused,
         );
         Ok((player, dur, applied_seek))
@@ -547,7 +541,6 @@ mod tests {
         let eq = Arc::new(EqParams::default());
         let tp = Arc::new(TimePitchParams::default());
         let loud = Arc::new(LoudnessParams::default());
-        let spec = Arc::new(SpectrumTap::new());
         let res = create_player_from_reader(
             Cursor::new(ftyp),
             0,
@@ -560,7 +553,6 @@ mod tests {
             eq,
             tp,
             loud,
-            spec,
             true,
         );
         assert!(
@@ -575,7 +567,6 @@ mod tests {
         let eq = Arc::new(EqParams::default());
         let tp = Arc::new(TimePitchParams::default());
         let loud = Arc::new(LoudnessParams::default());
-        let spec = Arc::new(SpectrumTap::new());
         let junk = vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01, 0x02, 0x03];
         let res = create_player_from_reader(
             Cursor::new(junk),
@@ -589,7 +580,6 @@ mod tests {
             eq,
             tp,
             loud,
-            spec,
             true,
         );
         assert!(res.is_err());
@@ -608,7 +598,6 @@ mod tests {
         let eq = Arc::new(EqParams::default());
         let tp = Arc::new(TimePitchParams::default());
         let loud = Arc::new(LoudnessParams::default());
-        let spec = Arc::new(SpectrumTap::new());
         let len = mp3.len() as u64;
         let (player, dur, applied_seek) = create_player_from_reader(
             Cursor::new(mp3),
@@ -622,7 +611,6 @@ mod tests {
             eq,
             tp,
             loud,
-            spec,
             true,
         )
         .expect("pre-append seek on MP3 must succeed");
@@ -643,7 +631,6 @@ mod tests {
         let eq = Arc::new(EqParams::default());
         let tp = Arc::new(TimePitchParams::default());
         let loud = Arc::new(LoudnessParams::default());
-        let spec = Arc::new(SpectrumTap::new());
         let (player, _dur, applied_seek) = create_player_from_reader(
             Cursor::new(mp3),
             0,
@@ -656,7 +643,6 @@ mod tests {
             eq,
             tp,
             loud,
-            spec,
             true,
         )
         .expect("unseekable sub-segment skip on MP3 must succeed");
@@ -778,7 +764,6 @@ mod tests {
             eq,
             tp.clone(),
             loud,
-            Arc::new(SpectrumTap::new()),
             false,
         );
 

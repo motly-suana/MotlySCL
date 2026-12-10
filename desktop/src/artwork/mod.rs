@@ -12,11 +12,11 @@ use tokio::sync::Semaphore;
 use crate::api::catalog::compact_artwork_url;
 use crate::config::ArtworkMode;
 
-pub const ARTWORK_LRU_CAPACITY: usize = 28;
+pub const ARTWORK_LRU_CAPACITY: usize = 22;
 const THUMB_SIZE_PX: u32 = 96;
 const HERO_SIZE_PX: u32 = 320;
-const MAX_CONCURRENT_DOWNLOADS: usize = 3;
-const MAX_INFLIGHT_DOWNLOADS: usize = 18;
+const MAX_CONCURRENT_DOWNLOADS: usize = 2;
+const MAX_INFLIGHT_DOWNLOADS: usize = 10;
 const MAX_FAILED_CACHE: usize = 96;
 const FAILED_RETRY_COOLDOWN: Duration = Duration::from_secs(60);
 const MAX_PALETTE_CACHE: usize = 160;
@@ -107,7 +107,7 @@ impl ArtworkCache {
             rx,
             http: shared_http,
             sem: Arc::new(Semaphore::new(MAX_CONCURRENT_DOWNLOADS)),
-            hero_sem: Arc::new(Semaphore::new(2)),
+            hero_sem: Arc::new(Semaphore::new(1)),
             rt,
             window_hidden,
             mode: ArtworkMode::Full,
@@ -454,15 +454,17 @@ impl ArtworkCache {
                 }
                 let maybe = tokio::task::spawn_blocking(move || {
                     let dyn_img = image::load_from_memory(&bytes).ok()?;
+                    drop(bytes);
                     let resized = if dyn_img.width() == size_px && dyn_img.height() == size_px {
-                        dyn_img.to_rgba8()
+                        dyn_img.into_rgba8()
                     } else {
-                        dyn_img
-                            .resize_to_fill(size_px, size_px, FilterType::Triangle)
-                            .to_rgba8()
+                        let scaled = dyn_img.resize_to_fill(size_px, size_px, FilterType::Triangle);
+                        drop(dyn_img);
+                        scaled.into_rgba8()
                     };
                     let size = [resized.width() as usize, resized.height() as usize];
                     let color = ColorImage::from_rgba_unmultiplied(size, resized.as_raw());
+                    drop(resized);
                     let accent = extract_accent_color(&color);
                     let palette = extract_artwork_palette(&color);
                     Some((color, accent, palette))

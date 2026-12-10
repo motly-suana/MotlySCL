@@ -449,16 +449,13 @@ pub struct AppConfig {
     /// Per-track YouTube-style resume timestamps (~4.8 KB RAM max; ON by default, OFF in Ultra-Lite).
     #[serde(default = "default_true")]
     pub enable_playback_progress: bool,
-    /// Real-time Now Playing audio spectrum visualizer (ON by default, OFF in Ultra-Lite; 0 RAM / 0% CPU when hidden).
-    #[serde(default = "default_true")]
-    pub enable_audio_spectrum: bool,
 
     // Discord Rich Presence
     #[serde(default)]
     pub discord_client_id: Option<String>,
 }
 
-pub const PERF_FEATURE_COUNT: usize = 17;
+pub const PERF_FEATURE_COUNT: usize = 16;
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
@@ -493,7 +490,6 @@ impl AppConfig {
         self.enable_wifi_cast = false;
         self.enable_discord_rpc = false;
         self.enable_playback_progress = false;
-        self.enable_audio_spectrum = false;
     }
 
     pub fn restore_all_features(&mut self) {
@@ -513,7 +509,6 @@ impl AppConfig {
         self.enable_wifi_cast = true;
         self.enable_discord_rpc = true;
         self.enable_playback_progress = true;
-        self.enable_audio_spectrum = true;
     }
 
     pub fn disabled_feature_count(&self) -> usize {
@@ -534,7 +529,6 @@ impl AppConfig {
             !self.enable_wifi_cast,
             !self.enable_discord_rpc,
             !self.enable_playback_progress,
-            !self.enable_audio_spectrum,
         ]
         .into_iter()
         .filter(|&off| off)
@@ -595,7 +589,6 @@ impl Default for AppConfig {
             enable_wifi_cast: true,
             enable_discord_rpc: true,
             enable_playback_progress: true,
-            enable_audio_spectrum: true,
             discord_client_id: None,
         }
     }
@@ -1784,28 +1777,31 @@ mod tests {
     }
 
     #[test]
-    fn playback_progress_and_spectrum_default_on_and_turn_off_in_ultra_lite() {
+    fn playback_progress_defaults_on_turns_off_in_ultra_lite_and_ignores_legacy_spectrum_key() {
         let mut cfg = AppConfig::default();
         assert!(cfg.enable_playback_progress);
-        assert!(cfg.enable_audio_spectrum);
         assert_eq!(cfg.disabled_feature_count(), 0);
 
         cfg.enable_playback_progress = false;
-        cfg.enable_audio_spectrum = false;
         let json = serde_json::to_string(&cfg).unwrap();
         let parsed = AppConfig::parse_from_str(&json).unwrap();
         assert!(!parsed.enable_playback_progress);
-        assert!(!parsed.enable_audio_spectrum);
-        assert_eq!(parsed.disabled_feature_count(), 2);
+        assert_eq!(parsed.disabled_feature_count(), 1);
+
+        // Legacy v1.8.3 configs containing `"enable_audio_spectrum"` must still load cleanly.
+        let legacy = AppConfig::parse_from_str(
+            r#"{"enable_audio_spectrum": true, "enable_playback_progress": true}"#,
+        )
+        .expect("legacy config with removed enable_audio_spectrum key must deserialize");
+        assert!(legacy.enable_playback_progress);
+        assert_eq!(legacy.disabled_feature_count(), 0);
 
         cfg.apply_ultra_lite();
         assert!(!cfg.enable_playback_progress);
-        assert!(!cfg.enable_audio_spectrum);
         assert!(cfg.is_ultra_lite());
 
         cfg.restore_all_features();
         assert!(cfg.enable_playback_progress);
-        assert!(cfg.enable_audio_spectrum);
         assert_eq!(cfg.disabled_feature_count(), 0);
     }
 

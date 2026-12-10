@@ -9,7 +9,6 @@ use egui::{
 
 use crate::api::lyrics::TrackLyrics;
 use crate::artwork::ArtworkCache;
-use crate::audio::SPECTRUM_BANDS;
 use crate::i18n::{tr, view_artist_profile_tip, Language};
 use crate::models::{StreamQuality, Track};
 use crate::ui::display_text::{display_rich_text, display_tooltip, needs_arabic_layout};
@@ -37,8 +36,6 @@ pub struct NowPlayingProps<'a> {
     pub show_lyrics: &'a mut bool,
     pub enable_lyrics: bool,
     pub enable_radio: bool,
-    pub spectrum_bands: Option<&'a [f32; SPECTRUM_BANDS]>,
-    pub spectrum_energy: f32,
     pub lyrics: Option<&'a TrackLyrics>,
     pub lyrics_busy: bool,
     pub lyrics_error: Option<&'a str>,
@@ -227,20 +224,6 @@ pub fn render_now_playing(ui: &mut Ui, props: NowPlayingProps<'_>) -> NowPlaying
                     ui.add_space(top_gap);
 
                     let (art_rect, _) = ui.allocate_exact_size(Vec2::splat(art_side), Sense::hover());
-                    if props.spectrum_bands.is_some() && props.spectrum_energy > 0.01 {
-                        let e = props.spectrum_energy.clamp(0.0, 1.0);
-                        let aura_r = art_side * (0.56 + 0.09 * e);
-                        ui.painter().circle_filled(
-                            art_rect.center(),
-                            aura_r,
-                            with_alpha(props.accent, 0.08 + 0.14 * e),
-                        );
-                        ui.painter().circle_filled(
-                            art_rect.center(),
-                            art_side * (0.50 + 0.04 * e),
-                            with_alpha(props.accent, 0.05 + 0.09 * e),
-                        );
-                    }
                     soft_shadow(ui.painter(), art_rect, 20.0, 34.0, 0.56);
                     paint_artwork_hero(
                         ui,
@@ -252,15 +235,6 @@ pub fn render_now_playing(ui: &mut Ui, props: NowPlayingProps<'_>) -> NowPlaying
                         art_rect,
                         20.0,
                     );
-
-                    if let Some(bands) = props.spectrum_bands {
-                        ui.add_space(if art_side < 140.0 { 8.0 } else { 14.0 });
-                        let spec_w = art_side.clamp(160.0, 320.0);
-                        let spec_h = if art_side < 140.0 { 26.0 } else { 36.0 };
-                        let (spec_rect, _) =
-                            ui.allocate_exact_size(vec2(spec_w, spec_h), Sense::hover());
-                        paint_spectrum_visualizer(ui.painter(), spec_rect, bands, props.accent);
-                    }
 
                     ui.add_space(if art_side < 140.0 { 10.0 } else { 16.0 });
                     ui.add(
@@ -696,36 +670,4 @@ pub fn render_now_playing(ui: &mut Ui, props: NowPlayingProps<'_>) -> NowPlaying
     }
 
     action
-}
-
-fn paint_spectrum_visualizer(
-    painter: &egui::Painter,
-    rect: Rect,
-    bands: &[f32; SPECTRUM_BANDS],
-    accent: Color32,
-) {
-    let n = bands.len();
-    let gap = 3.5_f32;
-    let total_gap = gap * (n.saturating_sub(1)) as f32;
-    let bar_w = ((rect.width() - total_gap) / n as f32).max(3.0);
-    let radius = (bar_w * 0.5).min(4.0);
-    let cy = rect.center().y;
-    let max_h = rect.height().max(8.0);
-    let min_h = 4.0_f32;
-    let tip_col = lerp_color(accent, Color32::WHITE, 0.35);
-
-    // Subtle baseline rail
-    painter.line_segment(
-        [pos2(rect.left(), cy), pos2(rect.right(), cy)],
-        egui::Stroke::new(1.0_f32, with_alpha(Color32::WHITE, 0.08)),
-    );
-
-    for (i, &lvl) in bands.iter().enumerate() {
-        let clamped = lvl.clamp(0.0, 1.0);
-        let h = min_h + (max_h - min_h) * clamped.powf(0.85);
-        let x = rect.left() + i as f32 * (bar_w + gap);
-        let bar = Rect::from_center_size(pos2(x + bar_w * 0.5, cy), vec2(bar_w, h));
-        let col = lerp_color(with_alpha(accent, 0.42), tip_col, clamped);
-        painter.rect_filled(bar, CornerRadius::same(radius.round() as u8), col);
-    }
 }
