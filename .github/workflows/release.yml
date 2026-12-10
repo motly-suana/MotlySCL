@@ -178,7 +178,9 @@ jobs:
           echo "$RPM_LIST" | grep -q "/usr/bin/motly-scl"
           echo "$RPM_LIST" | grep -q "/usr/share/applications/motly-scl.desktop"
           echo "$RPM_LIST" | grep -q "/usr/share/icons/hicolor/256x256/apps/motly-scl.png"
-          rpm2cpio /work/release-linux-pkg/MotlySCL-x86_64.rpm | cpio -t | grep -q "usr/bin/motly-scl"
+          RPM_CPIO="$(rpm2cpio /work/release-linux-pkg/MotlySCL-x86_64.rpm | cpio -t)"
+          echo "$RPM_CPIO"
+          echo "$RPM_CPIO" | grep -q "usr/bin/motly-scl"
           DOCKER_EOF
           bash -n "${{ runner.temp }}/build-linux-packages.sh"
           docker run --rm \
