@@ -14,7 +14,7 @@
 
 <p>
   <a href="https://motlysuana.org"><img src="https://img.shields.io/badge/Website-motlysuana.org-FF5C1A?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Website" /></a>
-  <a href="https://github.com/motly-suana/MotlySCL/releases/latest"><img src="docs/badge-release-vi.svg" alt="Bản mới nhất v1.8.2" /></a>
+  <a href="https://github.com/motly-suana/MotlySCL/releases/latest"><img src="docs/badge-release-vi.svg" alt="Bản mới nhất v1.8.3" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-5B62E8?style=for-the-badge" alt="Giấy phép GPL-3.0" /></a>
 </p>
 
@@ -34,15 +34,15 @@ MotlySCL là trình phát SoundCloud độc lập cho máy tính — không nhú
 
 ---
 
-## Tải xuống (`v1.8.2`)
+## Tải xuống (`v1.8.3`)
 
 | Hệ điều hành | Tải trực tiếp | Dung lượng | Ghi chú |
 | :--- | :--- | :--- | :--- |
-| **Windows (x64)** | [`motly-scl.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.2/motly-scl.exe) | `10.93 MiB` | Chạy trực tiếp (tạo file `config.json` trống cùng thư mục để dùng chế độ Portable) |
-| **macOS (11+ Universal)** | [`MotlySCL-macos.dmg`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.2/MotlySCL-macos.dmg) · [`.zip`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.2/MotlySCL-macos.zip) | `11.62 MiB` | Hỗ trợ cả Apple Silicon (`arm64`) và Intel (`x86_64`) |
-| **Linux (`x86_64`)** | [`MotlySCL-x86_64.AppImage`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.2/MotlySCL-x86_64.AppImage) | `9.18 MiB` | AppImage di động (`GLIBC >= 2.30`) |
+| **Windows (x64)** | [`MotlySCL-Setup-x64.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-Setup-x64.exe) · [`motly-scl.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/motly-scl.exe) | `5.37 MiB` · `11.11 MiB` | Bộ cài per-user (không cần Admin/UAC) hoặc bản Portable chạy trực tiếp |
+| **macOS (11+ Universal)** | [`MotlySCL-macos.dmg`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-macos.dmg) · [`.zip`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-macos.zip) | `11.74 MiB` · `10.91 MiB` | Hỗ trợ cả Apple Silicon (`arm64`) và Intel (`x86_64`) |
+| **Linux (`x86_64`)** | [`AppImage`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.AppImage) · [`.deb`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.deb) · [`.rpm`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.rpm) | `9.23 MiB` · `5.22 MiB` · `5.30 MiB` | AppImage di động, Debian/Ubuntu `.deb`, Fedora/RHEL/openSUSE `.rpm` (`GLIBC >= 2.30`) |
 
-Mọi bản phát hành đều đính kèm [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.2/SHA256SUMS.txt) tại [GitHub Releases](https://github.com/motly-suana/MotlySCL/releases/latest).
+Mọi bản phát hành đều đính kèm [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/SHA256SUMS.txt) tại [GitHub Releases](https://github.com/motly-suana/MotlySCL/releases/latest).
 
 <details>
 <summary>Muốn cài nhanh qua dòng lệnh? (tải từ GitHub Releases và tự kiểm tra SHA256SUMS.txt)</summary>
@@ -67,11 +67,11 @@ irm https://motlysuana.org/install.ps1 | iex
   <img src="docs/ram-comparison.png" alt="MotlySCL dùng ít hơn 73 lần RAM so với tab trình duyệt — 3.9 MB ở khay / 34.9 MB mở cửa sổ so với 246+ MB WebView2 và 286 MB tab trình duyệt" width="100%" />
 </p>
 
-| Chỉ số | **MotlySCL (`v1.8.2`)** | Ứng dụng SoundCloud WebView2 | SoundCloud Web (Tab trình duyệt) |
+| Chỉ số | **MotlySCL (`v1.8.3`)** | Ứng dụng SoundCloud WebView2 | SoundCloud Web (Tab trình duyệt) |
 | :--- | :--- | :--- | :--- |
 | **Đang phát nhạc (Thu gọn xuống Tray) — Private Working Set** | **3.9 MB** (`0%` CPU) | **246+ MB** *(riêng tiến trình WebView2)* | **286 MB** |
 | **Đang phát nhạc (Mở cửa sổ) — Private Working Set** | **34.9 MB** (`0%` CPU · thường `35–85 MB`) | **246+ MB** *(riêng tiến trình WebView2)* | **286 MB** |
-| **Dung lượng tải về / gói cài** | **10.9 MiB** (`.exe`) · **9.18 MiB** (AppImage) · **11.62 MiB** (`.dmg`) | **~43 MB** portable · **~220 MB** bộ cài | Cần cả trình duyệt |
+| **Dung lượng tải về / gói cài** | **5.37 MiB** (Installer) · **11.11 MiB** (`.exe`) · **5.22 MiB** (`.deb`) · **5.30 MiB** (`.rpm`) · **9.23 MiB** (AppImage) · **11.74 MiB** (`.dmg`) | **~43 MB** portable · **~220 MB** bộ cài | Cần cả trình duyệt |
 | **Chạy nhân trình duyệt bên trong** | **Không** | Có (WebView2 / Chromium) | Có |
 
 | Trạng thái | Windows 11 Task Manager (`v1.8.2` · cột Memory / Private Working Set) |

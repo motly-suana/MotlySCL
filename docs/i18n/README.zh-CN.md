@@ -14,7 +14,7 @@
 
 <p>
   <a href="https://motlysuana.org"><img src="https://img.shields.io/badge/Website-motlysuana.org-FF5C1A?style=for-the-badge&logo=googlechrome&logoColor=white" alt="官网" /></a>
-  <a href="https://github.com/motly-suana/MotlySCL/releases/latest"><img src="../badge-release-en.svg" alt="最新版本 v1.8.2" /></a>
+  <a href="https://github.com/motly-suana/MotlySCL/releases/latest"><img src="../badge-release-en.svg" alt="最新版本 v1.8.3" /></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/许可证-GPL--3.0-5B62E8?style=for-the-badge" alt="GPL-3.0 许可证" /></a>
 </p>
 
@@ -34,15 +34,15 @@ MotlySCL 是一款独立的 SoundCloud 桌面播放器，不包含 Electron、Ch
 
 ---
 
-## 下载 (`v1.8.2`)
+## 下载 (`v1.8.3`)
 
 | 平台 | 直接下载 | 大小 | 说明 |
 | :--- | :--- | :--- | :--- |
-| **Windows (x64)** | [`motly-scl.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.2/motly-scl.exe) | `10.93 MiB` | 独立可执行文件（在同目录新建空白 `config.json` 即可启用便携模式） |
-| **macOS (11+ Universal)** | [`MotlySCL-macos.dmg`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.2/MotlySCL-macos.dmg) · [`.zip`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.2/MotlySCL-macos.zip) | `11.62 MiB` | 同时支持 Apple Silicon (`arm64`) 与 Intel (`x86_64`) |
-| **Linux (`x86_64`)** | [`MotlySCL-x86_64.AppImage`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.2/MotlySCL-x86_64.AppImage) | `9.18 MiB` | 便携 AppImage (`GLIBC >= 2.30`) |
+| **Windows (x64)** | [`MotlySCL-Setup-x64.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-Setup-x64.exe) · [`motly-scl.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/motly-scl.exe) | `5.37 MiB` · `11.11 MiB` | 单用户安装程序（无需管理员/UAC）或独立便携可执行文件 |
+| **macOS (11+ Universal)** | [`MotlySCL-macos.dmg`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-macos.dmg) · [`.zip`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-macos.zip) | `11.74 MiB` · `10.91 MiB` | 同时支持 Apple Silicon (`arm64`) 与 Intel (`x86_64`) |
+| **Linux (`x86_64`)** | [`AppImage`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.AppImage) · [`.deb`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.deb) · [`.rpm`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.rpm) | `9.23 MiB` · `5.22 MiB` · `5.30 MiB` | 便携 AppImage、Debian/Ubuntu `.deb`、Fedora/RHEL/openSUSE `.rpm` (`GLIBC >= 2.30`) |
 
-所有版本均在 [GitHub Releases](https://github.com/motly-suana/MotlySCL/releases/latest) 随附 [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.2/SHA256SUMS.txt)。
+所有版本均在 [GitHub Releases](https://github.com/motly-suana/MotlySCL/releases/latest) 随附 [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/SHA256SUMS.txt)。
 
 <details>
 <summary>更喜欢命令行安装？（从 GitHub Releases 下载并校验 SHA256SUMS.txt）</summary>
@@ -67,11 +67,11 @@ irm https://motlysuana.org/install.ps1 | iex
   <img src="../ram-comparison.png" alt="MotlySCL 内存占用比浏览器标签页低 73 倍 — 托盘播放 3.9 MB / 窗口播放 34.9 MB，对比 WebView2 客户端 246+ MB 与浏览器标签页 286 MB" width="100%" />
 </p>
 
-| 指标 | **MotlySCL (`v1.8.2`)** | WebView2 SoundCloud 客户端 | SoundCloud Web（浏览器标签页） |
+| 指标 | **MotlySCL (`v1.8.3`)** | WebView2 SoundCloud 客户端 | SoundCloud Web（浏览器标签页） |
 | :--- | :--- | :--- | :--- |
 | **正在播放（最小化至托盘）— Private Working Set** | **3.9 MB** (`0%` CPU) | **246+ MB** *（仅计 WebView2 进程）* | **286 MB** |
 | **正在播放（窗口打开）— Private Working Set** | **34.9 MB** (`0%` CPU · 典型 `35–85 MB`) | **246+ MB** *（仅计 WebView2 进程）* | **286 MB** |
-| **下载 / 安装包体积** | **10.9 MiB** (`.exe`) · **9.18 MiB** (AppImage) · **11.62 MiB** (`.dmg`) | **~43 MB** 便携版 · **~220 MB** 安装包 | 完整浏览器 |
+| **下载 / 安装包体积** | **5.37 MiB** (安装程序) · **11.11 MiB** (`.exe`) · **5.22 MiB** (`.deb`) · **5.30 MiB** (`.rpm`) · **9.23 MiB** (AppImage) · **11.74 MiB** (`.dmg`) | **~43 MB** 便携版 · **~220 MB** 安装包 | 完整浏览器 |
 | **内嵌浏览器内核** | **否** | 是（WebView2 / Chromium） | 是 |
 
 | 状态 | Windows 11 任务管理器（`v1.8.2` · 内存列 / Private Working Set） |

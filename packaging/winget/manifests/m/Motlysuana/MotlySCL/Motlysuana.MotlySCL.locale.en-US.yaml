@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
 PackageIdentifier: Motlysuana.MotlySCL
-PackageVersion: 1.8.2
+PackageVersion: 1.8.3
 PackageLocale: en-US
 Publisher: Motlysuana
 PublisherUrl: https://motlysuana.org
@@ -19,6 +19,6 @@ Tags:
   - rust
   - soundcloud
   - streaming
-ReleaseNotesUrl: https://github.com/motly-suana/MotlySCL/releases/tag/v1.8.2
+ReleaseNotesUrl: https://github.com/motly-suana/MotlySCL/releases/tag/v1.8.3
 ManifestType: defaultLocale
 ManifestVersion: 1.6.0

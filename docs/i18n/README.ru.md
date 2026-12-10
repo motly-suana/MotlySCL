@@ -14,7 +14,7 @@
 
 <p>
   <a href="https://motlysuana.org"><img src="https://img.shields.io/badge/Website-motlysuana.org-FF5C1A?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Сайт" /></a>
-  <a href="https://github.com/motly-suana/MotlySCL/releases/latest"><img src="../badge-release-en.svg" alt="Последняя версия v1.8.2" /></a>
+  <a href="https://github.com/motly-suana/MotlySCL/releases/latest"><img src="../badge-release-en.svg" alt="Последняя версия v1.8.3" /></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/Лицензия-GPL--3.0-5B62E8?style=for-the-badge" alt="Лицензия GPL-3.0" /></a>
 </p>
 
@@ -34,15 +34,15 @@ MotlySCL — самостоятельный настольный плеер Soun
 
 ---
 
-## Скачать (`v1.8.2`)
+## Скачать (`v1.8.3`)
 
 | Платформа | Прямая ссылка | Размер | Примечания |
 | :--- | :--- | :--- | :--- |
-| **Windows (x64)** | [`motly-scl.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.2/motly-scl.exe) | `10.93 MiB` | Автономный файл (создайте пустой `config.json` рядом для портативного режима) |
-| **macOS (11+ Universal)** | [`MotlySCL-macos.dmg`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.2/MotlySCL-macos.dmg) · [`.zip`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.2/MotlySCL-macos.zip) | `11.62 MiB` | Apple Silicon (`arm64`) + Intel (`x86_64`) |
-| **Linux (`x86_64`)** | [`MotlySCL-x86_64.AppImage`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.2/MotlySCL-x86_64.AppImage) | `9.18 MiB` | Портативный AppImage (`GLIBC >= 2.30`) |
+| **Windows (x64)** | [`MotlySCL-Setup-x64.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-Setup-x64.exe) · [`motly-scl.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/motly-scl.exe) | `5.37 MiB` · `11.11 MiB` | Пользовательский установщик (без UAC) или портативный exe |
+| **macOS (11+ Universal)** | [`MotlySCL-macos.dmg`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-macos.dmg) · [`.zip`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-macos.zip) | `11.74 MiB` · `10.91 MiB` | Apple Silicon (`arm64`) + Intel (`x86_64`) |
+| **Linux (`x86_64`)** | [`AppImage`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.AppImage) · [`.deb`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.deb) · [`.rpm`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.rpm) | `9.23 MiB` · `5.22 MiB` · `5.30 MiB` | Портативный AppImage, Debian/Ubuntu `.deb`, Fedora/RHEL/openSUSE `.rpm` (`GLIBC >= 2.30`) |
 
-Все сборки публикуются с [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.2/SHA256SUMS.txt) на [GitHub Releases](https://github.com/motly-suana/MotlySCL/releases/latest).
+Все сборки публикуются с [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/SHA256SUMS.txt) на [GitHub Releases](https://github.com/motly-suana/MotlySCL/releases/latest).
 
 <details>
 <summary>Предпочитаете установку через CLI? (скачивает с GitHub Releases и проверяет SHA256SUMS.txt)</summary>
@@ -67,11 +67,11 @@ irm https://motlysuana.org/install.ps1 | iex
   <img src="../ram-comparison.png" alt="MotlySCL потребляет в 73× меньше RAM, чем вкладка браузера — 3.9 MB в трее / 34.9 MB с открытым окном против 246+ MB WebView2 и 286 MB в браузере" width="100%" />
 </p>
 
-| Показатель | **MotlySCL (`v1.8.2`)** | WebView2-клиент SoundCloud | SoundCloud Web (Вкладка браузера) |
+| Показатель | **MotlySCL (`v1.8.3`)** | WebView2-клиент SoundCloud | SoundCloud Web (Вкладка браузера) |
 | :--- | :--- | :--- | :--- |
 | **Воспроизведение (Свёрнут в трей) — Private Working Set** | **3.9 МБ** (`0%` CPU) | **246+ МБ** *(только процессы WebView2)* | **286 МБ** |
 | **Воспроизведение (Окно открыто) — Private Working Set** | **34.9 МБ** (`0%` CPU · обычно `35–85 МБ`) | **246+ МБ** *(только процессы WebView2)* | **286 МБ** |
-| **Размер загрузки / пакета** | **10.9 MiB** (`.exe`) · **9.18 MiB** (AppImage) · **11.62 MiB** (`.dmg`) | **~43 МБ** portable · **~220 МБ** установщик | Полный браузер |
+| **Размер загрузки / пакета** | **5.37 MiB** (Установщик) · **11.11 MiB** (`.exe`) · **5.22 MiB** (`.deb`) · **5.30 MiB** (`.rpm`) · **9.23 MiB** (AppImage) · **11.74 MiB** (`.dmg`) | **~43 МБ** portable · **~220 МБ** установщик | Полный браузер |
 | **Встроенный движок браузера** | **Нет** | Да (WebView2 / Chromium) | Да |
 
 | Состояние | Диспетчер задач Windows 11 (`v1.8.2` · Память / Private Working Set) |

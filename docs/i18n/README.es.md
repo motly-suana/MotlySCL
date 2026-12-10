@@ -14,7 +14,7 @@
 
 <p>
   <a href="https://motlysuana.org"><img src="https://img.shields.io/badge/Website-motlysuana.org-FF5C1A?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Sitio web" /></a>
-  <a href="https://github.com/motly-suana/MotlySCL/releases/latest"><img src="../badge-release-en.svg" alt="Última versión v1.8.2" /></a>
+  <a href="https://github.com/motly-suana/MotlySCL/releases/latest"><img src="../badge-release-en.svg" alt="Última versión v1.8.3" /></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/Licencia-GPL--3.0-5B62E8?style=for-the-badge" alt="Licencia GPL-3.0" /></a>
 </p>
 
@@ -34,15 +34,15 @@ MotlySCL es un reproductor independiente de SoundCloud para escritorio, sin Elec
 
 ---
 
-## Descarga (`v1.8.2`)
+## Descarga (`v1.8.3`)
 
 | Plataforma | Descarga directa | Tamaño | Notas |
 | :--- | :--- | :--- | :--- |
-| **Windows (x64)** | [`motly-scl.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.2/motly-scl.exe) | `10.93 MiB` | Ejecutable independiente (crea un `config.json` vacío junto al archivo para modo portátil) |
-| **macOS (11+ Universal)** | [`MotlySCL-macos.dmg`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.2/MotlySCL-macos.dmg) · [`.zip`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.2/MotlySCL-macos.zip) | `11.62 MiB` | Apple Silicon (`arm64`) + Intel (`x86_64`) |
-| **Linux (`x86_64`)** | [`MotlySCL-x86_64.AppImage`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.2/MotlySCL-x86_64.AppImage) | `9.18 MiB` | AppImage portátil (`GLIBC >= 2.30`) |
+| **Windows (x64)** | [`MotlySCL-Setup-x64.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-Setup-x64.exe) · [`motly-scl.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/motly-scl.exe) | `5.37 MiB` · `11.11 MiB` | Instalador por usuario (sin Admin/UAC) o ejecutable portátil independiente |
+| **macOS (11+ Universal)** | [`MotlySCL-macos.dmg`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-macos.dmg) · [`.zip`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-macos.zip) | `11.74 MiB` · `10.91 MiB` | Apple Silicon (`arm64`) + Intel (`x86_64`) |
+| **Linux (`x86_64`)** | [`AppImage`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.AppImage) · [`.deb`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.deb) · [`.rpm`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.rpm) | `9.23 MiB` · `5.22 MiB` · `5.30 MiB` | AppImage portátil, Debian/Ubuntu `.deb`, Fedora/RHEL/openSUSE `.rpm` (`GLIBC >= 2.30`) |
 
-Todos los lanzamientos incluyen [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.2/SHA256SUMS.txt) en [GitHub Releases](https://github.com/motly-suana/MotlySCL/releases/latest).
+Todos los lanzamientos incluyen [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/SHA256SUMS.txt) en [GitHub Releases](https://github.com/motly-suana/MotlySCL/releases/latest).
 
 <details>
 <summary>¿Prefieres instalar por CLI? (descarga desde GitHub Releases y verifica SHA256SUMS.txt)</summary>
@@ -67,11 +67,11 @@ irm https://motlysuana.org/install.ps1 | iex
   <img src="../ram-comparison.png" alt="MotlySCL usa 73× menos RAM que una pestaña del navegador — 3.9 MB en bandeja / 34.9 MB abierta frente a 246+ MB WebView2 y 286 MB en navegador" width="100%" />
 </p>
 
-| Métrica | **MotlySCL (`v1.8.2`)** | Cliente SoundCloud WebView2 | SoundCloud Web (Pestaña navegador) |
+| Métrica | **MotlySCL (`v1.8.3`)** | Cliente SoundCloud WebView2 | SoundCloud Web (Pestaña navegador) |
 | :--- | :--- | :--- | :--- |
 | **Reproduciendo (Minimizado en bandeja) — Private Working Set** | **3.9 MB** (`0%` CPU) | **246+ MB** *(solo procesos WebView2)* | **286 MB** |
 | **Reproduciendo (Ventana abierta) — Private Working Set** | **34.9 MB** (`0%` CPU · típico `35–85 MB`) | **246+ MB** *(solo procesos WebView2)* | **286 MB** |
-| **Tamaño de descarga / paquete** | **10.9 MiB** (`.exe`) · **9.18 MiB** (AppImage) · **11.62 MiB** (`.dmg`) | **~43 MB** portátil · **~220 MB** instalador | Navegador completo |
+| **Tamaño de descarga / paquete** | **5.37 MiB** (Instalador) · **11.11 MiB** (`.exe`) · **5.22 MiB** (`.deb`) · **5.30 MiB** (`.rpm`) · **9.23 MiB** (AppImage) · **11.74 MiB** (`.dmg`) | **~43 MB** portátil · **~220 MB** instalador | Navegador completo |
 | **Motor de navegador embebido** | **No** | Sí (WebView2 / Chromium) | Sí |
 
 | Estado | Administrador de tareas de Windows 11 (`v1.8.2` · Memoria / Private Working Set) |
