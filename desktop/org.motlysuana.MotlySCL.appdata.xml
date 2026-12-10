@@ -31,6 +31,12 @@
   </screenshots>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="1.8.3" date="2026-12-10">
+      <url>https://github.com/motly-suana/MotlySCL/releases/tag/v1.8.3</url>
+      <description>
+        <p>Windows per-user Inno Setup installer (no admin required), native Linux .deb and .rpm packages alongside AppImage, Scoop/Winget manifests, Now Playing 24-band Audio Spectrum visualizer (lazy-drop 0-byte when hidden/minimized), local Motly Wrapped PNG listening receipt export, Playback Progress Resume enabled by default (17 modular toggles), removed third-party OAuth fallback hosts, faster tray-restore hero cover priority, and built-in --verify-sha256 release verification.</p>
+      </description>
+    </release>
     <release version="1.8.2" date="2026-12-08">
       <url>https://github.com/motly-suana/MotlySCL/releases/tag/v1.8.2</url>
       <description>

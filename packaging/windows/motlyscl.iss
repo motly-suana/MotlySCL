@@ -5,7 +5,7 @@
 ; - Never registers background auto-updaters or scheduled tasks
 
 #ifndef AppVersion
-  #define AppVersion "1.8.2"
+  #define AppVersion "1.8.3"
 #endif
 
 #ifndef BinaryPath
