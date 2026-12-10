@@ -52,16 +52,7 @@ impl MotlyApp {
                         self.save_config();
                     }
                     let welcome = signed_in_toast(self.config.language, &user.username);
-                    if self.user.as_ref().is_some_and(|prev| prev.id != user.id) {
-                        self.likes_tracks.clear();
-                        self.playlists = self.imported_playlists.clone();
-                        clear_library_cache(&self.cfg_path);
-                    }
-                    self.user = Some(user);
-                    self.persist_library_cache();
-                    self.show_toast(ctx, ToastKind::Success, welcome);
-                    self.trigger_likes(false);
-                    self.trigger_playlists();
+                    self.complete_account_sign_in(ctx, user, welcome);
                 }
                 AppEvent::AuthFailed { auth_gen, error } => {
                     if auth_gen != self.auth_session_gen {
@@ -140,11 +131,7 @@ impl MotlyApp {
                             &user.username,
                             api_host == MOTLY_AUTH_API_HOST,
                         );
-                        self.user = Some(user);
-                        self.persist_library_cache();
-                        self.show_toast(ctx, ToastKind::Success, welcome);
-                        self.trigger_likes(false);
-                        self.trigger_playlists();
+                        self.complete_account_sign_in(ctx, user, welcome);
                     }
                 }
                 AppEvent::SearchResults {
@@ -943,5 +930,31 @@ impl MotlyApp {
                 }
             }
         }
+    }
+
+    fn complete_account_sign_in(&mut self, ctx: &egui::Context, user: User, welcome: String) {
+        if self.user.as_ref().is_some_and(|prev| prev.id != user.id) {
+            self.likes_tracks.clear();
+            self.likes_tracks.shrink_to_fit();
+            self.likes_rev = self.likes_rev.wrapping_add(1);
+            self.likes_filtered_cache = None;
+            self.likes_next_href = None;
+            self.likes_busy = false;
+            self.clear_feed_state();
+            self.playlists_busy = false;
+            self.playlists = self.imported_playlists.clone();
+            if self
+                .selected_playlist_id
+                .is_some_and(|id| !self.playlists.iter().any(|p| p.id == id))
+            {
+                self.selected_playlist_id = None;
+            }
+            clear_library_cache(&self.cfg_path);
+        }
+        self.user = Some(user);
+        self.persist_library_cache();
+        self.show_toast(ctx, ToastKind::Success, welcome);
+        self.trigger_likes(false);
+        self.trigger_playlists();
     }
 }

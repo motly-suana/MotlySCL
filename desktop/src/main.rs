@@ -35,6 +35,92 @@ fn load_window_icon() -> Option<(Vec<u8>, u32, u32)> {
     Some((small.into_raw(), 64, 64))
 }
 
+#[cfg(unix)]
+const fn unix_o_nofollow() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x100
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )
+    ))]
+    {
+        0x8000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        ))
+    ))]
+    {
+        0x20000
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        0
+    }
+}
+
+#[cfg(unix)]
+fn open_private_append(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing unsafe crash.log path",
+            ));
+        }
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(unix_o_nofollow())
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing unsafe crash.log path",
+        ));
+    }
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn open_private_append(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+}
+
 fn install_panic_logger(log_path: PathBuf) {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -58,11 +144,7 @@ fn install_panic_logger(log_path: PathBuf) {
         if let Some(parent) = log_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)
-        {
+        if let Ok(mut file) = open_private_append(&log_path) {
             let _ = writeln!(file, "[{ts}] PANIC on thread '{tname}' at {loc}: {msg}");
         }
         prev(info);
@@ -99,6 +181,23 @@ fn select_linux_window_backend() {
 
 #[cfg(not(target_os = "linux"))]
 fn select_linux_window_backend() {}
+
+#[cfg(target_os = "windows")]
+fn harden_windows_dll_search_order() {
+    // Portable motly-scl.exe ships zero side-by-side DLLs and often launches directly
+    // from %USERPROFILE%\Downloads; restrict default DLL search strictly to System32.
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetDefaultDllDirectories(directory_flags: u32) -> i32;
+    }
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+    unsafe {
+        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn harden_windows_dll_search_order() {}
 
 #[cfg(target_os = "windows")]
 fn attach_parent_console_for_cli() {
@@ -143,6 +242,7 @@ fn try_run_verify_sha256_cli() -> Option<i32> {
 }
 
 fn main() -> Result<(), String> {
+    harden_windows_dll_search_order();
     if let Some(code) = try_run_verify_sha256_cli() {
         if code != 0 {
             std::process::exit(code);
@@ -296,5 +396,72 @@ mod tests {
         );
         assert!(std::env::var_os("MOTLY_APPIMAGE_ALSA_PRELOAD").is_none());
         assert!(std::env::var_os("MOTLY_ORIG_LD_PRELOAD").is_none());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unix_tests {
+    use super::open_private_append;
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    #[test]
+    fn open_private_append_creates_0600_and_tightens_existing_file() {
+        let dir = std::env::temp_dir().join(format!("motly_crash_log_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("crash.log");
+
+        {
+            let mut f = open_private_append(&path).unwrap();
+            writeln!(f, "line1").unwrap();
+        }
+        let mode1 = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode1, 0o600);
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        {
+            let mut f = open_private_append(&path).unwrap();
+            writeln!(f, "line2").unwrap();
+        }
+        let mode2 = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode2, 0o600);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_private_append_refuses_symlink_without_modifying_target() {
+        let dir = std::env::temp_dir().join(format!(
+            "motly_crash_log_symlink_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target.txt");
+        std::fs::write(&target, b"original\n").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let link = dir.join("crash.log");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let err = open_private_append(&link).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        // Also verify O_NOFOLLOW itself blocks symlink open even without pre-stat (TOCTOU guard).
+        let raw_err = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .custom_flags(super::unix_o_nofollow())
+            .open(&link)
+            .unwrap_err();
+        assert!(raw_err.raw_os_error().is_some());
+        assert_eq!(std::fs::read(&target).unwrap(), b"original\n");
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

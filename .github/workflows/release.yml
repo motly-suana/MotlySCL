@@ -11,7 +11,7 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   windows:
@@ -20,24 +20,29 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ inputs.tag || github.ref_name }}
 
       - name: Setup MSVC toolchain & Windows SDK (rc.exe)
-        uses: ilammy/msvc-dev-cmd@v1
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
         with:
           arch: x64
 
       - name: Install Rust stable with Windows MSVC target
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           targets: x86_64-pc-windows-msvc
 
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: desktop -> target
+
+      - name: Run Windows unit tests
+        working-directory: desktop
+        run: cargo test --locked --target x86_64-pc-windows-msvc
 
       - name: Build Windows MSVC release binary
         working-directory: desktop
@@ -53,18 +58,24 @@ jobs:
 
       - name: Build per-user Windows installer (Inno Setup 6)
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          $tag = "${{ inputs.tag || github.ref_name }}"
+          $tag = $env:RELEASE_TAG
+          if ([string]::IsNullOrWhiteSpace($tag) -or $tag -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$' -or $tag -match '[\r\n]') {
+            throw "Invalid release tag: '$tag'"
+          }
           $appVersion = $tag.TrimStart('v', 'V')
           if ($appVersion -notmatch '^\d+\.\d+\.\d+$') {
             $appVersion = (Select-String -Path desktop/Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
           }
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) {
-            choco install innosetup -y --no-progress
-          }
-          if (-not (Test-Path $iscc)) {
-            $iscc = (Get-Command iscc.exe -ErrorAction Stop).Source
+            $cmd = Get-Command iscc.exe -ErrorAction SilentlyContinue
+            if ($null -eq $cmd) {
+              throw "Inno Setup 6 (ISCC.exe) is not pre-installed at '$iscc' and was not found on PATH; refusing unpinned installer download."
+            }
+            $iscc = $cmd.Source
           }
           & $iscc "/DAppVersion=$appVersion" "packaging\windows\motlyscl.iss"
           if ($LASTEXITCODE -ne 0) {
@@ -75,7 +86,7 @@ jobs:
           }
 
       - name: Upload Windows artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: MotlySCL-windows-msvc
           path: |
@@ -96,21 +107,21 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ inputs.tag || github.ref_name }}
 
       - name: Cache Cargo registry & packaging tools
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ${{ runner.temp }}/cargo-linux-pkg/registry
             ${{ runner.temp }}/cargo-linux-pkg/git
             ${{ runner.temp }}/cargo-linux-pkg/bin
+            ${{ runner.temp }}/cargo-linux-pkg/.crates2.json
+            ${{ runner.temp }}/cargo-linux-pkg/.crates.toml
             ${{ runner.temp }}/target-linux-pkg
-          key: focal-rust-deb-rpm-${{ hashFiles('desktop/Cargo.lock') }}
-          restore-keys: |
-            focal-rust-deb-rpm-
+          key: focal-rust-cargo-deb-3.8.0-rpm-0.21.1-${{ hashFiles('desktop/Cargo.lock') }}
 
       - name: Build .deb & .rpm inside ubuntu:20.04 (GLIBC 2.31)
         run: |
@@ -134,18 +145,30 @@ jobs:
             curl ca-certificates build-essential pkg-config \
             libasound2-dev libdbus-1-dev dpkg-dev rpm libarchive-tools file xz-utils desktop-file-utils
 
-          curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          RUSTUP_VERSION="1.29.3"
+          RUSTUP_INIT_URL="https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/x86_64-unknown-linux-gnu/rustup-init"
+          RUSTUP_INIT_SHA256="b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55"
+          curl --proto "=https" --tlsv1.2 -fsSL "${RUSTUP_INIT_URL}" -o /tmp/rustup-init
+          echo "${RUSTUP_INIT_SHA256}  /tmp/rustup-init" | sha256sum -c -
+          chmod 700 /tmp/rustup-init && /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain stable && rm -f /tmp/rustup-init
           export PATH="/tmp/rustup/bin:$CARGO_HOME/bin:$PATH"
 
-          if ! command -v cargo-deb >/dev/null 2>&1; then
-            cargo install --locked cargo-deb
+          CARGO_DEB_VERSION="3.8.0"
+          CARGO_GENERATE_RPM_VERSION="0.21.1"
+          INSTALLED_TOOLS="$(cargo install --list)"
+          if ! command -v cargo-deb >/dev/null 2>&1 || [[ "$INSTALLED_TOOLS" != *"cargo-deb v${CARGO_DEB_VERSION}:"* ]]; then
+            cargo install cargo-deb --version "${CARGO_DEB_VERSION}" --locked --force
           fi
-          if ! command -v cargo-generate-rpm >/dev/null 2>&1; then
-            cargo install --locked cargo-generate-rpm
+          if ! command -v cargo-generate-rpm >/dev/null 2>&1 || [[ "$INSTALLED_TOOLS" != *"cargo-generate-rpm v${CARGO_GENERATE_RPM_VERSION}:"* ]]; then
+            cargo install cargo-generate-rpm --version "${CARGO_GENERATE_RPM_VERSION}" --locked --force
           fi
+          INSTALLED_TOOLS="$(cargo install --list)"
+          [[ "$INSTALLED_TOOLS" == *"cargo-deb v${CARGO_DEB_VERSION}:"* ]]
+          [[ "$INSTALLED_TOOLS" == *"cargo-generate-rpm v${CARGO_GENERATE_RPM_VERSION}:"* ]]
 
           cd /work/desktop
           desktop-file-validate motly-scl.desktop
+          cargo test --locked
           cargo build --release --locked
           mkdir -p target/release
           cp /target-linux-pkg/release/motly-scl target/release/motly-scl
@@ -191,10 +214,10 @@ jobs:
             -v "${{ runner.temp }}/cargo-linux-pkg:/cargo" \
             -v "${{ runner.temp }}/target-linux-pkg:/target-linux-pkg" \
             -v "${{ runner.temp }}/build-linux-packages.sh:/tmp/build-linux-packages.sh:ro" \
-            ubuntu:20.04 bash /tmp/build-linux-packages.sh
+            ubuntu:20.04@sha256:8feb4d8ca5354def3d8fce243717141ce31e2c428701f6682bd2fafe15388214 bash /tmp/build-linux-packages.sh
 
       - name: Upload Linux .deb & .rpm artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: MotlySCL-linux-packages
           path: |
@@ -209,20 +232,25 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ inputs.tag || github.ref_name }}
 
       - name: Install Rust stable (Apple Silicon + Intel targets)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           targets: aarch64-apple-darwin,x86_64-apple-darwin
           components: clippy
 
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: desktop -> target
+
+      - name: Run macOS unit tests
+        working-directory: desktop
+        run: cargo test --locked
 
       - name: Package universal MotlySCL.app and .dmg
         run: ./scripts/build-macos.sh --universal --dmg
@@ -240,7 +268,7 @@ jobs:
           cp dist/MotlySCL-*-macos.zip release-macos/MotlySCL-macos.zip
 
       - name: Upload macOS release artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: MotlySCL-macos-universal
           path: |
@@ -251,28 +279,30 @@ jobs:
     name: Publish Combined GitHub Release
     needs: [windows, appimage, linux-packages, macos]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Download Windows artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: MotlySCL-windows-msvc
           path: release-dist
 
       - name: Download Linux AppImage artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: MotlySCL-x86_64-AppImage
           path: release-appimage
 
       - name: Download Linux .deb & .rpm artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: MotlySCL-linux-packages
           path: release-dist
 
       - name: Download macOS artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: MotlySCL-macos-universal
           path: release-dist
@@ -323,7 +353,7 @@ jobs:
           )
 
       - name: Checkout repository for release notes & package manifests
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ inputs.tag || github.ref_name }}
           path: release-notes-repo
@@ -333,21 +363,26 @@ jobs:
             scripts
 
       - name: Render Scoop & Winget manifests from SHA256SUMS.txt (stable semver tags only)
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          TAG="${{ inputs.tag || github.ref_name }}"
-          if [[ "$TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "ERROR: invalid release tag: $RELEASE_TAG" >&2
+            exit 1
+          fi
+          if [[ "$RELEASE_TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             python3 release-notes-repo/scripts/update-package-manifests.py \
-              --tag "$TAG" \
+              --tag "$RELEASE_TAG" \
               --sums release-dist/SHA256SUMS.txt \
               --repo-root release-notes-repo \
               --output-dir release-manifests
           else
-            echo "Skipping Scoop/Winget manifest generation for pre-release tag: $TAG"
+            echo "Skipping Scoop/Winget manifest generation for pre-release tag: $RELEASE_TAG"
             mkdir -p release-manifests
           fi
 
       - name: Upload rendered Scoop & Winget manifests
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: MotlySCL-package-manifests
           path: release-manifests
@@ -356,11 +391,16 @@ jobs:
       - name: Publish or update GitHub Release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          TAG="${{ inputs.tag || github.ref_name }}"
-          NOTES_FILE="release-notes-repo/docs/releases/${TAG}.md"
-          if gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release upload "$TAG" -R "${{ github.repository }}" \
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "ERROR: invalid release tag: $RELEASE_TAG" >&2
+            exit 1
+          fi
+          NOTES_FILE="release-notes-repo/docs/releases/${RELEASE_TAG}.md"
+          if gh release view "$RELEASE_TAG" -R "$GH_REPO" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" -R "$GH_REPO" \
               release-dist/motly-scl.exe \
               release-dist/MotlySCL-Setup-x64.exe \
               release-dist/MotlySCL-x86_64.AppImage \
@@ -373,11 +413,11 @@ jobs:
               release-dist/LICENSE \
               --clobber
             if [ -f "$NOTES_FILE" ]; then
-              gh release edit "$TAG" -R "${{ github.repository }}" --title "MotlySCL $TAG" --notes-file "$NOTES_FILE"
+              gh release edit "$RELEASE_TAG" -R "$GH_REPO" --title "MotlySCL $RELEASE_TAG" --notes-file "$NOTES_FILE"
             fi
           else
             if [ -f "$NOTES_FILE" ]; then
-              gh release create "$TAG" -R "${{ github.repository }}" \
+              gh release create "$RELEASE_TAG" -R "$GH_REPO" \
                 release-dist/motly-scl.exe \
                 release-dist/MotlySCL-Setup-x64.exe \
                 release-dist/MotlySCL-x86_64.AppImage \
@@ -388,10 +428,10 @@ jobs:
                 release-dist/SHA256SUMS.txt \
                 release-dist/THIRD_PARTY_NOTICES.md \
                 release-dist/LICENSE \
-                --title "MotlySCL $TAG" \
+                --title "MotlySCL $RELEASE_TAG" \
                 --notes-file "$NOTES_FILE"
             else
-              gh release create "$TAG" -R "${{ github.repository }}" \
+              gh release create "$RELEASE_TAG" -R "$GH_REPO" \
                 release-dist/motly-scl.exe \
                 release-dist/MotlySCL-Setup-x64.exe \
                 release-dist/MotlySCL-x86_64.AppImage \
@@ -402,7 +442,7 @@ jobs:
                 release-dist/SHA256SUMS.txt \
                 release-dist/THIRD_PARTY_NOTICES.md \
                 release-dist/LICENSE \
-                --title "MotlySCL $TAG" \
+                --title "MotlySCL $RELEASE_TAG" \
                 --generate-notes
             fi
           fi

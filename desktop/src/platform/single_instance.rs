@@ -118,8 +118,39 @@ mod imp {
         }
     }
 
+    pub(super) fn ensure_private_runtime_dir(
+        dir: PathBuf,
+        expected_uid: u32,
+    ) -> Result<PathBuf, String> {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
+        if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let _ = fs::create_dir_all(parent);
+        }
+        match fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(format!("create runtime dir: {err}")),
+        }
+        let meta = fs::symlink_metadata(&dir)
+            .map_err(|e| format!("stat runtime dir {}: {e}", dir.display()))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!("unsafe runtime path {}", dir.display()));
+        }
+        if meta.uid() != expected_uid {
+            return Err(format!("runtime dir {} owned by wrong uid", dir.display()));
+        }
+        if meta.mode() & 0o777 != 0o700 {
+            fs::set_permissions(&dir, Permissions::from_mode(0o700))
+                .map_err(|e| format!("chmod runtime dir {}: {e}", dir.display()))?;
+        }
+        Ok(dir)
+    }
+
     #[cfg(target_os = "linux")]
     fn resolve_runtime_dir(cfg_path: &Path) -> Result<PathBuf, String> {
+        use std::os::unix::fs::MetadataExt;
+
         if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR") {
             let p = PathBuf::from(xdg);
             if p.is_dir() {
@@ -127,7 +158,6 @@ mod imp {
             }
         }
         if let Ok(meta) = fs::metadata("/proc/self") {
-            use std::os::unix::fs::MetadataExt;
             let uid_dir = PathBuf::from(format!("/run/user/{}", meta.uid()));
             if uid_dir.is_dir() {
                 return Ok(uid_dir);
@@ -138,16 +168,10 @@ mod imp {
             return Ok(parent.to_path_buf());
         }
         let uid = fs::metadata("/proc/self")
-            .ok()
-            .map(|m| {
-                use std::os::unix::fs::MetadataExt;
-                m.uid()
-            })
-            .unwrap_or(0);
+            .map_err(|e| format!("cannot resolve user uid for runtime dir: {e}"))?
+            .uid();
         let fallback = std::env::temp_dir().join(format!("motly-scl-uid-{uid}"));
-        fs::create_dir_all(&fallback).map_err(|e| format!("create fallback runtime dir: {e}"))?;
-        let _ = fs::set_permissions(&fallback, Permissions::from_mode(0o700));
-        Ok(fallback)
+        ensure_private_runtime_dir(fallback, uid)
     }
 
     #[cfg(target_os = "macos")]
@@ -173,8 +197,6 @@ mod imp {
     /// below Darwin's `104`-byte `sun_path` limit without reading `/proc/self`.
     #[cfg(target_os = "macos")]
     fn resolve_runtime_dir(cfg_path: &Path, scope_key: &str) -> Result<PathBuf, String> {
-        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-
         let expected_uid = current_macos_uid(cfg_path)
             .ok_or_else(|| "cannot resolve user uid for runtime dir".to_string())?;
         let suffix = format!("motly-{expected_uid}");
@@ -186,27 +208,7 @@ mod imp {
             PathBuf::from(format!("/tmp/{suffix}"))
         };
 
-        if let Some(parent) = candidate.parent().filter(|p| !p.as_os_str().is_empty()) {
-            let _ = fs::create_dir_all(parent);
-        }
-        match fs::DirBuilder::new().mode(0o700).create(&candidate) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(err) => return Err(format!("create runtime dir: {err}")),
-        }
-        let meta = fs::symlink_metadata(&candidate)
-            .map_err(|e| format!("stat runtime dir {}: {e}", candidate.display()))?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(format!("unsafe runtime path {}", candidate.display()));
-        }
-        if meta.uid() != expected_uid {
-            return Err(format!("runtime dir {} owned by wrong uid", candidate.display()));
-        }
-        if meta.mode() & 0o077 != 0 {
-            fs::set_permissions(&candidate, Permissions::from_mode(0o700))
-                .map_err(|e| format!("chmod runtime dir {}: {e}", candidate.display()))?;
-        }
-        Ok(candidate)
+        ensure_private_runtime_dir(candidate, expected_uid)
     }
 
     fn notify_existing_instance(sock_path: &Path) -> bool {
@@ -640,5 +642,57 @@ mod tests {
         assert!(matches!(third, InstanceOutcome::Primary(_)));
         drop(third);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn ensure_private_runtime_dir_enforces_0700_and_rejects_symlinks() {
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+
+        let base = std::env::temp_dir().join(format!("motly_rt_dir_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let uid = std::fs::metadata(&base).unwrap().uid();
+
+        let dir_path = base.join("rt");
+        let created = imp::ensure_private_runtime_dir(dir_path.clone(), uid).unwrap();
+        assert_eq!(created, dir_path);
+        assert_eq!(
+            std::fs::metadata(&dir_path).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        std::fs::set_permissions(&dir_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        imp::ensure_private_runtime_dir(dir_path.clone(), uid).unwrap();
+        assert_eq!(
+            std::fs::metadata(&dir_path).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        std::fs::set_permissions(&dir_path, std::fs::Permissions::from_mode(0o500)).unwrap();
+        imp::ensure_private_runtime_dir(dir_path.clone(), uid).unwrap();
+        assert_eq!(
+            std::fs::metadata(&dir_path).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let probe = dir_path.join("owner_write_probe");
+        std::fs::write(&probe, b"ok").unwrap();
+        let _ = std::fs::remove_file(&probe);
+
+        let link_path = base.join("rt_link");
+        symlink(&dir_path, &link_path).unwrap();
+        let sym_err = imp::ensure_private_runtime_dir(link_path, uid).unwrap_err();
+        assert!(sym_err.contains("unsafe runtime path"));
+
+        let file_path = base.join("rt_file");
+        std::fs::write(&file_path, b"x").unwrap();
+        let file_err = imp::ensure_private_runtime_dir(file_path, uid).unwrap_err();
+        assert!(file_err.contains("unsafe runtime path"));
+
+        let wrong_uid_err =
+            imp::ensure_private_runtime_dir(dir_path, uid.wrapping_add(1)).unwrap_err();
+        assert!(wrong_uid_err.contains("owned by wrong uid"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

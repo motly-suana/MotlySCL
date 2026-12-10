@@ -234,6 +234,9 @@ impl SoundCloudClient {
         method: Method,
         url_without_cid: &str,
     ) -> Result<T, String> {
+        if !is_trusted_soundcloud_auth_url(url_without_cid) {
+            return Err("Refusing untrusted SoundCloud API URL".to_string());
+        }
         let cid = self.get_or_fetch_client_id().await?;
         match self
             .send_json_with_cid::<T>(method.clone(), url_without_cid, &cid)
@@ -259,6 +262,9 @@ impl SoundCloudClient {
         method: Method,
         url_without_cid: &str,
     ) -> Result<(), String> {
+        if !is_trusted_soundcloud_auth_url(url_without_cid) {
+            return Err("Refusing untrusted SoundCloud API URL".to_string());
+        }
         let cid = self.get_or_fetch_client_id().await?;
         match self
             .send_empty_with_cid(method.clone(), url_without_cid, &cid)
@@ -396,6 +402,9 @@ impl SoundCloudClient {
 /// Strictly verifies HTTPS + SoundCloud domain ownership before attaching an
 /// `Authorization: OAuth` header.
 pub(crate) fn is_trusted_soundcloud_auth_url(url: &str) -> bool {
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
     let Ok(parsed) = reqwest::Url::parse(url) else {
         return false;
     };
@@ -465,13 +474,65 @@ mod tests {
 
     #[test]
     fn trusted_soundcloud_auth_url_rejects_http_lookalikes_and_external_hosts() {
-        assert!(is_trusted_soundcloud_auth_url("https://api-v2.soundcloud.com/me"));
-        assert!(is_trusted_soundcloud_auth_url("https://api.soundcloud.com/tracks/1"));
-        assert!(!is_trusted_soundcloud_auth_url("https://playback.sndcdn.com/key"));
-        assert!(!is_trusted_soundcloud_auth_url("http://api-v2.soundcloud.com/me"));
-        assert!(!is_trusted_soundcloud_auth_url("https://fakesoundcloud.com/me"));
-        assert!(!is_trusted_soundcloud_auth_url("https://user:pass@api-v2.soundcloud.com/me"));
-        assert!(!is_trusted_soundcloud_auth_url("https://api-v2.soundcloud.com:8443/me"));
+        assert!(is_trusted_soundcloud_auth_url(
+            "https://api-v2.soundcloud.com/me"
+        ));
+        assert!(is_trusted_soundcloud_auth_url(
+            "https://api.soundcloud.com/tracks/1"
+        ));
+        assert!(is_trusted_soundcloud_auth_url(
+            "https://soundcloud.com/motlysuana"
+        ));
+        assert!(is_trusted_soundcloud_auth_url(
+            "https://www.soundcloud.com/artist"
+        ));
+        assert!(!is_trusted_soundcloud_auth_url(
+            "https://playback.sndcdn.com/key"
+        ));
+        assert!(!is_trusted_soundcloud_auth_url(
+            "http://api-v2.soundcloud.com/me"
+        ));
+        assert!(!is_trusted_soundcloud_auth_url(
+            "http://soundcloud.com/motlysuana"
+        ));
+        assert!(!is_trusted_soundcloud_auth_url("file:///etc/passwd"));
+        assert!(!is_trusted_soundcloud_auth_url("javascript:alert(1)"));
+        assert!(!is_trusted_soundcloud_auth_url(
+            "https://fakesoundcloud.com/me"
+        ));
+        assert!(!is_trusted_soundcloud_auth_url(
+            "https://soundcloud.com.evil.com/me"
+        ));
+        assert!(!is_trusted_soundcloud_auth_url(
+            "https://user:pass@api-v2.soundcloud.com/me"
+        ));
+        assert!(!is_trusted_soundcloud_auth_url(
+            "https://api-v2.soundcloud.com:8443/me"
+        ));
         assert!(!is_trusted_soundcloud_auth_url("https://127.0.0.1/me"));
+        assert!(!is_trusted_soundcloud_auth_url(
+            "https://soundcloud.com/artist\n"
+        ));
+    }
+
+    #[test]
+    fn api_helpers_refuse_untrusted_urls_before_network_io() {
+        let client = SoundCloudClient::new(None, None).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let json_err = rt
+            .block_on(client.api_request_json::<serde_json::Value>(
+                Method::GET,
+                "https://evil.example/next_href",
+            ))
+            .unwrap_err();
+        assert_eq!(json_err, "Refusing untrusted SoundCloud API URL");
+
+        let empty_err = rt
+            .block_on(client.api_send_empty(Method::PUT, "http://api-v2.soundcloud.com/me"))
+            .unwrap_err();
+        assert_eq!(empty_err, "Refusing untrusted SoundCloud API URL");
     }
 }
