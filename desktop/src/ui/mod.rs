@@ -33,7 +33,9 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
 use crate::api::auth::is_unauthorized_auth_error;
-use crate::api::catalog::{is_soundcloud_url, ResolvedSoundCloudUrl};
+use crate::api::catalog::{
+    is_soundcloud_url, playlist_needs_full_fetch, ResolvedSoundCloudUrl,
+};
 use crate::api::feed::{append_dedup_capped, MAX_FEED_ITEMS};
 use crate::api::importer::{
     extract_playlist_seeds, load_imported_playlists, match_seeds_on_soundcloud,
@@ -2151,7 +2153,7 @@ impl NativeApp for MotlyApp {
         }
         if let Some(pl) = main_action.open_discover_playlist {
             let pid = pl.id;
-            let need_fetch = pl.tracks.len() < pl.track_count || pl.tracks.is_empty();
+            let need_fetch = playlist_needs_full_fetch(&pl);
             self.selected_discover_playlist = Some(pl);
             if need_fetch {
                 self.playlists_busy = true;
@@ -2159,7 +2161,7 @@ impl NativeApp for MotlyApp {
             }
         }
         if let Some(pl) = main_action.play_discover_playlist {
-            if !pl.tracks.is_empty() && pl.tracks.len() >= pl.track_count.min(10) {
+            if !playlist_needs_full_fetch(&pl) {
                 self.queue = pl.tracks;
                 self.play_queue_at(0);
             } else {
@@ -2316,13 +2318,13 @@ impl NativeApp for MotlyApp {
             self.trigger_playlist_tracks(pid, true);
         }
         if let Some(pid) = main_action.play_playlist {
-            let loaded = self
+            let ready_tracks = self
                 .playlists
                 .iter()
                 .find(|p| p.id == pid)
-                .map(|p| p.tracks.clone())
-                .unwrap_or_default();
-            if !loaded.is_empty() {
+                .filter(|p| !playlist_needs_full_fetch(p))
+                .map(|p| p.tracks.clone());
+            if let Some(loaded) = ready_tracks {
                 self.queue = loaded;
                 self.play_queue_at_opts(0, false);
             } else {
@@ -2394,14 +2396,14 @@ impl NativeApp for MotlyApp {
         }
         if let Some(pl) = main_action.profile.open_playlist {
             let pid = pl.id;
-            let need_fetch = pl.tracks.is_empty();
+            let need_fetch = playlist_needs_full_fetch(&pl);
             self.profile_selected_playlist = Some(pl);
             if need_fetch {
                 self.trigger_playlist_tracks(pid, false);
             }
         }
         if let Some(pl) = main_action.profile.play_playlist {
-            if !pl.tracks.is_empty() {
+            if !playlist_needs_full_fetch(&pl) {
                 self.queue = pl.tracks;
                 self.play_queue_at(0);
             } else {

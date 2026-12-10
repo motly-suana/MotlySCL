@@ -1440,6 +1440,13 @@ pub fn render_playlist_detail(
                     act.open_artist = Some(aid);
                 }
             }
+            if busy && pl.tracks.len() < pl.track_count {
+                ui.add_space(10.0);
+                ui.vertical_centered(|ui| {
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
+                    paint_spinner(ui.painter(), r.center(), 9.0, time, accent);
+                });
+            }
             ui.add_space(20.0);
         });
 

@@ -348,7 +348,7 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                     tracks_busy: props.profile_tracks_busy,
                     playlists: props.profile_playlists,
                     selected_playlist: props.profile_selected_playlist,
-                    playlists_busy: props.profile_busy,
+                    playlists_busy: props.playlists_busy || props.profile_busy,
                     likes: props.profile_likes,
                     likes_has_more: props.profile_likes_has_more,
                     likes_busy: props.profile_likes_busy,

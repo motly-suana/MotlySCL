@@ -150,9 +150,48 @@ pub(crate) struct RawPlaylistDto {
     pub title: Option<String>,
     pub artwork_url: Option<String>,
     pub track_count: Option<usize>,
+    #[serde(default)]
+    pub is_album: bool,
     pub user: Option<RawUserDto>,
     #[serde(default)]
     pub tracks: Vec<RawTrackDto>,
+}
+
+/// Returns `true` when a playlist or album still needs full track hydration via
+/// `fetch_playlist_tracks` (SoundCloud list endpoints only inline full metadata
+/// for the first ~5 tracks while reporting the true total in `track_count`).
+pub fn playlist_needs_full_fetch(pl: &Playlist) -> bool {
+    pl.tracks.is_empty() || pl.tracks.len() < pl.track_count
+}
+
+fn collect_playlist_hydration_plan(
+    raw_tracks: Vec<RawTrackDto>,
+) -> (Vec<u64>, HashMap<u64, Track>, Vec<u64>) {
+    let ordered_ids: Vec<u64> = raw_tracks.iter().map(|t| t.id).collect();
+    let mut by_id: HashMap<u64, Track> = HashMap::with_capacity(ordered_ids.len());
+    let mut missing_seen: HashSet<u64> = HashSet::new();
+    let mut missing_ids = Vec::new();
+
+    for entry in raw_tracks {
+        let id = entry.id;
+        if let Some(track) = map_raw_track(entry, false) {
+            by_id.insert(id, track);
+        } else if missing_seen.insert(id) {
+            missing_ids.push(id);
+        }
+    }
+
+    (ordered_ids, by_id, missing_ids)
+}
+
+fn assemble_ordered_playlist_tracks(
+    ordered_ids: Vec<u64>,
+    by_id: &HashMap<u64, Track>,
+) -> Vec<Track> {
+    ordered_ids
+        .into_iter()
+        .filter_map(|id| by_id.get(&id).cloned())
+        .collect()
 }
 
 #[derive(Debug, Deserialize)]
@@ -306,7 +345,7 @@ pub(crate) fn map_playlists_from_dtos(items: Vec<(RawPlaylistDto, bool)>) -> Vec
             title: pl_title,
             creator,
             creator_id,
-            is_album,
+            is_album: is_album || raw.is_album,
             artwork_url,
             track_count,
             tracks,
@@ -526,24 +565,21 @@ impl SoundCloudClient {
         ))
     }
 
-    /// Loads a playlist and batch-hydrates SoundCloud stub tracks (`/tracks?ids=...`)
+    /// Loads a playlist/album and batch-hydrates SoundCloud stub tracks (`/tracks?ids=...`)
     /// because api-v2 only includes full metadata for the first ~5 tracks.
     pub async fn fetch_playlist_tracks(&self, playlist_id: u64) -> Result<Vec<Track>, String> {
-        let url = format!("{SC_API_V2}/playlists/{playlist_id}?representation=full&access=playable,preview,blocked");
-        let raw: RawPlaylistDto = self.api_request_json(Method::GET, &url).await?;
-
-        let ordered_ids: Vec<u64> = raw.tracks.iter().map(|t| t.id).collect();
-        let mut by_id: HashMap<u64, Track> = HashMap::with_capacity(ordered_ids.len());
-        let mut missing_ids = Vec::new();
-
-        for entry in raw.tracks {
-            let id = entry.id;
-            if let Some(track) = map_raw_track(entry, false) {
-                by_id.insert(id, track);
-            } else {
-                missing_ids.push(id);
+        let url = format!(
+            "{SC_API_V2}/playlists/{playlist_id}?representation=full&access=playable,preview,blocked"
+        );
+        let raw: RawPlaylistDto = match self.api_request_json(Method::GET, &url).await {
+            Ok(dto) => dto,
+            Err(_) => {
+                let fallback = format!("{SC_API_V2}/playlists/{playlist_id}?representation=full");
+                self.api_request_json(Method::GET, &fallback).await?
             }
-        }
+        };
+
+        let (ordered_ids, mut by_id, missing_ids) = collect_playlist_hydration_plan(raw.tracks);
 
         for chunk in missing_ids.chunks(50) {
             let ids_csv = chunk
@@ -553,10 +589,18 @@ impl SoundCloudClient {
                 .join(",");
             let batch_url =
                 format!("{SC_API_V2}/tracks?ids={ids_csv}&access=playable,preview,blocked");
-            if let Ok(hydrated) = self
+            let hydrated_res = match self
                 .api_request_json::<Vec<RawTrackDto>>(Method::GET, &batch_url)
                 .await
             {
+                Ok(items) => Ok(items),
+                Err(_) => {
+                    let fallback = format!("{SC_API_V2}/tracks?ids={ids_csv}");
+                    self.api_request_json::<Vec<RawTrackDto>>(Method::GET, &fallback)
+                        .await
+                }
+            };
+            if let Ok(hydrated) = hydrated_res {
                 for item in hydrated {
                     let id = item.id;
                     if let Some(track) = map_raw_track(item, false) {
@@ -566,10 +610,10 @@ impl SoundCloudClient {
             }
         }
 
-        let tracks = ordered_ids
-            .into_iter()
-            .filter_map(|id| by_id.remove(&id))
-            .collect();
+        let mut tracks = assemble_ordered_playlist_tracks(ordered_ids, &by_id);
+        if !tracks.is_empty() && tracks.len() <= 50 {
+            self.hydrate_stub_or_preview_tracks(&mut tracks).await;
+        }
         Ok(tracks)
     }
 
@@ -733,13 +777,15 @@ impl SoundCloudClient {
             "playlist" => {
                 let dto: RawPlaylistDto = serde_json::from_value(val)
                     .map_err(|e| format!("Failed to parse resolved playlist: {e}"))?;
-                let mut pls = map_playlists_from_dtos(vec![(dto, false)]);
+                let is_album = dto.is_album;
+                let mut pls = map_playlists_from_dtos(vec![(dto, is_album)]);
                 let Some(mut pl) = pls.pop() else {
                     return Err("Resolved playlist is empty".to_string());
                 };
-                if pl.tracks.len() < pl.track_count {
+                if playlist_needs_full_fetch(&pl) {
                     if let Ok(full_tracks) = self.fetch_playlist_tracks(pl.id).await {
                         if !full_tracks.is_empty() {
+                            pl.track_count = full_tracks.len();
                             pl.tracks = full_tracks;
                         }
                     }
@@ -915,5 +961,56 @@ mod tests {
             OAuthPlaylistsOutcome::FallbackPublic => {}
             other => panic!("expected FallbackPublic, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn album_with_five_inline_tracks_and_stubs_requires_full_fetch_and_preserves_order() {
+        let json = r#"{
+            "id": 999,
+            "title": "Full Studio Album",
+            "is_album": true,
+            "track_count": 8,
+            "tracks": [
+                {"id": 1, "title": "Intro", "duration": 90000},
+                {"id": 2, "title": "Track 2", "duration": 180000},
+                {"id": 3, "title": "Track 3", "duration": 200000},
+                {"id": 4, "title": "Track 4", "duration": 210000},
+                {"id": 5, "title": "Track 5", "duration": 195000},
+                {"id": 6},
+                {"id": 7},
+                {"id": 8},
+                {"id": 6}
+            ]
+        }"#;
+        let dto: RawPlaylistDto = serde_json::from_str(json).expect("album dto");
+        let pls = map_playlists_from_dtos(vec![(dto, false)]);
+        assert_eq!(pls.len(), 1);
+        let album = &pls[0];
+        assert!(album.is_album, "is_album flag from DTO must be preserved");
+        assert_eq!(album.track_count, 8);
+        assert_eq!(album.tracks.len(), 5, "only 5 inline tracks have titles");
+        assert!(
+            playlist_needs_full_fetch(album),
+            "5 inline preview tracks out of 8 must trigger full album hydration"
+        );
+
+        let dto2: RawPlaylistDto = serde_json::from_str(json).expect("album dto 2");
+        let (ordered_ids, mut by_id, missing_ids) = collect_playlist_hydration_plan(dto2.tracks);
+        assert_eq!(missing_ids, vec![6, 7, 8], "duplicate stub IDs deduplicated");
+        for id in [6u64, 7, 8] {
+            let hydrated: RawTrackDto = serde_json::from_str(&format!(
+                r#"{{"id": {id}, "title": "Track {id}", "duration": 180000}}"#
+            ))
+            .unwrap();
+            by_id.insert(id, map_raw_track(hydrated, false).unwrap());
+        }
+        let assembled = assemble_ordered_playlist_tracks(ordered_ids, &by_id);
+        let ids: Vec<u64> = assembled.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![1, 2, 3, 4, 5, 6, 7, 8, 6]);
+
+        let mut complete = album.clone();
+        complete.tracks = assembled;
+        complete.track_count = complete.tracks.len();
+        assert!(!playlist_needs_full_fetch(&complete));
     }
 }

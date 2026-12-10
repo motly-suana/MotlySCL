@@ -385,6 +385,9 @@ impl MotlyApp {
                     {
                         if pl.id == playlist_id {
                             pl.tracks = tracks.clone();
+                            if !tracks.is_empty() {
+                                pl.track_count = tracks.len();
+                            }
                         }
                     }
                     self.persist_library_cache();
@@ -753,9 +756,9 @@ impl MotlyApp {
                             self.trigger_related_radio(seed_id);
                         }
                         ResolvedSoundCloudUrl::Playlist(pl) => {
+                            let pid = pl.id;
+                            let need_fetch = playlist_needs_full_fetch(&pl);
                             if self.config.enable_discover {
-                                let pid = pl.id;
-                                let need_fetch = pl.tracks.is_empty();
                                 self.active_tab = NavTab::Discover;
                                 self.profile_view_open = false;
                                 self.now_playing_open = false;
@@ -764,9 +767,12 @@ impl MotlyApp {
                                     self.playlists_busy = true;
                                     self.trigger_playlist_tracks(pid, false);
                                 }
-                            } else if !pl.tracks.is_empty() {
+                            } else if !need_fetch {
                                 self.queue = pl.tracks;
                                 self.play_queue_at(0);
+                            } else {
+                                self.pending_play_playlist_id = Some(pid);
+                                self.trigger_playlist_tracks(pid, false);
                             }
                         }
                         ResolvedSoundCloudUrl::User(u) => {
