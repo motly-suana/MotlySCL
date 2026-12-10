@@ -132,7 +132,7 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends \
             curl ca-certificates build-essential pkg-config \
-            libasound2-dev libdbus-1-dev dpkg-dev rpm cpio file xz-utils desktop-file-utils
+            libasound2-dev libdbus-1-dev dpkg-dev rpm libarchive-tools file xz-utils desktop-file-utils
 
           curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
           export PATH="/tmp/rustup/bin:$CARGO_HOME/bin:$PATH"
@@ -178,9 +178,10 @@ jobs:
           echo "$RPM_LIST" | grep -q "/usr/bin/motly-scl"
           echo "$RPM_LIST" | grep -q "/usr/share/applications/motly-scl.desktop"
           echo "$RPM_LIST" | grep -q "/usr/share/icons/hicolor/256x256/apps/motly-scl.png"
-          RPM_CPIO="$(rpm2cpio /work/release-linux-pkg/MotlySCL-x86_64.rpm | cpio -t)"
-          echo "$RPM_CPIO"
-          echo "$RPM_CPIO" | grep -q "usr/bin/motly-scl"
+          rpm -K --nosignature /work/release-linux-pkg/MotlySCL-x86_64.rpm
+          RPM_PAYLOAD="$(bsdtar -tf /work/release-linux-pkg/MotlySCL-x86_64.rpm)"
+          echo "$RPM_PAYLOAD"
+          echo "$RPM_PAYLOAD" | grep -q "usr/bin/motly-scl"
           DOCKER_EOF
           bash -n "${{ runner.temp }}/build-linux-packages.sh"
           docker run --rm \
