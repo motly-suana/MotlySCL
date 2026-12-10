@@ -10,7 +10,7 @@
 
 **English** · [Tiếng Việt](README.vi.md) · [Deutsch](docs/i18n/README.de.md) · [Русский](docs/i18n/README.ru.md) · [Español](docs/i18n/README.es.md) · [简体中文](docs/i18n/README.zh-CN.md)
 
-[Website](https://motlysuana.org) · [Downloads](https://github.com/motly-suana/MotlySCL/releases/latest) · [Benchmarks](docs/BENCHMARKS.md) · [Privacy](PRIVACY.md) · [Security](SECURITY.md) · [Auth Gateway Source](https://github.com/motly-suana/motly-auth-api)
+[Website](https://motlysuana.org) · [Downloads](https://github.com/motly-suana/MotlySCL/releases/latest) · [Benchmarks](docs/BENCHMARKS.md) · [Code signing policy](CODE_SIGNING_POLICY.md) · [Privacy](PRIVACY.md) · [Security](SECURITY.md) · [Auth Gateway Source](https://github.com/motly-suana/motly-auth-api)
 
 <p>
   <a href="https://motlysuana.org"><img src="https://img.shields.io/badge/Website-motlysuana.org-FF5C1A?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Website" /></a>
@@ -42,7 +42,7 @@ MotlySCL is a standalone desktop SoundCloud player with no Electron, Chromium, o
 | **macOS (11+ Universal)** | [`MotlySCL-macos.dmg`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-macos.dmg) · [`.zip`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-macos.zip) | `11.73 MiB` · `10.91 MiB` | Apple Silicon (`arm64`) + Intel (`x86_64`) |
 | **Linux (`x86_64`)** | [`AppImage`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.AppImage) · [`.deb`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.deb) · [`.rpm`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.rpm) | `9.22 MiB` · `5.22 MiB` · `5.30 MiB` | Portable AppImage, Debian/Ubuntu `.deb`, Fedora/RHEL/openSUSE `.rpm` (`GLIBC >= 2.30`) |
 
-All release files are published with [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/SHA256SUMS.txt) on [GitHub Releases](https://github.com/motly-suana/MotlySCL/releases/latest).
+All release files are published with [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/SHA256SUMS.txt) on [GitHub Releases](https://github.com/motly-suana/MotlySCL/releases/latest). See our **[Code signing policy](#code-signing-policy)** ([`CODE_SIGNING_POLICY.md`](CODE_SIGNING_POLICY.md)) for build integrity, verification, and Windows signing details.
 
 <details>
 <summary>Prefer CLI install? (downloads from GitHub Releases and verifies SHA256SUMS.txt)</summary>
@@ -135,11 +135,27 @@ Because SoundCloud's OAuth 2.1 + PKCE flow requires a server-side `client_secret
 4. **Immediate revocation & no third-party fallbacks:** Clicking **Sign Out** deletes the server session immediately. MotlySCL ships **zero third-party fallback OAuth hosts** — it only connects to `https://motlysuana.org` or your own self-hosted HTTPS instance (set `"custom_oauth_api_host": "https://your-gateway.example"` in `config.json` or `MOTLY_AUTH_API_HOST`).
 
 ### Privacy Guarantees
-Full policy: [Privacy Policy](PRIVACY.md) · [Terms of Use](TERMS.md) · [Security Policy](SECURITY.md)
+Full policy: [Privacy Policy](PRIVACY.md) · [Terms of Use](TERMS.md) · [Security Policy](SECURITY.md) · [Code signing policy](CODE_SIGNING_POLICY.md)
 
 - **No telemetry or analytics:** No usage tracking, no crash uploaders, no background auto-downloaders.
 - **Encrypted local credentials:** Saved credentials are never written to `config.json` in plaintext.
 - **Isolated optional features:** Lyrics (`lrclib.net`), playlist import (strictly allowlisted public music URLs), Discord Rich Presence (local IPC), and LAN Cast/DLNA never receive your SoundCloud credentials.
+
+---
+
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+> **Status:** Application pending SignPath Foundation approval. Official Windows builds up to `v1.8.3` are currently verified via [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/latest) (`motly-scl --verify-sha256`); once approved, official Windows CI releases (`MotlySCL-Setup-x64.exe` and `motly-scl.exe`) will be Authenticode-signed with a certificate issued to **SignPath Foundation**.
+
+- **Full policy:** [`CODE_SIGNING_POLICY.md`](CODE_SIGNING_POLICY.md) · [`motlysuana.org/code-signing`](https://motlysuana.org/code-signing)
+- **Team roles (solo-maintained, MFA enforced on GitHub & SignPath):**
+  - **Committers / Authors:** Motlysuana ([`@motly-suana`](https://github.com/motly-suana))
+  - **Reviewers:** Motlysuana ([`@motly-suana`](https://github.com/motly-suana))
+  - **Approvers:** Motlysuana ([`@motly-suana`](https://github.com/motly-suana))
+- **Build & signing integrity:** Signed Windows binaries are built exclusively on public GitHub Actions runners ([`.github/workflows/release.yml`](.github/workflows/release.yml)) from tagged commits with locked dependencies (`--locked`); local builds and PRs are never signed, and every release signing request requires manual approval.
+- **Privacy policy:** This program does not collect telemetry or analytics and will not transfer any information to other networked systems unless required for SoundCloud playback or specifically requested by the user — see [`PRIVACY.md`](PRIVACY.md) and [`SECURITY.md`](SECURITY.md).
 
 ---
 

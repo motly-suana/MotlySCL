@@ -10,7 +10,7 @@
 
 [English](../../README.md) · [Tiếng Việt](../../README.vi.md) · [Deutsch](README.de.md) · **Русский** · [Español](README.es.md) · [简体中文](README.zh-CN.md)
 
-[Сайт](https://motlysuana.org) · [Скачать](https://github.com/motly-suana/MotlySCL/releases/latest) · [Бенчмарки](../BENCHMARKS.md) · [Приватность](../../PRIVACY.md) · [Безопасность](../../SECURITY.md) · [Код Auth-шлюза](https://github.com/motly-suana/motly-auth-api)
+[Сайт](https://motlysuana.org) · [Скачать](https://github.com/motly-suana/MotlySCL/releases/latest) · [Бенчмарки](../BENCHMARKS.md) · [Code signing policy](../../CODE_SIGNING_POLICY.md) · [Приватность](../../PRIVACY.md) · [Безопасность](../../SECURITY.md) · [Код Auth-шлюза](https://github.com/motly-suana/motly-auth-api)
 
 <p>
   <a href="https://motlysuana.org"><img src="https://img.shields.io/badge/Website-motlysuana.org-FF5C1A?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Сайт" /></a>
@@ -42,7 +42,7 @@ MotlySCL — самостоятельный настольный плеер Soun
 | **macOS (11+ Universal)** | [`MotlySCL-macos.dmg`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-macos.dmg) · [`.zip`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-macos.zip) | `11.73 MiB` · `10.91 MiB` | Apple Silicon (`arm64`) + Intel (`x86_64`) |
 | **Linux (`x86_64`)** | [`AppImage`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.AppImage) · [`.deb`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.deb) · [`.rpm`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.rpm) | `9.22 MiB` · `5.22 MiB` · `5.30 MiB` | Портативный AppImage, Debian/Ubuntu `.deb`, Fedora/RHEL/openSUSE `.rpm` (`GLIBC >= 2.30`) |
 
-Все сборки публикуются с [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/SHA256SUMS.txt) на [GitHub Releases](https://github.com/motly-suana/MotlySCL/releases/latest).
+Все сборки публикуются с [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/SHA256SUMS.txt) на [GitHub Releases](https://github.com/motly-suana/MotlySCL/releases/latest). Подробности о проверке и подписи Windows — в **[Code signing policy](#code-signing-policy)** ([`CODE_SIGNING_POLICY.md`](../../CODE_SIGNING_POLICY.md)).
 
 <details>
 <summary>Предпочитаете установку через CLI? (скачивает с GitHub Releases и проверяет SHA256SUMS.txt)</summary>
@@ -135,11 +135,23 @@ irm https://motlysuana.org/install.ps1 | iex
 4. **Мгновенный отзыв и отсутствие сторонних резервных серверов:** Кнопка **Выйти** немедленно удаляет сессию на сервере. В MotlySCL **нет сторонних резервных OAuth-серверов** — клиент обращается только к `https://motlysuana.org` или вашему собственному HTTPS-шлюзу (`"custom_oauth_api_host": "https://your-gateway.example"` в `config.json` или `MOTLY_AUTH_API_HOST`).
 
 ### Гарантии приватности
-Полная политика: [Приватность](../../PRIVACY.md) · [Условия использования](../../TERMS.md) · [Безопасность](../../SECURITY.md)
+Полная политика: [Приватность](../../PRIVACY.md) · [Условия использования](../../TERMS.md) · [Безопасность](../../SECURITY.md) · [Code signing policy](../../CODE_SIGNING_POLICY.md)
 
 - **Без телеметрии и аналитики:** Нет сбора статистики, отправки отчётов о сбоях или фоновых загрузчиков.
 - **Шифрование локальных токенов:** Учётные данные никогда не записываются в `config.json` открытым текстом.
 - **Изоляция опциональных модулей:** Тексты (`lrclib.net`), импорт плейлистов (строгий белый список публичных сайтов), Discord Rich Presence (локальный IPC) и LAN Cast/DLNA никогда не получают ваши токены SoundCloud.
+
+---
+
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+> **Статус:** Заявка на рассмотрении SignPath Foundation. Сборки Windows до `v1.8.3` проверяются по [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/latest) (`motly-scl --verify-sha256`); после одобрения официальные CI-сборки Windows (`MotlySCL-Setup-x64.exe` и `motly-scl.exe`) будут подписываться Authenticode-сертификатом **SignPath Foundation**.
+
+- **Полная политика:** [`CODE_SIGNING_POLICY.md`](../../CODE_SIGNING_POLICY.md) · [`motlysuana.org/code-signing`](https://motlysuana.org/code-signing)
+- **Роли команды (проект одного мейнтейнера, включена 2FA/MFA в GitHub и SignPath):** Committers / Authors, Reviewers и Approvers — Motlysuana ([`@motly-suana`](https://github.com/motly-suana))
+- **Приватность:** Без телеметрии и аналитики; сетевые запросы выполняются только для воспроизведения SoundCloud или явно запрошенных функций — см. [`PRIVACY.md`](../../PRIVACY.md) и [`SECURITY.md`](../../SECURITY.md).
 
 ---
 

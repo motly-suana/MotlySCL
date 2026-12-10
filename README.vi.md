@@ -10,7 +10,7 @@
 
 [English](README.md) · **Tiếng Việt** · [Deutsch](docs/i18n/README.de.md) · [Русский](docs/i18n/README.ru.md) · [Español](docs/i18n/README.es.md) · [简体中文](docs/i18n/README.zh-CN.md)
 
-[Trang chủ](https://motlysuana.org) · [Tải xuống](https://github.com/motly-suana/MotlySCL/releases/latest) · [Đo hiệu năng](docs/BENCHMARKS.md) · [Quyền riêng tư](PRIVACY.md) · [Bảo mật](SECURITY.md) · [Mã nguồn cổng Auth](https://github.com/motly-suana/motly-auth-api)
+[Trang chủ](https://motlysuana.org) · [Tải xuống](https://github.com/motly-suana/MotlySCL/releases/latest) · [Đo hiệu năng](docs/BENCHMARKS.md) · [Code signing policy](CODE_SIGNING_POLICY.md) · [Quyền riêng tư](PRIVACY.md) · [Bảo mật](SECURITY.md) · [Mã nguồn cổng Auth](https://github.com/motly-suana/motly-auth-api)
 
 <p>
   <a href="https://motlysuana.org"><img src="https://img.shields.io/badge/Website-motlysuana.org-FF5C1A?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Website" /></a>
@@ -42,7 +42,7 @@ MotlySCL là trình phát SoundCloud độc lập cho máy tính — không nhú
 | **macOS (11+ Universal)** | [`MotlySCL-macos.dmg`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-macos.dmg) · [`.zip`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-macos.zip) | `11.73 MiB` · `10.91 MiB` | Hỗ trợ cả Apple Silicon (`arm64`) và Intel (`x86_64`) |
 | **Linux (`x86_64`)** | [`AppImage`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.AppImage) · [`.deb`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.deb) · [`.rpm`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.rpm) | `9.22 MiB` · `5.22 MiB` · `5.30 MiB` | AppImage di động, Debian/Ubuntu `.deb`, Fedora/RHEL/openSUSE `.rpm` (`GLIBC >= 2.30`) |
 
-Mọi bản phát hành đều đính kèm [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/SHA256SUMS.txt) tại [GitHub Releases](https://github.com/motly-suana/MotlySCL/releases/latest).
+Mọi bản phát hành đều đính kèm [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/SHA256SUMS.txt) tại [GitHub Releases](https://github.com/motly-suana/MotlySCL/releases/latest). Xem **[Code signing policy](#code-signing-policy)** ([`CODE_SIGNING_POLICY.md`](CODE_SIGNING_POLICY.md)) để biết quy trình xác thực và ký số bản Windows.
 
 <details>
 <summary>Muốn cài nhanh qua dòng lệnh? (tải từ GitHub Releases và tự kiểm tra SHA256SUMS.txt)</summary>
@@ -135,11 +135,27 @@ Do quy trình OAuth 2.1 + PKCE của SoundCloud yêu cầu `client_secret` phía
 4. **Xóa tức thì & không có máy chủ dự phòng bên thứ ba:** Bấm **Đăng xuất** sẽ xóa phiên trên máy chủ ngay lập tức. MotlySCL **không cài sẵn bất kỳ máy chủ OAuth dự phòng bên thứ ba nào** — chỉ kết nối `https://motlysuana.org` hoặc máy chủ HTTPS tự host do bạn khai báo (`"custom_oauth_api_host": "https://your-gateway.example"` trong `config.json` hoặc biến môi trường `MOTLY_AUTH_API_HOST`).
 
 ### Cam kết quyền riêng tư
-Chi tiết đầy đủ: [Chính sách Quyền riêng tư](PRIVACY.md) · [Điều khoản sử dụng](TERMS.md) · [Chính sách Bảo mật](SECURITY.md)
+Chi tiết đầy đủ: [Chính sách Quyền riêng tư](PRIVACY.md) · [Điều khoản sử dụng](TERMS.md) · [Chính sách Bảo mật](SECURITY.md) · [Code signing policy](CODE_SIGNING_POLICY.md)
 
 - **Không telemetry, không quảng cáo:** Không SDK theo dõi, không tự gửi crash dump, không tự tải bản cập nhật ngầm.
 - **Bảo vệ thông tin đăng nhập trên máy:** Token không bao giờ được lưu dạng văn bản thuần trong `config.json`.
 - **Tách biệt hoàn toàn các tích hợp tùy chọn:** Lời bài hát (`lrclib.net`), nhập playlist (chỉ các tên miền nhạc công khai trong allowlist), Discord Rich Presence (IPC cục bộ) và Cast/DLNA mạng LAN không bao giờ nhận thông tin xác thực SoundCloud của bạn.
+
+---
+
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+> **Trạng thái:** Hồ sơ đăng ký đang chờ SignPath Foundation phê duyệt. Các bản Windows tới `v1.8.3` hiện xác thực qua [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/latest) (`motly-scl --verify-sha256`); sau khi được duyệt, các bản phát hành Windows từ GitHub Actions (`MotlySCL-Setup-x64.exe` và `motly-scl.exe`) sẽ được ký Authenticode với chứng chỉ cấp cho **SignPath Foundation**.
+
+- **Chính sách đầy đủ:** [`CODE_SIGNING_POLICY.md`](CODE_SIGNING_POLICY.md) · [`motlysuana.org/code-signing`](https://motlysuana.org/code-signing)
+- **Phân quyền thành viên (dự án cá nhân duy trì độc lập, bật MFA/2FA trên GitHub & SignPath):**
+  - **Committers / Authors:** Motlysuana ([`@motly-suana`](https://github.com/motly-suana))
+  - **Reviewers:** Motlysuana ([`@motly-suana`](https://github.com/motly-suana))
+  - **Approvers:** Motlysuana ([`@motly-suana`](https://github.com/motly-suana))
+- **Toàn vẹn build & ký số:** Chỉ ký file Windows biên dịch trên GitHub Actions ([`.github/workflows/release.yml`](.github/workflows/release.yml)) từ tag phát hành với `--locked`; không bao giờ ký bản build cục bộ hay PR, mọi yêu cầu ký đều được duyệt thủ công.
+- **Chính sách quyền riêng tư:** Ứng dụng không thu thập telemetry/analytics và không gửi dữ liệu ra mạng ngoài phạm vi phát nhạc SoundCloud hoặc tính năng người dùng chủ động kích hoạt — xem [`PRIVACY.md`](PRIVACY.md) và [`SECURITY.md`](SECURITY.md).
 
 ---
 

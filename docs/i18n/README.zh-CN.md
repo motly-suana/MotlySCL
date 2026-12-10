@@ -10,7 +10,7 @@
 
 [English](../../README.md) · [Tiếng Việt](../../README.vi.md) · [Deutsch](README.de.md) · [Русский](README.ru.md) · [Español](README.es.md) · **简体中文**
 
-[官网](https://motlysuana.org) · [下载](https://github.com/motly-suana/MotlySCL/releases/latest) · [内存测试](../BENCHMARKS.md) · [隐私政策](../../PRIVACY.md) · [安全策略](../../SECURITY.md) · [认证网关源码](https://github.com/motly-suana/motly-auth-api)
+[官网](https://motlysuana.org) · [下载](https://github.com/motly-suana/MotlySCL/releases/latest) · [内存测试](../BENCHMARKS.md) · [Code signing policy](../../CODE_SIGNING_POLICY.md) · [隐私政策](../../PRIVACY.md) · [安全策略](../../SECURITY.md) · [认证网关源码](https://github.com/motly-suana/motly-auth-api)
 
 <p>
   <a href="https://motlysuana.org"><img src="https://img.shields.io/badge/Website-motlysuana.org-FF5C1A?style=for-the-badge&logo=googlechrome&logoColor=white" alt="官网" /></a>
@@ -42,7 +42,7 @@ MotlySCL 是一款独立的 SoundCloud 桌面播放器，不包含 Electron、Ch
 | **macOS (11+ Universal)** | [`MotlySCL-macos.dmg`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-macos.dmg) · [`.zip`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-macos.zip) | `11.73 MiB` · `10.91 MiB` | 同时支持 Apple Silicon (`arm64`) 与 Intel (`x86_64`) |
 | **Linux (`x86_64`)** | [`AppImage`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.AppImage) · [`.deb`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.deb) · [`.rpm`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.rpm) | `9.22 MiB` · `5.22 MiB` · `5.30 MiB` | 便携 AppImage、Debian/Ubuntu `.deb`、Fedora/RHEL/openSUSE `.rpm` (`GLIBC >= 2.30`) |
 
-所有版本均在 [GitHub Releases](https://github.com/motly-suana/MotlySCL/releases/latest) 随附 [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/SHA256SUMS.txt)。
+所有版本均在 [GitHub Releases](https://github.com/motly-suana/MotlySCL/releases/latest) 随附 [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/SHA256SUMS.txt)。有关构建完整性与 Windows 代码签名，请参阅 **[Code signing policy](#code-signing-policy)**（[`CODE_SIGNING_POLICY.md`](../../CODE_SIGNING_POLICY.md)）。
 
 <details>
 <summary>更喜欢命令行安装？（从 GitHub Releases 下载并校验 SHA256SUMS.txt）</summary>
@@ -135,11 +135,23 @@ irm https://motlysuana.org/install.ps1 | iex
 4. **即时撤销且无第三方备用域名：** 点击**退出登录**立即删除服务端会话。MotlySCL **不内置任何第三方备用 OAuth 服务器** —— 仅连接 `https://motlysuana.org` 或您自行配置的自托管 HTTPS 地址（在 `config.json` 设置 `"custom_oauth_api_host": "https://your-gateway.example"` 或环境变量 `MOTLY_AUTH_API_HOST`）。
 
 ### 隐私承诺
-完整条款：[隐私政策](../../PRIVACY.md) · [使用条款](../../TERMS.md) · [安全策略](../../SECURITY.md)
+完整条款：[隐私政策](../../PRIVACY.md) · [使用条款](../../TERMS.md) · [安全策略](../../SECURITY.md) · [Code signing policy](../../CODE_SIGNING_POLICY.md)
 
 - **无遥测、无分析：** 不采集使用数据，不上传崩溃日志，不后台静默下载更新。
 - **本地凭据加密：** 令牌绝不会以明文形式写入 `config.json`。
 - **可选功能完全隔离：** 歌词（`lrclib.net`）、歌单导入（仅限公开音乐域名白名单）、Discord Rich Presence（本地 IPC）和局域网 Cast/DLNA 绝不接收您的 SoundCloud 凭据。
+
+---
+
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+> **状态：** 正在等待 SignPath Foundation 审批。`v1.8.3` 及之前的 Windows 安装包均通过 [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/latest)（`motly-scl --verify-sha256`）校验；获批后，GitHub Actions 构建的官方 Windows 发行版（`MotlySCL-Setup-x64.exe` 与 `motly-scl.exe`）将使用签发给 **SignPath Foundation** 的 Authenticode 证书签名。
+
+- **完整政策：** [`CODE_SIGNING_POLICY.md`](../../CODE_SIGNING_POLICY.md) · [`motlysuana.org/code-signing`](https://motlysuana.org/code-signing)
+- **团队角色（个人维护项目，GitHub 与 SignPath 均已开启 MFA/2FA）：** Committers / Authors、Reviewers 与 Approvers — Motlysuana（[`@motly-suana`](https://github.com/motly-suana)）
+- **隐私政策：** 本程序无任何遥测或分析，除 SoundCloud 播放核心需求及用户主动启用的功能外不向网络传输数据 —— 详见 [`PRIVACY.md`](../../PRIVACY.md) 与 [`SECURITY.md`](../../SECURITY.md)。
 
 ---
 

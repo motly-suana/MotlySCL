@@ -1,6 +1,6 @@
 # Security Policy
 
-[English README](README.md) · [Tiếng Việt README](README.vi.md) · [Privacy Policy](PRIVACY.md) · [Terms of Use](TERMS.md) · [Auth API (`motly-auth-api`)](https://github.com/motly-suana/motly-auth-api) · [GPL-3.0 License](LICENSE) · [Bản tóm tắt Tiếng Việt](#b%E1%BA%A3n-t%C3%B3m-t%E1%BA%AFt-ti%E1%BA%BFng-vi%E1%BB%87t)
+[English README](README.md) · [Tiếng Việt README](README.vi.md) · [Code signing policy](CODE_SIGNING_POLICY.md) · [Privacy Policy](PRIVACY.md) · [Terms of Use](TERMS.md) · [Auth API (`motly-auth-api`)](https://github.com/motly-suana/motly-auth-api) · [GPL-3.0 License](LICENSE) · [Bản tóm tắt Tiếng Việt](#b%E1%BA%A3n-t%C3%B3m-t%E1%BA%AFt-ti%E1%BA%BFng-vi%E1%BB%87t)
 
 MotlySCL takes security, credential isolation, and network transparency seriously across both the native Rust desktop client (`MotlySCL`) and its optional open-source Go OAuth 2.1 gateway (`motlysuana.org` / `motly-auth-api`).
 
@@ -99,9 +99,11 @@ SoundCloud's OAuth 2.1 Authorization Code + PKCE grant requires `SC_CLIENT_SECRE
 
 ---
 
-## Release Integrity Verification
+## Release Integrity Verification & Code signing policy
 
-Every release publishes `SHA256SUMS.txt` alongside `motly-scl.exe`, `MotlySCL-x86_64.AppImage`, `MotlySCL-macos.dmg`, and `MotlySCL-macos.zip`. Verify locally before running:
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/) *(application pending approval — see [`CODE_SIGNING_POLICY.md`](CODE_SIGNING_POLICY.md) for team roles, build scope, and verification steps)*.
+
+Every release publishes `SHA256SUMS.txt` alongside `MotlySCL-Setup-x64.exe`, `motly-scl.exe`, `MotlySCL-x86_64.AppImage`, `MotlySCL-x86_64.deb`, `MotlySCL-x86_64.rpm`, `MotlySCL-macos.dmg`, and `MotlySCL-macos.zip`. Verify locally before running:
 
 ```powershell
 # Windows (PowerShell)

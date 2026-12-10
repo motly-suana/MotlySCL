@@ -1,8 +1,8 @@
 # Privacy Policy
 
-[English](#english) · [Tiếng Việt](#tiếng-việt) · [Terms of Use](TERMS.md) · [Security Policy](SECURITY.md) · [Website (`motlysuana.org/privacy`)](https://motlysuana.org/privacy)
+[English](#english) · [Tiếng Việt](#tiếng-việt) · [Code signing policy](CODE_SIGNING_POLICY.md) · [Terms of Use](TERMS.md) · [Security Policy](SECURITY.md) · [Website (`motlysuana.org/privacy`)](https://motlysuana.org/privacy)
 
-**Last Updated:** December 9, 2026  
+**Last Updated:** December 10, 2026  
 **Project:** MotlySCL (Desktop App) & Motly Auth API (`motlysuana.org`)  
 **Maintainer:** Motlysuana (Open Source, GPL-3.0)
 
@@ -62,7 +62,7 @@ MotlySCL and `motlysuana.org` are not directed at children under the minimum age
 
 ## 5. Security & Contact
 
-For full trust boundaries and release checksum verification, see [`SECURITY.md`](SECURITY.md). To privately report a security or privacy issue, submit a confidential report via **[GitHub Private Security Advisories](https://github.com/motly-suana/MotlySCL/security/advisories/new)**.
+For full trust boundaries, code signing governance, and release checksum verification, see [`SECURITY.md`](SECURITY.md) and [`CODE_SIGNING_POLICY.md`](CODE_SIGNING_POLICY.md). To privately report a security or privacy issue, submit a confidential report via **[GitHub Private Security Advisories](https://github.com/motly-suana/MotlySCL/security/advisories/new)**.
 
 ---
 
