@@ -89,7 +89,7 @@ irm https://motlysuana.org/install.ps1 | iex
 - **Điều khiển âm thanh:** Equalizer 10 dải tần kèm preset tùy chỉnh, đổi tốc độ (`0.5x–2.0x`) và cao độ (`-12` đến `+12` bán cung), chuyển bài mượt (Crossfade & AutoMix), cân bằng âm lượng, lặp đoạn A–B, hẹn giờ tắt nhạc, chọn thiết bị âm thanh đầu ra và bộ nhớ đệm đĩa tùy chỉnh (`50 MB–5 GB`).
 - **Khám phá, Thư viện & Lời bài hát:** Tìm kiếm bài hát/nghệ sĩ, xem trang nghệ sĩ, duyệt bảng tin **Đang theo dõi** (bài mới & repost), bảng xếp hạng Discover, Radio bài liên quan, dán thẳng link SoundCloud (`Ctrl+V`), xem lời bài hát đồng bộ thời gian thực từ `LRCLib`, lưu cục bộ 50 bài vừa nghe (dùng được cả khi chưa đăng nhập), bật tùy chọn **Nhớ mốc nghe tiếp** trong **Cài đặt → Hiệu năng**, và nhập playlist công khai từ YouTube, YouTube Music, Spotify, Apple Music, Deezer, Tidal, Amazon Music, Resso hoặc CSV.
 - **Loa Wi-Fi & Discord:** Truyền nhạc trực tiếp từ thanh phát tới loa Google Cast hoặc DLNA/UPnP trong mạng LAN, và tùy chọn hiển thị bài đang nghe qua Discord Rich Presence.
-- **Giao diện, Ngôn ngữ & Tối ưu hiệu năng:** 6 giao diện dựng sẵn (Liquid Glass, OLED Pitch Black, Midnight Navy, Nord Arctic, Rosé Pine, Flat Minimal), 6 ngôn ngữ (English, Tiếng Việt, Deutsch, Русский, Español, 简体中文) hỗ trợ đầy đủ chữ Ả Rập RTL & CJK, trình phát thu gọn nổi (`Ctrl+M`, kèm chế độ thanh mảnh gọn nhẹ), và **Chế độ Siêu nhẹ (Ultra-Lite)** với 15 công tắc bật/tắt riêng từng tính năng.
+- **Giao diện, Ngôn ngữ & Tối ưu hiệu năng:** 6 giao diện dựng sẵn (Liquid Glass, OLED Pitch Black, Midnight Navy, Nord Arctic, Rosé Pine, Flat Minimal), 6 ngôn ngữ (English, Tiếng Việt, Deutsch, Русский, Español, 简体中文) hỗ trợ đầy đủ chữ Ả Rập RTL & CJK, trình phát thu gọn nổi (`Ctrl+M`, kèm chế độ thanh mảnh gọn nhẹ), phổ sóng âm thanh Now Playing, xuất thẻ **Motly Wrapped** PNG cục bộ, và **Chế độ Siêu nhẹ (Ultra-Lite)** với 17 công tắc bật/tắt riêng từng tính năng.
 - **Tích hợp hệ điều hành:** Khay hệ thống / thanh menu macOS phát nhạc nền, phím media bàn phím (Windows SMTC, Linux MPRIS, macOS Now Playing), tự đưa cửa sổ cũ lên khi mở lại app, và tùy chọn kiểm tra cập nhật 1 lần (chỉ gửi 1 yêu cầu `HEAD`, không bao giờ tự tải file thực thi).
 
 ---
@@ -168,7 +168,7 @@ Chi tiết đầy đủ: [Chính sách Quyền riêng tư](PRIVACY.md) · [Đi�
 ## Lộ trình phát triển
 
 - [x] **v1.7:** Mã hóa Windows DPAPI & Linux Secret Service, Linux AppImage (`MPRIS`, tray), Discover, Radio, lời bài hát đồng bộ, nhập playlist, 6 giao diện, Miniplayer, kiểm tra cập nhật.
-- [x] **v1.8:** macOS Universal `.dmg`/`.zip` (Apple Silicon + Intel), Discord Rich Presence, loa Google Cast & DLNA, 15 công tắc Hiệu năng + tùy chọn nhớ mốc nghe tiếp, bảng tin Đang theo dõi theo nhu cầu, 6 ngôn ngữ + chữ Ả Rập RTL, nhập playlist YouTube, lịch sử & bộ đệm thư viện cục bộ, nạp font hệ thống bằng `mmap`.
+- [x] **v1.8:** macOS Universal `.dmg`/`.zip` (Apple Silicon + Intel), Discord Rich Presence, loa Google Cast & DLNA, 17 công tắc Hiệu năng (gồm nhớ mốc nghe tiếp & phổ sóng Now Playing tự xả 0 byte), xuất thẻ Motly Wrapped PNG cục bộ, đóng gói Windows Inno Setup per-user + Scoop/Winget & Linux `.deb`/`.rpm`, bảng tin Đang theo dõi theo nhu cầu, 6 ngôn ngữ + chữ Ả Rập RTL, nhập playlist YouTube, lịch sử & bộ đệm thư viện cục bộ, nạp font hệ thống bằng `mmap`.
 - [ ] **Tiếp theo:** Bộ cài Windows per-user + Winget/Scoop, gói Linux `.deb` / `.rpm`, trình cập nhật tùy chọn trong app có kiểm tra `SHA256SUMS.txt`, phím tắt toàn cục tùy chỉnh, kéo thả sắp xếp & ghim playlist, và thẻ tổng kết nghe nhạc / visualizer.
 
 ---

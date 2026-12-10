@@ -100,11 +100,29 @@ fn select_linux_window_backend() {
 #[cfg(not(target_os = "linux"))]
 fn select_linux_window_backend() {}
 
+#[cfg(target_os = "windows")]
+fn attach_parent_console_for_cli() {
+    // Release Windows builds use `windows_subsystem = "windows"`, so stdout/stderr are
+    // detached unless we attach to the caller's console when running a CLI subcommand.
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn AttachConsole(dw_process_id: u32) -> i32;
+    }
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn attach_parent_console_for_cli() {}
+
 fn try_run_verify_sha256_cli() -> Option<i32> {
     let mut args = std::env::args_os().skip(1);
     if args.next().as_deref() != Some(std::ffi::OsStr::new("--verify-sha256")) {
         return None;
     }
+    attach_parent_console_for_cli();
     let (Some(asset), Some(sums)) = (args.next(), args.next()) else {
         eprintln!("Usage: motly-scl --verify-sha256 <asset-file> <SHA256SUMS.txt>");
         return Some(2);

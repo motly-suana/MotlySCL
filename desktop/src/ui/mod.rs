@@ -259,6 +259,7 @@ pub struct MotlyApp {
     cast_devices: Vec<CastDevice>,
     shortcuts_open: bool,
     url_resolve_busy: bool,
+    wrapped_export_busy: bool,
     available_update: Option<UpdateInfo>,
     install_channel: InstallChannel,
     update_check_busy: bool,
@@ -606,6 +607,7 @@ impl MotlyApp {
             cast_devices: Vec::new(),
             shortcuts_open: false,
             url_resolve_busy: false,
+            wrapped_export_busy: false,
             available_update: None,
             install_channel: detect_install_channel(),
             update_check_busy: false,
@@ -1677,6 +1679,7 @@ impl NativeApp for MotlyApp {
 
         // Compact Floating Miniplayer Mode (Card + Winamp Windowshade strip)
         if self.miniplayer_mode {
+            self.audio.set_spectrum_enabled(false);
             let _ = self.paint_backdrop(ctx, now, snap.is_playing, window_focused, art_url, 0.0);
             let mini_action = render_miniplayer(
                 ctx,
@@ -2000,6 +2003,7 @@ impl NativeApp for MotlyApp {
         let spectrum_live = self.config.enable_audio_spectrum
             && self.now_playing_open
             && snap.is_playing
+            && !self.audio.is_casting()
             && window_focused;
         self.audio.set_spectrum_enabled(spectrum_live);
 
@@ -2277,6 +2281,10 @@ impl NativeApp for MotlyApp {
         if main_action.clear_recent_history {
             self.recent_history.clear();
             let _ = save_recent_history(&self.cfg_path, &self.recent_history);
+            let cfg_path = self.cfg_path.clone();
+            self.rt.spawn_blocking(move || {
+                crate::wrapped::clear_wrapped_stats(&cfg_path);
+            });
         }
         if let Some(track) = main_action
             .play_next_track
@@ -2562,22 +2570,19 @@ impl NativeApp for MotlyApp {
         if st.open_shortcuts {
             self.shortcuts_open = true;
         }
-        if st.export_wrapped || main_action.export_wrapped {
-            let username = self.user.as_ref().map(|u| u.username.as_str());
-            match crate::wrapped::export_wrapped_png(&self.cfg_path, &self.recent_history, username)
-            {
-                Ok(saved) => {
-                    let msg = wrapped_export_saved_toast(
-                        self.config.language,
-                        &saved.display().to_string(),
-                    );
-                    self.show_toast(ctx, ToastKind::Success, msg);
-                }
-                Err(err) => {
-                    let msg = wrapped_export_failed_toast(self.config.language, &err);
-                    self.show_toast(ctx, ToastKind::Error, msg);
-                }
-            }
+        if (st.export_wrapped || main_action.export_wrapped) && !self.wrapped_export_busy {
+            self.wrapped_export_busy = true;
+            let cfg_path = self.cfg_path.clone();
+            let history = self.recent_history.clone();
+            let username = self.user.as_ref().map(|u| u.username.clone());
+            let tx = self.event_tx.clone();
+            let wake = self.wake_ui_closure();
+            self.rt.spawn_blocking(move || {
+                let res =
+                    crate::wrapped::export_wrapped_png(&cfg_path, &history, username.as_deref());
+                let _ = tx.send(AppEvent::WrappedExported(res));
+                wake();
+            });
         }
         if st.check_for_updates {
             self.trigger_update_check(true);
@@ -2765,6 +2770,10 @@ impl NativeApp for MotlyApp {
             if qd.clear_recent_history {
                 self.recent_history.clear();
                 let _ = save_recent_history(&self.cfg_path, &self.recent_history);
+                let cfg_path = self.cfg_path.clone();
+                self.rt.spawn_blocking(move || {
+                    crate::wrapped::clear_wrapped_stats(&cfg_path);
+                });
             }
             if qd.close {
                 self.queue_drawer_open = false;

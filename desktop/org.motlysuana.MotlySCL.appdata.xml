@@ -2,18 +2,18 @@
 <component type="desktop-application">
   <id>org.motlysuana.MotlySCL</id>
   <name>MotlySCL</name>
-  <summary>Ultra-lightweight pure Native Rust SoundCloud desktop client</summary>
+  <summary>Native Rust SoundCloud desktop client for Windows, Linux, and macOS</summary>
   <metadata_license>FSFAP</metadata_license>
   <project_license>GPL-3.0-only</project_license>
   <developer_name>Motlysuana</developer_name>
   <description>
     <p>
-      MotlySCL is a standalone SoundCloud desktop music player written in pure native Rust
-      using winit, glutin, egui_glow (OpenGL), rodio/symphonia, and rustls with zero Electron or WebView2 bloat.
+      MotlySCL is a standalone SoundCloud desktop music player written in Rust
+      using winit, glutin, egui_glow (OpenGL), rodio/symphonia, and rustls with no embedded Chromium or WebView2 runtime.
     </p>
     <p>
-      Features include Wi-Fi Speakers (Google Cast &amp; DLNA/UPnP), Discord Rich Presence, 15 modular performance toggles plus opt-in YouTube-style Playback Progress Resume,
-      on-demand Following Feed (uploads + reposts), 6 UI languages (English, Vietnamese, German, Russian, Spanish, Simplified Chinese) with Arabic RTL shaping and zero-heap unused language storage,
+      Features include Wi-Fi Speakers (Google Cast &amp; DLNA/UPnP), Discord Rich Presence, 17 modular performance toggles (including YouTube-style Playback Progress Resume and lazy-drop Now Playing Audio Spectrum),
+      local-only Motly Wrapped PNG receipt export, on-demand Following Feed (uploads + reposts), 6 UI languages (English, Vietnamese, German, Russian, Spanish, Simplified Chinese) with Arabic RTL shaping,
       Discover charts, Related Tracks Radio, non-DRM Go+ HQ (256kbps AAC/Opus/HLS),
       10-band graphic equalizer with custom presets, AutoMix beat-sync crossfade, smart volume
       normalization, A-B loop, Sleep Timer, synced LRCLib lyrics, third-party playlist importer,

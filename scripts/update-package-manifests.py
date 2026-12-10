@@ -45,8 +45,16 @@ def render_scoop_manifest(template_path: Path, version: str, portable_sha256: st
 
 def render_winget_file(template_path: Path, version: str, installer_sha256: str | None) -> str:
     text = template_path.read_text(encoding="utf-8")
-    text = re.sub(
+    text, ver_count = re.subn(
         r"(?m)^(PackageVersion:\s*).*$",
+        rf"\g<1>{version}",
+        text,
+    )
+    if ver_count != 1:
+        raise ValueError(f"{template_path.name}: expected 1 PackageVersion field, updated {ver_count}")
+
+    text = re.sub(
+        r"(?m)^(\s*DisplayVersion:\s*).*$",
         rf"\g<1>{version}",
         text,
     )
@@ -55,17 +63,23 @@ def render_winget_file(template_path: Path, version: str, installer_sha256: str 
         rf"\g<1>v{version}",
         text,
     )
-    text = re.sub(
-        r"(https://github\.com/motly-suana/MotlySCL/releases/download/)v[0-9]+\.[0-9]+\.[0-9]+(/MotlySCL-Setup-x64\.exe)",
-        rf"\g<1>v{version}\g<2>",
-        text,
-    )
     if installer_sha256 is not None:
-        text = re.sub(
+        text, url_count = re.subn(
+            r"(https://github\.com/motly-suana/MotlySCL/releases/download/)v[0-9]+\.[0-9]+\.[0-9]+(/MotlySCL-Setup-x64\.exe)",
+            rf"\g<1>v{version}\g<2>",
+            text,
+        )
+        text, sha_count = re.subn(
             r"(?m)^(\s*InstallerSha256:\s*).*$",
             rf"\g<1>{installer_sha256.upper()}",
             text,
         )
+        if url_count != 1 or sha_count != 1:
+            raise ValueError(
+                f"{template_path.name}: expected 1 InstallerUrl & 1 InstallerSha256 (got {url_count}, {sha_count})"
+            )
+    if "REPLACE_WITH_" in text:
+        raise ValueError(f"{template_path.name}: unreplaced placeholder remains after render")
     return text
 
 

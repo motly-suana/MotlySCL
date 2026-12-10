@@ -2,7 +2,7 @@
 name = "motly-scl"
 version = "1.8.2"
 edition = "2021"
-license = "GPL-3.0"
+license = "GPL-3.0-only"
 repository = "https://github.com/motly-suana/MotlySCL"
 homepage = "https://motlysuana.org"
 description = "Desktop SoundCloud client for Windows, Linux, and macOS written in Rust"
@@ -127,7 +127,7 @@ license-file = ["../LICENSE", "0"]
 extended-description = """\
 MotlySCL is a native desktop SoundCloud client written in Rust (winit, glutin, \
 egui_glow, and rodio) with no embedded Chromium or WebView2 runtime."""
-depends = "$auto, libasound2, libdbus-1-3, libxkbcommon0, libxkbcommon-x11-0, libxcursor1, libxi6, libxrandr2, libx11-xcb1, libwayland-cursor0, libwayland-egl1"
+depends = "$auto, libgl1 | libegl1, libxkbcommon0, libxkbcommon-x11-0, libxcursor1, libxi6, libxrandr2, libx11-xcb1, libwayland-cursor0, libwayland-egl1"
 section = "sound"
 priority = "optional"
 assets = [
@@ -135,6 +135,7 @@ assets = [
     ["motly-scl.desktop", "usr/share/applications/motly-scl.desktop", "644"],
     ["org.motlysuana.MotlySCL.appdata.xml", "usr/share/metainfo/org.motlysuana.MotlySCL.appdata.xml", "644"],
     ["assets/icon.png", "usr/share/icons/hicolor/256x256/apps/motly-scl.png", "644"],
+    ["assets/licenses/noto-fonts/LICENSE", "usr/share/doc/motly-scl/noto-fonts-LICENSE", "644"],
     ["../LICENSE", "usr/share/doc/motly-scl/LICENSE", "644"],
     ["../THIRD_PARTY_NOTICES.md", "usr/share/doc/motly-scl/THIRD_PARTY_NOTICES.md", "644"],
 ]
@@ -146,6 +147,7 @@ assets = [
     { source = "motly-scl.desktop", dest = "/usr/share/applications/motly-scl.desktop", mode = "644" },
     { source = "org.motlysuana.MotlySCL.appdata.xml", dest = "/usr/share/metainfo/org.motlysuana.MotlySCL.appdata.xml", mode = "644" },
     { source = "assets/icon.png", dest = "/usr/share/icons/hicolor/256x256/apps/motly-scl.png", mode = "644" },
+    { source = "assets/licenses/noto-fonts/LICENSE", dest = "/usr/share/licenses/motly-scl/noto-fonts-LICENSE", mode = "644", doc = true },
     { source = "../LICENSE", dest = "/usr/share/licenses/motly-scl/LICENSE", mode = "644", doc = true },
     { source = "../THIRD_PARTY_NOTICES.md", dest = "/usr/share/licenses/motly-scl/THIRD_PARTY_NOTICES.md", mode = "644", doc = true },
 ]
@@ -155,3 +157,11 @@ alsa-lib = "*"
 dbus-libs = "*"
 libxkbcommon = "*"
 libxkbcommon-x11 = "*"
+libXcursor = "*"
+libXi = "*"
+libXrandr = "*"
+libX11-xcb = "*"
+libwayland-cursor = "*"
+libwayland-egl = "*"
+mesa-libGL = "*"
+mesa-libEGL = "*"

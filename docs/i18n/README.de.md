@@ -89,7 +89,7 @@ irm https://motlysuana.org/install.ps1 | iex
 - **Audio-Steuerung:** 10-Band-Equalizer mit eigenen Presets, Geschwindigkeit (`0.5x–2.0x`) und Tonhöhe (`-12` bis `+12` Halbtöne), Crossfade & AutoMix, Lautstärke-Normalisierung, A–B-Loop, Sleep-Timer, Ausgabegeräte-Auswahl und konfigurierbarer lokaler Audio-Cache (`50 MB–5 GB`).
 - **Entdecken, Bibliothek & Songtexte:** Suche nach Tracks und Künstlern, Künstlerprofile, **Following-Feed** (neue Uploads & Reposts), Discover-Charts und Radio für ähnliche Tracks, SoundCloud-Links direkt einfügen (`Ctrl+V`), synchronisierte Songtexte über `LRCLib`, lokaler Verlauf der letzten 50 Tracks (auch ohne Anmeldung), optionales **Wiedergabeposition merken** in **Einstellungen → Leistung** sowie Import öffentlicher Playlists von YouTube, YouTube Music, Spotify, Apple Music, Deezer, Tidal, Amazon Music, Resso oder CSV.
 - **WLAN-Lautsprecher & Discord:** Direktes Streaming an lokale Google-Cast- oder DLNA/UPnP-Lautsprecher im LAN sowie optionale Discord-Rich-Presence-Anzeige.
-- **Themes, Sprachen & Leistungssteuerung:** 6 Themes (Liquid Glass, OLED Pitch Black, Midnight Navy, Nord Arctic, Rosé Pine, Flat Minimal), 6 Sprachen (English, Tiếng Việt, Deutsch, Русский, Español, 简体中文) mit arabischem RTL- und CJK-Support, schwebender Miniplayer (`Ctrl+M`, inklusive kompaktem Shade-Modus) und **Ultra-Lite-Modus** mit 15 Einzelschaltern unter **Einstellungen → Leistung**.
+- **Themes, Sprachen & Leistungssteuerung:** 6 Themes (Liquid Glass, OLED Pitch Black, Midnight Navy, Nord Arctic, Rosé Pine, Flat Minimal), 6 Sprachen (English, Tiếng Việt, Deutsch, Русский, Español, 简体中文) mit arabischem RTL- und CJK-Support, schwebender Miniplayer (`Ctrl+M`, inklusive kompaktem Shade-Modus), Now-Playing-Audiospektrum, lokaler **Motly Wrapped** PNG-Export und **Ultra-Lite-Modus** mit 17 Einzelschaltern unter **Einstellungen → Leistung**.
 - **Desktop-Integration:** System-Tray / macOS-Menüleiste mit Hintergrundwiedergabe, Hardware-Medientasten (Windows SMTC, Linux MPRIS, macOS Now Playing), Single-Instance-Fokus und optionaler einmaliger Update-Prüfung (nur `HEAD`-Anfrage, niemals automatische Downloads).
 
 ---
@@ -168,7 +168,7 @@ Vollständige Richtlinien: [Datenschutz](../../PRIVACY.md) · [Nutzungsbedingung
 ## Roadmap
 
 - [x] **v1.7:** Windows DPAPI & Linux Secret Service, Linux AppImage (`MPRIS`, Tray), Discover-Charts, Radio, synchronisierte Songtexte, Playlist-Importer, 6 Themes, Miniplayer, Update-Prüfung.
-- [x] **v1.8:** macOS Universal `.dmg`/`.zip` (Apple Silicon + Intel), Discord Rich Presence, Google Cast & DLNA, 15 Leistungsschalter + optionales Positions-Merken, Following-Feed, 6 Sprachen + Arabisch RTL, YouTube-Playlist-Import, lokaler Verlauf & Bibliothekscache, `mmap`-Systemschriften.
+- [x] **v1.8:** macOS Universal `.dmg`/`.zip` (Apple Silicon + Intel), Discord Rich Presence, Google Cast & DLNA, 17 Leistungsschalter (inkl. Positions-Merken & Now-Playing-Spektrum), lokaler Wrapped-PNG-Export, Windows-Installer/Scoop/Winget & Linux `.deb`/`.rpm`, Following-Feed, 6 Sprachen + Arabisch RTL, YouTube-Playlist-Import, lokaler Verlauf & Bibliothekscache, `mmap`-Systemschriften.
 - [ ] **Als Nächstes:** Windows-Per-User-Installer + Winget/Scoop, Linux-`.deb`/`.rpm`-Pakete, optionaler In-App-Updater mit `SHA256SUMS.txt`-Prüfung, anpassbare globale Hotkeys, Drag-and-Drop-Playlists & angeheftete Playlists sowie teilbare Hör-Rückblicke / Visualizer.
 
 ---

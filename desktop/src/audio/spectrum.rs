@@ -12,7 +12,7 @@
 
 use std::f32::consts::TAU;
 use std::num::NonZero;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,9 +30,11 @@ const BAND_FREQS_HZ: [f32; SPECTRUM_BANDS] = [
     14_000.0,
 ];
 
-/// Lock-free shared spectrum state between the audio thread (single writer) and UI thread (reader).
+/// Lock-free shared spectrum state between the active audio source (single writer) and UI thread (reader).
 pub struct SpectrumTap {
     enabled: AtomicBool,
+    next_source_id: AtomicU64,
+    active_source: AtomicU64,
     bands: [AtomicU32; SPECTRUM_BANDS],
     energy: AtomicU32,
 }
@@ -47,9 +49,24 @@ impl SpectrumTap {
     pub fn new() -> Self {
         Self {
             enabled: AtomicBool::new(false),
+            next_source_id: AtomicU64::new(1),
+            active_source: AtomicU64::new(0),
             bands: std::array::from_fn(|_| AtomicU32::new(0)),
             energy: AtomicU32::new(0),
         }
+    }
+
+    /// Assigns a monotonically increasing source ID and marks it as the sole active writer
+    /// so any previous fading-out crossfade source immediately stops publishing.
+    fn claim_active_source(&self) -> u64 {
+        let id = self.next_source_id.fetch_add(1, Ordering::Relaxed);
+        self.active_source.store(id, Ordering::Release);
+        id
+    }
+
+    #[inline]
+    fn is_active_source(&self, id: u64) -> bool {
+        self.active_source.load(Ordering::Acquire) == id
     }
 
     /// Enables or disables real-time analysis. Disabling immediately zeroes all bands.
@@ -96,7 +113,10 @@ impl SpectrumTap {
     }
 
     #[inline]
-    fn publish(&self, levels: &[f32; SPECTRUM_BANDS], energy: f32) {
+    fn publish(&self, source_id: u64, levels: &[f32; SPECTRUM_BANDS], energy: f32) {
+        if !self.is_enabled() || !self.is_active_source(source_id) {
+            return;
+        }
         for (dst, &val) in self.bands.iter().zip(levels.iter()) {
             dst.store(val.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
         }
@@ -151,7 +171,7 @@ impl AnalyzerState {
         self.frame_accum = 0.0;
     }
 
-    fn analyze_window(&mut self, tap: &SpectrumTap) {
+    fn analyze_window(&mut self, tap: &SpectrumTap, source_id: u64) {
         let mut sum_sq = 0.0f32;
         for &s in &self.window {
             sum_sq += s * s;
@@ -185,15 +205,17 @@ impl AnalyzerState {
             self.smoothed[b] += alpha * (norm - self.smoothed[b]);
         }
 
-        tap.publish(&self.smoothed, self.smoothed_energy);
+        tap.publish(source_id, &self.smoothed, self.smoothed_energy);
     }
 }
 
 /// Real-time `rodio::Source` wrapper that lazily allocates analysis state only while enabled
-/// and drops it immediately (`0 bytes`, bit-exact passthrough) whenever disabled or hidden.
+/// and drops it immediately (`0 bytes`, bit-exact passthrough) whenever disabled, hidden,
+/// or superseded by a newer crossfade track.
 pub struct SpectrumSource<S: Source> {
     inner: S,
     tap: Arc<SpectrumTap>,
+    source_id: u64,
     channels: usize,
     sample_rate: u32,
     analyzer: Option<Box<AnalyzerState>>,
@@ -205,10 +227,12 @@ impl<S: Source> SpectrumSource<S> {
     pub fn new(inner: S, tap: Arc<SpectrumTap>) -> Self {
         let channels = inner.channels().get().max(1) as usize;
         let sample_rate = inner.sample_rate().get().max(8_000);
+        let source_id = tap.claim_active_source();
         let cached_enabled = tap.is_enabled();
         Self {
             inner,
             tap,
+            source_id,
             channels,
             sample_rate,
             analyzer: None,
@@ -226,7 +250,7 @@ impl<S: Source> Iterator for SpectrumSource<S> {
         let s = self.inner.next()?;
 
         if self.check_counter == 0 {
-            let now_enabled = self.tap.is_enabled();
+            let now_enabled = self.tap.is_enabled() && self.tap.is_active_source(self.source_id);
             if !now_enabled && self.analyzer.is_some() {
                 self.analyzer = None;
             }
@@ -254,7 +278,7 @@ impl<S: Source> Iterator for SpectrumSource<S> {
             state.window_pos += 1;
             if state.window_pos >= WINDOW_SIZE {
                 state.window_pos = 0;
-                state.analyze_window(&self.tap);
+                state.analyze_window(&self.tap, self.source_id);
             }
         }
 
@@ -402,6 +426,35 @@ mod tests {
         assert!(
             peak_6900 > 0.7 && peak_6900 > t_low + 0.5,
             "expected 6.9 kHz band ({peak_6900}) >> low bands ({t_low})"
+        );
+    }
+
+    #[test]
+    fn newer_crossfade_source_supersedes_older_writer_and_frees_its_analyzer() {
+        let tap = Arc::new(SpectrumTap::new());
+        tap.set_enabled(true);
+
+        let mut old_bass = SpectrumSource::new(SineSource::new(110.0, 44_100, 4096), tap.clone());
+        for _ in old_bass.by_ref().take(1024) {}
+        assert!(old_bass.analyzer.is_some());
+
+        // Incoming crossfade track claims ownership of the tap
+        let mut new_treble =
+            SpectrumSource::new(SineSource::new(6_900.0, 44_100, 4096), tap.clone());
+        for _ in new_treble.by_ref().take(2048) {}
+
+        // Advancing old_bass must drop its analyzer and never overwrite new_treble's bands
+        for _ in old_bass.by_ref().take(1024) {}
+        assert!(
+            old_bass.analyzer.is_none(),
+            "superseded crossfade source must drop AnalyzerState"
+        );
+        let mut bands = [0.0f32; SPECTRUM_BANDS];
+        let _ = tap.snapshot(&mut bands);
+        assert!(
+            bands[19] > 0.7,
+            "new track's 6.9 kHz band must remain intact (got {})",
+            bands[19]
         );
     }
 }

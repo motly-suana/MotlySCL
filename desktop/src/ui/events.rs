@@ -852,6 +852,22 @@ impl MotlyApp {
                     let msg = tr(self.config.language).cast_firewall_toast;
                     self.show_toast(ctx, ToastKind::Info, msg);
                 }
+                AppEvent::WrappedExported(result) => {
+                    self.wrapped_export_busy = false;
+                    match result {
+                        Ok(saved) => {
+                            let msg = wrapped_export_saved_toast(
+                                self.config.language,
+                                &saved.display().to_string(),
+                            );
+                            self.show_toast(ctx, ToastKind::Success, msg);
+                        }
+                        Err(err) => {
+                            let msg = wrapped_export_failed_toast(self.config.language, &err);
+                            self.show_toast(ctx, ToastKind::Error, msg);
+                        }
+                    }
+                }
                 AppEvent::AudioEnded => {
                     self.play_next(true);
                 }

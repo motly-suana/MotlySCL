@@ -440,5 +440,6 @@ pub enum AppEvent {
         reason: Option<String>,
     },
     CastFirewallHint,
+    WrappedExported(Result<std::path::PathBuf, String>),
     AudioEnded,
 }

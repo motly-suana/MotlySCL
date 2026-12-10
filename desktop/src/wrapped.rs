@@ -9,17 +9,24 @@
 //!   and `unicode-normalization` crates (zero new dependencies, zero network calls).
 
 use std::collections::HashMap;
-use std::fs;
-use std::io::Cursor;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Cursor, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use image::{ImageFormat, Rgba, RgbaImage};
 use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 
-use crate::config::write_atomic_private;
+use crate::config::write_atomic_private_opts;
 use crate::models::Track;
+
+static WRAPPED_IO_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn wrapped_io_lock() -> &'static Mutex<()> {
+    WRAPPED_IO_LOCK.get_or_init(|| Mutex::new(()))
+}
 
 pub const MAX_WRAPPED_TRACKS: usize = 250;
 pub const CARD_WIDTH: u32 = 1080;
@@ -72,22 +79,44 @@ pub fn wrapped_stats_path(cfg_path: &Path) -> PathBuf {
         .join("listening_stats.json")
 }
 
-pub fn load_wrapped_stats(cfg_path: &Path) -> WrappedStats {
+fn load_wrapped_stats_unlocked(cfg_path: &Path) -> Result<WrappedStats, String> {
     let path = wrapped_stats_path(cfg_path);
-    let Ok(raw) = fs::read_to_string(&path) else {
-        return WrappedStats::default();
+    let raw = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(WrappedStats::default()),
+        Err(e) => return Err(format!("Failed to read {}: {e}", path.display())),
     };
     let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
-    let mut stats = serde_json::from_str::<WrappedStats>(raw).unwrap_or_default();
+    let mut stats = serde_json::from_str::<WrappedStats>(raw)
+        .map_err(|e| format!("Failed to parse {}: {e}", path.display()))?;
     enforce_stats_cap(&mut stats);
-    stats
+    Ok(stats)
 }
 
-pub fn save_wrapped_stats(cfg_path: &Path, stats: &WrappedStats) -> Result<(), String> {
+pub fn load_wrapped_stats(cfg_path: &Path) -> WrappedStats {
+    let _guard = wrapped_io_lock().lock().unwrap_or_else(|e| e.into_inner());
+    load_wrapped_stats_unlocked(cfg_path).unwrap_or_default()
+}
+
+fn save_wrapped_stats_unlocked(cfg_path: &Path, stats: &WrappedStats) -> Result<(), String> {
     let path = wrapped_stats_path(cfg_path);
     let bytes = serde_json::to_vec(stats)
         .map_err(|e| format!("Failed to serialize listening stats: {e}"))?;
-    write_atomic_private(&path, &bytes, false)
+    // Skip forced fsync on non-critical play counts to keep the blocking pool responsive.
+    write_atomic_private_opts(&path, &bytes, false, false)
+}
+
+#[cfg(test)]
+pub fn save_wrapped_stats(cfg_path: &Path, stats: &WrappedStats) -> Result<(), String> {
+    let _guard = wrapped_io_lock().lock().unwrap_or_else(|e| e.into_inner());
+    save_wrapped_stats_unlocked(cfg_path, stats)
+}
+
+/// Deletes `<cfg_dir>/listening_stats.json` cleanly when the user clears listening history.
+pub fn clear_wrapped_stats(cfg_path: &Path) {
+    let _guard = wrapped_io_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let path = wrapped_stats_path(cfg_path);
+    let _ = fs::remove_file(path);
 }
 
 fn now_epoch_secs() -> u64 {
@@ -140,11 +169,15 @@ pub fn record_play_entry(stats: &mut WrappedStats, track: &Track, now_secs: u64)
     }
 }
 
-/// Loads, updates, and atomically writes `listening_stats.json` on disk (0 resident RAM).
+/// Serialized read-modify-write for `listening_stats.json` (0 resident RAM, race-free).
+/// Skips overwriting if an existing file cannot be read/parsed so transient I/O errors never wipe stats.
 pub fn record_play_on_disk(cfg_path: &Path, track: &Track) {
-    let mut stats = load_wrapped_stats(cfg_path);
+    let _guard = wrapped_io_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(mut stats) = load_wrapped_stats_unlocked(cfg_path) else {
+        return;
+    };
     record_play_entry(&mut stats, track, now_epoch_secs());
-    let _ = save_wrapped_stats(cfg_path, &stats);
+    let _ = save_wrapped_stats_unlocked(cfg_path, &stats);
 }
 
 /// Builds a [`WrappedSummary`] from persisted stats, falling back to `recent_history`
@@ -244,7 +277,7 @@ pub fn summarize_wrapped(
 
 /// Folds Latin/Vietnamese diacritics and punctuation into clean printable ASCII uppercase
 /// for our built-in bitmap font renderer (zero external font dependencies).
-pub fn fold_to_card_ascii(input: &str) -> String {
+pub fn fold_to_card_ascii_or(input: &str, fallback: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.nfd() {
         match ch {
@@ -259,11 +292,17 @@ pub fn fold_to_card_ascii(input: &str) -> String {
         }
     }
     let collapsed: String = out.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.is_empty() {
-        "TRACK".to_string()
+    let has_alnum = collapsed.bytes().any(|b| b.is_ascii_alphanumeric());
+    if collapsed.is_empty() || !has_alnum {
+        fallback.to_string()
     } else {
         collapsed
     }
+}
+
+#[cfg(test)]
+pub fn fold_to_card_ascii(input: &str) -> String {
+    fold_to_card_ascii_or(input, "TRACK")
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -320,7 +359,10 @@ pub fn render_wrapped_png(summary: &WrappedSummary) -> Result<Vec<u8>, String> {
     draw_text(&mut img, 138, 102, "SOUNDCLOUD LISTENING RECEIPT", 2, muted);
 
     // Top-right listener badge
-    let listener = truncate_chars(&fold_to_card_ascii(&summary.listener_label), 22);
+    let listener = truncate_chars(
+        &fold_to_card_ascii_or(&summary.listener_label, "LOCAL LISTENER"),
+        22,
+    );
     let badge_w = (listener.len() as u32 * 12 + 32).clamp(140, 320);
     let badge_x = CARD_WIDTH - 64 - badge_w;
     fill_rounded_rect(
@@ -409,8 +451,8 @@ pub fn render_wrapped_png(summary: &WrappedSummary) -> Result<Vec<u8>, String> {
             fill_rounded_rect(&mut img, 92, ry + 4, 34, 34, 10, Rgba([44, 24, 14, 255]));
             draw_text(&mut img, 103, ry + 13, &(idx + 1).to_string(), 2, orange);
 
-            let title = truncate_chars(&fold_to_card_ascii(&trk.title), 36);
-            let artist = truncate_chars(&fold_to_card_ascii(&trk.artist), 40);
+            let title = truncate_chars(&fold_to_card_ascii_or(&trk.title, "TRACK"), 36);
+            let artist = truncate_chars(&fold_to_card_ascii_or(&trk.artist, "ARTIST"), 40);
             draw_text(&mut img, 144, ry + 4, &title, 3, white);
             draw_text(&mut img, 144, ry + 32, &artist, 2, muted);
 
@@ -459,7 +501,7 @@ pub fn render_wrapped_png(summary: &WrappedSummary) -> Result<Vec<u8>, String> {
         .max(1);
     for (idx, art) in summary.top_artists.iter().take(5).enumerate() {
         let ry = artists_y + 72 + idx as u32 * 48;
-        let name = truncate_chars(&fold_to_card_ascii(&art.artist), 24);
+        let name = truncate_chars(&fold_to_card_ascii_or(&art.artist, "ARTIST"), 24);
         draw_text(&mut img, 92, ry + 6, &name, 2, white);
 
         let bar_x = 420u32;
@@ -530,6 +572,33 @@ pub fn wrapped_export_dir(cfg_path: &Path) -> PathBuf {
         .join("exports")
 }
 
+fn write_unique_png(out_dir: &Path, stamp: u64, png: &[u8]) -> Result<PathBuf, String> {
+    fs::create_dir_all(out_dir)
+        .map_err(|e| format!("Failed to create export folder {}: {e}", out_dir.display()))?;
+    for attempt in 0..100u32 {
+        let filename = if attempt == 0 {
+            format!("MotlySCL-Wrapped-{stamp}.png")
+        } else {
+            format!("MotlySCL-Wrapped-{stamp}-{attempt}.png")
+        };
+        let candidate = out_dir.join(filename);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut f) => {
+                f.write_all(png)
+                    .map_err(|e| format!("Failed to write {}: {e}", candidate.display()))?;
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Failed to create {}: {e}", candidate.display())),
+        }
+    }
+    Err("Failed to allocate unique Wrapped PNG filename".to_string())
+}
+
 /// Generates and writes a local Motly Wrapped PNG card to disk, returning the saved path.
 pub fn export_wrapped_png(
     cfg_path: &Path,
@@ -539,15 +608,8 @@ pub fn export_wrapped_png(
     let stats = load_wrapped_stats(cfg_path);
     let summary = summarize_wrapped(&stats, recent_history, username);
     let png = render_wrapped_png(&summary)?;
-
     let out_dir = wrapped_export_dir(cfg_path);
-    fs::create_dir_all(&out_dir)
-        .map_err(|e| format!("Failed to create export folder {}: {e}", out_dir.display()))?;
-    let stamp = now_epoch_secs();
-    let out_path = out_dir.join(format!("MotlySCL-Wrapped-{stamp}.png"));
-    fs::write(&out_path, &png)
-        .map_err(|e| format!("Failed to write {}: {e}", out_path.display()))?;
-    Ok(out_path)
+    write_unique_png(&out_dir, now_epoch_secs(), &png)
 }
 
 // ── Minimal Pure-Rust Raster Primitives & 5x7 Pixel Font ────────────────────
@@ -762,6 +824,11 @@ mod tests {
             fold_to_card_ascii("Sơn Tùng M-TP — Lạc Trôi"),
             "SON TUNG M-TP - LAC TROI"
         );
+        assert_eq!(fold_to_card_ascii_or("日本語", "ARTIST"), "ARTIST");
+        assert_eq!(
+            fold_to_card_ascii_or("@日本語", "LOCAL LISTENER"),
+            "LOCAL LISTENER"
+        );
 
         let summary = summarize_wrapped(&WrappedStats::default(), &history, Some("motlysuana"));
         assert_eq!(summary.total_plays, 3);
@@ -774,5 +841,37 @@ mod tests {
         let decoded = image::load_from_memory(&png).expect("decode rendered PNG");
         assert_eq!(decoded.width(), CARD_WIDTH);
         assert_eq!(decoded.height(), CARD_HEIGHT);
+
+        // Collision-safe unique PNG creation (never overwrites same-second clicks)
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("motly_wrapped_png_{}_{}", std::process::id(), seq));
+        let p1 = write_unique_png(&dir, 1700000000, &png).expect("first png");
+        let p2 = write_unique_png(&dir, 1700000000, &png).expect("second png");
+        assert_ne!(p1, p2);
+        assert!(p1.is_file() && p2.is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_play_on_disk_does_not_overwrite_corrupt_stats_file() {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "motly_wrapped_corrupt_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let cfg_path = dir.join("config.json");
+        let stats_path = wrapped_stats_path(&cfg_path);
+        fs::write(&stats_path, b"{not valid json").expect("write corrupt");
+        record_play_on_disk(&cfg_path, &sample_track(42, "Safe", "Artist", 180_000));
+        assert_eq!(
+            fs::read_to_string(&stats_path).expect("read back"),
+            "{not valid json"
+        );
+        clear_wrapped_stats(&cfg_path);
+        assert!(!stats_path.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

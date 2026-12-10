@@ -67,10 +67,8 @@ impl InstallChannel {
     /// Returns the expected GitHub Release artifact filename for this install channel.
     pub fn release_asset_name(self) -> Option<&'static str> {
         match self {
-            Self::WindowsPerUserInstaller => Some("MotlySCL-Setup-x64.exe"),
-            Self::WindowsPortable | Self::WindowsScoop | Self::WindowsWinget => {
-                Some("motly-scl.exe")
-            }
+            Self::WindowsPerUserInstaller | Self::WindowsWinget => Some("MotlySCL-Setup-x64.exe"),
+            Self::WindowsPortable | Self::WindowsScoop => Some("motly-scl.exe"),
             Self::LinuxAppImage => Some("MotlySCL-x86_64.AppImage"),
             Self::MacAppBundle => Some("MotlySCL-macos.dmg"),
             Self::LinuxSystemPackage | Self::GenericPortable => None,
@@ -233,8 +231,9 @@ pub fn sha256_sums_url(tag: &str) -> Option<String> {
 }
 
 /// Parses GNU `sha256sum` / `sha256sum -b` output into `(asset_name, lowercase_hex)` pairs.
-/// Rejects malformed hashes and any filename containing directory separators or `..`.
+/// Strips a leading UTF-8 BOM if present and rejects malformed hashes or path-traversal names.
 pub fn parse_sha256_sums(contents: &str) -> Vec<(String, String)> {
+    let contents = contents.strip_prefix('\u{feff}').unwrap_or(contents);
     let mut out = Vec::new();
     for line in contents.lines() {
         let trimmed = line.trim();
@@ -356,12 +355,24 @@ pub fn verify_sha256_file(path: &Path, expected_hex: &str) -> io::Result<bool> {
     Ok(constant_time_eq_32(actual.as_ref(), &expected))
 }
 
+/// Maximum accepted `SHA256SUMS.txt` file size (1 MiB) to prevent unbounded allocation on swapped CLI args.
+const MAX_SHA256_SUMS_BYTES: u64 = 1024 * 1024;
+
 /// Verifies a user-downloaded release artifact against a local `SHA256SUMS.txt` file.
 pub fn verify_downloaded_asset(asset_path: &Path, sums_path: &Path) -> Result<String, String> {
     let asset_name = asset_path
         .file_name()
         .and_then(|s| s.to_str())
         .ok_or_else(|| "invalid asset filename".to_string())?;
+    let meta = std::fs::metadata(sums_path)
+        .map_err(|e| format!("failed to inspect {}: {e}", sums_path.display()))?;
+    if meta.len() > MAX_SHA256_SUMS_BYTES {
+        return Err(format!(
+            "{} is too large ({} bytes); expected a SHA256SUMS.txt text file",
+            sums_path.display(),
+            meta.len()
+        ));
+    }
     let sums = std::fs::read_to_string(sums_path)
         .map_err(|e| format!("failed to read {}: {e}", sums_path.display()))?;
     let expected = expected_sha256_for_asset(&sums, asset_name).ok_or_else(|| {
@@ -543,6 +554,7 @@ mod tests {
             winget.package_manager_command(),
             Some("winget upgrade Motlysuana.MotlySCL")
         );
+        assert_eq!(winget.release_asset_name(), Some("MotlySCL-Setup-x64.exe"));
 
         let per_user_path = detect_install_channel_from_inputs(
             Some(Path::new(
@@ -616,7 +628,7 @@ mod tests {
 
     #[test]
     fn sha256_sums_parser_and_verification_reject_tampering_and_traversal() {
-        let sample = "\
+        let sample = "\u{feff}\
 8205affe919589591a998c32e3b996a16ecbcbe911d80f28cc4f11231b0664cc *motly-scl.exe
 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA  MotlySCL-Setup-x64.exe
 not-a-hash  bad.exe

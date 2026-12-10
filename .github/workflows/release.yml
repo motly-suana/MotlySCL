@@ -57,7 +57,7 @@ jobs:
           $tag = "${{ inputs.tag || github.ref_name }}"
           $appVersion = $tag.TrimStart('v', 'V')
           if ($appVersion -notmatch '^\d+\.\d+\.\d+$') {
-            $appVersion = (Select-String -Path desktop/Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+            $appVersion = (Select-String -Path desktop/Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
           }
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) {
@@ -123,7 +123,7 @@ jobs:
           HOST_GID="$(id -g)"
           cat <<'DOCKER_EOF' > "${{ runner.temp }}/build-linux-packages.sh"
           set -euo pipefail
-          trap "chown -R $HOST_UID:$HOST_GID /cargo /target-linux-pkg /work/release-linux-pkg 2>/dev/null || true" EXIT
+          trap "rm -rf /work/desktop/target; chown -R $HOST_UID:$HOST_GID /cargo /target-linux-pkg /work/release-linux-pkg 2>/dev/null || true" EXIT
           export DEBIAN_FRONTEND=noninteractive
           export CARGO_HOME=/cargo
           export RUSTUP_HOME=/tmp/rustup
@@ -132,7 +132,7 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends \
             curl ca-certificates build-essential pkg-config \
-            libasound2-dev libdbus-1-dev dpkg-dev rpm cpio desktop-file-utils
+            libasound2-dev libdbus-1-dev dpkg-dev rpm cpio file xz-utils desktop-file-utils
 
           curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
           export PATH="/tmp/rustup/bin:$CARGO_HOME/bin:$PATH"
@@ -145,30 +145,40 @@ jobs:
           fi
 
           cd /work/desktop
+          desktop-file-validate motly-scl.desktop
           cargo build --release --locked
           mkdir -p target/release
           cp /target-linux-pkg/release/motly-scl target/release/motly-scl
 
           cargo deb --no-build --no-strip --output /work/release-linux-pkg/MotlySCL-x86_64.deb
-          cargo generate-rpm --output /work/release-linux-pkg
+          cargo generate-rpm --auto-req builtin --payload-compress xz --output /work/release-linux-pkg
           mv /work/release-linux-pkg/motly-scl-*.rpm /work/release-linux-pkg/MotlySCL-x86_64.rpm
           rm -rf /work/desktop/target
 
-          echo "=== Verify .deb contents ==="
+          echo "=== Verify .deb contents & Depends ==="
           dpkg-deb -I /work/release-linux-pkg/MotlySCL-x86_64.deb
+          DEB_DEPS="$(dpkg-deb -f /work/release-linux-pkg/MotlySCL-x86_64.deb Depends)"
+          echo "DEB Depends: $DEB_DEPS"
+          echo "$DEB_DEPS" | grep -q "libxkbcommon"
           DEB_LIST="$(dpkg-deb -c /work/release-linux-pkg/MotlySCL-x86_64.deb)"
           echo "$DEB_LIST"
           echo "$DEB_LIST" | grep -q "usr/bin/motly-scl"
           echo "$DEB_LIST" | grep -q "usr/share/applications/motly-scl.desktop"
           echo "$DEB_LIST" | grep -q "usr/share/icons/hicolor/256x256/apps/motly-scl.png"
 
-          echo "=== Verify .rpm contents ==="
+          echo "=== Verify .rpm contents, Requires & payload extraction ==="
           rpm -qpi /work/release-linux-pkg/MotlySCL-x86_64.rpm
+          RPM_REQS="$(rpm -qpR /work/release-linux-pkg/MotlySCL-x86_64.rpm)"
+          echo "$RPM_REQS"
+          echo "$RPM_REQS" | grep -q "libc.so.6"
+          echo "$RPM_REQS" | grep -q "alsa-lib"
+          echo "$RPM_REQS" | grep -q "libXcursor"
           RPM_LIST="$(rpm -qpl /work/release-linux-pkg/MotlySCL-x86_64.rpm)"
           echo "$RPM_LIST"
           echo "$RPM_LIST" | grep -q "/usr/bin/motly-scl"
           echo "$RPM_LIST" | grep -q "/usr/share/applications/motly-scl.desktop"
           echo "$RPM_LIST" | grep -q "/usr/share/icons/hicolor/256x256/apps/motly-scl.png"
+          rpm2cpio /work/release-linux-pkg/MotlySCL-x86_64.rpm | cpio -t | grep -q "usr/bin/motly-scl"
           DOCKER_EOF
           bash -n "${{ runner.temp }}/build-linux-packages.sh"
           docker run --rm \
@@ -319,20 +329,26 @@ jobs:
             packaging
             scripts
 
-      - name: Render Scoop & Winget manifests from SHA256SUMS.txt
+      - name: Render Scoop & Winget manifests from SHA256SUMS.txt (stable semver tags only)
         run: |
           TAG="${{ inputs.tag || github.ref_name }}"
-          python3 release-notes-repo/scripts/update-package-manifests.py \
-            --tag "$TAG" \
-            --sums release-dist/SHA256SUMS.txt \
-            --repo-root release-notes-repo \
-            --output-dir release-manifests
+          if [[ "$TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            python3 release-notes-repo/scripts/update-package-manifests.py \
+              --tag "$TAG" \
+              --sums release-dist/SHA256SUMS.txt \
+              --repo-root release-notes-repo \
+              --output-dir release-manifests
+          else
+            echo "Skipping Scoop/Winget manifest generation for pre-release tag: $TAG"
+            mkdir -p release-manifests
+          fi
 
       - name: Upload rendered Scoop & Winget manifests
         uses: actions/upload-artifact@v4
         with:
           name: MotlySCL-package-manifests
           path: release-manifests
+          if-no-files-found: ignore
 
       - name: Publish or update GitHub Release
         env:

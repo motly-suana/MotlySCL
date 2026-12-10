@@ -1,4 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+# Template manifest: version, DisplayVersion, InstallerUrl, and InstallerSha256 are stamped
+# automatically by scripts/update-package-manifests.py from release SHA256SUMS.txt.
 PackageIdentifier: Motlysuana.MotlySCL
 PackageVersion: 1.8.2
 InstallerLocale: en-US
@@ -6,6 +8,13 @@ MinimumOSVersion: 10.0.19041.0
 InstallerType: inno
 Scope: user
 UpgradeBehavior: install
+ProductCode: '{B7F4D5A1-6C9E-4B28-9E12-7A3F9B4E2D10}_is1'
+AppsAndFeaturesEntries:
+  - DisplayName: MotlySCL
+    Publisher: Motlysuana
+    DisplayVersion: 1.8.2
+    ProductCode: '{B7F4D5A1-6C9E-4B28-9E12-7A3F9B4E2D10}_is1'
+    InstallerType: inno
 Installers:
   - Architecture: x64
     InstallerUrl: https://github.com/motly-suana/MotlySCL/releases/download/v1.8.2/MotlySCL-Setup-x64.exe

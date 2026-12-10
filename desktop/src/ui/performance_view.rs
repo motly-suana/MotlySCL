@@ -1,6 +1,6 @@
 //! Modular Performance & Feature Toggles Settings tab:
-//! - Preserves ALL 13 features enabled by default (`Full Experience`).
-//! - Gives low-RAM / battery-conscious users a 1-click **Ultra-Lite Mode** or 13 granular
+//! - Preserves ALL 17 features enabled by default (`Full Experience`).
+//! - Gives low-RAM / battery-conscious users a 1-click **Ultra-Lite Mode** or 17 granular
 //!   per-feature switches organized across Graphics/Fonts, Audio Processing, and Optional Modules.
 //! - Toggling any switch takes effect immediately ("tắt là tắt, không chạy ngầm"),
 //!   cancels background tasks, releases RAM/GPU buffers, and persists across restarts.
