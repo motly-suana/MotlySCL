@@ -36,6 +36,57 @@ fn load_window_icon() -> Option<(Vec<u8>, u32, u32)> {
 }
 
 #[cfg(unix)]
+const fn unix_o_nofollow() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x100
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )
+    ))]
+    {
+        0x8000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        ))
+    ))]
+    {
+        0x20000
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        0
+    }
+}
+
+#[cfg(unix)]
 fn open_private_append(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     if let Ok(meta) = std::fs::symlink_metadata(path) {
@@ -50,6 +101,7 @@ fn open_private_append(path: &std::path::Path) -> std::io::Result<std::fs::File>
         .create(true)
         .append(true)
         .mode(0o600)
+        .custom_flags(unix_o_nofollow())
         .open(path)?;
     if !file.metadata()?.is_file() {
         return Err(std::io::Error::new(
@@ -351,7 +403,7 @@ mod tests {
 mod unix_tests {
     use super::open_private_append;
     use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
     #[test]
     fn open_private_append_creates_0600_and_tightens_existing_file() {
@@ -395,6 +447,15 @@ mod unix_tests {
 
         let err = open_private_append(&link).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        // Also verify O_NOFOLLOW itself blocks symlink open even without pre-stat (TOCTOU guard).
+        let raw_err = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .custom_flags(super::unix_o_nofollow())
+            .open(&link)
+            .unwrap_err();
+        assert!(raw_err.raw_os_error().is_some());
         assert_eq!(std::fs::read(&target).unwrap(), b"original\n");
         assert_eq!(
             std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,

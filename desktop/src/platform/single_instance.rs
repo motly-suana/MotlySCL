@@ -140,7 +140,7 @@ mod imp {
         if meta.uid() != expected_uid {
             return Err(format!("runtime dir {} owned by wrong uid", dir.display()));
         }
-        if meta.mode() & 0o077 != 0 {
+        if meta.mode() & 0o777 != 0o700 {
             fs::set_permissions(&dir, Permissions::from_mode(0o700))
                 .map_err(|e| format!("chmod runtime dir {}: {e}", dir.display()))?;
         }
@@ -668,6 +668,16 @@ mod tests {
             std::fs::metadata(&dir_path).unwrap().permissions().mode() & 0o777,
             0o700
         );
+
+        std::fs::set_permissions(&dir_path, std::fs::Permissions::from_mode(0o500)).unwrap();
+        imp::ensure_private_runtime_dir(dir_path.clone(), uid).unwrap();
+        assert_eq!(
+            std::fs::metadata(&dir_path).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let probe = dir_path.join("owner_write_probe");
+        std::fs::write(&probe, b"ok").unwrap();
+        let _ = std::fs::remove_file(&probe);
 
         let link_path = base.join("rt_link");
         symlink(&dir_path, &link_path).unwrap();
