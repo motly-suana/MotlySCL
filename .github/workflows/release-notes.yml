@@ -12,37 +12,49 @@ on:
         required: true
         type: string
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
   sync-notes:
     name: Update Release Description from docs/releases
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 2
 
       - name: Apply release notes to matching GitHub Releases
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          if [ -n "${{ inputs.tag }}" ]; then
-            FILES="docs/releases/${{ inputs.tag }}.md"
+          FILES=()
+          if [ -n "${INPUT_TAG:-}" ]; then
+            if [[ ! "$INPUT_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+              echo "ERROR: invalid release tag: $INPUT_TAG" >&2
+              exit 1
+            fi
+            FILES=("docs/releases/${INPUT_TAG}.md")
           else
-            FILES="$(git diff --name-only --diff-filter=AM HEAD~1 HEAD -- 'docs/releases/v*.md')"
+            DIFF_OUT="$(git diff --name-only --diff-filter=AM HEAD~1 HEAD -- 'docs/releases/v*.md')"
+            if [ -n "$DIFF_OUT" ]; then
+              mapfile -t FILES <<< "$DIFF_OUT"
+            fi
           fi
 
-          for f in $FILES; do
+          for f in "${FILES[@]}"; do
+            [ -n "$f" ] || continue
             [ -f "$f" ] || continue
             TAG="$(basename "$f" .md)"
-            if gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            if gh release view "$TAG" -R "$GH_REPO" >/dev/null 2>&1; then
               echo "Updating GitHub Release notes for $TAG from $f..."
-              gh release edit "$TAG" -R "${{ github.repository }}" \
+              gh release edit "$TAG" -R "$GH_REPO" \
                 --title "MotlySCL $TAG" \
                 --notes-file "$f"
             else
