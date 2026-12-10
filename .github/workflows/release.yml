@@ -25,7 +25,7 @@ jobs:
           ref: ${{ inputs.tag || github.ref_name }}
 
       - name: Setup MSVC toolchain & Windows SDK (rc.exe)
-        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae8a89fd1d8cb592756 # v1.13.0
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
         with:
           arch: x64
 

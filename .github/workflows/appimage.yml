@@ -27,7 +27,7 @@ jobs:
           ref: ${{ inputs.ref || '' }}
 
       - name: Cache Cargo registry & Ubuntu 20.04 build target
-        if: github.workflow == 'Linux AppImage' && github.ref_type != 'tag' && inputs.ref == ''
+        if: github.workflow == 'Linux AppImage' && github.ref_type != 'tag' && !inputs.ref
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
