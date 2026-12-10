@@ -649,13 +649,10 @@ mod tests {
     fn ensure_private_runtime_dir_enforces_0700_and_rejects_symlinks() {
         use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 
-        let uid = std::fs::metadata("/proc/self")
-            .or_else(|_| std::fs::metadata(std::env::temp_dir()))
-            .unwrap()
-            .uid();
         let base = std::env::temp_dir().join(format!("motly_rt_dir_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
+        let uid = std::fs::metadata(&base).unwrap().uid();
 
         let dir_path = base.join("rt");
         let created = imp::ensure_private_runtime_dir(dir_path.clone(), uid).unwrap();

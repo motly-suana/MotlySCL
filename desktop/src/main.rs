@@ -38,12 +38,26 @@ fn load_window_icon() -> Option<(Vec<u8>, u32, u32)> {
 #[cfg(unix)]
 fn open_private_append(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing unsafe crash.log path",
+            ));
+        }
+    }
     let file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .mode(0o600)
         .open(path)?;
-    let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing unsafe crash.log path",
+        ));
+    }
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     Ok(file)
 }
 
@@ -360,6 +374,32 @@ mod unix_tests {
         }
         let mode2 = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode2, 0o600);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_private_append_refuses_symlink_without_modifying_target() {
+        let dir = std::env::temp_dir().join(format!(
+            "motly_crash_log_symlink_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target.txt");
+        std::fs::write(&target, b"original\n").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let link = dir.join("crash.log");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let err = open_private_append(&link).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(std::fs::read(&target).unwrap(), b"original\n");
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
