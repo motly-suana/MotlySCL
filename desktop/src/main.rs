@@ -35,6 +35,26 @@ fn load_window_icon() -> Option<(Vec<u8>, u32, u32)> {
     Some((small.into_raw(), 64, 64))
 }
 
+#[cfg(unix)]
+fn open_private_append(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)?;
+    let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn open_private_append(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+}
+
 fn install_panic_logger(log_path: PathBuf) {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -58,11 +78,7 @@ fn install_panic_logger(log_path: PathBuf) {
         if let Some(parent) = log_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)
-        {
+        if let Ok(mut file) = open_private_append(&log_path) {
             let _ = writeln!(file, "[{ts}] PANIC on thread '{tname}' at {loc}: {msg}");
         }
         prev(info);
@@ -99,6 +115,23 @@ fn select_linux_window_backend() {
 
 #[cfg(not(target_os = "linux"))]
 fn select_linux_window_backend() {}
+
+#[cfg(target_os = "windows")]
+fn harden_windows_dll_search_order() {
+    // Portable motly-scl.exe ships zero side-by-side DLLs and often launches directly
+    // from %USERPROFILE%\Downloads; restrict default DLL search strictly to System32.
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetDefaultDllDirectories(directory_flags: u32) -> i32;
+    }
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+    unsafe {
+        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn harden_windows_dll_search_order() {}
 
 #[cfg(target_os = "windows")]
 fn attach_parent_console_for_cli() {
@@ -143,6 +176,7 @@ fn try_run_verify_sha256_cli() -> Option<i32> {
 }
 
 fn main() -> Result<(), String> {
+    harden_windows_dll_search_order();
     if let Some(code) = try_run_verify_sha256_cli() {
         if code != 0 {
             std::process::exit(code);
@@ -296,5 +330,37 @@ mod tests {
         );
         assert!(std::env::var_os("MOTLY_APPIMAGE_ALSA_PRELOAD").is_none());
         assert!(std::env::var_os("MOTLY_ORIG_LD_PRELOAD").is_none());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unix_tests {
+    use super::open_private_append;
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn open_private_append_creates_0600_and_tightens_existing_file() {
+        let dir = std::env::temp_dir().join(format!("motly_crash_log_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("crash.log");
+
+        {
+            let mut f = open_private_append(&path).unwrap();
+            writeln!(f, "line1").unwrap();
+        }
+        let mode1 = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode1, 0o600);
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        {
+            let mut f = open_private_append(&path).unwrap();
+            writeln!(f, "line2").unwrap();
+        }
+        let mode2 = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode2, 0o600);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

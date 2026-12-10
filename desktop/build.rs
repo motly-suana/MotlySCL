@@ -32,6 +32,8 @@ fn main() {
         match status {
             Ok(s) if s.success() => {
                 println!("cargo:rustc-link-arg-bin=motly-scl={}", res_path.display());
+                // Restrict statically imported DLL resolution to System32 (LOAD_LIBRARY_SEARCH_SYSTEM32).
+                println!("cargo:rustc-link-arg-bin=motly-scl=/DEPENDENTLOADFLAG:0x800");
             }
             Ok(s) => {
                 panic!("rc.exe failed with exit code {:?} while embedding app.rc", s.code());

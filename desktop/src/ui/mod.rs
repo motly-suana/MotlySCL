@@ -2384,7 +2384,9 @@ impl NativeApp for MotlyApp {
             self.profile_selected_playlist = None;
         }
         if let Some(url) = main_action.profile.open_external {
-            let _ = webbrowser::open(&url);
+            if crate::api::is_trusted_soundcloud_auth_url(&url) {
+                let _ = webbrowser::open(&url);
+            }
         }
         if main_action.now_playing.close {
             self.now_playing_open = false;
