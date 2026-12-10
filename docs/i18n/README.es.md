@@ -38,9 +38,9 @@ MotlySCL es un reproductor independiente de SoundCloud para escritorio, sin Elec
 
 | Plataforma | Descarga directa | Tamaño | Notas |
 | :--- | :--- | :--- | :--- |
-| **Windows (x64)** | [`MotlySCL-Setup-x64.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-Setup-x64.exe) · [`motly-scl.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/motly-scl.exe) | `5.37 MiB` · `11.11 MiB` | Instalador por usuario (sin Admin/UAC) o ejecutable portátil independiente |
-| **macOS (11+ Universal)** | [`MotlySCL-macos.dmg`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-macos.dmg) · [`.zip`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-macos.zip) | `11.74 MiB` · `10.91 MiB` | Apple Silicon (`arm64`) + Intel (`x86_64`) |
-| **Linux (`x86_64`)** | [`AppImage`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.AppImage) · [`.deb`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.deb) · [`.rpm`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.rpm) | `9.23 MiB` · `5.22 MiB` · `5.30 MiB` | AppImage portátil, Debian/Ubuntu `.deb`, Fedora/RHEL/openSUSE `.rpm` (`GLIBC >= 2.30`) |
+| **Windows (x64)** | [`MotlySCL-Setup-x64.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-Setup-x64.exe) · [`motly-scl.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/motly-scl.exe) | `5.36 MiB` · `11.10 MiB` | Instalador por usuario (sin Admin/UAC) o ejecutable portátil independiente |
+| **macOS (11+ Universal)** | [`MotlySCL-macos.dmg`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-macos.dmg) · [`.zip`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-macos.zip) | `11.73 MiB` · `10.91 MiB` | Apple Silicon (`arm64`) + Intel (`x86_64`) |
+| **Linux (`x86_64`)** | [`AppImage`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.AppImage) · [`.deb`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.deb) · [`.rpm`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.rpm) | `9.22 MiB` · `5.22 MiB` · `5.30 MiB` | AppImage portátil, Debian/Ubuntu `.deb`, Fedora/RHEL/openSUSE `.rpm` (`GLIBC >= 2.30`) |
 
 Todos los lanzamientos incluyen [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/SHA256SUMS.txt) en [GitHub Releases](https://github.com/motly-suana/MotlySCL/releases/latest).
 
@@ -71,7 +71,7 @@ irm https://motlysuana.org/install.ps1 | iex
 | :--- | :--- | :--- | :--- |
 | **Reproduciendo (Minimizado en bandeja) — Private Working Set** | **3.9 MB** (`0%` CPU) | **246+ MB** *(solo procesos WebView2)* | **286 MB** |
 | **Reproduciendo (Ventana abierta) — Private Working Set** | **34.9 MB** (`0%` CPU · típico `35–85 MB`) | **246+ MB** *(solo procesos WebView2)* | **286 MB** |
-| **Tamaño de descarga / paquete** | **5.37 MiB** (Instalador) · **11.11 MiB** (`.exe`) · **5.22 MiB** (`.deb`) · **5.30 MiB** (`.rpm`) · **9.23 MiB** (AppImage) · **11.74 MiB** (`.dmg`) | **~43 MB** portátil · **~220 MB** instalador | Navegador completo |
+| **Tamaño de descarga / paquete** | **5.36 MiB** (Instalador) · **11.10 MiB** (`.exe`) · **5.22 MiB** (`.deb`) · **5.30 MiB** (`.rpm`) · **9.22 MiB** (AppImage) · **11.73 MiB** (`.dmg`) | **~43 MB** portátil · **~220 MB** instalador | Navegador completo |
 | **Motor de navegador embebido** | **No** | Sí (WebView2 / Chromium) | Sí |
 
 | Estado | Administrador de tareas de Windows 11 (`v1.8.2` · Memoria / Private Working Set) |
@@ -89,7 +89,7 @@ irm https://motlysuana.org/install.ps1 | iex
 - **Controles de audio:** Ecualizador de 10 bandas con ajustes personalizados, velocidad (`0.5x–2.0x`) y tono (`-12` a `+12` semitonos), Crossfade y AutoMix, normalización de volumen, bucle A–B, temporizador de apagado, selector de dispositivo de salida y caché local configurable (`50 MB–5 GB`).
 - **Descubrimiento, biblioteca y letras:** Busca pistas y artistas, abre perfiles de artistas, explora tu **Feed de seguidos** (subidas y reposts), listas de Discover y radio de pistas relacionadas, pega enlaces de SoundCloud directamente (`Ctrl+V`), sigue letras sincronizadas desde `LRCLib`, conserva historial local de las últimas 50 pistas (incluso sin cuenta), activa opcionalmente **Reanudar posición de reproducción** en **Ajustes → Rendimiento** e importa listas públicas desde YouTube, YouTube Music, Spotify, Apple Music, Deezer, Tidal, Amazon Music, Resso o CSV.
 - **Altavoces Wi-Fi y Discord:** Envía audio directamente desde la barra de reproducción a altavoces Google Cast o DLNA/UPnP en tu red local, y muestra opcionalmente lo que escuchas en Discord Rich Presence.
-- **Temas, idiomas y rendimiento:** 6 temas incluidos (Liquid Glass, OLED Pitch Black, Midnight Navy, Nord Arctic, Rosé Pine, Flat Minimal), 6 idiomas (English, Tiếng Việt, Deutsch, Русский, Español, 简体中文) con soporte RTL árabe y CJK, minireproductor flotante (`Ctrl+M`, incluido modo compacto), espectro de audio en Now Playing, exportación local de tarjeta **Motly Wrapped** en PNG y **Modo Ultra-Lite** con 17 interruptores individuales en **Ajustes → Rendimiento**.
+- **Temas, idiomas y rendimiento:** 6 temas incluidos (Liquid Glass, OLED Pitch Black, Midnight Navy, Nord Arctic, Rosé Pine, Flat Minimal), 6 idiomas (English, Tiếng Việt, Deutsch, Русский, Español, 简体中文) con soporte RTL árabe y CJK, minireproductor flotante (`Ctrl+M`, incluido modo compacto), exportación local de tarjeta **Motly Wrapped** en PNG y **Modo Ultra-Lite** con 16 interruptores individuales en **Ajustes → Rendimiento**.
 - **Integración de escritorio:** Bandeja del sistema / barra de menús de macOS con reproducción en segundo plano, teclas multimedia (Windows SMTC, Linux MPRIS, macOS Now Playing), enfoque de instancia única y comprobación opcional de actualizaciones (una sola solicitud `HEAD`, sin descargas automáticas).
 
 ---
@@ -168,7 +168,7 @@ Política completa: [Privacidad](../../PRIVACY.md) · [Términos de uso](../../T
 ## Hoja de ruta
 
 - [x] **v1.7:** Almacenamiento seguro con Windows DPAPI y Linux Secret Service, AppImage (`MPRIS`, bandeja), Discover, Radio, letras sincronizadas, importador, 6 temas, minireproductor y comprobador de actualizaciones.
-- [x] **v1.8:** macOS Universal `.dmg`/`.zip` (Apple Silicon + Intel), Discord Rich Presence, Google Cast y DLNA, 17 interruptores de rendimiento (incluida reanudación de progreso y espectro Now Playing), tarjeta local Wrapped PNG, instalador Windows + Scoop/Winget y paquetes Linux `.deb`/`.rpm`, Feed de seguidos bajo demanda, 6 idiomas + árabe RTL, importación desde YouTube, historial y caché local, fuentes del sistema por `mmap`.
+- [x] **v1.8:** macOS Universal `.dmg`/`.zip` (Apple Silicon + Intel), Discord Rich Presence, Google Cast y DLNA, 16 interruptores de rendimiento (incluida reanudación de progreso), tarjeta local Wrapped PNG, instalador Windows + Scoop/Winget y paquetes Linux `.deb`/`.rpm`, recorte RAM post-inicio y carga completa de álbumes, Feed de seguidos bajo demanda, 6 idiomas + árabe RTL, importación desde YouTube, historial y caché local, fuentes del sistema por `mmap`.
 - [ ] **Próximamente:** Instalador por usuario para Windows + Winget/Scoop, paquetes Linux `.deb` / `.rpm`, actualizador opcional integrado con verificación `SHA256SUMS.txt`, atajos globales configurables, reordenación de playlists por arrastre y resumen compartible / visualizador.
 
 ---

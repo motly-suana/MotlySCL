@@ -38,9 +38,9 @@ MotlySCL là trình phát SoundCloud độc lập cho máy tính — không nhú
 
 | Hệ điều hành | Tải trực tiếp | Dung lượng | Ghi chú |
 | :--- | :--- | :--- | :--- |
-| **Windows (x64)** | [`MotlySCL-Setup-x64.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-Setup-x64.exe) · [`motly-scl.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/motly-scl.exe) | `5.37 MiB` · `11.11 MiB` | Bộ cài per-user (không cần Admin/UAC) hoặc bản Portable chạy trực tiếp |
-| **macOS (11+ Universal)** | [`MotlySCL-macos.dmg`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-macos.dmg) · [`.zip`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-macos.zip) | `11.74 MiB` · `10.91 MiB` | Hỗ trợ cả Apple Silicon (`arm64`) và Intel (`x86_64`) |
-| **Linux (`x86_64`)** | [`AppImage`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.AppImage) · [`.deb`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.deb) · [`.rpm`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.rpm) | `9.23 MiB` · `5.22 MiB` · `5.30 MiB` | AppImage di động, Debian/Ubuntu `.deb`, Fedora/RHEL/openSUSE `.rpm` (`GLIBC >= 2.30`) |
+| **Windows (x64)** | [`MotlySCL-Setup-x64.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-Setup-x64.exe) · [`motly-scl.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/motly-scl.exe) | `5.36 MiB` · `11.10 MiB` | Bộ cài per-user (không cần Admin/UAC) hoặc bản Portable chạy trực tiếp |
+| **macOS (11+ Universal)** | [`MotlySCL-macos.dmg`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-macos.dmg) · [`.zip`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-macos.zip) | `11.73 MiB` · `10.91 MiB` | Hỗ trợ cả Apple Silicon (`arm64`) và Intel (`x86_64`) |
+| **Linux (`x86_64`)** | [`AppImage`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.AppImage) · [`.deb`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.deb) · [`.rpm`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.rpm) | `9.22 MiB` · `5.22 MiB` · `5.30 MiB` | AppImage di động, Debian/Ubuntu `.deb`, Fedora/RHEL/openSUSE `.rpm` (`GLIBC >= 2.30`) |
 
 Mọi bản phát hành đều đính kèm [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/SHA256SUMS.txt) tại [GitHub Releases](https://github.com/motly-suana/MotlySCL/releases/latest).
 
@@ -71,7 +71,7 @@ irm https://motlysuana.org/install.ps1 | iex
 | :--- | :--- | :--- | :--- |
 | **Đang phát nhạc (Thu gọn xuống Tray) — Private Working Set** | **3.9 MB** (`0%` CPU) | **246+ MB** *(riêng tiến trình WebView2)* | **286 MB** |
 | **Đang phát nhạc (Mở cửa sổ) — Private Working Set** | **34.9 MB** (`0%` CPU · thường `35–85 MB`) | **246+ MB** *(riêng tiến trình WebView2)* | **286 MB** |
-| **Dung lượng tải về / gói cài** | **5.37 MiB** (Installer) · **11.11 MiB** (`.exe`) · **5.22 MiB** (`.deb`) · **5.30 MiB** (`.rpm`) · **9.23 MiB** (AppImage) · **11.74 MiB** (`.dmg`) | **~43 MB** portable · **~220 MB** bộ cài | Cần cả trình duyệt |
+| **Dung lượng tải về / gói cài** | **5.36 MiB** (Installer) · **11.10 MiB** (`.exe`) · **5.22 MiB** (`.deb`) · **5.30 MiB** (`.rpm`) · **9.22 MiB** (AppImage) · **11.73 MiB** (`.dmg`) | **~43 MB** portable · **~220 MB** bộ cài | Cần cả trình duyệt |
 | **Chạy nhân trình duyệt bên trong** | **Không** | Có (WebView2 / Chromium) | Có |
 
 | Trạng thái | Windows 11 Task Manager (`v1.8.2` · cột Memory / Private Working Set) |
@@ -89,7 +89,7 @@ irm https://motlysuana.org/install.ps1 | iex
 - **Điều khiển âm thanh:** Equalizer 10 dải tần kèm preset tùy chỉnh, đổi tốc độ (`0.5x–2.0x`) và cao độ (`-12` đến `+12` bán cung), chuyển bài mượt (Crossfade & AutoMix), cân bằng âm lượng, lặp đoạn A–B, hẹn giờ tắt nhạc, chọn thiết bị âm thanh đầu ra và bộ nhớ đệm đĩa tùy chỉnh (`50 MB–5 GB`).
 - **Khám phá, Thư viện & Lời bài hát:** Tìm kiếm bài hát/nghệ sĩ, xem trang nghệ sĩ, duyệt bảng tin **Đang theo dõi** (bài mới & repost), bảng xếp hạng Discover, Radio bài liên quan, dán thẳng link SoundCloud (`Ctrl+V`), xem lời bài hát đồng bộ thời gian thực từ `LRCLib`, lưu cục bộ 50 bài vừa nghe (dùng được cả khi chưa đăng nhập), bật tùy chọn **Nhớ mốc nghe tiếp** trong **Cài đặt → Hiệu năng**, và nhập playlist công khai từ YouTube, YouTube Music, Spotify, Apple Music, Deezer, Tidal, Amazon Music, Resso hoặc CSV.
 - **Loa Wi-Fi & Discord:** Truyền nhạc trực tiếp từ thanh phát tới loa Google Cast hoặc DLNA/UPnP trong mạng LAN, và tùy chọn hiển thị bài đang nghe qua Discord Rich Presence.
-- **Giao diện, Ngôn ngữ & Tối ưu hiệu năng:** 6 giao diện dựng sẵn (Liquid Glass, OLED Pitch Black, Midnight Navy, Nord Arctic, Rosé Pine, Flat Minimal), 6 ngôn ngữ (English, Tiếng Việt, Deutsch, Русский, Español, 简体中文) hỗ trợ đầy đủ chữ Ả Rập RTL & CJK, trình phát thu gọn nổi (`Ctrl+M`, kèm chế độ thanh mảnh gọn nhẹ), phổ sóng âm thanh Now Playing, xuất thẻ **Motly Wrapped** PNG cục bộ, và **Chế độ Siêu nhẹ (Ultra-Lite)** với 17 công tắc bật/tắt riêng từng tính năng.
+- **Giao diện, Ngôn ngữ & Tối ưu hiệu năng:** 6 giao diện dựng sẵn (Liquid Glass, OLED Pitch Black, Midnight Navy, Nord Arctic, Rosé Pine, Flat Minimal), 6 ngôn ngữ (English, Tiếng Việt, Deutsch, Русский, Español, 简体中文) hỗ trợ đầy đủ chữ Ả Rập RTL & CJK, trình phát thu gọn nổi (`Ctrl+M`, kèm chế độ thanh mảnh gọn nhẹ), xuất thẻ **Motly Wrapped** PNG cục bộ, và **Chế độ Siêu nhẹ (Ultra-Lite)** với 16 công tắc bật/tắt riêng từng tính năng.
 - **Tích hợp hệ điều hành:** Khay hệ thống / thanh menu macOS phát nhạc nền, phím media bàn phím (Windows SMTC, Linux MPRIS, macOS Now Playing), tự đưa cửa sổ cũ lên khi mở lại app, và tùy chọn kiểm tra cập nhật 1 lần (chỉ gửi 1 yêu cầu `HEAD`, không bao giờ tự tải file thực thi).
 
 ---
@@ -168,7 +168,7 @@ Chi tiết đầy đủ: [Chính sách Quyền riêng tư](PRIVACY.md) · [Đi�
 ## Lộ trình phát triển
 
 - [x] **v1.7:** Mã hóa Windows DPAPI & Linux Secret Service, Linux AppImage (`MPRIS`, tray), Discover, Radio, lời bài hát đồng bộ, nhập playlist, 6 giao diện, Miniplayer, kiểm tra cập nhật.
-- [x] **v1.8:** macOS Universal `.dmg`/`.zip` (Apple Silicon + Intel), Discord Rich Presence, loa Google Cast & DLNA, 17 công tắc Hiệu năng (gồm nhớ mốc nghe tiếp & phổ sóng Now Playing tự xả 0 byte), xuất thẻ Motly Wrapped PNG cục bộ, đóng gói Windows Inno Setup per-user + Scoop/Winget & Linux `.deb`/`.rpm`, bảng tin Đang theo dõi theo nhu cầu, 6 ngôn ngữ + chữ Ả Rập RTL, nhập playlist YouTube, lịch sử & bộ đệm thư viện cục bộ, nạp font hệ thống bằng `mmap`.
+- [x] **v1.8:** macOS Universal `.dmg`/`.zip` (Apple Silicon + Intel), Discord Rich Presence, loa Google Cast & DLNA, 16 công tắc Hiệu năng (gồm nhớ mốc nghe tiếp), xuất thẻ Motly Wrapped PNG cục bộ, đóng gói Windows Inno Setup per-user + Scoop/Winget & Linux `.deb`/`.rpm`, tự hạ đỉnh RAM sau khởi động & nạp đủ bài trong Album, bảng tin Đang theo dõi theo nhu cầu, 6 ngôn ngữ + chữ Ả Rập RTL, nhập playlist YouTube, lịch sử & bộ đệm thư viện cục bộ, nạp font hệ thống bằng `mmap`.
 - [ ] **Tiếp theo:** Bộ cài Windows per-user + Winget/Scoop, gói Linux `.deb` / `.rpm`, trình cập nhật tùy chọn trong app có kiểm tra `SHA256SUMS.txt`, phím tắt toàn cục tùy chỉnh, kéo thả sắp xếp & ghim playlist, và thẻ tổng kết nghe nhạc / visualizer.
 
 ---

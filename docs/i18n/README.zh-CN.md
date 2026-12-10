@@ -38,9 +38,9 @@ MotlySCL 是一款独立的 SoundCloud 桌面播放器，不包含 Electron、Ch
 
 | 平台 | 直接下载 | 大小 | 说明 |
 | :--- | :--- | :--- | :--- |
-| **Windows (x64)** | [`MotlySCL-Setup-x64.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-Setup-x64.exe) · [`motly-scl.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/motly-scl.exe) | `5.37 MiB` · `11.11 MiB` | 单用户安装程序（无需管理员/UAC）或独立便携可执行文件 |
-| **macOS (11+ Universal)** | [`MotlySCL-macos.dmg`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-macos.dmg) · [`.zip`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-macos.zip) | `11.74 MiB` · `10.91 MiB` | 同时支持 Apple Silicon (`arm64`) 与 Intel (`x86_64`) |
-| **Linux (`x86_64`)** | [`AppImage`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.AppImage) · [`.deb`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.deb) · [`.rpm`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.rpm) | `9.23 MiB` · `5.22 MiB` · `5.30 MiB` | 便携 AppImage、Debian/Ubuntu `.deb`、Fedora/RHEL/openSUSE `.rpm` (`GLIBC >= 2.30`) |
+| **Windows (x64)** | [`MotlySCL-Setup-x64.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-Setup-x64.exe) · [`motly-scl.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/motly-scl.exe) | `5.36 MiB` · `11.10 MiB` | 单用户安装程序（无需管理员/UAC）或独立便携可执行文件 |
+| **macOS (11+ Universal)** | [`MotlySCL-macos.dmg`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-macos.dmg) · [`.zip`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-macos.zip) | `11.73 MiB` · `10.91 MiB` | 同时支持 Apple Silicon (`arm64`) 与 Intel (`x86_64`) |
+| **Linux (`x86_64`)** | [`AppImage`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.AppImage) · [`.deb`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.deb) · [`.rpm`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.rpm) | `9.22 MiB` · `5.22 MiB` · `5.30 MiB` | 便携 AppImage、Debian/Ubuntu `.deb`、Fedora/RHEL/openSUSE `.rpm` (`GLIBC >= 2.30`) |
 
 所有版本均在 [GitHub Releases](https://github.com/motly-suana/MotlySCL/releases/latest) 随附 [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/SHA256SUMS.txt)。
 
@@ -71,7 +71,7 @@ irm https://motlysuana.org/install.ps1 | iex
 | :--- | :--- | :--- | :--- |
 | **正在播放（最小化至托盘）— Private Working Set** | **3.9 MB** (`0%` CPU) | **246+ MB** *（仅计 WebView2 进程）* | **286 MB** |
 | **正在播放（窗口打开）— Private Working Set** | **34.9 MB** (`0%` CPU · 典型 `35–85 MB`) | **246+ MB** *（仅计 WebView2 进程）* | **286 MB** |
-| **下载 / 安装包体积** | **5.37 MiB** (安装程序) · **11.11 MiB** (`.exe`) · **5.22 MiB** (`.deb`) · **5.30 MiB** (`.rpm`) · **9.23 MiB** (AppImage) · **11.74 MiB** (`.dmg`) | **~43 MB** 便携版 · **~220 MB** 安装包 | 完整浏览器 |
+| **下载 / 安装包体积** | **5.36 MiB** (安装程序) · **11.10 MiB** (`.exe`) · **5.22 MiB** (`.deb`) · **5.30 MiB** (`.rpm`) · **9.22 MiB** (AppImage) · **11.73 MiB** (`.dmg`) | **~43 MB** 便携版 · **~220 MB** 安装包 | 完整浏览器 |
 | **内嵌浏览器内核** | **否** | 是（WebView2 / Chromium） | 是 |
 
 | 状态 | Windows 11 任务管理器（`v1.8.2` · 内存列 / Private Working Set） |
@@ -89,7 +89,7 @@ irm https://motlysuana.org/install.ps1 | iex
 - **音频控制：** 10 段均衡器与自定义预设、倍速（`0.5x–2.0x`）与变调（`-12` 至 `+12` 半音）、淡入淡出与 AutoMix、音量标准化、A–B 区间循环、定时关闭、音频输出设备切换以及可自定义的本地音频缓存（`50 MB–5 GB`）。
 - **发现、曲库与歌词：** 搜索曲目与艺人、浏览艺人主页、按需查看**关注动态**（新上传与转发）、Discover 榜单与相关曲目电台、直接粘贴 SoundCloud 链接（`Ctrl+V`）、通过 `LRCLib` 查看同步歌词、本地保留最近播放的 50 首曲目（访客模式也可用）、可在**设置 → 性能**中按需开启**播放进度续播**，并支持从 YouTube、YouTube Music、Spotify、Apple Music、Deezer、Tidal、Amazon Music、Resso 或 CSV 导入公开歌单。
 - **Wi-Fi 音箱与 Discord：** 从播放栏直接投射到局域网内的 Google Cast 或 DLNA/UPnP 音箱，并可选择通过 Discord Rich Presence 展示正在听的曲目。
-- **主题、语言与性能开关：** 内置 6 套主题（Liquid Glass、OLED Pitch Black、Midnight Navy、Nord Arctic、Rosé Pine、Flat Minimal）、6 种界面语言（English、Tiếng Việt、Deutsch、Русский、Español、简体中文），支持阿拉伯语 RTL 与 CJK 文字、悬浮迷你播放器（`Ctrl+M`，含紧凑精简条模式）、正在播放音频频谱、本地 **Motly Wrapped** PNG 卡片导出，以及**设置 → 性能**中内置的**极简模式（Ultra-Lite）**与 17 项独立功能开关。
+- **主题、语言与性能开关：** 内置 6 套主题（Liquid Glass、OLED Pitch Black、Midnight Navy、Nord Arctic、Rosé Pine、Flat Minimal）、6 种界面语言（English、Tiếng Việt、Deutsch、Русский、Español、简体中文），支持阿拉伯语 RTL 与 CJK 文字、悬浮迷你播放器（`Ctrl+M`，含紧凑精简条模式）、本地 **Motly Wrapped** PNG 卡片导出，以及**设置 → 性能**中内置的**极简模式（Ultra-Lite）**与 16 项独立功能开关。
 - **系统集成：** 系统托盘 / macOS 菜单栏后台播放、硬件媒体键（Windows SMTC、Linux MPRIS、macOS Now Playing）、单实例窗口置顶，以及可选的单次更新检查（仅发送一次 `HEAD` 请求，绝不自动下载程序）。
 
 ---
@@ -168,7 +168,7 @@ irm https://motlysuana.org/install.ps1 | iex
 ## 开发路线图
 
 - [x] **v1.7：** Windows DPAPI 与 Linux Secret Service 凭据保护、Linux AppImage（`MPRIS`、托盘）、Discover 榜单、电台、同步歌词、歌单导入器、6 套主题、悬浮迷你播放器、更新检查。
-- [x] **v1.8：** macOS Universal `.dmg`/`.zip`（Apple Silicon + Intel）、Discord Rich Presence、Google Cast 与 DLNA 音箱、17 项性能开关（含播放进度续播与正在播放频谱）、本地 Wrapped PNG 导出、Windows 安装包/Scoop/Winget 与 Linux `.deb`/`.rpm`、按需关注动态、6 种界面语言与阿拉伯语 RTL、YouTube 歌单导入、本地历史与曲库缓存、`mmap` 系统字体加载。
+- [x] **v1.8：** macOS Universal `.dmg`/`.zip`（Apple Silicon + Intel）、Discord Rich Presence、Google Cast 与 DLNA 音箱、16 项性能开关（含播放进度续播）、本地 Wrapped PNG 导出、Windows 安装包/Scoop/Winget 与 Linux `.deb`/`.rpm`、启动后自动工作集内存回收与完整专辑曲目加载、按需关注动态、6 种界面语言与阿拉伯语 RTL、YouTube 歌单导入、本地历史与曲库缓存、`mmap` 系统字体加载。
 - [ ] **下一步：** Windows 用户级安装程序与 Winget/Scoop、Linux `.deb` / `.rpm` 安装包、支持 `SHA256SUMS.txt` 校验的可选应用内更新器、可自定义全局热键、拖拽排序与置顶歌单，以及可分享的听歌年度/月度卡片或音频可视化。
 
 ---

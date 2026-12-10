@@ -38,9 +38,9 @@ MotlySCL is a standalone desktop SoundCloud player with no Electron, Chromium, o
 
 | Platform | Direct Download | Size | Notes |
 | :--- | :--- | :--- | :--- |
-| **Windows (x64)** | [`MotlySCL-Setup-x64.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-Setup-x64.exe) · [`motly-scl.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/motly-scl.exe) | `5.37 MiB` · `11.11 MiB` | Per-user installer (no Admin/UAC) or standalone portable executable |
-| **macOS (11+ Universal)** | [`MotlySCL-macos.dmg`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-macos.dmg) · [`.zip`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-macos.zip) | `11.74 MiB` · `10.91 MiB` | Apple Silicon (`arm64`) + Intel (`x86_64`) |
-| **Linux (`x86_64`)** | [`AppImage`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.AppImage) · [`.deb`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.deb) · [`.rpm`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.rpm) | `9.23 MiB` · `5.22 MiB` · `5.30 MiB` | Portable AppImage, Debian/Ubuntu `.deb`, Fedora/RHEL/openSUSE `.rpm` (`GLIBC >= 2.30`) |
+| **Windows (x64)** | [`MotlySCL-Setup-x64.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-Setup-x64.exe) · [`motly-scl.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/motly-scl.exe) | `5.36 MiB` · `11.10 MiB` | Per-user installer (no Admin/UAC) or standalone portable executable |
+| **macOS (11+ Universal)** | [`MotlySCL-macos.dmg`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-macos.dmg) · [`.zip`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-macos.zip) | `11.73 MiB` · `10.91 MiB` | Apple Silicon (`arm64`) + Intel (`x86_64`) |
+| **Linux (`x86_64`)** | [`AppImage`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.AppImage) · [`.deb`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.deb) · [`.rpm`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.rpm) | `9.22 MiB` · `5.22 MiB` · `5.30 MiB` | Portable AppImage, Debian/Ubuntu `.deb`, Fedora/RHEL/openSUSE `.rpm` (`GLIBC >= 2.30`) |
 
 All release files are published with [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/SHA256SUMS.txt) on [GitHub Releases](https://github.com/motly-suana/MotlySCL/releases/latest).
 
@@ -71,7 +71,7 @@ irm https://motlysuana.org/install.ps1 | iex
 | :--- | :--- | :--- | :--- |
 | **Playing (Minimized to Tray) — Private Working Set** | **3.9 MB** (`0%` CPU) | **246+ MB** *(WebView2 renderer only)* | **286 MB** |
 | **Playing (Window Open) — Private Working Set** | **34.9 MB** (`0%` CPU · typically `35–85 MB`) | **246+ MB** *(WebView2 renderer only)* | **286 MB** |
-| **Download / Package Size** | **5.37 MiB** (Installer) · **11.11 MiB** (`.exe`) · **5.22 MiB** (`.deb`) · **5.30 MiB** (`.rpm`) · **9.23 MiB** (AppImage) · **11.74 MiB** (`.dmg`) | **~43 MB** portable · **~220 MB** installer | Full browser |
+| **Download / Package Size** | **5.36 MiB** (Installer) · **11.10 MiB** (`.exe`) · **5.22 MiB** (`.deb`) · **5.30 MiB** (`.rpm`) · **9.22 MiB** (AppImage) · **11.73 MiB** (`.dmg`) | **~43 MB** portable · **~220 MB** installer | Full browser |
 | **Embedded Browser Engine** | **No** | Yes (WebView2 / Chromium) | Yes |
 
 | State | Windows 11 Task Manager (`v1.8.2` · Memory / Private Working Set) |
@@ -89,7 +89,7 @@ irm https://motlysuana.org/install.ps1 | iex
 - **Audio Controls:** 10-band equalizer with custom presets, speed (`0.5x–2.0x`) and pitch (`-12` to `+12` semitones) adjustment, crossfade & AutoMix, volume normalization, A–B section loop, sleep timer, output device switching, and a configurable local audio cache (`50 MB–5 GB`).
 - **Discovery, Library & Lyrics:** Search tracks and artists, open artist profiles, browse your **Following Feed** (recent uploads and reposts), explore Discover charts and Related Tracks radio, paste SoundCloud links directly (`Ctrl+V`), follow synced lyrics via `LRCLib`, keep a local history of your last 50 played tracks (including in guest mode) with **Playback Progress Resume** enabled by default (toggleable in **Settings → Performance**), and import public playlists from YouTube, YouTube Music, Spotify, Apple Music, Deezer, Tidal, Amazon Music, Resso, or CSV.
 - **Wi-Fi Speakers & Discord:** Cast directly from the player bar to local Google Cast or DLNA/UPnP speakers on your LAN, and optionally display your active track in Discord Rich Presence.
-- **Themes, Languages & Performance Controls:** 6 built-in themes (Liquid Glass, OLED Pitch Black, Midnight Navy, Nord Arctic, Rosé Pine, Flat Minimal), 6 UI languages (English, Tiếng Việt, Deutsch, Русский, Español, 简体中文) with Arabic RTL and CJK text support, a floating miniplayer (`Ctrl+M`, including compact shade mode), Now Playing Audio Spectrum visualizer, local **Motly Wrapped** PNG receipt export, and **Ultra-Lite Mode** with 17 individual toggles in **Settings → Performance**.
+- **Themes, Languages & Performance Controls:** 6 built-in themes (Liquid Glass, OLED Pitch Black, Midnight Navy, Nord Arctic, Rosé Pine, Flat Minimal), 6 UI languages (English, Tiếng Việt, Deutsch, Русский, Español, 简体中文) with Arabic RTL and CJK text support, a floating miniplayer (`Ctrl+M`, including compact shade mode), local **Motly Wrapped** PNG receipt export, and **Ultra-Lite Mode** with 16 individual toggles in **Settings → Performance**.
 - **Desktop Integration:** System tray / macOS menu bar with background playback, hardware media keys (Windows SMTC, Linux MPRIS, macOS Now Playing), single-instance window focus, and an optional one-shot update check (`HEAD` request only, never downloads binaries automatically).
 
 ---
@@ -168,7 +168,7 @@ Full policy: [Privacy Policy](PRIVACY.md) · [Terms of Use](TERMS.md) · [Securi
 ## Roadmap
 
 - [x] **v1.7:** Windows DPAPI & Linux Secret Service credential storage, Linux AppImage (`MPRIS`, tray), Discover charts, Radio, synced lyrics, playlist importer, 6 themes, Floating Miniplayer, update checker.
-- [x] **v1.8:** macOS Universal `.dmg`/`.zip` (Apple Silicon + Intel), Discord Rich Presence, Google Cast & DLNA speakers, 17 Performance toggles (including Playback Progress Resume & lazy-drop Now Playing Audio Spectrum), local Motly Wrapped PNG receipt export, Windows per-user Inno Setup + Scoop/Winget & Linux `.deb`/`.rpm` packaging, on-demand Following Feed, 6 UI languages + Arabic RTL shaping, YouTube playlist import, local history & library cache, `mmap` system fonts.
+- [x] **v1.8:** macOS Universal `.dmg`/`.zip` (Apple Silicon + Intel), Discord Rich Presence, Google Cast & DLNA speakers, 16 Performance toggles (including Playback Progress Resume), local Motly Wrapped PNG receipt export, Windows per-user Inno Setup + Scoop/Winget & Linux `.deb`/`.rpm` packaging, post-startup RAM trim & full album hydration, on-demand Following Feed, 6 UI languages + Arabic RTL shaping, YouTube playlist import, local history & library cache, `mmap` system fonts.
 - [ ] **Next:** Remappable global hotkeys, drag-and-drop playlist ordering & pinned playlists, local audio files + mixset cue points, and Homebrew Cask / AUR distribution.
 
 ---

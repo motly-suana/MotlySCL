@@ -38,9 +38,9 @@ MotlySCL — самостоятельный настольный плеер Soun
 
 | Платформа | Прямая ссылка | Размер | Примечания |
 | :--- | :--- | :--- | :--- |
-| **Windows (x64)** | [`MotlySCL-Setup-x64.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-Setup-x64.exe) · [`motly-scl.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/motly-scl.exe) | `5.37 MiB` · `11.11 MiB` | Пользовательский установщик (без UAC) или портативный exe |
-| **macOS (11+ Universal)** | [`MotlySCL-macos.dmg`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-macos.dmg) · [`.zip`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-macos.zip) | `11.74 MiB` · `10.91 MiB` | Apple Silicon (`arm64`) + Intel (`x86_64`) |
-| **Linux (`x86_64`)** | [`AppImage`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.AppImage) · [`.deb`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.deb) · [`.rpm`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.rpm) | `9.23 MiB` · `5.22 MiB` · `5.30 MiB` | Портативный AppImage, Debian/Ubuntu `.deb`, Fedora/RHEL/openSUSE `.rpm` (`GLIBC >= 2.30`) |
+| **Windows (x64)** | [`MotlySCL-Setup-x64.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-Setup-x64.exe) · [`motly-scl.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/motly-scl.exe) | `5.36 MiB` · `11.10 MiB` | Пользовательский установщик (без UAC) или портативный exe |
+| **macOS (11+ Universal)** | [`MotlySCL-macos.dmg`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-macos.dmg) · [`.zip`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-macos.zip) | `11.73 MiB` · `10.91 MiB` | Apple Silicon (`arm64`) + Intel (`x86_64`) |
+| **Linux (`x86_64`)** | [`AppImage`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.AppImage) · [`.deb`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.deb) · [`.rpm`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.rpm) | `9.22 MiB` · `5.22 MiB` · `5.30 MiB` | Портативный AppImage, Debian/Ubuntu `.deb`, Fedora/RHEL/openSUSE `.rpm` (`GLIBC >= 2.30`) |
 
 Все сборки публикуются с [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/SHA256SUMS.txt) на [GitHub Releases](https://github.com/motly-suana/MotlySCL/releases/latest).
 
@@ -71,7 +71,7 @@ irm https://motlysuana.org/install.ps1 | iex
 | :--- | :--- | :--- | :--- |
 | **Воспроизведение (Свёрнут в трей) — Private Working Set** | **3.9 МБ** (`0%` CPU) | **246+ МБ** *(только процессы WebView2)* | **286 МБ** |
 | **Воспроизведение (Окно открыто) — Private Working Set** | **34.9 МБ** (`0%` CPU · обычно `35–85 МБ`) | **246+ МБ** *(только процессы WebView2)* | **286 МБ** |
-| **Размер загрузки / пакета** | **5.37 MiB** (Установщик) · **11.11 MiB** (`.exe`) · **5.22 MiB** (`.deb`) · **5.30 MiB** (`.rpm`) · **9.23 MiB** (AppImage) · **11.74 MiB** (`.dmg`) | **~43 МБ** portable · **~220 МБ** установщик | Полный браузер |
+| **Размер загрузки / пакета** | **5.36 MiB** (Установщик) · **11.10 MiB** (`.exe`) · **5.22 MiB** (`.deb`) · **5.30 MiB** (`.rpm`) · **9.22 MiB** (AppImage) · **11.73 MiB** (`.dmg`) | **~43 МБ** portable · **~220 МБ** установщик | Полный браузер |
 | **Встроенный движок браузера** | **Нет** | Да (WebView2 / Chromium) | Да |
 
 | Состояние | Диспетчер задач Windows 11 (`v1.8.2` · Память / Private Working Set) |
@@ -89,7 +89,7 @@ irm https://motlysuana.org/install.ps1 | iex
 - **Управление звуком:** 10-полосный эквалайзер с пользовательскими пресетами, скорость (`0.5x–2.0x`) и тональность (`-12`..`+12` полутонов), Crossfade и AutoMix, нормализация громкости, повтор отрезка A–B, таймер сна, выбор устройства вывода и настраиваемый локальный кэш (`50 MB–5 GB`).
 - **Поиск, библиотека и тексты:** Поиск треков и артистов, профили артистов, **Лента подписок** (релизы и репосты), чарты Discover и радио похожих треков, вставка ссылок SoundCloud (`Ctrl+V`), синхронизированные тексты из `LRCLib`, локальная история последних 50 треков (включая гостевой режим), опциональное **Запоминание позиции воспроизведения** в **Настройки → Производительность**, а также импорт публичных плейлистов из YouTube, YouTube Music, Spotify, Apple Music, Deezer, Tidal, Amazon Music, Resso и CSV.
 - **Wi-Fi колонки и Discord:** Трансляция прямо с панели плеера на локальные колонки Google Cast или DLNA/UPnP и опциональный статус в Discord Rich Presence.
-- **Темы, языки и производительность:** 6 тем (Liquid Glass, OLED Pitch Black, Midnight Navy, Nord Arctic, Rosé Pine, Flat Minimal), 6 языков (English, Tiếng Việt, Deutsch, Русский, Español, 简体中文) с поддержкой арабского RTL и CJK, плавающий мини-плеер (`Ctrl+M`, включая компактный режим), спектр звука в Now Playing, локальный экспорт карточки **Motly Wrapped** в PNG и режим **Ultra-Lite** с 17 отдельными переключателями в **Настройки → Производительность**.
+- **Темы, языки и производительность:** 6 тем (Liquid Glass, OLED Pitch Black, Midnight Navy, Nord Arctic, Rosé Pine, Flat Minimal), 6 языков (English, Tiếng Việt, Deutsch, Русский, Español, 简体中文) с поддержкой арабского RTL и CJK, плавающий мини-плеер (`Ctrl+M`, включая компактный режим), локальный экспорт карточки **Motly Wrapped** в PNG и режим **Ultra-Lite** с 16 отдельными переключателями в **Настройки → Производительность**.
 - **Интеграция с ОС:** Системный трей / строка меню macOS с фоновым воспроизведением, аппаратные медиа-клавиши (Windows SMTC, Linux MPRIS, macOS Now Playing), фокус единственного окна и опциональная разовая проверка обновлений (только один `HEAD`-запрос, без автоматической загрузки).
 
 ---
@@ -168,7 +168,7 @@ irm https://motlysuana.org/install.ps1 | iex
 ## План развития
 
 - [x] **v1.7:** Хранение токенов в Windows DPAPI и Linux Secret Service, Linux AppImage (`MPRIS`, трей), Discover, радио, тексты песен, импорт плейлистов, 6 тем, мини-плеер, проверка обновлений.
-- [x] **v1.8:** macOS Universal `.dmg`/`.zip` (Apple Silicon + Intel), Discord Rich Presence, Google Cast и DLNA, 17 переключателей производительности (включая запоминание позиции и спектр Now Playing), локальный Wrapped PNG, установщик Windows + Scoop/Winget и пакеты Linux `.deb`/`.rpm`, лента подписок по запросу, 6 языков + арабский RTL, импорт из YouTube, локальная история и кэш библиотеки, системные шрифты через `mmap`.
+- [x] **v1.8:** macOS Universal `.dmg`/`.zip` (Apple Silicon + Intel), Discord Rich Presence, Google Cast и DLNA, 16 переключателей производительности (включая запоминание позиции), локальный Wrapped PNG, установщик Windows + Scoop/Winget и пакеты Linux `.deb`/`.rpm`, сброс пиковой RAM после старта и полная загрузка альбомов, лента подписок по запросу, 6 языков + арабский RTL, импорт из YouTube, локальная история и кэш библиотеки, системные шрифты через `mmap`.
 - [ ] **Далее:** Установщик Windows без прав администратора + Winget/Scoop, пакеты `.deb` / `.rpm`, опциональное обновление внутри приложения с проверкой `SHA256SUMS.txt`, настраиваемые глобальные клавиши, сортировка плейлистов перетаскиванием и карточка итогов / визуализатор.
 
 ---
