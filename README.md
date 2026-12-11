@@ -13,9 +13,30 @@
 [Website](https://motlysuana.org) · [Downloads](https://github.com/motly-suana/MotlySCL/releases/latest) · [Benchmarks](docs/BENCHMARKS.md) · [Code signing policy](CODE_SIGNING_POLICY.md) · [Privacy](PRIVACY.md) · [Security](SECURITY.md) · [Auth Gateway Source](https://github.com/motly-suana/motly-auth-api)
 
 <p>
-  <a href="https://motlysuana.org"><img src="https://img.shields.io/badge/Website-motlysuana.org-FF5C1A?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Website" /></a>
-  <a href="https://github.com/motly-suana/MotlySCL/releases/latest"><img src="docs/badge-release-en.svg" alt="Latest Release v1.8.3" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-5B62E8?style=for-the-badge" alt="GPL-3.0 License" /></a>
+  <a href="https://motlysuana.org"><img src="https://img.shields.io/badge/Website-motlysuana.org-FF5C1A?style=for-the-badge&labelColor=1F2430&logo=googlechrome&logoColor=white" alt="Website" /></a>
+  <a href="https://github.com/motly-suana/MotlySCL/releases/latest"><img src="https://img.shields.io/github/v/release/motly-suana/MotlySCL?style=for-the-badge&label=Release&labelColor=1F2430&color=FF5C1A&logo=github&logoColor=white" alt="Latest Release" /></a>
+  <a href="https://github.com/motly-suana/MotlySCL/releases"><img src="https://img.shields.io/github/downloads/motly-suana/MotlySCL/total?style=for-the-badge&label=Downloads&labelColor=1F2430&color=10B981&logo=github&logoColor=white" alt="Total Downloads" /></a>
+  <a href="https://github.com/motly-suana/MotlySCL/stargazers"><img src="https://img.shields.io/github/stars/motly-suana/MotlySCL?style=for-the-badge&label=Stars&labelColor=1F2430&color=F59E0B&logo=github&logoColor=white" alt="GitHub Stars" /></a>
+  <a href="https://github.com/motly-suana/MotlySCL/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/motly-suana/MotlySCL/ci.yml?branch=main&style=for-the-badge&label=CI%20Build&labelColor=1F2430&logo=githubactions&logoColor=white" alt="CI Build Status" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-5B62E8?style=for-the-badge&labelColor=1F2430&logo=gnu&logoColor=white" alt="GPL-3.0 License" /></a>
+</p>
+
+<p>
+  <a href="https://github.com/motly-suana/MotlySCL/releases/latest"><img src="https://img.shields.io/badge/Windows-x64%20Setup%20%2B%20Portable-0078D6?style=for-the-badge&labelColor=1F2430&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0id2hpdGUiPjxwYXRoIGQ9Ik0wIDMuNDQ5TDkuNzUgMi4xdjkuNDUxSDBtMTAuOTQ5LTkuNjAyTDI0IDB2MTEuNEgxMC45NDlNMCAxMi42aDkuNzV2OS40NTFMMCAyMC42OTlNMTAuOTQ5IDEyLjZIMjRWMjRsLTEyLjktMS44MDEiLz48L3N2Zz4%3D" alt="Windows x64" /></a>
+  <a href="https://github.com/motly-suana/MotlySCL/releases/latest"><img src="https://img.shields.io/badge/macOS-11%2B%20Universal-334155?style=for-the-badge&labelColor=1F2430&logo=apple&logoColor=white" alt="macOS 11+ Universal" /></a>
+  <a href="https://github.com/motly-suana/MotlySCL/releases/latest"><img src="https://img.shields.io/badge/Linux-AppImage%20%C2%B7%20.deb%20%C2%B7%20.rpm-E95420?style=for-the-badge&labelColor=1F2430&logo=linux&logoColor=white" alt="Linux x86_64" /></a>
+  <a href="#under-the-hood"><img src="https://img.shields.io/badge/Native-100%25%20Rust-B7410E?style=for-the-badge&labelColor=1F2430&logo=rust&logoColor=white" alt="Built with 100% Rust" /></a>
+</p>
+
+<p>
+  <a href="docs/BENCHMARKS.md"><img src="https://img.shields.io/badge/Zero-Electron%20%2F%20WebView-0EA5E9?style=for-the-badge&labelColor=1F2430&logo=speedtest&logoColor=white" alt="Zero Electron or WebView" /></a>
+  <a href="docs/BENCHMARKS.md"><img src="https://img.shields.io/badge/Tray%20RAM-~3.9%20MB%20%C2%B7%200%25%20CPU-10B981?style=for-the-badge&labelColor=1F2430&logo=lightning&logoColor=white" alt="3.9 MB Tray RAM at 0% CPU" /></a>
+  <a href="PRIVACY.md"><img src="https://img.shields.io/badge/Privacy-Zero%20Telemetry-16A34A?style=for-the-badge&labelColor=1F2430&logo=adguard&logoColor=white" alt="Zero Telemetry" /></a>
+  <a href="SECURITY.md"><img src="https://img.shields.io/badge/Integrity-SHA--256%20Verified-6366F1?style=for-the-badge&labelColor=1F2430&logo=letsencrypt&logoColor=white" alt="SHA-256 Verified" /></a>
+  <a href="CODE_SIGNING_POLICY.md"><img src="https://img.shields.io/badge/Code%20Signing-SignPath%20Foundation%20(Pending)-0284C7?style=for-the-badge&labelColor=1F2430&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0id2hpdGUiPjxwYXRoIGQ9Ik0xMiAxTDMgNXY2YzAgNS41NSAzLjg0IDEwLjc0IDkgMTIgNS4xNi0xLjI2IDktNi40NSA5LTEyVjVsLTktNHptLTIgMTZsLTQtNCAxLjQxLTEuNDFMMTAgMTQuMTdsNi41OS02LjU5TDE4IDlsLTggOHoiLz48L3N2Zz4%3D" alt="SignPath Foundation Code Signing (Pending)" /></a>
+  <!-- Once SignPath Foundation cert is active, swap the badge above to:
+  <a href="CODE_SIGNING_POLICY.md"><img src="https://img.shields.io/badge/Signed%20by-SignPath%20Foundation-10B981?style=for-the-badge&labelColor=1F2430&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0id2hpdGUiPjxwYXRoIGQ9Ik0xMiAxTDMgNXY2YzAgNS41NSAzLjg0IDEwLjc0IDkgMTIgNS4xNi0xLjI2IDktNi40NSA5LTEyVjVsLTktNHptLTIgMTZsLTQtNCAxLjQxLTEuNDFMMTAgMTQuMTdsNi41OS02LjU5TDE4IDlsLTggOHoiLz48L3N2Zz4%3D" alt="Signed by SignPath Foundation" /></a>
+  -->
 </p>
 
 <p>

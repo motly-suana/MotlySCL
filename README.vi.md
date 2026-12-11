@@ -13,9 +13,30 @@
 [Trang chủ](https://motlysuana.org) · [Tải xuống](https://github.com/motly-suana/MotlySCL/releases/latest) · [Đo hiệu năng](docs/BENCHMARKS.md) · [Code signing policy](CODE_SIGNING_POLICY.md) · [Quyền riêng tư](PRIVACY.md) · [Bảo mật](SECURITY.md) · [Mã nguồn cổng Auth](https://github.com/motly-suana/motly-auth-api)
 
 <p>
-  <a href="https://motlysuana.org"><img src="https://img.shields.io/badge/Website-motlysuana.org-FF5C1A?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Website" /></a>
-  <a href="https://github.com/motly-suana/MotlySCL/releases/latest"><img src="docs/badge-release-vi.svg" alt="Bản mới nhất v1.8.3" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-5B62E8?style=for-the-badge" alt="Giấy phép GPL-3.0" /></a>
+  <a href="https://motlysuana.org"><img src="https://img.shields.io/badge/Website-motlysuana.org-FF5C1A?style=for-the-badge&labelColor=1F2430&logo=googlechrome&logoColor=white" alt="Website" /></a>
+  <a href="https://github.com/motly-suana/MotlySCL/releases/latest"><img src="https://img.shields.io/github/v/release/motly-suana/MotlySCL?style=for-the-badge&label=Ph%C3%A1t%20h%C3%A0nh&labelColor=1F2430&color=FF5C1A&logo=github&logoColor=white" alt="Phiên bản mới nhất" /></a>
+  <a href="https://github.com/motly-suana/MotlySCL/releases"><img src="https://img.shields.io/github/downloads/motly-suana/MotlySCL/total?style=for-the-badge&label=L%C6%B0%E1%BB%A3t%20t%E1%BA%A3i&labelColor=1F2430&color=10B981&logo=github&logoColor=white" alt="Tổng lượt tải" /></a>
+  <a href="https://github.com/motly-suana/MotlySCL/stargazers"><img src="https://img.shields.io/github/stars/motly-suana/MotlySCL?style=for-the-badge&label=Stars&labelColor=1F2430&color=F59E0B&logo=github&logoColor=white" alt="GitHub Stars" /></a>
+  <a href="https://github.com/motly-suana/MotlySCL/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/motly-suana/MotlySCL/ci.yml?branch=main&style=for-the-badge&label=CI%20Build&labelColor=1F2430&logo=githubactions&logoColor=white" alt="Trạng thái CI Build" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/Gi%E1%BA%A5y%20ph%C3%A9p-GPL--3.0-5B62E8?style=for-the-badge&labelColor=1F2430&logo=gnu&logoColor=white" alt="Giấy phép GPL-3.0" /></a>
+</p>
+
+<p>
+  <a href="https://github.com/motly-suana/MotlySCL/releases/latest"><img src="https://img.shields.io/badge/Windows-x64%20Setup%20%2B%20Portable-0078D6?style=for-the-badge&labelColor=1F2430&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0id2hpdGUiPjxwYXRoIGQ9Ik0wIDMuNDQ5TDkuNzUgMi4xdjkuNDUxSDBtMTAuOTQ5LTkuNjAyTDI0IDB2MTEuNEgxMC45NDlNMCAxMi42aDkuNzV2OS40NTFMMCAyMC42OTlNMTAuOTQ5IDEyLjZIMjRWMjRsLTEyLjktMS44MDEiLz48L3N2Zz4%3D" alt="Windows x64" /></a>
+  <a href="https://github.com/motly-suana/MotlySCL/releases/latest"><img src="https://img.shields.io/badge/macOS-11%2B%20Universal-334155?style=for-the-badge&labelColor=1F2430&logo=apple&logoColor=white" alt="macOS 11+ Universal" /></a>
+  <a href="https://github.com/motly-suana/MotlySCL/releases/latest"><img src="https://img.shields.io/badge/Linux-AppImage%20%C2%B7%20.deb%20%C2%B7%20.rpm-E95420?style=for-the-badge&labelColor=1F2430&logo=linux&logoColor=white" alt="Linux x86_64" /></a>
+  <a href="#kiến-trúc-bên-dưới-under-the-hood"><img src="https://img.shields.io/badge/Thu%E1%BA%A7n%20g%E1%BB%91c-100%25%20Rust-B7410E?style=for-the-badge&labelColor=1F2430&logo=rust&logoColor=white" alt="100% Rust" /></a>
+</p>
+
+<p>
+  <a href="docs/BENCHMARKS.md"><img src="https://img.shields.io/badge/Kh%C3%B4ng-Electron%20%2F%20WebView-0EA5E9?style=for-the-badge&labelColor=1F2430&logo=speedtest&logoColor=white" alt="Không Electron / WebView" /></a>
+  <a href="docs/BENCHMARKS.md"><img src="https://img.shields.io/badge/RAM%20Tray-~3.9%20MB%20%C2%B7%200%25%20CPU-10B981?style=for-the-badge&labelColor=1F2430&logo=lightning&logoColor=white" alt="3.9 MB RAM khay hệ thống 0% CPU" /></a>
+  <a href="PRIVACY.md"><img src="https://img.shields.io/badge/Ri%C3%AAng%20t%C6%B0-0%25%20Telemetry-16A34A?style=for-the-badge&labelColor=1F2430&logo=adguard&logoColor=white" alt="Không Telemetry" /></a>
+  <a href="SECURITY.md"><img src="https://img.shields.io/badge/To%C3%A0n%20v%E1%BA%B9n-SHA--256%20Verified-6366F1?style=for-the-badge&labelColor=1F2430&logo=letsencrypt&logoColor=white" alt="Xác thực SHA-256" /></a>
+  <a href="CODE_SIGNING_POLICY.md"><img src="https://img.shields.io/badge/Code%20Signing-SignPath%20Foundation%20(Pending)-0284C7?style=for-the-badge&labelColor=1F2430&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0id2hpdGUiPjxwYXRoIGQ9Ik0xMiAxTDMgNXY2YzAgNS41NSAzLjg0IDEwLjc0IDkgMTIgNS4xNi0xLjI2IDktNi40NSA5LTEyVjVsLTktNHptLTIgMTZsLTQtNCAxLjQxLTEuNDFMMTAgMTQuMTdsNi41OS02LjU5TDE4IDlsLTggOHoiLz48L3N2Zz4%3D" alt="SignPath Foundation Code Signing (Đang chờ duyệt)" /></a>
+  <!-- Khi chứng chỉ SignPath Foundation được kích hoạt, thay badge trên bằng:
+  <a href="CODE_SIGNING_POLICY.md"><img src="https://img.shields.io/badge/Signed%20by-SignPath%20Foundation-10B981?style=for-the-badge&labelColor=1F2430&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0id2hpdGUiPjxwYXRoIGQ9Ik0xMiAxTDMgNXY2YzAgNS41NSAzLjg0IDEwLjc0IDkgMTIgNS4xNi0xLjI2IDktNi40NSA5LTEyVjVsLTktNHptLTIgMTZsLTQtNCAxLjQxLTEuNDFMMTAgMTQuMTdsNi41OS02LjU5TDE4IDlsLTggOHoiLz48L3N2Zz4%3D" alt="Đã ký số bởi SignPath Foundation" /></a>
+  -->
 </p>
 
 <p>
