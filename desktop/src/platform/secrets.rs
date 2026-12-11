@@ -265,20 +265,42 @@ mod imp {
 #[cfg(target_os = "linux")]
 mod imp {
     use std::path::Path;
+    #[cfg(not(test))]
+    use std::sync::{Arc, Mutex, OnceLock};
 
     use super::{local_keystore, LOCAL_PREFIX, SECRET_SERVICE_PREFIX};
     #[cfg(test)]
-    use keyring as _;
+    use keyring_core as _;
     #[cfg(not(test))]
-    use keyring::Entry;
+    use keyring_core::api::CredentialStoreApi;
     #[cfg(test)]
     use std::collections::HashMap;
     #[cfg(test)]
     use std::sync::Mutex;
     #[cfg(test)]
+    use zbus_secret_service_keyring_store as _;
+    #[cfg(not(test))]
+    use zbus_secret_service_keyring_store::Store;
+
+    #[cfg(test)]
     static TEST_STORE: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<String, String>>,
     > = std::sync::OnceLock::new();
+
+    #[cfg(not(test))]
+    static SECRET_SERVICE_STORE: OnceLock<Mutex<Option<Arc<Store>>>> = OnceLock::new();
+
+    #[cfg(not(test))]
+    fn get_store() -> Result<Arc<Store>, String> {
+        let cell = SECRET_SERVICE_STORE.get_or_init(|| Mutex::new(None));
+        let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(store) = guard.as_ref() {
+            return Ok(Arc::clone(store));
+        }
+        let store = Store::new().map_err(|e| format!("Secret Service unavailable: {e}"))?;
+        *guard = Some(Arc::clone(&store));
+        Ok(store)
+    }
 
     #[cfg(test)]
     fn store(name: &str, value: &str) -> Result<(), String> {
@@ -295,7 +317,9 @@ mod imp {
 
     #[cfg(not(test))]
     fn store(name: &str, value: &str) -> Result<(), String> {
-        Entry::new("org.motlysuana.MotlySCL", name)
+        let backend = get_store()?;
+        backend
+            .build("org.motlysuana.MotlySCL", name, None)
             .map_err(|e| format!("Secret Service unavailable: {e}"))?
             .set_password(value)
             .map_err(|e| format!("Could not save credential to Secret Service: {e}"))
@@ -314,7 +338,9 @@ mod imp {
 
     #[cfg(not(test))]
     fn load(name: &str) -> Result<String, String> {
-        Entry::new("org.motlysuana.MotlySCL", name)
+        let backend = get_store()?;
+        backend
+            .build("org.motlysuana.MotlySCL", name, None)
             .map_err(|e| format!("Secret Service unavailable: {e}"))?
             .get_password()
             .map_err(|e| format!("Could not read credential from Secret Service: {e}"))
@@ -373,8 +399,10 @@ mod imp {
         }
         #[cfg(not(test))]
         {
-            if let Ok(entry) = Entry::new("org.motlysuana.MotlySCL", slot) {
-                let _ = entry.delete_password();
+            if let Ok(backend) = get_store() {
+                if let Ok(entry) = backend.build("org.motlysuana.MotlySCL", slot, None) {
+                    let _ = entry.delete_credential();
+                }
             }
         }
     }

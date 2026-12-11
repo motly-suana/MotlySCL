@@ -580,10 +580,9 @@ mod macos {
             let tray = TrayIconBuilder::new()
                 .with_menu(Box::new(menu))
                 .with_tooltip("MotlySCL")
+                // The bundled artwork is already a coloured app mark; use
+                // `.with_icon` (non-template) instead of `.with_icon_templated`.
                 .with_icon(icon)
-                // The bundled artwork is already a coloured app mark; template
-                // rendering would flatten it to a silhouette.
-                .with_icon_as_template(false)
                 .build()
                 .ok()?;
 

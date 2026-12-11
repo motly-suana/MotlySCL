@@ -53,8 +53,8 @@ impl CastRelayServer {
     /// Starts the LAN HTTP relay listener on an ephemeral port using the shared Tokio runtime.
     pub fn start(rt: &tokio::runtime::Handle) -> Result<Self, String> {
         let mut raw_tok = [0u8; 16];
-        getrandom::getrandom(&mut raw_tok)
-            .map_err(|e| format!("Failed to generate cast relay token: {e}"))?;
+        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut raw_tok)
+            .map_err(|_| "Failed to generate cast relay token".to_string())?;
         let mut token = String::with_capacity(32);
         for b in raw_tok {
             use std::fmt::Write as _;
