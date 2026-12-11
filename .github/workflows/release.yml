@@ -281,6 +281,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
 
     steps:
       - name: Download Windows artifacts
@@ -351,6 +353,18 @@ jobs:
             sha256sum -c SHA256SUMS.txt &&
             cat SHA256SUMS.txt
           )
+
+      - name: Generate GitHub Build Provenance Attestations
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            release-dist/motly-scl.exe
+            release-dist/MotlySCL-Setup-x64.exe
+            release-dist/MotlySCL-x86_64.AppImage
+            release-dist/MotlySCL-x86_64.deb
+            release-dist/MotlySCL-x86_64.rpm
+            release-dist/MotlySCL-macos.dmg
+            release-dist/MotlySCL-macos.zip
 
       - name: Checkout repository for release notes & package manifests
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -446,3 +460,155 @@ jobs:
                 --generate-notes
             fi
           fi
+
+      - name: Scan release artifacts with VirusTotal & append reports
+        continue-on-error: true
+        env:
+          VT_API_KEY: ${{ secrets.VT_API_KEY }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ -z "${VT_API_KEY:-}" ]; then
+            echo "VT_API_KEY secret is not configured; skipping automated VirusTotal scan."
+            exit 0
+          fi
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "ERROR: invalid release tag: $RELEASE_TAG" >&2
+            exit 1
+          fi
+
+          # Strip any stray CR/LF/quotes so curl config stays valid without logging the secret.
+          VT_KEY_CLEAN="${VT_API_KEY//[$'\r\n\"\\']/}"
+          if [ -z "$VT_KEY_CLEAN" ]; then
+            echo "VT_API_KEY is empty after sanitization; skipping automated VirusTotal scan."
+            exit 0
+          fi
+
+          shopt -s nullglob
+          CANDIDATES=(
+            release-dist/*.exe
+            release-dist/*.zip
+            release-dist/*.AppImage
+            release-dist/*.deb
+            release-dist/*.rpm
+            release-dist/*.tar.gz
+            release-dist/*.dmg
+          )
+          shopt -u nullglob
+
+          FILES=()
+          for f in "${CANDIDATES[@]}"; do
+            [ -f "$f" ] || continue
+            base="$(basename "$f")"
+            [ "$base" = "SHA256SUMS.txt" ] && continue
+            FILES+=("$f")
+          done
+
+          if [ "${#FILES[@]}" -eq 0 ]; then
+            echo "No release artifacts found to scan."
+            exit 0
+          fi
+
+          VT_SECTION_FILE="$(mktemp)"
+          VT_RESP_FILE="$(mktemp)"
+          trap 'rm -f "$VT_SECTION_FILE" "$VT_RESP_FILE"' EXIT
+
+          {
+            echo "<!-- virustotal-reports:start -->"
+            echo "### VirusTotal Reports"
+            echo ""
+            echo "| File | Report |"
+            echo "| :--- | :--- |"
+          } > "$VT_SECTION_FILE"
+
+          UPLOADED_COUNT=0
+          TOTAL="${#FILES[@]}"
+          for idx in "${!FILES[@]}"; do
+            f="${FILES[$idx]}"
+            fname="$(basename "$f")"
+            sha256="$(sha256sum "$f" | awk '{print tolower($1)}')"
+            fsize="$(stat -c%s "$f")"
+            upload_url="https://www.virustotal.com/api/v3/files"
+
+            if [ "$fsize" -gt 33554432 ]; then
+              echo "Requesting large-file VirusTotal upload URL for ${fname} (${fsize} bytes)..."
+              url_code="$(curl -sS -o "$VT_RESP_FILE" -w '%{http_code}' \
+                --connect-timeout 15 --max-time 60 \
+                -K <(printf 'header = "x-apikey: %s"\n' "$VT_KEY_CLEAN") \
+                "https://www.virustotal.com/api/v3/files/upload_url" || echo "000")"
+              if [ "$url_code" -lt 200 ] || [ "$url_code" -ge 300 ]; then
+                echo "WARNING: VirusTotal upload_url request for ${fname} returned HTTP ${url_code}; skipping."
+                sleep 16
+                continue
+              fi
+              upload_url="$(jq -r '.data // empty' "$VT_RESP_FILE")"
+              if [[ ! "$upload_url" =~ ^https:// ]]; then
+                echo "WARNING: VirusTotal returned an invalid upload URL for ${fname}; skipping."
+                sleep 16
+                continue
+              fi
+              # Respect free-tier 4 req/min limit before the actual upload.
+              sleep 16
+            fi
+
+            echo "Uploading ${fname} (sha256: ${sha256}) to VirusTotal..."
+            http_code="$(curl -sS -o "$VT_RESP_FILE" -w '%{http_code}' \
+              --connect-timeout 15 --max-time 180 \
+              -K <(printf 'header = "x-apikey: %s"\n' "$VT_KEY_CLEAN") \
+              -F "file=@${f}" \
+              "$upload_url" || echo "000")"
+
+            if [ "$http_code" -ge 200 ] && [ "$http_code" -lt 300 ] || [ "$http_code" -eq 409 ]; then
+              report_url="https://www.virustotal.com/gui/file/${sha256}"
+              printf '| `%s` | [%s](%s) |\n' "$fname" "$report_url" "$report_url" >> "$VT_SECTION_FILE"
+              UPLOADED_COUNT=$((UPLOADED_COUNT + 1))
+              echo "VirusTotal accepted ${fname} (HTTP ${http_code}): ${report_url}"
+            else
+              echo "WARNING: VirusTotal upload for ${fname} failed with HTTP ${http_code}."
+            fi
+
+            if [ $((idx + 1)) -lt "$TOTAL" ]; then
+              sleep 16
+            fi
+          done
+
+          echo "<!-- virustotal-reports:end -->" >> "$VT_SECTION_FILE"
+
+          if [ "$UPLOADED_COUNT" -eq 0 ]; then
+            echo "WARNING: No files were uploaded to VirusTotal; leaving GitHub Release notes unchanged."
+            exit 0
+          fi
+
+          CURRENT_BODY="$(gh release view "$RELEASE_TAG" -R "$GH_REPO" --json body -q .body)"
+          MERGED_NOTES="$(mktemp)"
+          trap 'rm -f "$VT_SECTION_FILE" "$VT_RESP_FILE" "$MERGED_NOTES"' EXIT
+
+          CURRENT_BODY="$CURRENT_BODY" VT_SECTION_FILE="$VT_SECTION_FILE" MERGED_NOTES="$MERGED_NOTES" python3 - <<'PYEOF'
+          import os, pathlib, re
+
+          body = os.environ["CURRENT_BODY"].replace("\r\n", "\n")
+          vt_section = pathlib.Path(os.environ["VT_SECTION_FILE"]).read_text(encoding="utf-8").strip()
+
+          # Remove any previously appended VirusTotal Reports block so re-runs stay idempotent.
+          marked_re = re.compile(
+              r"\n*<!-- virustotal-reports:start -->.*?<!-- virustotal-reports:end -->\n*",
+              re.S,
+          )
+          plain_re = re.compile(
+              r"\n*^### VirusTotal Reports\n.*?(?=^## |\Z)",
+              re.M | re.S,
+          )
+          if marked_re.search(body):
+              body = marked_re.sub("\n\n", body)
+          elif plain_re.search(body):
+              body = plain_re.sub("\n\n", body)
+
+          body = body.strip()
+          merged = f"{body}\n\n{vt_section}\n" if body else f"{vt_section}\n"
+          pathlib.Path(os.environ["MERGED_NOTES"]).write_text(merged, encoding="utf-8")
+          PYEOF
+
+          gh release edit "$RELEASE_TAG" -R "$GH_REPO" --notes-file "$MERGED_NOTES"
+          echo "Appended VirusTotal Reports section (${UPLOADED_COUNT} files) to release ${RELEASE_TAG}."

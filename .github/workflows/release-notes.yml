@@ -54,9 +54,37 @@ jobs:
             TAG="$(basename "$f" .md)"
             if gh release view "$TAG" -R "$GH_REPO" >/dev/null 2>&1; then
               echo "Updating GitHub Release notes for $TAG from $f..."
+              CURRENT_BODY="$(gh release view "$TAG" -R "$GH_REPO" --json body -q .body)"
+              MERGED_NOTES="$(mktemp)"
+              CURRENT_BODY="$CURRENT_BODY" NOTES_FILE="$f" MERGED_NOTES="$MERGED_NOTES" python3 - <<'PYEOF'
+          import os, pathlib, re
+
+          new_notes = pathlib.Path(os.environ["NOTES_FILE"]).read_text(encoding="utf-8").replace("\r\n", "\n").strip()
+          current_body = os.environ["CURRENT_BODY"].replace("\r\n", "\n")
+
+          # Preserve any existing VirusTotal Reports block on the GitHub Release unless the
+          # checked-in release notes file already defines one.
+          if not re.search(r"^### VirusTotal Reports\b", new_notes, re.M):
+              marked = re.search(
+                  r"<!-- virustotal-reports:start -->.*?<!-- virustotal-reports:end -->",
+                  current_body,
+                  re.S,
+              )
+              plain = re.search(
+                  r"^### VirusTotal Reports\n.*?(?=^## |\Z)",
+                  current_body,
+                  re.M | re.S,
+              )
+              vt_block = (marked.group(0) if marked else (plain.group(0) if plain else "")).strip()
+              if vt_block:
+                  new_notes = f"{new_notes}\n\n{vt_block}"
+
+          pathlib.Path(os.environ["MERGED_NOTES"]).write_text(f"{new_notes}\n", encoding="utf-8")
+          PYEOF
               gh release edit "$TAG" -R "$GH_REPO" \
                 --title "MotlySCL $TAG" \
-                --notes-file "$f"
+                --notes-file "$MERGED_NOTES"
+              rm -f "$MERGED_NOTES"
             else
               echo "Skipping $TAG (GitHub Release does not exist yet)."
             fi
