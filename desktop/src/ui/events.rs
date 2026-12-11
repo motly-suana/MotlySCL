@@ -202,15 +202,6 @@ impl MotlyApp {
                     self.search_error = Some(error.clone());
                     self.show_toast(ctx, ToastKind::Error, error);
                 }
-                AppEvent::CookieImported(tok) => {
-                    let s = tr(self.config.language);
-                    if let Some(tok) = tok {
-                        self.show_toast(ctx, ToastKind::Info, s.toast_cookie_imported);
-                        self.sign_in_with_token(&tok);
-                    } else {
-                        self.show_toast(ctx, ToastKind::Info, s.toast_cookie_not_found);
-                    }
-                }
                 AppEvent::ProfileLoaded {
                     gen,
                     profile,

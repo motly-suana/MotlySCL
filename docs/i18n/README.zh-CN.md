@@ -123,8 +123,7 @@ irm https://motlysuana.org/install.ps1 | iex
 无需账号即可直接搜索和播放公开曲目。如需同步喜欢、歌单与关注动态，可在**设置 → 账号**中自由选择信任模式：
 
 ### 方式 A —— 直连模式（不经过任何中转服务器）
-客户端仅与 SoundCloud 直接通信 —— 绝不连接 `motlysuana.org`：
-- **Firefox / Zen / LibreWolf / Floorp / Waterfox：** 在本地创建仅自己可读（`0600`）的临时副本读取 `cookies.sqlite` 中的 `oauth_token`，随后立即删除临时文件。
+客户端仅与 SoundCloud 直接通信 —— 绝不连接 `motlysuana.org`，也绝不读取任何浏览器的 Cookie 文件：
 - **手动令牌 (`F12`)：** 从 [soundcloud.com](https://soundcloud.com) 复制并粘贴 `oauth_token`（或 Cookie 请求头 / cURL 片段）。
 
 ### 方式 B —— 浏览器一键登录（`motlysuana.org` 或自托管）

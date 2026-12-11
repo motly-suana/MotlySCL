@@ -1,7 +1,6 @@
-//! Browser-guided Account & Sign-In UI card extracted for modularity:
-//! - Tab 1: Chrome / Edge / Brave & All Browsers (1-click Browser Allow via `motlysuana.org` or self-hosted `motly-auth-api`)
-//! - Tab 2: Firefox / Zen / LibreWolf (1-click safe temporary cookie import for Direct `api-v2` non-DRM 256kbps HQ)
-//! - Tab 3: Manual Token (F12 DevTools `oauth_token` / Cookie / cURL / JSON Smart Paste)
+//! Account & Sign-In UI card extracted for modularity:
+//! - Tab 1: 1-Click Browser OAuth (All Browsers via `motlysuana.org` or self-hosted `motly-auth-api`)
+//! - Tab 2: Manual Token (F12 DevTools `oauth_token` / Cookie / cURL / JSON Smart Paste)
 
 use egui::{vec2, Align2, Color32, CornerRadius, CursorIcon, Id, Sense, Stroke, StrokeKind, Ui};
 
@@ -150,12 +149,11 @@ fn render_signed_out_browser_tabs(
 ) {
     let s = tr(props.lang);
 
-    // ── Browser Selector Chips ────────────────────────────────────────────────
+    // ── Sign-In Method Selector Chips ─────────────────────────────────────────
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
         let tabs = [
             (LoginBrowserTab::ChromiumAndAll, s.browser_tab_chromium),
-            (LoginBrowserTab::FirefoxFamily, s.browser_tab_firefox),
             (LoginBrowserTab::ManualToken, s.browser_tab_manual),
         ];
         for (tab, label) in tabs {
@@ -167,13 +165,10 @@ fn render_signed_out_browser_tabs(
 
     ui.add_space(12.0);
 
-    // ── Focused Frosted Guidance Card for Selected Browser ────────────────────
+    // ── Focused Frosted Guidance Card for Selected Sign-In Method ─────────────
     liquid_glass_card_frame(ui, 12, 0.08, None, 14, |ui| match *props.browser_tab {
         LoginBrowserTab::ChromiumAndAll => {
             render_chromium_tab(ui, action, &props);
-        }
-        LoginBrowserTab::FirefoxFamily => {
-            render_firefox_tab(ui, action, &mut props);
         }
         LoginBrowserTab::ManualToken => {
             render_manual_tab(ui, action, &mut props);
@@ -313,41 +308,6 @@ fn render_chromium_tab(ui: &mut Ui, action: &mut SettingsAction, props: &LoginVi
             .wrap(),
         );
     }
-}
-
-fn render_firefox_tab(ui: &mut Ui, action: &mut SettingsAction, props: &mut LoginViewProps<'_>) {
-    let s = tr(props.lang);
-
-    ui.label(
-        egui::RichText::new(s.firefox_heading)
-            .font(semibold(13.5))
-            .color(TEXT_PRIMARY),
-    );
-    ui.add_space(6.0);
-    for step in [s.firefox_step1, s.firefox_step2] {
-        ui.add(
-            egui::Label::new(
-                egui::RichText::new(step)
-                    .font(regular(12.5))
-                    .color(TEXT_SECONDARY),
-            )
-            .wrap(),
-        );
-        ui.add_space(3.0);
-    }
-    ui.add_space(10.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-        if pill_button(ui, s.import_firefox_btn, true, props.accent).clicked() && !props.auth_busy {
-            action.import_browser_cookie = true;
-        }
-        if pill_button(ui, s.firefox_fallback_oauth_btn, false, props.accent).clicked()
-            && !props.auth_busy
-        {
-            *props.browser_tab = LoginBrowserTab::ChromiumAndAll;
-            action.start_browser_oauth = true;
-        }
-    });
 }
 
 fn render_manual_tab(ui: &mut Ui, action: &mut SettingsAction, props: &mut LoginViewProps<'_>) {

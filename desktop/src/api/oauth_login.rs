@@ -1,7 +1,5 @@
-//! One-click browser SoundCloud OAuth ("Allow") flow and local Firefox-family cookie import.
+//! One-click browser SoundCloud OAuth ("Allow") flow.
 
-use std::fs;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -240,143 +238,9 @@ pub(crate) async fn fetch_scnative_me(
     map_scnative_me(&val)
 }
 
-/// Scans local Firefox / LibreWolf / Zen / Floorp profile directories (read-only temp copy)
-/// for an active SoundCloud `oauth_token` (`2-...`) cookie without locking the running browser.
-pub fn import_firefox_oauth_token() -> Option<String> {
-    let mut roots = Vec::<PathBuf>::new();
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        let base = PathBuf::from(appdata);
-        roots.push(base.join("Mozilla").join("Firefox").join("Profiles"));
-        roots.push(base.join("zen").join("Profiles"));
-        roots.push(base.join("librewolf").join("Profiles"));
-        roots.push(base.join("Floorp").join("Profiles"));
-        roots.push(base.join("Waterfox").join("Profiles"));
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        let base = PathBuf::from(home);
-        roots.push(base.join(".mozilla").join("firefox"));
-        roots.push(base.join(".zen"));
-        roots.push(base.join(".librewolf"));
-    }
-
-    let mut db_files = Vec::new();
-    for root in roots {
-        if let Ok(entries) = fs::read_dir(&root) {
-            for entry in entries.flatten() {
-                let db = entry.path().join("cookies.sqlite");
-                if db.is_file() {
-                    let modified = db
-                        .metadata()
-                        .and_then(|m| m.modified())
-                        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-                    db_files.push((modified, db));
-                }
-            }
-        }
-    }
-
-    // Prefer the most recently modified browser profile first.
-    db_files.sort_by_key(|a| std::cmp::Reverse(a.0));
-
-    for (_, db_path) in db_files {
-        for candidate_path in [db_path.with_file_name("cookies.sqlite-wal"), db_path] {
-            if !candidate_path.is_file() {
-                continue;
-            }
-            let bytes = read_cookie_db_private(&candidate_path);
-            if let Some(raw) = bytes {
-                if let Some(tok) = scan_bytes_for_oauth_token(&raw) {
-                    return Some(tok);
-                }
-            }
-        }
-    }
-    None
-}
-
-/// Copies the SQLite cookie DB to a 0600, O_EXCL temp file and reads it back.
-/// A predictable world-readable `/tmp` copy previously leaked every browser
-/// cookie to any local user during the scan window; on failure we fall back
-/// to a direct read (the browser may not be running).
-fn read_cookie_db_private(src: &Path) -> Option<Vec<u8>> {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp = std::env::temp_dir().join(format!(
-        "motly_sc_ck_{}_{}.tmp",
-        std::process::id(),
-        nanos
-    ));
-    #[cfg(unix)]
-    let created = {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)
-    };
-    #[cfg(not(unix))]
-    let created = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp);
-    if let Ok(mut dst_file) = created {
-        let copied = std::fs::File::open(src)
-            .and_then(|mut src_file| std::io::copy(&mut src_file, &mut dst_file))
-            .is_ok();
-        drop(dst_file);
-        if copied {
-            let data = std::fs::read(&tmp).ok();
-            let _ = std::fs::remove_file(&tmp);
-            return data;
-        }
-        let _ = std::fs::remove_file(&tmp);
-    }
-    std::fs::read(src).ok()
-}
-
-/// Scans binary SQLite cookie records for a valid SoundCloud `oauth_token` string near `oauth_token`.
-pub fn scan_bytes_for_oauth_token(raw: &[u8]) -> Option<String> {
-    let mut search_from = 0usize;
-    let needle = b"oauth_token";
-    let mut best: Option<String> = None;
-
-    while let Some(rel) = raw[search_from..]
-        .windows(needle.len())
-        .position(|w| w == needle)
-    {
-        let pos = search_from + rel;
-        let win_end = (pos + 220).min(raw.len());
-        let win = &raw[pos..win_end];
-        let text = String::from_utf8_lossy(win);
-        if let Some(tok) = crate::config::extract_smart_token(&text) {
-            if tok.starts_with("2-") {
-                best = Some(tok);
-            }
-        }
-        search_from = pos + needle.len();
-    }
-
-    best
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn scans_sqlite_like_payload_for_soundcloud_oauth_token() {
-        let mut fake_sqlite = b"random header noise ".to_vec();
-        fake_sqlite.extend_from_slice(
-            b"oauth_token\x02\x002-298612-102030-ValidToken9999\x00soundcloud.com",
-        );
-        assert_eq!(
-            scan_bytes_for_oauth_token(&fake_sqlite).as_deref(),
-            Some("2-298612-102030-ValidToken9999")
-        );
-    }
 
     #[test]
     fn oauth_dtos_parse_both_motly_snake_case_and_legacy_camel_case() {

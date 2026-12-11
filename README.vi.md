@@ -123,8 +123,7 @@ irm https://motlysuana.org/install.ps1 | iex
 Bạn có thể tìm kiếm và nghe nhạc công khai ngay mà không cần tài khoản. Khi muốn đồng bộ bài đã thích, playlist và bảng tin Đang theo dõi, hãy chọn mô hình phù hợp nhất với bạn trong **Cài đặt → Tài khoản**:
 
 ### Cách A — Kết nối trực tiếp (Không qua bất kỳ máy chủ trung gian nào)
-Ứng dụng chỉ kết nối thẳng từ máy bạn tới SoundCloud — không bao giờ liên hệ `motlysuana.org`:
-- **Firefox / Zen / LibreWolf / Floorp / Waterfox:** Sao chép cục bộ `cookies.sqlite` sang tệp tạm quyền riêng tư `0600` để lấy `oauth_token`, rồi xóa tệp tạm ngay lập tức.
+Ứng dụng chỉ kết nối thẳng từ máy bạn tới SoundCloud — không bao giờ liên hệ `motlysuana.org` và không bao giờ đọc tệp cookie hay dữ liệu trình duyệt:
 - **Dán token thủ công (`F12`):** Dán `oauth_token` (hoặc Cookie header / cURL) lấy từ [soundcloud.com](https://soundcloud.com).
 
 ### Cách B — Đăng nhập 1 chạm trên trình duyệt (`motlysuana.org` hoặc tự host)

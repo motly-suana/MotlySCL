@@ -1,4 +1,4 @@
-//! Authentication, browser OAuth, cookie import, and logout actions for [`MotlyApp`].
+//! Authentication, browser OAuth, and logout actions for [`MotlyApp`].
 
 use super::*;
 
@@ -68,18 +68,6 @@ impl MotlyApp {
         self.oauth_waiting_host = None;
         let msg = tr(self.config.language).toast_oauth_cancelled;
         self.show_toast(ctx, ToastKind::Info, msg);
-    }
-
-    pub(super) fn import_browser_cookie(&mut self) {
-        // Firefox cookie DB scan is blocking I/O; never stall the UI
-        // thread with it.
-        let tx = self.event_tx.clone();
-        let wake = self.wake_ui_closure();
-        self.rt.spawn_blocking(move || {
-            let tok = import_firefox_oauth_token();
-            let _ = tx.send(AppEvent::CookieImported(tok));
-            wake();
-        });
     }
 
     pub(super) fn sign_in_with_token(&mut self, raw: &str) {

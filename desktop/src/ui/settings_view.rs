@@ -79,7 +79,6 @@ pub struct SettingsAction {
     pub refresh_cache_stats: bool,
     pub start_browser_oauth: bool,
     pub cancel_browser_oauth: bool,
-    pub import_browser_cookie: bool,
     pub sign_in_token: Option<String>,
     pub logout: bool,
     pub refresh_library: bool,

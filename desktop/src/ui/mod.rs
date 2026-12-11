@@ -42,7 +42,7 @@ use crate::api::importer::{
     save_imported_playlists,
 };
 use crate::api::lyrics::{fetch_lyrics_for_track, TrackLyrics};
-use crate::api::oauth_login::{import_firefox_oauth_token, run_browser_oauth_flow};
+use crate::api::oauth_login::run_browser_oauth_flow;
 use crate::api::{SoundCloudClient, MOTLY_AUTH_API_HOST};
 use crate::artwork::{ArtworkCache, ArtworkPalette};
 use crate::audio::headless::compute_next_track_hint;
@@ -2486,9 +2486,6 @@ impl NativeApp for MotlyApp {
         }
         if st.cancel_browser_oauth {
             self.cancel_browser_oauth(ctx);
-        }
-        if st.import_browser_cookie {
-            self.import_browser_cookie();
         }
         if let Some(url) = st.open_external_url {
             let _ = webbrowser::open(&url);

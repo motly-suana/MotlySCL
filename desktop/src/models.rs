@@ -74,12 +74,11 @@ pub struct Playlist {
     pub tracks: Vec<Track>,
 }
 
-/// Browser guidance tabs inside Settings -> Account Login.
+/// Sign-in method tabs inside Settings -> Account Login.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LoginBrowserTab {
     #[default]
     ChromiumAndAll,
-    FirefoxFamily,
     ManualToken,
 }
 
@@ -284,7 +283,6 @@ pub enum AppEvent {
         gen: u64,
         error: String,
     },
-    CookieImported(Option<String>),
     ProfileLoaded {
         gen: u64,
         profile: Box<UserProfile>,

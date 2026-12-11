@@ -123,8 +123,7 @@ irm https://motlysuana.org/install.ps1 | iex
 Öffentliche Tracks kannst du sofort ohne Konto suchen und hören. Für Likes, Playlists und den Following-Feed wählst du in **Einstellungen → Konto** das gewünschte Vertrauensmodell:
 
 ### Option A — Direktmodus (ohne Gateway-Server)
-Verbindet sich **ausschließlich** direkt mit SoundCloud — `motlysuana.org` wird niemals kontaktiert:
-- **Firefox / Zen / LibreWolf / Floorp / Waterfox:** Liest eine private `0600`-Kopie deiner lokalen `cookies.sqlite`, extrahiert `oauth_token` und löscht die temporäre Kopie sofort wieder.
+Verbindet sich **ausschließlich** direkt mit SoundCloud — `motlysuana.org` wird niemals kontaktiert und Browser-Cookie-Dateien werden niemals gelesen:
 - **Manueller Token (`F12`):** Füge deinen `oauth_token` (oder Cookie-Header / cURL) von [soundcloud.com](https://soundcloud.com) ein.
 
 ### Option B — 1-Klick-Browser-Anmeldung (`motlysuana.org` oder selbst gehostet)

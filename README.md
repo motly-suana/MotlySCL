@@ -123,8 +123,7 @@ irm https://motlysuana.org/install.ps1 | iex
 You can search and play public SoundCloud tracks right away with no account. When you want your likes, playlists, and Following Feed, choose whichever trust model you prefer in **Settings → Account**:
 
 ### Option A — Direct Mode (No Gateway Server)
-Talks **only** to SoundCloud directly from your PC — `motlysuana.org` is never contacted:
-- **Firefox / Zen / LibreWolf / Floorp / Waterfox:** Reads a private `0600` temporary copy of your local browser `cookies.sqlite` to extract `oauth_token`, then deletes the temp file immediately.
+Talks **only** to SoundCloud directly from your PC — `motlysuana.org` is never contacted and browser profile/cookie files are never read:
 - **Manual Token (`F12`):** Paste your SoundCloud `oauth_token` (or a Cookie header / cURL snippet) from [soundcloud.com](https://soundcloud.com).
 
 ### Option B — 1-Click Browser Sign-In (`motlysuana.org` or Self-Hosted)

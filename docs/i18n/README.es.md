@@ -123,8 +123,7 @@ irm https://motlysuana.org/install.ps1 | iex
 Puedes buscar y reproducir pistas públicas de inmediato sin cuenta. Para tus Me gusta, listas y Feed de seguidos, elige el modo que prefieras en **Ajustes → Cuenta**:
 
 ### Opción A — Modo directo (sin servidor intermedio)
-Se comunica **únicamente** con SoundCloud desde tu equipo — nunca contacta con `motlysuana.org`:
-- **Firefox / Zen / LibreWolf / Floorp / Waterfox:** Lee una copia temporal privada (`0600`) de tu `cookies.sqlite` local para extraer `oauth_token` y elimina la copia de inmediato.
+Se comunica **únicamente** con SoundCloud desde tu equipo — nunca contacta con `motlysuana.org` ni lee bases de datos de cookies del navegador:
 - **Token manual (`F12`):** Pega tu `oauth_token` (o cabecera Cookie / comando cURL) desde [soundcloud.com](https://soundcloud.com).
 
 ### Opción B — Inicio de sesión en 1 clic (`motlysuana.org` o autoalojado)
