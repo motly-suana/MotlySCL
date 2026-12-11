@@ -10,7 +10,7 @@
 
 [English](../../README.md) · [Tiếng Việt](../../README.vi.md) · [Deutsch](README.de.md) · **Русский** · [Español](README.es.md) · [简体中文](README.zh-CN.md)
 
-[Сайт](https://motlysuana.org) · [Скачать](https://github.com/motly-suana/MotlySCL/releases/latest) · [Бенчмарки](../BENCHMARKS.md) · [Code signing policy](../../CODE_SIGNING_POLICY.md) · [Приватность](../../PRIVACY.md) · [Безопасность](../../SECURITY.md) · [Код Auth-шлюза](https://github.com/motly-suana/motly-auth-api)
+[Сайт](https://motlysuana.org) · [Скачать](https://github.com/motly-suana/MotlySCL/releases/latest) · [Changelog](../../CHANGELOG.md) · [Бенчмарки](../BENCHMARKS.md) · [Code signing policy](../../CODE_SIGNING_POLICY.md) · [Приватность](../../PRIVACY.md) · [Безопасность](../../SECURITY.md) · [Код Auth-шлюза](https://github.com/motly-suana/motly-auth-api)
 
 <p>
   <a href="https://motlysuana.org"><img src="https://img.shields.io/badge/Website-motlysuana.org-FF5C1A?style=for-the-badge&labelColor=1F2430&logo=googlechrome&logoColor=white" alt="Сайт" /></a>
@@ -32,7 +32,8 @@
   <a href="../BENCHMARKS.md"><img src="https://img.shields.io/badge/Zero-Electron%20%2F%20WebView-0EA5E9?style=for-the-badge&labelColor=1F2430&logo=speedtest&logoColor=white" alt="Без Electron и WebView" /></a>
   <a href="../BENCHMARKS.md"><img src="https://img.shields.io/badge/Tray%20RAM-~3.9%20MB%20%C2%B7%200%25%20CPU-10B981?style=for-the-badge&labelColor=1F2430&logo=lightning&logoColor=white" alt="3.9 МБ RAM в трее при 0% CPU" /></a>
   <a href="../../PRIVACY.md"><img src="https://img.shields.io/badge/Privacy-Zero%20Telemetry-16A34A?style=for-the-badge&labelColor=1F2430&logo=adguard&logoColor=white" alt="Без телеметрии" /></a>
-  <a href="../../SECURITY.md"><img src="https://img.shields.io/badge/Integrity-SHA--256%20Verified-6366F1?style=for-the-badge&labelColor=1F2430&logo=letsencrypt&logoColor=white" alt="Проверено SHA-256" /></a>
+  <a href="../../SECURITY.md"><img src="https://img.shields.io/badge/Integrity-SHA--256%20%2B%20SLSA%20Attestations-6366F1?style=for-the-badge&labelColor=1F2430&logo=letsencrypt&logoColor=white" alt="Проверено SHA-256 и Build Attestations" /></a>
+  <a href="https://scorecard.dev/viewer/?uri=github.com/motly-suana/MotlySCL"><img src="https://img.shields.io/ossf-scorecard/github.com/motly-suana/MotlySCL?style=for-the-badge&label=OpenSSF%20Scorecard&labelColor=1F2430&logo=linuxfoundation&logoColor=white" alt="OpenSSF Scorecard" /></a>
   <a href="../../CODE_SIGNING_POLICY.md"><img src="https://img.shields.io/badge/Code%20Signing-SignPath%20Foundation%20(Pending)-0284C7?style=for-the-badge&labelColor=1F2430&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0id2hpdGUiPjxwYXRoIGQ9Ik0xMiAxTDMgNXY2YzAgNS41NSAzLjg0IDEwLjc0IDkgMTIgNS4xNi0xLjI2IDktNi40NSA5LTEyVjVsLTktNHptLTIgMTZsLTQtNCAxLjQxLTEuNDFMMTAgMTQuMTdsNi41OS02LjU5TDE4IDlsLTggOHoiLz48L3N2Zz4%3D" alt="SignPath Foundation Code Signing (Pending)" /></a>
 </p>
 
@@ -157,6 +158,7 @@ irm https://motlysuana.org/install.ps1 | iex
 - **Без телеметрии и аналитики:** Нет сбора статистики, отправки отчётов о сбоях или фоновых загрузчиков.
 - **Шифрование локальных токенов:** Учётные данные никогда не записываются в `config.json` открытым текстом.
 - **Изоляция опциональных модулей:** Тексты (`lrclib.net`), импорт плейлистов (строгий белый список публичных сайтов), Discord Rich Presence (локальный IPC) и LAN Cast/DLNA никогда не получают ваши токены SoundCloud.
+- **Проверяемые сборки и автоаудит безопасности:** GitHub Build Provenance Attestations (`gh attestation verify`), автоматическое сканирование релизов в VirusTotal, CodeQL (`rust` + `actions`), RustSec, Gitleaks, OpenSSF Scorecard и Dependabot.
 
 ---
 

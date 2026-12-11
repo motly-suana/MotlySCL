@@ -10,7 +10,7 @@
 
 [English](../../README.md) · [Tiếng Việt](../../README.vi.md) · [Deutsch](README.de.md) · [Русский](README.ru.md) · **Español** · [简体中文](README.zh-CN.md)
 
-[Sitio web](https://motlysuana.org) · [Descargas](https://github.com/motly-suana/MotlySCL/releases/latest) · [Benchmarks](../BENCHMARKS.md) · [Code signing policy](../../CODE_SIGNING_POLICY.md) · [Privacidad](../../PRIVACY.md) · [Seguridad](../../SECURITY.md) · [Código de Auth Gateway](https://github.com/motly-suana/motly-auth-api)
+[Sitio web](https://motlysuana.org) · [Descargas](https://github.com/motly-suana/MotlySCL/releases/latest) · [Changelog](../../CHANGELOG.md) · [Benchmarks](../BENCHMARKS.md) · [Code signing policy](../../CODE_SIGNING_POLICY.md) · [Privacidad](../../PRIVACY.md) · [Seguridad](../../SECURITY.md) · [Código de Auth Gateway](https://github.com/motly-suana/motly-auth-api)
 
 <p>
   <a href="https://motlysuana.org"><img src="https://img.shields.io/badge/Website-motlysuana.org-FF5C1A?style=for-the-badge&labelColor=1F2430&logo=googlechrome&logoColor=white" alt="Sitio web" /></a>
@@ -32,7 +32,8 @@
   <a href="../BENCHMARKS.md"><img src="https://img.shields.io/badge/Zero-Electron%20%2F%20WebView-0EA5E9?style=for-the-badge&labelColor=1F2430&logo=speedtest&logoColor=white" alt="Sin Electron ni WebView" /></a>
   <a href="../BENCHMARKS.md"><img src="https://img.shields.io/badge/Tray%20RAM-~3.9%20MB%20%C2%B7%200%25%20CPU-10B981?style=for-the-badge&labelColor=1F2430&logo=lightning&logoColor=white" alt="3.9 MB RAM en bandeja con 0% CPU" /></a>
   <a href="../../PRIVACY.md"><img src="https://img.shields.io/badge/Privacy-Zero%20Telemetry-16A34A?style=for-the-badge&labelColor=1F2430&logo=adguard&logoColor=white" alt="Sin telemetría" /></a>
-  <a href="../../SECURITY.md"><img src="https://img.shields.io/badge/Integrity-SHA--256%20Verified-6366F1?style=for-the-badge&labelColor=1F2430&logo=letsencrypt&logoColor=white" alt="Verificado con SHA-256" /></a>
+  <a href="../../SECURITY.md"><img src="https://img.shields.io/badge/Integrity-SHA--256%20%2B%20SLSA%20Attestations-6366F1?style=for-the-badge&labelColor=1F2430&logo=letsencrypt&logoColor=white" alt="Verificado con SHA-256 y Build Attestations" /></a>
+  <a href="https://scorecard.dev/viewer/?uri=github.com/motly-suana/MotlySCL"><img src="https://img.shields.io/ossf-scorecard/github.com/motly-suana/MotlySCL?style=for-the-badge&label=OpenSSF%20Scorecard&labelColor=1F2430&logo=linuxfoundation&logoColor=white" alt="OpenSSF Scorecard" /></a>
   <a href="../../CODE_SIGNING_POLICY.md"><img src="https://img.shields.io/badge/Code%20Signing-SignPath%20Foundation%20(Pending)-0284C7?style=for-the-badge&labelColor=1F2430&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0id2hpdGUiPjxwYXRoIGQ9Ik0xMiAxTDMgNXY2YzAgNS41NSAzLjg0IDEwLjc0IDkgMTIgNS4xNi0xLjI2IDktNi40NSA5LTEyVjVsLTktNHptLTIgMTZsLTQtNCAxLjQxLTEuNDFMMTAgMTQuMTdsNi41OS02LjU5TDE4IDlsLTggOHoiLz48L3N2Zz4%3D" alt="SignPath Foundation Code Signing (Pending)" /></a>
 </p>
 
@@ -157,6 +158,7 @@ Política completa: [Privacidad](../../PRIVACY.md) · [Términos de uso](../../T
 - **Sin telemetría ni analíticas:** Sin rastreadores, sin envío de volcados de fallo ni descargas automáticas en segundo plano.
 - **Credenciales locales cifradas:** Los tokens nunca se escriben en texto plano en `config.json`.
 - **Funciones opcionales aisladas:** Letras (`lrclib.net`), importación de playlists (solo dominios públicos permitidos), Discord Rich Presence (IPC local) y Cast/DLNA en LAN nunca reciben tus credenciales de SoundCloud.
+- **Compilaciones verificables y auditorías automáticas:** GitHub Build Provenance Attestations (`gh attestation verify`), escaneos automáticos de VirusTotal en cada release, CodeQL (`rust` + `actions`), RustSec, Gitleaks, OpenSSF Scorecard y Dependabot.
 
 ---
 

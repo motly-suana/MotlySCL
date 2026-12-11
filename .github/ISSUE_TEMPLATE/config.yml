@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a Security Vulnerability (Private)
+    url: https://github.com/motly-suana/MotlySCL/security/advisories/new
+    about: Do not open public issues for security vulnerabilities — submit a confidential report via GitHub Private Security Advisories.
+  - name: Questions, Ideas & Community Discussions
+    url: https://github.com/motly-suana/MotlySCL/discussions
+    about: Ask questions, share setup tips, or discuss general ideas with the community.

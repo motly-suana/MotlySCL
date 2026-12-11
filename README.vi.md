@@ -10,7 +10,7 @@
 
 [English](README.md) · **Tiếng Việt** · [Deutsch](docs/i18n/README.de.md) · [Русский](docs/i18n/README.ru.md) · [Español](docs/i18n/README.es.md) · [简体中文](docs/i18n/README.zh-CN.md)
 
-[Trang chủ](https://motlysuana.org) · [Tải xuống](https://github.com/motly-suana/MotlySCL/releases/latest) · [Đo hiệu năng](docs/BENCHMARKS.md) · [Code signing policy](CODE_SIGNING_POLICY.md) · [Quyền riêng tư](PRIVACY.md) · [Bảo mật](SECURITY.md) · [Mã nguồn cổng Auth](https://github.com/motly-suana/motly-auth-api)
+[Trang chủ](https://motlysuana.org) · [Tải xuống](https://github.com/motly-suana/MotlySCL/releases/latest) · [Nhật ký phiên bản](CHANGELOG.md) · [Đo hiệu năng](docs/BENCHMARKS.md) · [Code signing policy](CODE_SIGNING_POLICY.md) · [Quyền riêng tư](PRIVACY.md) · [Bảo mật](SECURITY.md) · [Quy tắc ứng xử](CODE_OF_CONDUCT.md) · [Mã nguồn cổng Auth](https://github.com/motly-suana/motly-auth-api)
 
 <p>
   <a href="https://motlysuana.org"><img src="https://img.shields.io/badge/Website-motlysuana.org-FF5C1A?style=for-the-badge&labelColor=1F2430&logo=googlechrome&logoColor=white" alt="Website" /></a>
@@ -32,7 +32,8 @@
   <a href="docs/BENCHMARKS.md"><img src="https://img.shields.io/badge/Kh%C3%B4ng-Electron%20%2F%20WebView-0EA5E9?style=for-the-badge&labelColor=1F2430&logo=speedtest&logoColor=white" alt="Không Electron / WebView" /></a>
   <a href="docs/BENCHMARKS.md"><img src="https://img.shields.io/badge/RAM%20Tray-~3.9%20MB%20%C2%B7%200%25%20CPU-10B981?style=for-the-badge&labelColor=1F2430&logo=lightning&logoColor=white" alt="3.9 MB RAM khay hệ thống 0% CPU" /></a>
   <a href="PRIVACY.md"><img src="https://img.shields.io/badge/Ri%C3%AAng%20t%C6%B0-0%25%20Telemetry-16A34A?style=for-the-badge&labelColor=1F2430&logo=adguard&logoColor=white" alt="Không Telemetry" /></a>
-  <a href="SECURITY.md"><img src="https://img.shields.io/badge/To%C3%A0n%20v%E1%BA%B9n-SHA--256%20Verified-6366F1?style=for-the-badge&labelColor=1F2430&logo=letsencrypt&logoColor=white" alt="Xác thực SHA-256" /></a>
+  <a href="SECURITY.md"><img src="https://img.shields.io/badge/To%C3%A0n%20v%E1%BA%B9n-SHA--256%20%2B%20SLSA%20Attestations-6366F1?style=for-the-badge&labelColor=1F2430&logo=letsencrypt&logoColor=white" alt="Xác thực SHA-256 và GitHub Build Attestations" /></a>
+  <a href="https://scorecard.dev/viewer/?uri=github.com/motly-suana/MotlySCL"><img src="https://img.shields.io/ossf-scorecard/github.com/motly-suana/MotlySCL?style=for-the-badge&label=OpenSSF%20Scorecard&labelColor=1F2430&logo=linuxfoundation&logoColor=white" alt="OpenSSF Scorecard" /></a>
   <a href="CODE_SIGNING_POLICY.md"><img src="https://img.shields.io/badge/Code%20Signing-SignPath%20Foundation%20(Pending)-0284C7?style=for-the-badge&labelColor=1F2430&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0id2hpdGUiPjxwYXRoIGQ9Ik0xMiAxTDMgNXY2YzAgNS41NSAzLjg0IDEwLjc0IDkgMTIgNS4xNi0xLjI2IDktNi40NSA5LTEyVjVsLTktNHptLTIgMTZsLTQtNCAxLjQxLTEuNDFMMTAgMTQuMTdsNi41OS02LjU5TDE4IDlsLTggOHoiLz48L3N2Zz4%3D" alt="SignPath Foundation Code Signing (Đang chờ duyệt)" /></a>
   <!-- Khi chứng chỉ SignPath Foundation được kích hoạt, thay badge trên bằng:
   <a href="CODE_SIGNING_POLICY.md"><img src="https://img.shields.io/badge/Signed%20by-SignPath%20Foundation-10B981?style=for-the-badge&labelColor=1F2430&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0id2hpdGUiPjxwYXRoIGQ9Ik0xMiAxTDMgNXY2YzAgNS41NSAzLjg0IDEwLjc0IDkgMTIgNS4xNi0xLjI2IDktNi40NSA5LTEyVjVsLTktNHptLTIgMTZsLTQtNCAxLjQxLTEuNDFMMTAgMTQuMTdsNi41OS02LjU5TDE4IDlsLTggOHoiLz48L3N2Zz4%3D" alt="Đã ký số bởi SignPath Foundation" /></a>
@@ -154,12 +155,13 @@ Do quy trình OAuth 2.1 + PKCE của SoundCloud yêu cầu `client_secret` phía
 3. **Âm thanh không đi qua cổng trung gian:** Mọi yêu cầu phát nhạc trả về chuyển hướng HTTP `302` thẳng tới CDN của SoundCloud.
 4. **Xóa tức thì & không có máy chủ dự phòng bên thứ ba:** Bấm **Đăng xuất** sẽ xóa phiên trên máy chủ ngay lập tức. MotlySCL **không cài sẵn bất kỳ máy chủ OAuth dự phòng bên thứ ba nào** — chỉ kết nối `https://motlysuana.org` hoặc máy chủ HTTPS tự host do bạn khai báo (`"custom_oauth_api_host": "https://your-gateway.example"` trong `config.json` hoặc biến môi trường `MOTLY_AUTH_API_HOST`).
 
-### Cam kết quyền riêng tư
-Chi tiết đầy đủ: [Chính sách Quyền riêng tư](PRIVACY.md) · [Điều khoản sử dụng](TERMS.md) · [Chính sách Bảo mật](SECURITY.md) · [Code signing policy](CODE_SIGNING_POLICY.md)
+### Cam kết quyền riêng tư & bảo mật chuỗi cung ứng
+Chi tiết đầy đủ: [Chính sách Quyền riêng tư](PRIVACY.md) · [Điều khoản sử dụng](TERMS.md) · [Chính sách Bảo mật](SECURITY.md) · [Code signing policy](CODE_SIGNING_POLICY.md) · [Quy tắc ứng xử](CODE_OF_CONDUCT.md)
 
 - **Không telemetry, không quảng cáo:** Không SDK theo dõi, không tự gửi crash dump, không tự tải bản cập nhật ngầm.
 - **Bảo vệ thông tin đăng nhập trên máy:** Token không bao giờ được lưu dạng văn bản thuần trong `config.json`.
 - **Tách biệt hoàn toàn các tích hợp tùy chọn:** Lời bài hát (`lrclib.net`), nhập playlist (chỉ các tên miền nhạc công khai trong allowlist), Discord Rich Presence (IPC cục bộ) và Cast/DLNA mạng LAN không bao giờ nhận thông tin xác thực SoundCloud của bạn.
+- **Bản dựng kiểm chứng được & quét bảo mật tự động:** Toàn bộ bản phát hành build với `--locked` trên GitHub Actions khóa cứng SHA, có **GitHub Build Provenance Attestations** (`gh attestation verify <file> --owner motly-suana`), tự động quét **VirusTotal**, cùng **CodeQL** (`rust` + `actions`), **RustSec**, **Gitleaks**, **OpenSSF Scorecard** và **Dependabot** hàng tuần.
 
 ---
 
@@ -204,8 +206,8 @@ Free code signing provided by [SignPath.io](https://signpath.io/), certificate b
 ## Lộ trình phát triển
 
 - [x] **v1.7:** Mã hóa Windows DPAPI & Linux Secret Service, Linux AppImage (`MPRIS`, tray), Discover, Radio, lời bài hát đồng bộ, nhập playlist, 6 giao diện, Miniplayer, kiểm tra cập nhật.
-- [x] **v1.8:** macOS Universal `.dmg`/`.zip` (Apple Silicon + Intel), Discord Rich Presence, loa Google Cast & DLNA, 16 công tắc Hiệu năng (gồm nhớ mốc nghe tiếp), xuất thẻ Motly Wrapped PNG cục bộ, đóng gói Windows Inno Setup per-user + Scoop/Winget & Linux `.deb`/`.rpm`, tự hạ đỉnh RAM sau khởi động & nạp đủ bài trong Album, bảng tin Đang theo dõi theo nhu cầu, 6 ngôn ngữ + chữ Ả Rập RTL, nhập playlist YouTube, lịch sử & bộ đệm thư viện cục bộ, nạp font hệ thống bằng `mmap`.
-- [ ] **Tiếp theo:** Bộ cài Windows per-user + Winget/Scoop, gói Linux `.deb` / `.rpm`, trình cập nhật tùy chọn trong app có kiểm tra `SHA256SUMS.txt`, phím tắt toàn cục tùy chỉnh, kéo thả sắp xếp & ghim playlist, và thẻ tổng kết nghe nhạc / visualizer.
+- [x] **v1.8:** macOS Universal `.dmg`/`.zip` (Apple Silicon + Intel), Discord Rich Presence, loa Google Cast & DLNA, 16 công tắc Hiệu năng (gồm nhớ mốc nghe tiếp), xuất thẻ Motly Wrapped PNG cục bộ, đóng gói Windows Inno Setup per-user + Scoop/Winget & Linux `.deb`/`.rpm`, tối ưu đỉnh RAM khởi động & nạp đủ bài trong Album, bảng tin Đang theo dõi theo nhu cầu, 6 ngôn ngữ + chữ Ả Rập RTL, nhập playlist YouTube, lịch sử & bộ đệm thư viện cục bộ, nạp font hệ thống bằng `mmap`, GitHub Build Attestations, tự động quét VirusTotal và CI bảo mật CodeQL/RustSec/Scorecard.
+- [ ] **Tiếp theo:** Phím tắt toàn cục tùy chỉnh, kéo thả sắp xếp & ghim playlist, phát file nhạc cục bộ + đánh dấu cue cho mixset, và phân phối qua Homebrew Cask / AUR.
 
 ---
 

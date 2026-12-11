@@ -1,0 +1,3 @@
+# Default code owner for all repository files, workflows, and release configurations.
+# Matches team governance documented in CODE_SIGNING_POLICY.md.
+* @motly-suana
