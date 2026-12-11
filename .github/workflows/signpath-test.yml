@@ -1,0 +1,194 @@
+name: SignPath Test Signing (Windows Dry Run)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-signpath-test:
+    name: Windows x64 SignPath Test Signing Dry Run
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Setup MSVC toolchain & Windows SDK (rc.exe)
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          arch: x64
+
+      - name: Install Rust stable with Windows MSVC target
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: desktop -> target
+
+      - name: Run Windows unit tests
+        working-directory: desktop
+        run: cargo test --locked --target x86_64-pc-windows-msvc
+
+      - name: Build Windows MSVC release binary
+        working-directory: desktop
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+
+      # Step A: Sign motly-scl.exe before packaging with Inno Setup
+      - name: Upload unsigned motly-scl.exe for SignPath
+        id: upload-unsigned-exe
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: motly-scl-exe-unsigned
+          path: desktop/target/x86_64-pc-windows-msvc/release/motly-scl.exe
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Sign motly-scl.exe with SignPath (test-signing)
+        id: sign-exe
+        uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3.2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: '30fd3650-e851-4d0e-ac81-8f5b4ed4c1ba'
+          project-slug: 'MotlySCL'
+          signing-policy-slug: 'test-signing'
+          artifact-configuration-slug: 'initial'
+          github-artifact-id: ${{ steps.upload-unsigned-exe.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 900
+          output-artifact-directory: 'signed-exe'
+
+      - name: Verify signed motly-scl.exe & replace unsigned binary
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $signedExe = Join-Path 'signed-exe' 'motly-scl.exe'
+          if (-not (Test-Path -LiteralPath $signedExe)) {
+            $match = Get-ChildItem -Path 'signed-exe' -Filter 'motly-scl.exe' -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($null -eq $match) {
+              Write-Host 'Contents of signed-exe:'
+              Get-ChildItem -Path 'signed-exe' -Recurse -ErrorAction SilentlyContinue | Format-Table FullName, Length
+              throw 'Signed motly-scl.exe not found in signed-exe output directory.'
+            }
+            $signedExe = $match.FullName
+          }
+
+          $sig = Get-AuthenticodeSignature -FilePath $signedExe
+          Write-Host "motly-scl.exe signature status: $($sig.Status) ($($sig.StatusMessage))"
+          if ($null -eq $sig.SignerCertificate) {
+            throw "Expected non-null SignerCertificate on '$signedExe', but none was found."
+          }
+          Write-Host "  Subject   : $($sig.SignerCertificate.Subject)"
+          Write-Host "  Issuer    : $($sig.SignerCertificate.Issuer)"
+          Write-Host "  Thumbprint: $($sig.SignerCertificate.Thumbprint)"
+          Write-Host "  NotAfter  : $($sig.SignerCertificate.NotAfter)"
+
+          # Replace the unsigned build output BEFORE Inno Setup bundles it (motlyscl.iss reads BinaryPath from target/release)
+          $targetExe = 'desktop\target\x86_64-pc-windows-msvc\release\motly-scl.exe'
+          Copy-Item -LiteralPath $signedExe -Destination $targetExe -Force
+
+          $replacedSig = Get-AuthenticodeSignature -FilePath $targetExe
+          if ($null -eq $replacedSig.SignerCertificate) {
+            throw "Replaced binary '$targetExe' is missing SignerCertificate."
+          }
+
+          New-Item -ItemType Directory -Path 'release-dist' -Force | Out-Null
+          Copy-Item -LiteralPath $targetExe -Destination 'release-dist\motly-scl.exe' -Force
+          Copy-Item -LiteralPath 'THIRD_PARTY_NOTICES.md' -Destination 'release-dist\THIRD_PARTY_NOTICES.md' -Force
+          Copy-Item -LiteralPath 'LICENSE' -Destination 'release-dist\LICENSE' -Force
+
+      # Step B: Build Inno Setup installer bundling the signed motly-scl.exe, then sign the installer
+      - name: Build per-user Windows installer (Inno Setup 6)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $versionMatch = Select-String -Path 'desktop\Cargo.toml' -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if ($null -eq $versionMatch) {
+            throw 'Could not extract package version from desktop\Cargo.toml'
+          }
+          $appVersion = $versionMatch.Matches[0].Groups[1].Value
+          if ($appVersion -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Invalid package version in desktop\Cargo.toml: '$appVersion'"
+          }
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            $cmd = Get-Command iscc.exe -ErrorAction SilentlyContinue
+            if ($null -eq $cmd) {
+              throw "Inno Setup 6 (ISCC.exe) is not pre-installed at '$iscc' and was not found on PATH; refusing unpinned installer download."
+            }
+            $iscc = $cmd.Source
+          }
+          & $iscc "/DAppVersion=$appVersion" "packaging\windows\motlyscl.iss"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Inno Setup compiler failed with exit code $LASTEXITCODE"
+          }
+          if (-not (Test-Path "release-dist\MotlySCL-Setup-x64.exe")) {
+            throw "Expected release-dist\MotlySCL-Setup-x64.exe was not produced"
+          }
+
+      - name: Upload unsigned MotlySCL-Setup-x64.exe for SignPath
+        id: upload-unsigned-installer
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: motlyscl-setup-x64-unsigned
+          path: release-dist/MotlySCL-Setup-x64.exe
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Sign MotlySCL-Setup-x64.exe with SignPath (test-signing)
+        id: sign-installer
+        uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3.2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: '30fd3650-e851-4d0e-ac81-8f5b4ed4c1ba'
+          project-slug: 'MotlySCL'
+          signing-policy-slug: 'test-signing'
+          artifact-configuration-slug: 'initial'
+          github-artifact-id: ${{ steps.upload-unsigned-installer.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 900
+          output-artifact-directory: 'signed-installer'
+
+      - name: Verify signed MotlySCL-Setup-x64.exe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $signedInstaller = Join-Path 'signed-installer' 'MotlySCL-Setup-x64.exe'
+          if (-not (Test-Path -LiteralPath $signedInstaller)) {
+            $match = Get-ChildItem -Path 'signed-installer' -Filter 'MotlySCL-Setup-x64.exe' -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($null -eq $match) {
+              Write-Host 'Contents of signed-installer:'
+              Get-ChildItem -Path 'signed-installer' -Recurse -ErrorAction SilentlyContinue | Format-Table FullName, Length
+              throw 'Signed MotlySCL-Setup-x64.exe not found in signed-installer output directory.'
+            }
+            $signedInstaller = $match.FullName
+          }
+
+          $sig = Get-AuthenticodeSignature -FilePath $signedInstaller
+          Write-Host "MotlySCL-Setup-x64.exe signature status: $($sig.Status) ($($sig.StatusMessage))"
+          if ($null -eq $sig.SignerCertificate) {
+            throw "Expected non-null SignerCertificate on '$signedInstaller', but none was found."
+          }
+          Write-Host "  Subject   : $($sig.SignerCertificate.Subject)"
+          Write-Host "  Issuer    : $($sig.SignerCertificate.Issuer)"
+          Write-Host "  Thumbprint: $($sig.SignerCertificate.Thumbprint)"
+          Write-Host "  NotAfter  : $($sig.SignerCertificate.NotAfter)"
+
+          Copy-Item -LiteralPath $signedInstaller -Destination 'release-dist\MotlySCL-Setup-x64.exe' -Force
+
+      - name: Upload signed MotlySCL-Setup-x64.exe
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: MotlySCL-Setup-x64-test-signed
+          path: release-dist/MotlySCL-Setup-x64.exe
+          retention-days: 3
+          if-no-files-found: error
