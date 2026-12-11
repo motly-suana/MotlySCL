@@ -12,7 +12,7 @@ demo-capture = []
 
 [dependencies]
 egui = { version = "0.33", default-features = false }
-egui-winit = { version = "0.33", default-features = false, features = ["clipboard", "links"] }
+egui-winit = { version = "0.38", default-features = false, features = ["clipboard", "links"] }
 egui_glow = { version = "0.33", default-features = false }
 glow = "0.16"
 glutin = { version = "0.32", default-features = false, features = ["egl"] }
