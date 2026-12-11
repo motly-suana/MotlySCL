@@ -40,10 +40,19 @@ struct CastCertVerifier {
     algs: WebPkiSupportedAlgorithms,
 }
 
+/// Returns the `ring` TLS crypto provider for RFC1918 LAN CastV2 sessions.
+/// `rustls 0.23.48` deprecated `ring::default_provider` in favor of post-quantum
+/// `aws-lc-rs`, which pulls CMake/C++ build tooling we deliberately avoid for
+/// clean cross-platform static builds and LAN-only CastV2 speakers.
+#[allow(deprecated)]
+fn cast_crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 impl CastCertVerifier {
     fn new() -> Self {
         Self {
-            algs: rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            algs: cast_crypto_provider().signature_verification_algorithms,
         }
     }
 }
@@ -308,7 +317,7 @@ impl GoogleCastTransport {
         .map_err(|e| format!("Speaker TCP connect failed ({ip}:{port}): {e}"))?;
         let _ = tcp.set_nodelay(true);
 
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(cast_crypto_provider());
         let tls_cfg = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|e| format!("TLS protocol config error: {e}"))?
