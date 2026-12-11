@@ -128,7 +128,7 @@ mod win {
             let quit_menu = quit_flag.clone();
             let bg_menu = bg_tx.clone();
             let wake_menu = wake_tray;
-            MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+            let _ = MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
                 if event.id == id_toggle {
                     if hid_menu.load(Ordering::Acquire) {
                         show_hwnd(hwnd);
@@ -174,7 +174,7 @@ mod win {
                     }
                     wake_menu();
                 }
-            }));
+            })));
 
             Some(Self {
                 tray,
@@ -381,7 +381,7 @@ mod linux {
             let menu_bg = bg_tx.clone();
             let menu_quit = quit_flag.clone();
             let menu_wake = wake;
-            MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+            let _ = MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
                 let action = if event.id == id_toggle {
                     Some(if menu_hidden.load(Ordering::Acquire) {
                         TrayAction::ShowRequested
@@ -431,7 +431,7 @@ mod linux {
                         menu_wake();
                     }
                 }
-            }));
+            })));
             Some(Self {
                 _tray: tray,
                 toggle,
@@ -593,7 +593,7 @@ mod macos {
             let menu_bg = bg_tx.clone();
             let menu_quit = quit_flag.clone();
             let menu_wake = wake;
-            MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+            let _ = MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
                 let action = if event.id == id_toggle {
                     Some(if menu_hidden.load(Ordering::Acquire) {
                         TrayAction::ShowRequested
@@ -645,7 +645,7 @@ mod macos {
                     let _ = action_tx.send(action);
                     menu_wake();
                 }
-            }));
+            })));
 
             Some(Self {
                 _tray: tray,
