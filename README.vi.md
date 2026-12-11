@@ -70,7 +70,7 @@ irm https://motlysuana.org/install.ps1 | iex
 | Chỉ số | **MotlySCL (`v1.8.3`)** | Ứng dụng SoundCloud WebView2 | SoundCloud Web (Tab trình duyệt) |
 | :--- | :--- | :--- | :--- |
 | **Đang phát nhạc (Thu gọn xuống Tray) — Private Working Set** | **3.9 MB** (`0%` CPU) | **246+ MB** *(riêng tiến trình WebView2)* | **286 MB** |
-| **Đang phát nhạc (Mở cửa sổ) — Private Working Set** | **34.9 MB** (`0%` CPU · thường `35–85 MB`) | **246+ MB** *(riêng tiến trình WebView2)* | **286 MB** |
+| **Đang phát nhạc (Mở cửa sổ) — Private Working Set** | **34.9 MB** (`0%` CPU · dưới `50 MB`) | **246+ MB** *(riêng tiến trình WebView2)* | **286 MB** |
 | **Dung lượng tải về / gói cài** | **5.36 MiB** (Installer) · **11.10 MiB** (`.exe`) · **5.22 MiB** (`.deb`) · **5.30 MiB** (`.rpm`) · **9.22 MiB** (AppImage) · **11.73 MiB** (`.dmg`) | **~43 MB** portable · **~220 MB** bộ cài | Cần cả trình duyệt |
 | **Chạy nhân trình duyệt bên trong** | **Không** | Có (WebView2 / Chromium) | Có |
 

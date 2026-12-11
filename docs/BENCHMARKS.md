@@ -73,6 +73,6 @@ Record these fields alongside any published benchmark table:
 | App & Scenario | Private Working Set (Task Manager) | Private Bytes (Commit Size) | Avg CPU | Notes |
 | :--- | :--- | :--- | :--- | :--- |
 | **MotlySCL (`v1.8.2`) — Playing (Minimized to Tray)** | **3.9 MB** *(73× less than browser tab; 89% freed vs open window)* | `[NEEDS FRESH v1.8.x MEASUREMENT]` | `0%` | Single native process (`10.9 MiB` `.exe`) |
-| **MotlySCL (`v1.8.2`) — Playing (Window Open)** | **34.9 MB** *(8.2× less than browser tab)* | `[NEEDS FRESH v1.8.x MEASUREMENT]` | `0%` | Single native process |
+| **MotlySCL (`v1.8.2`) — Playing (Window Open)** | **34.9 MB** *(8.2× less than browser tab; under 50 MB)* | `[NEEDS FRESH v1.8.x MEASUREMENT]` | `0%` | Single native process |
 | **WebView2-based SoundCloud Client — Playing** | **246+ MB** *(WebView2 renderer processes only)* | `[NEEDS FRESH v1.8.x MEASUREMENT]` | — | Excludes host app process (~43 MB portable / ~220 MB installer) |
 | **SoundCloud Web Tab (Browser) — Playing** | **286 MB** | `[NEEDS FRESH v1.8.x MEASUREMENT]` | — | Standard browser tab playing SoundCloud |

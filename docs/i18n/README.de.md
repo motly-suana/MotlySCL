@@ -70,7 +70,7 @@ irm https://motlysuana.org/install.ps1 | iex
 | Kennzahl | **MotlySCL (`v1.8.3`)** | WebView2-SoundCloud-Client | SoundCloud Web (Browser-Tab) |
 | :--- | :--- | :--- | :--- |
 | **Wiedergabe (Im System-Tray minimiert) — Private Working Set** | **3.9 MB** (`0%` CPU) | **246+ MB** *(nur WebView2-Prozesse)* | **286 MB** |
-| **Wiedergabe (Fenster geöffnet) — Private Working Set** | **34.9 MB** (`0%` CPU · typisch `35–85 MB`) | **246+ MB** *(nur WebView2-Prozesse)* | **286 MB** |
+| **Wiedergabe (Fenster geöffnet) — Private Working Set** | **34.9 MB** (`0%` CPU · unter `50 MB`) | **246+ MB** *(nur WebView2-Prozesse)* | **286 MB** |
 | **Download- / Paketgröße** | **5.36 MiB** (Installer) · **11.10 MiB** (`.exe`) · **5.22 MiB** (`.deb`) · **5.30 MiB** (`.rpm`) · **9.22 MiB** (AppImage) · **11.73 MiB** (`.dmg`) | **~43 MB** portabel · **~220 MB** Installer | Vollständiger Browser |
 | **Eingebettete Browser-Engine** | **Nein** | Ja (WebView2 / Chromium) | Ja |
 

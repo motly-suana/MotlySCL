@@ -70,7 +70,7 @@ irm https://motlysuana.org/install.ps1 | iex
 | 指标 | **MotlySCL (`v1.8.3`)** | WebView2 SoundCloud 客户端 | SoundCloud Web（浏览器标签页） |
 | :--- | :--- | :--- | :--- |
 | **正在播放（最小化至托盘）— Private Working Set** | **3.9 MB** (`0%` CPU) | **246+ MB** *（仅计 WebView2 进程）* | **286 MB** |
-| **正在播放（窗口打开）— Private Working Set** | **34.9 MB** (`0%` CPU · 典型 `35–85 MB`) | **246+ MB** *（仅计 WebView2 进程）* | **286 MB** |
+| **正在播放（窗口打开）— Private Working Set** | **34.9 MB** (`0%` CPU · 低于 `50 MB`) | **246+ MB** *（仅计 WebView2 进程）* | **286 MB** |
 | **下载 / 安装包体积** | **5.36 MiB** (安装程序) · **11.10 MiB** (`.exe`) · **5.22 MiB** (`.deb`) · **5.30 MiB** (`.rpm`) · **9.22 MiB** (AppImage) · **11.73 MiB** (`.dmg`) | **~43 MB** 便携版 · **~220 MB** 安装包 | 完整浏览器 |
 | **内嵌浏览器内核** | **否** | 是（WebView2 / Chromium） | 是 |
 
