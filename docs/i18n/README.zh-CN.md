@@ -79,7 +79,7 @@ irm https://motlysuana.org/install.ps1 | iex
 | **正在播放（最小化至托盘）** (`3.9 MB` · `0%` CPU) | <img src="../ram-tray.png" alt="MotlySCL 正在播放（最小化至托盘）内存占用：3.9 MB，0% CPU" width="713" /> |
 | **正在播放（窗口打开）** (`34.9 MB` · `0%` CPU) | <img src="../ram-playing.png" alt="MotlySCL 正在播放（窗口打开）内存占用：34.9 MB，0% CPU" width="723" /> |
 
-> **测量说明：** 以上数据均来自 Windows 11 任务管理器（*内存*列 = **Private Working Set**）。操作系统修剪工作集后，**Private Bytes（提交大小）**仍会高于 Private Working Set；完整测试方法、Private Commit 说明及与浏览器的可复现对比脚本见 [`docs/BENCHMARKS.md`](../BENCHMARKS.md) 和 [`scripts/bench-memory.ps1`](../../scripts/bench-memory.ps1)。
+> **测量说明：** 以上数据均来自 Windows 11 任务管理器（*内存*列 = **Private Working Set**）。完整测试方法、Private Working Set 与 Private Commit 对比说明以及与浏览器的可复现对比脚本见 [`docs/BENCHMARKS.md`](../BENCHMARKS.md) 和 [`scripts/bench-memory.ps1`](../../scripts/bench-memory.ps1)。
 
 ---
 
@@ -191,7 +191,7 @@ Free code signing provided by [SignPath.io](https://signpath.io/), certificate b
 - **界面与事件循环：** 使用 Rust 直接基于 `winit`、`glutin` 与 `egui_glow` 构建（自定义运行器位于 `desktop/src/platform/runner.rs`，绝不使用 `ControlFlow::Poll`），选用最小 OpenGL 帧缓冲配置（`num_samples=0, depth=0, stencil=0`）。
 - **音频管线：** `rodio`、`cpal`、`symphonia`、`ogg`、`opus-decoder`、带自动余量保护的 10 段 RBJ 双二阶均衡器、WSOLA 变速变调 DSP，以及 `panic = "unwind"`（`catch_unwind`）解码故障隔离。
 - **网络与 TLS：** `reqwest` + `rustls`（不依赖 OpenSSL / `native-tls`），使用 Rust 实现 AES-128-CBC HLS 解密（`api/hls_crypto.rs`）。
-- **内存管理：** 系统字体通过只读 OS 内存映射加载（`platform/font_mmap.rs`）；隐藏至托盘或最小化时卸载重型 CJK/符号字库图集、GPU 纹理与非活动标签页缓存，并调用 `K32EmptyWorkingSet`（Windows）、`malloc_zone_pressure_relief`（macOS）或 `malloc_trim(0)`（Linux）。后台播放由休眠的 `bg-playback` 线程驱动（`audio/headless.rs`）。
+- **内存管理：** 系统字体通过只读 OS 内存映射加载（`platform/font_mmap.rs`）；隐藏至托盘或最小化时卸载重型 CJK/符号字库图集、GPU 纹理与非活动标签页缓存。后台播放由休眠的 `bg-playback` 线程驱动（`audio/headless.rs`）。
 - **凭据加密：** Windows DPAPI（`CryptProtectData`）、Linux Secret Service（`org.motlysuana.MotlySCL`）配合 `ChaCha20-Poly1305`（`local:v1:` + `0600` `secrets.key`）回退方案，以及 macOS 上的 `ChaCha20-Poly1305`。
 - **配置文件路径：**
   - **Windows：** `%APPDATA%\MotlySCL\MotlySCL\config\config.json`

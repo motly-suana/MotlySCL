@@ -34,7 +34,7 @@
     <release version="1.8.3" date="2026-12-10">
       <url>https://github.com/motly-suana/MotlySCL/releases/tag/v1.8.3</url>
       <description>
-        <p>Windows per-user Inno Setup installer (no admin required), native Linux .deb and .rpm packages alongside AppImage, Scoop/Winget manifests, local Motly Wrapped PNG listening receipt export, Playback Progress Resume enabled by default (16 modular toggles), full album/playlist track hydration beyond SoundCloud's 5-track preview, post-startup working-set RAM trim and lower open-window memory spikes, removed third-party OAuth fallback hosts, faster tray-restore hero cover priority, and built-in --verify-sha256 release verification.</p>
+        <p>Windows per-user Inno Setup installer (no admin required), native Linux .deb and .rpm packages alongside AppImage, Scoop/Winget manifests, local Motly Wrapped PNG listening receipt export, Playback Progress Resume enabled by default (16 modular toggles), full album/playlist track hydration beyond SoundCloud's 5-track preview, lower startup and open-window memory spikes, removed third-party OAuth fallback hosts, faster tray-restore hero cover priority, and built-in --verify-sha256 release verification.</p>
       </description>
     </release>
     <release version="1.8.2" date="2026-12-08">

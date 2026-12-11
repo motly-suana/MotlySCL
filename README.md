@@ -79,7 +79,7 @@ irm https://motlysuana.org/install.ps1 | iex
 | **Playing (Minimized to Tray)** (`3.9 MB` · `0%` CPU) | <img src="docs/ram-tray.png" alt="MotlySCL Task Manager RAM while playing minimized to tray: 3.9 MB, 0% CPU" width="713" /> |
 | **Playing (Window Open)** (`34.9 MB` · `0%` CPU) | <img src="docs/ram-playing.png" alt="MotlySCL Task Manager RAM while playing with window open: 34.9 MB, 0% CPU" width="723" /> |
 
-> **Methodology note:** Figures above are measured in Windows 11 Task Manager (*Memory* column = **Private Working Set**). Private Bytes (Commit Size) remain higher than Private Working Set after OS working-set trimming; full methodology, Private Commit breakdown, and the reproducible side-by-side browser benchmark harness live in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) and [`scripts/bench-memory.ps1`](scripts/bench-memory.ps1).
+> **Methodology note:** Figures above are measured in Windows 11 Task Manager (*Memory* column = **Private Working Set**). Full methodology, Private Working Set vs. Private Commit breakdown, and the reproducible side-by-side browser benchmark harness live in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) and [`scripts/bench-memory.ps1`](scripts/bench-memory.ps1).
 
 ---
 
@@ -195,7 +195,7 @@ For systems engineers and contributors curious about the internals:
 - **UI & Event Loop:** Written in Rust using `winit`, `glutin`, and `egui_glow` directly (custom runner in `desktop/src/platform/runner.rs`, never using `ControlFlow::Poll`). Picks a minimal OpenGL framebuffer (`num_samples=0, depth=0, stencil=0`).
 - **Audio Pipeline:** `rodio`, `cpal`, `symphonia`, `ogg`, `opus-decoder`, a 10-band RBJ biquad equalizer with Auto-Headroom, WSOLA pitch/speed DSP, and `panic = "unwind"` (`catch_unwind`) decoder fault isolation.
 - **Networking & TLS:** `reqwest` + `rustls` (no OpenSSL / `native-tls` C dependency). Pure-Rust AES-128-CBC HLS decryption (`api/hls_crypto.rs`).
-- **Memory Management:** System fonts loaded via read-only OS memory maps (`platform/font_mmap.rs`); heavy CJK/symbol atlases, GPU textures, and inactive tab buffers are evicted on tray/minimize before `K32EmptyWorkingSet` (Windows), `malloc_zone_pressure_relief` (macOS), or `malloc_trim(0)` (Linux). Background playback runs on a sleeping `bg-playback` thread (`audio/headless.rs`).
+- **Memory Management:** System fonts loaded via read-only OS memory maps (`platform/font_mmap.rs`); heavy CJK/symbol atlases, GPU textures, and inactive tab buffers are evicted on tray/minimize. Background playback runs on a sleeping `bg-playback` thread (`audio/headless.rs`).
 - **Credential Encryption:** Windows DPAPI (`CryptProtectData`), Linux Secret Service (`org.motlysuana.MotlySCL`) with `ChaCha20-Poly1305` (`local:v1:` + `0600` `secrets.key`) fallback, and `ChaCha20-Poly1305` on macOS.
 - **Config Locations:**
   - **Windows:** `%APPDATA%\MotlySCL\MotlySCL\config\config.json`

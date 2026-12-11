@@ -79,7 +79,7 @@ irm https://motlysuana.org/install.ps1 | iex
 | **Reproduciendo (Minimizado en bandeja)** (`3.9 MB` · `0%` CPU) | <img src="../ram-tray.png" alt="Uso de RAM de MotlySCL reproduciendo minimizado en bandeja: 3.9 MB, 0% CPU" width="713" /> |
 | **Reproduciendo (Ventana abierta)** (`34.9 MB` · `0%` CPU) | <img src="../ram-playing.png" alt="Uso de RAM de MotlySCL reproduciendo con ventana abierta: 34.9 MB, 0% CPU" width="723" /> |
 
-> **Nota sobre la medición:** Las cifras provienen del Administrador de tareas de Windows 11 (*Memoria* = **Private Working Set**). Los **Private Bytes (Commit Size)** permanecen más altos tras recortar el working set; la metodología completa, el desglose de Private Commit y el script reproducible frente a navegadores están en [`docs/BENCHMARKS.md`](../BENCHMARKS.md) y [`scripts/bench-memory.ps1`](../../scripts/bench-memory.ps1).
+> **Nota sobre la medición:** Las cifras provienen del Administrador de tareas de Windows 11 (*Memoria* = **Private Working Set**). La metodología completa, la diferencia entre Private Working Set y Private Commit y el script reproducible frente a navegadores están en [`docs/BENCHMARKS.md`](../BENCHMARKS.md) y [`scripts/bench-memory.ps1`](../../scripts/bench-memory.ps1).
 
 ---
 
@@ -191,7 +191,7 @@ Para ingenieros de sistemas y colaboradores:
 - **Interfaz y bucle de eventos:** Escrito en Rust directamente sobre `winit`, `glutin` y `egui_glow` (runner propio en `desktop/src/platform/runner.rs`, sin `ControlFlow::Poll`) con framebuffer OpenGL mínimo (`num_samples=0, depth=0, stencil=0`).
 - **Motor de audio:** `rodio`, `cpal`, `symphonia`, `ogg`, `opus-decoder`, ecualizador RBJ biquad de 10 bandas con Auto-Headroom, DSP WSOLA de velocidad/tono y `panic = "unwind"` (`catch_unwind`) para aislar fallos de decodificación.
 - **Red y TLS:** `reqwest` + `rustls` (sin OpenSSL ni `native-tls`). Descifrado HLS AES-128-CBC en Rust (`api/hls_crypto.rs`).
-- **Gestión de memoria:** Fuentes del sistema mapeadas en solo lectura (`platform/font_mmap.rs`); al ocultar en la bandeja se liberan atlas de fuentes, texturas GPU y pestañas inactivas antes de llamar a `K32EmptyWorkingSet` (Windows), `malloc_zone_pressure_relief` (macOS) o `malloc_trim(0)` (Linux). La reproducción en segundo plano corre en el hilo dormido `bg-playback` (`audio/headless.rs`).
+- **Gestión de memoria:** Fuentes del sistema mapeadas en solo lectura (`platform/font_mmap.rs`); al ocultar en la bandeja se liberan atlas de fuentes, texturas GPU y pestañas inactivas. La reproducción en segundo plano corre en el hilo dormido `bg-playback` (`audio/headless.rs`).
 - **Cifrado de credenciales:** Windows DPAPI (`CryptProtectData`), Linux Secret Service (`org.motlysuana.MotlySCL`) con respaldo `ChaCha20-Poly1305` (`local:v1:` + `secrets.key` `0600`) y `ChaCha20-Poly1305` en macOS.
 - **Rutas de configuración:**
   - **Windows:** `%APPDATA%\MotlySCL\MotlySCL\config\config.json`

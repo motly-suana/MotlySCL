@@ -79,7 +79,7 @@ irm https://motlysuana.org/install.ps1 | iex
 | **Wiedergabe (Im System-Tray minimiert)** (`3.9 MB` · `0%` CPU) | <img src="../ram-tray.png" alt="MotlySCL Task Manager RAM bei Wiedergabe im System-Tray: 3.9 MB, 0% CPU" width="713" /> |
 | **Wiedergabe (Fenster geöffnet)** (`34.9 MB` · `0%` CPU) | <img src="../ram-playing.png" alt="MotlySCL Task Manager RAM bei Wiedergabe mit geöffnetem Fenster: 34.9 MB, 0% CPU" width="723" /> |
 
-> **Hinweis zur Messung:** Die Werte stammen aus dem Windows 11 Task-Manager (*Arbeitsspeicher* = **Private Working Set**). **Private Bytes (Commit Size)** bleiben nach dem OS-Working-Set-Trim höher; vollständige Methodik, Private-Commit-Aufschlüsselung und das reproduzierbare Vergleichsskript stehen in [`docs/BENCHMARKS.md`](../BENCHMARKS.md) und [`scripts/bench-memory.ps1`](../../scripts/bench-memory.ps1).
+> **Hinweis zur Messung:** Die Werte stammen aus dem Windows 11 Task-Manager (*Arbeitsspeicher* = **Private Working Set**). Vollständige Methodik, die Unterscheidung zwischen Private Working Set und Private Commit sowie das reproduzierbare Vergleichsskript stehen in [`docs/BENCHMARKS.md`](../BENCHMARKS.md) und [`scripts/bench-memory.ps1`](../../scripts/bench-memory.ps1).
 
 ---
 
@@ -191,7 +191,7 @@ Für Systementwickler und Mitwirkende:
 - **UI & Event-Loop:** Geschrieben in Rust direkt auf `winit`, `glutin` und `egui_glow` (eigener Runner in `desktop/src/platform/runner.rs`, niemals `ControlFlow::Poll`) mit minimalem OpenGL-Framebuffer (`num_samples=0, depth=0, stencil=0`).
 - **Audio-Pipeline:** `rodio`, `cpal`, `symphonia`, `ogg`, `opus-decoder`, 10-Band-RBJ-Biquad-EQ mit Auto-Headroom, WSOLA-Tempo-/Pitch-DSP und `panic = "unwind"` (`catch_unwind`) zur Decoder-Fehlerisolation.
 - **Netzwerk & TLS:** `reqwest` + `rustls` (kein OpenSSL / `native-tls`). Reine Rust-AES-128-CBC-HLS-Entschlüsselung (`api/hls_crypto.rs`).
-- **Speicherverwaltung:** Systemschriften über schreibgeschützte OS-Memory-Maps (`platform/font_mmap.rs`); schwere CJK-/Symbol-Atlanten, GPU-Texturen und inaktive Tab-Puffer werden beim Minimieren freigegeben, gefolgt von `K32EmptyWorkingSet` (Windows), `malloc_zone_pressure_relief` (macOS) oder `malloc_trim(0)` (Linux). Die Hintergrundwiedergabe läuft im schlafenden `bg-playback`-Thread (`audio/headless.rs`).
+- **Speicherverwaltung:** Systemschriften über schreibgeschützte OS-Memory-Maps (`platform/font_mmap.rs`); schwere CJK-/Symbol-Atlanten, GPU-Texturen und inaktive Tab-Puffer werden beim Minimieren freigegeben. Die Hintergrundwiedergabe läuft im schlafenden `bg-playback`-Thread (`audio/headless.rs`).
 - **Zugangsdaten-Verschlüsselung:** Windows DPAPI (`CryptProtectData`), Linux Secret Service (`org.motlysuana.MotlySCL`) mit `ChaCha20-Poly1305`-Fallback (`local:v1:` + `0600` `secrets.key`) und `ChaCha20-Poly1305` auf macOS.
 - **Konfigurationspfade:**
   - **Windows:** `%APPDATA%\MotlySCL\MotlySCL\config\config.json`

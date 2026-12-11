@@ -79,7 +79,7 @@ irm https://motlysuana.org/install.ps1 | iex
 | **Đang phát nhạc (Thu gọn xuống Tray)** (`3.9 MB` · `0%` CPU) | <img src="docs/ram-tray.png" alt="MotlySCL Task Manager RAM khi đang phát nhạc (thu gọn xuống Tray): 3.9 MB, 0% CPU" width="713" /> |
 | **Đang phát nhạc (Mở cửa sổ)** (`34.9 MB` · `0%` CPU) | <img src="docs/ram-playing.png" alt="MotlySCL Task Manager RAM khi đang phát nhạc (mở cửa sổ): 34.9 MB, 0% CPU" width="723" /> |
 
-> **Ghi chú cách đo:** Số liệu trên đo trực tiếp bằng Windows 11 Task Manager (cột *Memory* = **Private Working Set**). **Private Bytes (Commit Size)** sẽ cao hơn Private Working Set sau khi hệ điều hành cắt gọn working set; phương pháp đo đầy đủ, bảng Private Commit và script so sánh với trình duyệt nằm tại [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) và [`scripts/bench-memory.ps1`](scripts/bench-memory.ps1).
+> **Ghi chú cách đo:** Số liệu trên đo trực tiếp bằng Windows 11 Task Manager (cột *Memory* = **Private Working Set**). Phương pháp đo đầy đủ, phân biệt Private Working Set với Private Commit và script so sánh với trình duyệt nằm tại [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) và [`scripts/bench-memory.ps1`](scripts/bench-memory.ps1).
 
 ---
 
@@ -195,7 +195,7 @@ Dành cho lập trình viên và cộng tác viên quan tâm đến chi tiết k
 - **Giao diện & Vòng lặp sự kiện:** Viết bằng Rust với `winit`, `glutin` và `egui_glow` trực tiếp (runner tùy biến tại `desktop/src/platform/runner.rs`, không dùng `ControlFlow::Poll`). Chọn cấu hình OpenGL tối giản (`num_samples=0, depth=0, stencil=0`).
 - **Xử lý âm thanh:** `rodio`, `cpal`, `symphonia`, `ogg`, `opus-decoder`, bộ lọc Equalizer 10 dải RBJ biquad kèm Auto-Headroom, WSOLA chỉnh tốc độ/cao độ, và `panic = "unwind"` (`catch_unwind`) cô lập lỗi giải mã.
 - **Mạng & TLS:** `reqwest` + `rustls` (không phụ thuộc OpenSSL / `native-tls`). Giải mã HLS AES-128-CBC bằng Rust (`api/hls_crypto.rs`).
-- **Quản lý bộ nhớ:** Ánh xạ font hệ thống chỉ đọc qua OS `mmap` (`platform/font_mmap.rs`); xả toàn bộ font atlas nặng, texture GPU và dữ liệu tab nền khi thu nhỏ trước khi gọi `K32EmptyWorkingSet` (Windows), `malloc_zone_pressure_relief` (macOS) hoặc `malloc_trim(0)` (Linux). Phát nhạc nền chạy trên luồng `bg-playback` ngủ chờ sự kiện (`audio/headless.rs`).
+- **Quản lý bộ nhớ:** Ánh xạ font hệ thống chỉ đọc qua OS `mmap` (`platform/font_mmap.rs`); xả toàn bộ font atlas nặng, texture GPU và dữ liệu tab nền khi thu nhỏ. Phát nhạc nền chạy trên luồng `bg-playback` ngủ chờ sự kiện (`audio/headless.rs`).
 - **Mã hóa thông tin đăng nhập:** Windows DPAPI (`CryptProtectData`), Linux Secret Service (`org.motlysuana.MotlySCL`) có dự phòng `ChaCha20-Poly1305` (`local:v1:` + `secrets.key` quyền `0600`), và `ChaCha20-Poly1305` trên macOS.
 - **Đường dẫn tệp cấu hình:**
   - **Windows:** `%APPDATA%\MotlySCL\MotlySCL\config\config.json`

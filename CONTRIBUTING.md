@@ -83,7 +83,7 @@ Changes that regress background memory usage, idle CPU, or audio stability will 
    - Do not spawn background polling timers or retained idle HTTP pools. One-shot network calls (such as `updater.rs`) must drop their transient client immediately after completion.
 2. **Tray Memory & GPU Cleanup**
    - Keep `egui` `default_fonts` disabled and load system fonts via read-only `desktop/src/platform/font_mmap.rs`.
-   - Do not break `release_idle_ui_resources` / `on_hide_to_tray` texture release or working-set trimming.
+   - Do not break `release_idle_ui_resources` / `on_hide_to_tray` texture and idle resource cleanup.
    - Keep `ActiveRunner`'s GL config minimal (`num_samples=0, depth=0, stencil=0`) and drop order intact (`painter` before `gl_state`).
 3. **Audio Lock Order (`desktop/src/audio/engine.rs`)**
    - Always follow strict lock order `active` -> `player` -> `fading_out` (never lock `player` before `active`).

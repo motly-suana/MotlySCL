@@ -79,7 +79,7 @@ irm https://motlysuana.org/install.ps1 | iex
 | **Воспроизведение (Свёрнут в трей)** (`3.9 MB` · `0%` CPU) | <img src="../ram-tray.png" alt="Память MotlySCL при воспроизведении в трее: 3.9 MB, 0% CPU" width="713" /> |
 | **Воспроизведение (Окно открыто)** (`34.9 MB` · `0%` CPU) | <img src="../ram-playing.png" alt="Память MotlySCL при воспроизведении с открытым окном: 34.9 MB, 0% CPU" width="723" /> |
 
-> **Примечание о замере:** Значения выше сняты в Диспетчере задач Windows 11 (столбец *Память* = **Private Working Set**). **Private Bytes (Commit Size)** остаются выше после сжатия рабочего набора ОС; полная методика, таблица Private Commit и воспроизводимый скрипт сравнения с браузером находятся в [`docs/BENCHMARKS.md`](../BENCHMARKS.md) и [`scripts/bench-memory.ps1`](../../scripts/bench-memory.ps1).
+> **Примечание о замере:** Значения выше сняты в Диспетчере задач Windows 11 (столбец *Память* = **Private Working Set**). Полная методика, сравнение Private Working Set и Private Commit, а также воспроизводимый скрипт сравнения с браузером находятся в [`docs/BENCHMARKS.md`](../BENCHMARKS.md) и [`scripts/bench-memory.ps1`](../../scripts/bench-memory.ps1).
 
 ---
 
@@ -191,7 +191,7 @@ Free code signing provided by [SignPath.io](https://signpath.io/), certificate b
 - **UI и цикл событий:** Написан на Rust поверх `winit`, `glutin` и `egui_glow` (собственный раннер `desktop/src/platform/runner.rs`, без `ControlFlow::Poll`) с минимальным OpenGL-буфером (`num_samples=0, depth=0, stencil=0`).
 - **Аудио-конвейер:** `rodio`, `cpal`, `symphonia`, `ogg`, `opus-decoder`, 10-полосный RBJ-биквад эквалайзер с Auto-Headroom, WSOLA-модуль скорости/тональности и `panic = "unwind"` (`catch_unwind`) для изоляции сбоев декодера.
 - **Сеть и TLS:** `reqwest` + `rustls` (без OpenSSL / `native-tls`). Расшифровка AES-128-CBC HLS на Rust (`api/hls_crypto.rs`).
-- **Управление памятью:** Системные шрифты подключаются через read-only `mmap` (`platform/font_mmap.rs`); при сворачивании сбрасываются тяжёлые атласы шрифтов, GPU-текстуры и неактивные вкладки, затем вызываются `K32EmptyWorkingSet` (Windows), `malloc_zone_pressure_relief` (macOS) или `malloc_trim(0)` (Linux). Фоновое воспроизведение ведёт спящий поток `bg-playback` (`audio/headless.rs`).
+- **Управление памятью:** Системные шрифты подключаются через read-only `mmap` (`platform/font_mmap.rs`); при сворачивании сбрасываются тяжёлые атласы шрифтов, GPU-текстуры и неактивные вкладки. Фоновое воспроизведение ведёт спящий поток `bg-playback` (`audio/headless.rs`).
 - **Шифрование учётных данных:** Windows DPAPI (`CryptProtectData`), Linux Secret Service (`org.motlysuana.MotlySCL`) с резервом `ChaCha20-Poly1305` (`local:v1:` + `0600` `secrets.key`) и `ChaCha20-Poly1305` на macOS.
 - **Пути конфигурации:**
   - **Windows:** `%APPDATA%\MotlySCL\MotlySCL\config\config.json`
