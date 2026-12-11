@@ -92,7 +92,7 @@ glutin = { version = "0.32", default-features = false, features = ["wgl"] }
 glutin-winit = { version = "0.5", default-features = false, features = ["wgl"] }
 souvlaki = "0.9"
 tray-icon = { version = "0.28", default-features = false }
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
   "Win32_Foundation",
   "Win32_Graphics_Dwm",
   "Win32_Graphics_Gdi",
