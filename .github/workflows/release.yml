@@ -86,7 +86,7 @@ jobs:
           }
 
       - name: Upload Windows artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: MotlySCL-windows-msvc
           path: |
@@ -217,7 +217,7 @@ jobs:
             ubuntu:20.04@sha256:8feb4d8ca5354def3d8fce243717141ce31e2c428701f6682bd2fafe15388214 bash /tmp/build-linux-packages.sh
 
       - name: Upload Linux .deb & .rpm artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: MotlySCL-linux-packages
           path: |
@@ -268,7 +268,7 @@ jobs:
           cp dist/MotlySCL-*-macos.zip release-macos/MotlySCL-macos.zip
 
       - name: Upload macOS release artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: MotlySCL-macos-universal
           path: |
@@ -396,7 +396,7 @@ jobs:
           fi
 
       - name: Upload rendered Scoop & Winget manifests
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: MotlySCL-package-manifests
           path: release-manifests

@@ -46,7 +46,7 @@ jobs:
       # Step A: Sign motly-scl.exe before packaging with Inno Setup
       - name: Upload unsigned motly-scl.exe for SignPath
         id: upload-unsigned-exe
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: motly-scl-exe-unsigned
           path: desktop/target/x86_64-pc-windows-msvc/release/motly-scl.exe
@@ -137,7 +137,7 @@ jobs:
 
       - name: Upload unsigned MotlySCL-Setup-x64.exe for SignPath
         id: upload-unsigned-installer
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: motlyscl-setup-x64-unsigned
           path: release-dist/MotlySCL-Setup-x64.exe
@@ -186,7 +186,7 @@ jobs:
           Copy-Item -LiteralPath $signedInstaller -Destination 'release-dist\MotlySCL-Setup-x64.exe' -Force
 
       - name: Upload signed MotlySCL-Setup-x64.exe
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: MotlySCL-Setup-x64-test-signed
           path: release-dist/MotlySCL-Setup-x64.exe
