@@ -303,7 +303,7 @@ impl SoundCloudClient {
         }
 
         if let Some(sid) = self.current_session_id().await {
-            let host = self.active_oauth_host().await;
+            let host = self.active_gateway_url().await;
             let user = crate::api::oauth_login::fetch_scnative_me(&self.http, &host, &sid).await?;
             self.set_user_id(Some(user.id)).await;
             return Ok(user);

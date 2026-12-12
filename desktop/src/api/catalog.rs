@@ -943,7 +943,7 @@ mod tests {
         };
         match resolve_oauth_playlists_outcome(Ok(empty()), Ok(empty())) {
             OAuthPlaylistsOutcome::Loaded(items) => assert!(items.is_empty()),
-            other => panic!("expected Loaded(empty), got {other:?}"),
+            _ => panic!("expected Loaded(empty)"),
         }
 
         match resolve_oauth_playlists_outcome(
@@ -951,7 +951,7 @@ mod tests {
             Err("HTTP 401 Unauthorized".to_string()),
         ) {
             OAuthPlaylistsOutcome::Unauthorized(e) => assert!(e.contains("401")),
-            other => panic!("expected Unauthorized, got {other:?}"),
+            _ => panic!("expected Unauthorized"),
         }
 
         match resolve_oauth_playlists_outcome(
@@ -959,7 +959,7 @@ mod tests {
             Err("HTTP 502 Bad Gateway".to_string()),
         ) {
             OAuthPlaylistsOutcome::FallbackPublic => {}
-            other => panic!("expected FallbackPublic, got {other:?}"),
+            _ => panic!("expected FallbackPublic"),
         }
     }
 

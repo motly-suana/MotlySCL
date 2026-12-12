@@ -6,13 +6,6 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
-  workflow_call:
-    inputs:
-      ref:
-        description: "Git ref or tag to checkout"
-        required: false
-        type: string
-        default: ""
 
 permissions:
   contents: read
@@ -20,7 +13,6 @@ permissions:
 jobs:
   appimage:
     name: Build x86_64 AppImage (GLIBC 2.31 / Focal)
-    if: github.event_name != 'workflow_call'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -48,28 +40,6 @@ jobs:
           key: focal-rust-appimage-${{ hashFiles('desktop/Cargo.lock') }}
           restore-keys: |
             focal-rust-appimage-
-
-      - name: Install host verification tools
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends desktop-file-utils binutils file patchelf appstream
-
-      - name: Build & verify AppImage inside ubuntu:20.04
-        run: bash scripts/build-appimage.sh
-
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: MotlySCL-x86_64-AppImage
-          path: |
-            MotlySCL-x86_64.AppImage
-            SHA256SUMS.txt
-
-  appimage-release:
-    name: Build x86_64 AppImage for Release (Clean / No Cache)
-    if: github.event_name == 'workflow_call'
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          ref: ${{ inputs.ref || '' }}
 
       - name: Install host verification tools
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends desktop-file-utils binutils file patchelf appstream

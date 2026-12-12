@@ -161,9 +161,12 @@ pub(crate) async fn try_stream_oauth_endpoint(
         &[("quality=sq", StreamQuality::Standard)]
     };
 
-    let host = sc.active_oauth_host().await;
+    let host = sc.active_gateway_url().await;
+    let Ok(host_tail) = crate::api::strip_https_prefix(&host) else {
+        return None;
+    };
     for (q_str, default_quality) in tiers {
-        let url = format!("{host}/tracks/{urn_encoded}/stream?{q_str}");
+        let url = format!("https://{host_tail}/tracks/{urn_encoded}/stream?{q_str}");
         let Ok(resp) = sc
             .no_redirect_http_client()
             .get(&url)

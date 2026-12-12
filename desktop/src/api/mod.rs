@@ -48,7 +48,7 @@ pub struct SoundCloudClient {
     pub(crate) no_redirect_http: Arc<OnceLock<Client>>,
     pub(crate) oauth_token: Arc<RwLock<Option<String>>>,
     pub(crate) oauth_session_id: Arc<RwLock<Option<String>>>,
-    pub(crate) oauth_api_host: Arc<RwLock<Option<String>>>,
+    pub(crate) gateway_base_url: Arc<RwLock<Option<String>>>,
     pub(crate) client_id: Arc<RwLock<Option<String>>>,
     pub(crate) user_id: Arc<RwLock<Option<u64>>>,
     pub(crate) refresh_gate: Arc<Mutex<Option<Instant>>>,
@@ -66,6 +66,7 @@ impl SoundCloudClient {
         default_headers.insert(REFERER, HeaderValue::from_static("https://soundcloud.com/"));
 
         let http = Client::builder()
+            .https_only(true)
             .default_headers(default_headers)
             .redirect(reqwest::redirect::Policy::limited(10))
             .tcp_nodelay(true)
@@ -81,6 +82,7 @@ impl SoundCloudClient {
         media_headers.insert(ACCEPT, HeaderValue::from_static("*/*"));
 
         let media_http = Client::builder()
+            .https_only(true)
             .default_headers(media_headers)
             .redirect(reqwest::redirect::Policy::limited(10))
             .tcp_nodelay(true)
@@ -102,7 +104,7 @@ impl SoundCloudClient {
             no_redirect_http: Arc::new(OnceLock::new()),
             oauth_token: Arc::new(RwLock::new(clean_token)),
             oauth_session_id: Arc::new(RwLock::new(None)),
-            oauth_api_host: Arc::new(RwLock::new(None)),
+            gateway_base_url: Arc::new(RwLock::new(None)),
             client_id: Arc::new(RwLock::new(clean_cid)),
             user_id: Arc::new(RwLock::new(None)),
             refresh_gate: Arc::new(Mutex::new(None)),
@@ -124,6 +126,7 @@ impl SoundCloudClient {
                 headers.insert(USER_AGENT, HeaderValue::from_static(SC_USER_AGENT));
                 headers.insert(ACCEPT, HeaderValue::from_static("*/*"));
                 Client::builder()
+                    .https_only(true)
                     .default_headers(headers)
                     .redirect(reqwest::redirect::Policy::none())
                     .tcp_nodelay(true)
@@ -157,11 +160,11 @@ impl SoundCloudClient {
 
     pub async fn set_oauth_api_host(&self, host: Option<String>) {
         let clean = host.as_deref().and_then(normalize_oauth_api_host);
-        *self.oauth_api_host.write().await = clean;
+        *self.gateway_base_url.write().await = clean;
     }
 
-    pub(crate) async fn active_oauth_host(&self) -> String {
-        let guard = self.oauth_api_host.read().await;
+    pub(crate) async fn active_gateway_url(&self) -> String {
+        let guard = self.gateway_base_url.read().await;
         resolve_session_host(guard.as_deref())
     }
 
@@ -172,7 +175,10 @@ impl SoundCloudClient {
         pinned_host: Option<String>,
     ) {
         let host = resolve_session_host(pinned_host.as_deref());
-        let url = format!("{host}/auth/logout");
+        let Ok(host_tail) = strip_https_prefix(&host) else {
+            return;
+        };
+        let url = format!("https://{host_tail}/auth/logout");
         let _ = http
             .post(&url)
             .header("x-session-id", &session_id)
@@ -291,8 +297,10 @@ impl SoundCloudClient {
         cid: &str,
     ) -> Result<T, (Option<StatusCode>, String)> {
         let full_url = append_client_id(url, cid);
-        let mut req = self.http.request(method, &full_url);
-        if is_trusted_soundcloud_auth_url(&full_url) {
+        let tail = strip_https_prefix(&full_url).map_err(|e| (None, e))?;
+        let https_url = format!("https://{tail}");
+        let mut req = self.http.request(method, &https_url);
+        if is_trusted_soundcloud_auth_url(&https_url) {
             if let Some(tok) = self.oauth_token.read().await.as_deref() {
                 req = req.header(AUTHORIZATION, format!("OAuth {tok}"));
             }
@@ -325,8 +333,10 @@ impl SoundCloudClient {
         cid: &str,
     ) -> Result<(), (Option<StatusCode>, String)> {
         let full_url = append_client_id(url, cid);
-        let mut req = self.http.request(method, &full_url);
-        if is_trusted_soundcloud_auth_url(&full_url) {
+        let tail = strip_https_prefix(&full_url).map_err(|e| (None, e))?;
+        let https_url = format!("https://{tail}");
+        let mut req = self.http.request(method, &https_url);
+        if is_trusted_soundcloud_auth_url(&https_url) {
             if let Some(tok) = self.oauth_token.read().await.as_deref() {
                 req = req.header(AUTHORIZATION, format!("OAuth {tok}"));
             }
@@ -353,8 +363,9 @@ impl SoundCloudClient {
             .current_session_id()
             .await
             .ok_or_else(|| "Missing OAuth session".to_string())?;
-        let host = self.active_oauth_host().await;
-        let url = format!("{host}{path}");
+        let host = self.active_gateway_url().await;
+        let host_tail = strip_https_prefix(&host)?;
+        let url = format!("https://{host_tail}{path}");
         let mut req = self
             .http
             .request(method, &url)
@@ -382,8 +393,9 @@ impl SoundCloudClient {
             .current_session_id()
             .await
             .ok_or_else(|| "Missing OAuth session".to_string())?;
-        let host = self.active_oauth_host().await;
-        let url = format!("{host}{path}");
+        let host = self.active_gateway_url().await;
+        let host_tail = strip_https_prefix(&host)?;
+        let url = format!("https://{host_tail}{path}");
         match self
             .http
             .request(method, &url)
@@ -397,6 +409,16 @@ impl SoundCloudClient {
             Err(e) => Err(format!("Network error: {e}")),
         }
     }
+}
+
+/// Strictly validates that `url` uses the `https://` scheme without whitespace
+/// or control characters and returns the remainder after `https://`.
+pub(crate) fn strip_https_prefix(url: &str) -> Result<&str, String> {
+    url.strip_prefix("https://")
+        .filter(|rest| {
+            !rest.is_empty() && !rest.chars().any(|c| c.is_whitespace() || c.is_control())
+        })
+        .ok_or_else(|| "Refusing non-HTTPS URL".to_string())
 }
 
 /// Strictly verifies HTTPS + SoundCloud domain ownership before attaching an
@@ -534,5 +556,17 @@ mod tests {
             .block_on(client.api_send_empty(Method::PUT, "http://api-v2.soundcloud.com/me"))
             .unwrap_err();
         assert_eq!(empty_err, "Refusing untrusted SoundCloud API URL");
+    }
+
+    #[test]
+    fn strip_https_prefix_enforces_https_scheme_without_control_chars() {
+        assert_eq!(
+            strip_https_prefix("https://motlysuana.org").as_deref(),
+            Ok("motlysuana.org")
+        );
+        assert!(strip_https_prefix("http://motlysuana.org").is_err());
+        assert!(strip_https_prefix("https://").is_err());
+        assert!(strip_https_prefix("https://motlysuana.org/a b").is_err());
+        assert!(strip_https_prefix("https://motlysuana.org\r\n").is_err());
     }
 }

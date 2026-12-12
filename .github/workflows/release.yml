@@ -97,9 +97,27 @@ jobs:
 
   appimage:
     name: Build & Verify Linux x86_64 AppImage
-    uses: ./.github/workflows/appimage.yml
-    with:
-      ref: ${{ inputs.tag || github.ref_name }}
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+
+      - name: Install host verification tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends desktop-file-utils binutils file patchelf appstream
+
+      - name: Build & verify AppImage inside ubuntu:20.04
+        run: bash scripts/build-appimage.sh
+
+      - name: Upload Linux AppImage artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: MotlySCL-x86_64-AppImage
+          path: |
+            MotlySCL-x86_64.AppImage
+            SHA256SUMS.txt
 
   linux-packages:
     name: Build & Verify Linux x86_64 .deb & .rpm
