@@ -322,8 +322,8 @@ impl MotlyApp {
                             t.liked = true;
                         }
                     }
+                    self.scan_tracks_scripts(&synced);
                     if merge_remote_history(&mut self.recent_history, synced) {
-                        self.scan_tracks_scripts(&self.recent_history);
                         let _ = save_recent_history(&self.cfg_path, &self.recent_history);
                     }
                 }
