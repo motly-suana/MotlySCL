@@ -83,8 +83,9 @@ fn splitmix64(mut x: u64) -> u64 {
 }
 
 /// Deterministically selects up to `max_seeds` distinct valid tracks (`id > 0`) for a given
-/// rotation `salt` (day or ISO week). Preserves natural order when `salt == 0` (For Your Taste).
-pub fn pick_seed_tracks(pool: &[Track], max_seeds: usize, salt: u64) -> Vec<Track> {
+/// `rotation_epoch` (day or ISO week). Preserves natural order when `rotation_epoch == 0`
+/// (For Your Taste).
+pub fn pick_seed_tracks(pool: &[Track], max_seeds: usize, rotation_epoch: u64) -> Vec<Track> {
     if pool.is_empty() || max_seeds == 0 {
         return Vec::new();
     }
@@ -95,8 +96,8 @@ pub fn pick_seed_tracks(pool: &[Track], max_seeds: usize, salt: u64) -> Vec<Trac
             unique.push(t);
         }
     }
-    if salt != 0 {
-        unique.sort_by_key(|t| splitmix64(t.id ^ splitmix64(salt)));
+    if rotation_epoch != 0 {
+        unique.sort_by_key(|t| splitmix64(t.id ^ splitmix64(rotation_epoch)));
     }
     unique.into_iter().take(max_seeds).cloned().collect()
 }
@@ -537,7 +538,7 @@ mod tests {
     }
 
     #[test]
-    fn pick_seed_tracks_is_deterministic_and_rotates_by_salt() {
+    fn pick_seed_tracks_is_deterministic_and_rotates_by_epoch() {
         let pool: Vec<Track> = (1..=15).map(|i| mk_track(i, &format!("T{i}"))).collect();
         let taste = pick_seed_tracks(&pool, 3, 0);
         assert_eq!(
