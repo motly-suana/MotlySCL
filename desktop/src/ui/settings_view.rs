@@ -1189,16 +1189,15 @@ fn render_storage_tab(
 
 fn framed_text_input(
     ui: &mut Ui,
-    id_salt: &str,
+    widget_id: &str,
     buf: &mut String,
     hint: &str,
-    password: bool,
     width: f32,
     accent: Color32,
 ) -> egui::Response {
     let (rect, click) = ui.allocate_exact_size(vec2(width.max(140.0), 34.0), Sense::click());
     let click = click.on_hover_cursor(CursorIcon::Text);
-    let tid = Id::new(id_salt);
+    let tid = Id::new(widget_id);
     let focused = ui.ctx().memory(|m| m.has_focus(tid));
     ui.painter().rect_filled(
         rect,
@@ -1224,7 +1223,6 @@ fn framed_text_input(
         egui::TextEdit::singleline(buf)
             .id(tid)
             .frame(false)
-            .password(password)
             .font(regular(13.0))
             .text_color(TEXT_PRIMARY)
             .hint_text(
@@ -1275,7 +1273,6 @@ fn render_discord_card(
                 "discord_client_id_input",
                 discord_id_input,
                 DEFAULT_DISCORD_APP_ID,
-                false,
                 box_w,
                 accent,
             );

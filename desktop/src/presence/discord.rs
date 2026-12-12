@@ -156,7 +156,7 @@ pub fn build_set_activity_payload(
     snapshot: &PresenceSnapshot,
     now_unix_secs: i64,
     pid: u32,
-    nonce: u64,
+    req_seq: u64,
 ) -> Value {
     let Some(track) = snapshot.track.as_ref() else {
         return json!({
@@ -165,7 +165,7 @@ pub fn build_set_activity_payload(
                 "pid": pid,
                 "activity": Value::Null
             },
-            "nonce": format!("motly-{nonce}")
+            "nonce": format!("motly-{req_seq}")
         });
     };
 
@@ -247,7 +247,7 @@ pub fn build_set_activity_payload(
             "pid": pid,
             "activity": Value::Object(activity)
         },
-        "nonce": format!("motly-{nonce}")
+        "nonce": format!("motly-{req_seq}")
     })
 }
 
@@ -509,7 +509,7 @@ async fn run_connected_session(
     rx: &mut mpsc::Receiver<DiscordCmd>,
     app_id: &mut String,
     snapshot: &mut PresenceSnapshot,
-    nonce: &mut u64,
+    req_seq: &mut u64,
 ) -> SessionOutcome {
     let pid = std::process::id();
     let (mut reader, mut writer) = tokio::io::split(stream);
@@ -524,8 +524,8 @@ async fn run_connected_session(
     if snapshot.track.is_some() {
         let now = std::time::Instant::now();
         let live = snapshot.materialized_at(now);
-        *nonce = nonce.wrapping_add(1);
-        let payload = build_set_activity_payload(&live, current_unix_secs(), pid, *nonce);
+        *req_seq = req_seq.wrapping_add(1);
+        let payload = build_set_activity_payload(&live, current_unix_secs(), pid, *req_seq);
         if write_frame(&mut writer, OP_FRAME, &payload, IPC_IO_TIMEOUT)
             .await
             .is_err()
@@ -655,7 +655,7 @@ pub async fn run_discord_worker(
     let mut app_id = initial_client_id;
     let mut snapshot = initial_snapshot;
     let mut backoff_idx = 0usize;
-    let mut nonce = 0u64;
+    let mut req_seq = 0u64;
 
     loop {
         if snapshot.track.is_none() || !snapshot.is_playing {
@@ -705,7 +705,7 @@ pub async fn run_discord_worker(
 
         if let Some(stream) = stream_opt {
             backoff_idx = 0;
-            match run_connected_session(stream, &mut rx, &mut app_id, &mut snapshot, &mut nonce)
+            match run_connected_session(stream, &mut rx, &mut app_id, &mut snapshot, &mut req_seq)
                 .await
             {
                 SessionOutcome::Shutdown(ack) => {
