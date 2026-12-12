@@ -16,14 +16,7 @@
   <a href="https://motlysuana.org"><img src="https://img.shields.io/badge/Website-motlysuana.org-FF5C1A?style=for-the-badge&labelColor=1F2430&logo=googlechrome&logoColor=white" alt="Website" /></a>
   <a href="https://github.com/motly-suana/MotlySCL/releases/latest"><img src="https://img.shields.io/github/v/release/motly-suana/MotlySCL?style=for-the-badge&label=Ph%C3%A1t%20h%C3%A0nh&labelColor=1F2430&color=FF5C1A&logo=github&logoColor=white" alt="Phiên bản mới nhất" /></a>
   <a href="https://github.com/motly-suana/MotlySCL/releases"><img src="https://img.shields.io/github/downloads/motly-suana/MotlySCL/total?style=for-the-badge&label=L%C6%B0%E1%BB%A3t%20t%E1%BA%A3i&labelColor=1F2430&color=10B981&logo=github&logoColor=white" alt="Tổng lượt tải" /></a>
-  <a href="https://github.com/motly-suana/MotlySCL/stargazers"><img src="https://img.shields.io/github/stars/motly-suana/MotlySCL?style=for-the-badge&label=Stars&labelColor=1F2430&color=F59E0B&logo=github&logoColor=white" alt="GitHub Stars" /></a>
-</p>
-
-<p>
-  <a href="https://github.com/motly-suana/MotlySCL/releases/latest"><img src="https://img.shields.io/badge/Windows-x64%20Setup%20%2B%20Portable-0078D6?style=for-the-badge&labelColor=1F2430&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0id2hpdGUiPjxwYXRoIGQ9Ik0wIDMuNDQ5TDkuNzUgMi4xdjkuNDUxSDBtMTAuOTQ5LTkuNjAyTDI0IDB2MTEuNEgxMC45NDlNMCAxMi42aDkuNzV2OS40NTFMMCAyMC42OTlNMTAuOTQ5IDEyLjZIMjRWMjRsLTEyLjktMS44MDEiLz48L3N2Zz4%3D" alt="Windows x64" /></a>
-  <a href="https://github.com/motly-suana/MotlySCL/releases/latest"><img src="https://img.shields.io/badge/macOS-11%2B%20Universal-334155?style=for-the-badge&labelColor=1F2430&logo=apple&logoColor=white" alt="macOS 11+ Universal" /></a>
-  <a href="https://github.com/motly-suana/MotlySCL/releases/latest"><img src="https://img.shields.io/badge/Linux-AppImage%20%C2%B7%20.deb%20%C2%B7%20.rpm-E95420?style=for-the-badge&labelColor=1F2430&logo=linux&logoColor=white" alt="Linux x86_64" /></a>
-  <a href="#kiến-trúc-bên-dưới-under-the-hood"><img src="https://img.shields.io/badge/Thu%E1%BA%A7n%20g%E1%BB%91c-100%25%20Rust-B7410E?style=for-the-badge&labelColor=1F2430&logo=rust&logoColor=white" alt="100% Rust" /></a>
+  <a href="https://github.com/motly-suana/MotlySCL/releases/latest"><img src="docs/badges/platforms.svg" alt="Windows, macOS, Linux" height="28" /></a>
 </p>
 
 <p>
