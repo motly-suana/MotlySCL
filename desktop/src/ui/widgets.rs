@@ -1445,11 +1445,7 @@ pub fn track_grid_card(
     }
 
     // Subtle YouTube-style resume bar along bottom edge of cover art
-    if let Some(frac) = FRAME_PROGRESS_STORE.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .and_then(|s_arc| s_arc.lock().ok().and_then(|st| st.fraction_for(track.id)))
-    }) {
+    if let Some((frac, _completed)) = query_track_progress(track.id) {
         let bar_h = 2.5;
         let bar_bg = Rect::from_min_max(
             pos2(art_r.left() + 4.0, art_r.bottom() - bar_h - 3.0),
