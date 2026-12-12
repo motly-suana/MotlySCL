@@ -10,14 +10,16 @@ use egui::{
 
 use crate::audio::eq::PRESETS;
 use crate::audio::SleepTimerStatus;
-use crate::bookmarks::{active_bookmark_at, format_timestamp_ms, TrackBookmark};
+use crate::bookmarks::{
+    active_bookmark_at, format_bookmark_span, format_timestamp_ms, TrackBookmark,
+};
 use crate::cast::{CastConnectionState, CastDevice};
 use crate::config::{AppConfig, TransitionMode};
 use crate::i18n::{eq_preset_label, sleep_remaining_label, tr, Language};
 use crate::models::Track;
 use crate::ui::icons::{
     paint_lucide, LUCIDE_BOOKMARK, LUCIDE_CAST, LUCIDE_CHECK, LUCIDE_COPY, LUCIDE_EDIT,
-    LUCIDE_REFRESH, LUCIDE_SHUFFLE, LUCIDE_SPEAKER, LUCIDE_TRASH, LUCIDE_X,
+    LUCIDE_REFRESH, LUCIDE_REPEAT, LUCIDE_SHUFFLE, LUCIDE_SPEAKER, LUCIDE_TRASH, LUCIDE_X,
 };
 use crate::ui::player_bar::PLAYER_BAR_HEIGHT;
 use crate::ui::settings_view::setting_toggle_row;
@@ -1236,11 +1238,24 @@ pub struct BookmarksPopoverState {
 }
 
 impl BookmarksPopoverState {
-    pub fn open_at(&mut self, secs: f64, anchor_x: Option<f32>) {
-        let ms = (secs.max(0.0) * 1000.0)
-            .round()
-            .min(f64::from(u32::MAX)) as u32;
-        self.time_input = format_timestamp_ms(ms);
+    pub fn open_at(&mut self, secs: f64, end_secs: Option<f64>, anchor_x: Option<f32>) {
+        self.time_input = match end_secs.filter(|e| e.is_finite()) {
+            Some(e) if (e - secs).abs() >= 1.0 => {
+                let lo_ms = (secs.min(e).max(0.0) * 1000.0)
+                    .round()
+                    .min(f64::from(u32::MAX)) as u32;
+                let hi_ms = (secs.max(e).max(0.0) * 1000.0)
+                    .round()
+                    .min(f64::from(u32::MAX)) as u32;
+                format!("{} - {}", format_timestamp_ms(lo_ms), format_timestamp_ms(hi_ms))
+            }
+            _ => {
+                let ms = (secs.max(0.0) * 1000.0)
+                    .round()
+                    .min(f64::from(u32::MAX)) as u32;
+                format_timestamp_ms(ms)
+            }
+        };
         self.label_input.clear();
         self.anchor_x = anchor_x;
         self.focus_label_once = true;
@@ -1265,6 +1280,7 @@ impl BookmarksPopoverState {
 pub struct BookmarksPopoverProps<'a> {
     pub track_title: &'a str,
     pub current_pos_secs: f64,
+    pub ab_loop: Option<(f64, Option<f64>)>,
     pub bookmarks: &'a [TrackBookmark],
     pub state: &'a mut BookmarksPopoverState,
     pub accent: Color32,
@@ -1277,6 +1293,7 @@ pub struct BookmarksPopoverAction {
     pub close: bool,
     pub add: Option<(String, String)>,
     pub seek_secs: Option<f64>,
+    pub toggle_loop_range: Option<(f64, f64)>,
     pub rename: Option<(u32, String)>,
     pub remove_time_ms: Option<u32>,
     pub clear_all: bool,
@@ -1291,7 +1308,7 @@ pub fn render_bookmarks_popover(
     let mut act = BookmarksPopoverAction::default();
     let s = tr(props.lang);
     let screen = ctx.content_rect();
-    let pop_w = (screen.width() - 32.0).clamp(296.0, 396.0);
+    let pop_w = (screen.width() - 32.0).clamp(312.0, 424.0);
     let max_h = (screen.height() - PLAYER_BAR_HEIGHT - TITLEBAR_HEIGHT - 24.0).clamp(250.0, 480.0);
 
     let area = Area::new(Id::new("motly_bookmarks_popover"))
@@ -1377,8 +1394,8 @@ pub fn render_bookmarks_popover(
                 let time_resp = ui.add(
                     egui::TextEdit::singleline(&mut props.state.time_input)
                         .id_salt("motly_bm_time_in")
-                        .desired_width(60.0)
-                        .char_limit(12)
+                        .desired_width(94.0)
+                        .char_limit(24)
                         .hint_text(s.bookmarks_time_hint),
                 );
                 if time_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -1552,7 +1569,7 @@ pub fn render_bookmarks_popover(
                         if is_editing {
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    egui::RichText::new(format_timestamp_ms(bm.time_ms))
+                                    egui::RichText::new(format_bookmark_span(bm))
                                         .font(semibold(11.5))
                                         .color(props.accent),
                                 );
@@ -1633,15 +1650,23 @@ pub fn render_bookmarks_popover(
                             );
                         }
 
-                        // Action button rects on the right
+                        // Action button rects on the right (Delete, Edit, optional A-B Loop for ranges)
                         let del_c = pos2(row_r.right() - 16.0, row_r.center().y);
                         let edit_c = pos2(row_r.right() - 40.0, row_r.center().y);
                         let del_rect = Rect::from_center_size(del_c, Vec2::splat(22.0));
                         let edit_rect = Rect::from_center_size(edit_c, Vec2::splat(22.0));
-                        let seek_rect = Rect::from_min_max(
-                            row_r.min,
-                            pos2(edit_rect.left() - 4.0, row_r.bottom()),
-                        );
+                        let range_span = bm
+                            .end_time_ms
+                            .map(|end_ms| (f64::from(bm.time_ms) / 1000.0, f64::from(end_ms) / 1000.0));
+                        let loop_c = pos2(row_r.right() - 64.0, row_r.center().y);
+                        let loop_rect = Rect::from_center_size(loop_c, Vec2::splat(22.0));
+                        let actions_left = if range_span.is_some() {
+                            loop_rect.left() - 4.0
+                        } else {
+                            edit_rect.left() - 4.0
+                        };
+                        let seek_rect =
+                            Rect::from_min_max(row_r.min, pos2(actions_left, row_r.bottom()));
 
                         let seek_resp = ui
                             .interact(
@@ -1667,17 +1692,10 @@ pub fn render_bookmarks_popover(
                             .on_hover_cursor(CursorIcon::PointingHand)
                             .on_hover_text(s.bookmarks_delete_tip);
 
-                        // Timestamp pill
-                        let ts_str = format_timestamp_ms(bm.time_ms);
-                        let ts_g = ui.painter().layout_no_wrap(
-                            ts_str,
-                            semibold(11.0),
-                            if is_active {
-                                Color32::WHITE
-                            } else {
-                                props.accent
-                            },
-                        );
+                        // Timestamp or range pill
+                        let ts_str = format_bookmark_span(bm);
+                        let ts_col = if is_active { Color32::WHITE } else { props.accent };
+                        let ts_g = ui.painter().layout_no_wrap(ts_str, semibold(11.0), ts_col);
                         let pill_w = (ts_g.size().x + 12.0).max(46.0);
                         let pill_r = Rect::from_min_size(
                             pos2(row_r.left() + 7.0, row_r.center().y - 10.0),
@@ -1692,15 +1710,8 @@ pub fn render_bookmarks_popover(
                                 with_alpha(props.accent, 0.16)
                             },
                         );
-                        ui.painter().galley(
-                            pill_r.center() - ts_g.size() * 0.5,
-                            ts_g,
-                            if is_active {
-                                Color32::WHITE
-                            } else {
-                                props.accent
-                            },
-                        );
+                        ui.painter()
+                            .galley(pill_r.center() - ts_g.size() * 0.5, ts_g, ts_col);
 
                         // Bookmark label
                         let lbl_x = pill_r.right() + 8.0;
@@ -1721,6 +1732,53 @@ pub fn render_bookmarks_popover(
                             },
                             lbl_w,
                         );
+
+                        // Optional A-B Loop toggle for range bookmarks
+                        if let Some((start_s, end_s)) = range_span {
+                            let is_looping = props.ab_loop.is_some_and(|(a, b_opt)| {
+                                b_opt.is_some_and(|b| {
+                                    (a - start_s).abs() < 0.5 && (b - end_s).abs() < 0.5
+                                })
+                            });
+                            let loop_resp = ui
+                                .interact(
+                                    loop_rect,
+                                    Id::new(("motly_bm_loop_btn", bm.time_ms)),
+                                    Sense::click(),
+                                )
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text(if is_looping {
+                                    s.bookmarks_unloop_tip
+                                } else {
+                                    s.bookmarks_loop_tip
+                                });
+                            if is_looping {
+                                ui.painter().circle_filled(
+                                    loop_c,
+                                    10.5,
+                                    with_alpha(props.accent, 0.22),
+                                );
+                            } else if loop_resp.hovered() {
+                                ui.painter().circle_filled(loop_c, 10.0, glass(0.14));
+                            }
+                            paint_lucide(
+                                ui.ctx(),
+                                ui.painter(),
+                                LUCIDE_REPEAT,
+                                loop_c,
+                                12.5,
+                                if is_looping {
+                                    props.accent
+                                } else if loop_resp.hovered() {
+                                    TEXT_PRIMARY
+                                } else {
+                                    TEXT_MUTED
+                                },
+                            );
+                            if loop_resp.clicked() {
+                                act.toggle_loop_range = Some((start_s, end_s));
+                            }
+                        }
 
                         // Edit & Delete icons
                         if edit_resp.hovered() {

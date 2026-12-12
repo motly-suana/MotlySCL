@@ -28,11 +28,15 @@ pub const MAX_PASTE_BYTES: usize = 64 * 1024;
 pub const MAX_PASTE_LINES: usize = 500;
 /// Bookmarks within this window (ms) are treated as the same marker on update/import.
 const DEDUP_WINDOW_MS: u32 = 1_000;
+/// Minimum duration (ms) for a range bookmark; shorter spans collapse to a single timestamp point.
+pub const MIN_RANGE_SPAN_MS: u32 = 1_000;
 
-/// Single timestamp marker inside a track.
+/// Single timestamp marker or highlighted range (`time_ms..=end_time_ms`) inside a track.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrackBookmark {
     pub time_ms: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_time_ms: Option<u32>,
     pub label: String,
 }
 
@@ -116,6 +120,40 @@ pub fn format_timestamp_ms(ms: u32) -> String {
     }
 }
 
+/// Formats a point bookmark (`03:15`) or range bookmark (`03:15–05:40`).
+pub fn format_bookmark_span(bm: &TrackBookmark) -> String {
+    match bm.end_time_ms {
+        Some(end_ms) if end_ms >= bm.time_ms.saturating_add(MIN_RANGE_SPAN_MS) => {
+            format!("{}–{}", format_timestamp_ms(bm.time_ms), format_timestamp_ms(end_ms))
+        }
+        _ => format_timestamp_ms(bm.time_ms),
+    }
+}
+
+/// Parses a single timestamp (`03:15`) or a range (`03:15 - 05:40`, `05:40–03:15`, `03:15 -> 05:40`).
+///
+/// Reversed ranges are automatically normalized to `(min, max)`. Ranges shorter than 1 second
+/// collapse cleanly to a single point timestamp `(start, None)`.
+pub fn parse_timestamp_range_secs(raw: &str) -> Option<(f64, Option<f64>)> {
+    let cleaned = raw
+        .trim()
+        .trim_matches(['[', ']', '(', ')', '{', '}', '<', '>']);
+    if cleaned.is_empty() {
+        return None;
+    }
+    for sep in ["->", "→", "—", "–", "-"] {
+        if let Some((left, right)) = cleaned.split_once(sep) {
+            if let (Some(a), Some(b)) = (parse_timestamp_secs(left), parse_timestamp_secs(right)) {
+                let lo = a.min(b);
+                let hi = a.max(b);
+                let end = (hi - lo >= 1.0).then_some(hi);
+                return Some((lo, end));
+            }
+        }
+    }
+    parse_timestamp_secs(cleaned).map(|t| (t, None))
+}
+
 /// Parses a user-entered timestamp (`SS`, `MM:SS`, `H:MM:SS`, optionally wrapped in `[]`/`()`).
 pub fn parse_timestamp_secs(raw: &str) -> Option<f64> {
     let cleaned = raw
@@ -182,6 +220,10 @@ fn trim_separators(s: &str) -> &str {
     s.trim_matches(|c: char| c.is_whitespace() || is_separator_char(c))
 }
 
+fn is_range_connector(token: &str) -> bool {
+    matches!(token, "-" | "–" | "—" | "->" | "→")
+}
+
 /// Finds a `MM:SS` or `H:MM:SS` token (strictly requiring `:`) inside a tracklist line.
 fn extract_colon_timestamp(token: &str) -> Option<f64> {
     if !token.contains(':') {
@@ -193,13 +235,73 @@ fn extract_colon_timestamp(token: &str) -> Option<f64> {
     parse_timestamp_secs(trimmed)
 }
 
+/// Finds a single-token range (`03:15-05:40`, `[03:15–05:40]`, `03:15→05:40`) requiring `:`.
+fn extract_colon_range(token: &str) -> Option<(f64, Option<f64>)> {
+    let trimmed = token.trim_matches([
+        '[', ']', '(', ')', '{', '}', '<', '>', ',', ';', '|', '•', '·',
+    ]);
+    for sep in ["->", "→", "—", "–", "-"] {
+        if let Some((left, right)) = trimmed.split_once(sep) {
+            if let (Some(a), Some(b)) = (
+                extract_colon_timestamp(left),
+                extract_colon_timestamp(right),
+            ) {
+                let lo = a.min(b);
+                let hi = a.max(b);
+                return Some((lo, (hi - lo >= 1.0).then_some(hi)));
+            }
+        }
+    }
+    extract_colon_timestamp(token).map(|t| (t, None))
+}
+
+/// Parses a leading timestamp or range starting at `words[idx]`, returning `(start, end, byte_end)`.
+fn parse_leading_span(words: &[(usize, usize, &str)], idx: usize) -> Option<(f64, Option<f64>, usize)> {
+    let (_s, first_end, first_tok) = *words.get(idx)?;
+    // Spaced range: `03:15 - 05:40` or `03:15 -> 05:40`
+    if let (Some((_, _, conn)), Some((_, third_end, third_tok))) =
+        (words.get(idx + 1), words.get(idx + 2))
+    {
+        if is_range_connector(conn) {
+            if let (Some(a), Some(b)) = (
+                extract_colon_timestamp(first_tok),
+                extract_colon_timestamp(third_tok),
+            ) {
+                let lo = a.min(b);
+                let hi = a.max(b);
+                return Some((lo, (hi - lo >= 1.0).then_some(hi), *third_end));
+            }
+        }
+    }
+    extract_colon_range(first_tok).map(|(lo, hi)| (lo, hi, first_end))
+}
+
+/// Parses a trailing timestamp or range at the end of `words`, returning `(start, end, byte_start)`.
+fn parse_trailing_span(words: &[(usize, usize, &str)]) -> Option<(f64, Option<f64>, usize)> {
+    let len = words.len();
+    if len >= 3 {
+        let (a_start, _, a_tok) = words[len - 3];
+        let (_, _, conn) = words[len - 2];
+        let (_, _, b_tok) = words[len - 1];
+        if is_range_connector(conn) {
+            if let (Some(a), Some(b)) = (
+                extract_colon_timestamp(a_tok),
+                extract_colon_timestamp(b_tok),
+            ) {
+                let lo = a.min(b);
+                let hi = a.max(b);
+                return Some((lo, (hi - lo >= 1.0).then_some(hi), a_start));
+            }
+        }
+    }
+    let (last_start, _, last_tok) = *words.last()?;
+    extract_colon_range(last_tok).map(|(lo, hi)| (lo, hi, last_start))
+}
+
 /// Parses multi-line DJ set / YouTube / SoundCloud comment tracklists into sorted bookmarks.
 ///
-/// Accepts formats such as:
-/// - `03:15 Midnight City`
-/// - `03:15 - Midnight City` / `03:15 – Midnight City` / `03:15 — Midnight City` / `03:15 | Midnight City`
-/// - `[1:02:40] Drop ID` / `(04:20) Track Name`
-/// - `Track Name — 03:15` (trailing timestamp)
+/// Accepts point timestamps (`03:15 - Midnight City`) and range spans (`03:15 - 05:40 Drop ID`,
+/// `[03:15–05:40] Drop`, `Track Name — 03:15-05:40`).
 ///
 /// Enforces hard `MAX_PASTE_BYTES` (64 KiB) and `MAX_PASTE_LINES` (500) guards to keep UI instant.
 pub fn parse_tracklist_text(raw: &str, max_duration_secs: Option<f64>) -> Vec<TrackBookmark> {
@@ -220,8 +322,8 @@ pub fn parse_tracklist_text(raw: &str, max_duration_secs: Option<f64>) -> Vec<Tr
             continue;
         }
 
-        // Case 1: Timestamp at start of line (most common: `03:15 - Track`, `[03:15] Track`, `1. 03:15 | Track`).
-        let mut parsed_pair: Option<(f64, String)> = None;
+        // Case 1: Timestamp or range at start of line (`03:15 - Track`, `03:15 - 05:40 Drop`, `1. 03:15 | Track`).
+        let mut parsed_entry: Option<(f64, Option<f64>, String)> = None;
         let words: Vec<(usize, usize, &str)> = {
             let mut v = Vec::new();
             let mut idx = 0usize;
@@ -236,38 +338,30 @@ pub fn parse_tracklist_text(raw: &str, max_duration_secs: Option<f64>) -> Vec<Tr
             v
         };
 
-        if let Some((_s, first_end, first_tok)) = words.first().copied() {
-            if let Some(secs) = extract_colon_timestamp(first_tok) {
-                let rest = trim_separators(&trimmed[first_end..]);
-                parsed_pair = Some((secs, sanitize_label(rest)));
-            } else if words.len() >= 2 {
-                // Allow optional leading list numbering like `1.` or `01)` before timestamp.
-                let idx_digits = first_tok.trim_end_matches(['.', ')', ':']);
-                let is_index = !idx_digits.is_empty()
-                    && idx_digits.chars().all(|c| c.is_ascii_digit());
-                if is_index {
-                    let (_s2, second_end, second_tok) = words[1];
-                    if let Some(secs) = extract_colon_timestamp(second_tok) {
-                        let rest = trim_separators(&trimmed[second_end..]);
-                        parsed_pair = Some((secs, sanitize_label(rest)));
-                    }
+        if let Some((lo, hi, byte_end)) = parse_leading_span(&words, 0) {
+            let rest = trim_separators(&trimmed[byte_end..]);
+            parsed_entry = Some((lo, hi, sanitize_label(rest)));
+        } else if let Some((_, _, first_tok)) = words.first().copied() {
+            let idx_digits = first_tok.trim_end_matches(['.', ')', ':']);
+            let is_index = !idx_digits.is_empty()
+                && idx_digits.chars().all(|c| c.is_ascii_digit());
+            if is_index {
+                if let Some((lo, hi, byte_end)) = parse_leading_span(&words, 1) {
+                    let rest = trim_separators(&trimmed[byte_end..]);
+                    parsed_entry = Some((lo, hi, sanitize_label(rest)));
                 }
             }
         }
 
-        // Case 2: Timestamp at end of line (`Track Name — 03:15`, `Track Name [03:15]`).
-        if parsed_pair.is_none() {
-            parsed_pair = words
-                .last()
-                .copied()
-                .and_then(|(last_start, _e, last_tok)| {
-                    let secs = extract_colon_timestamp(last_tok)?;
-                    let head = trim_separators(&trimmed[..last_start]);
-                    (!head.is_empty()).then(|| (secs, sanitize_label(head)))
-                });
+        // Case 2: Timestamp or range at end of line (`Track Name — 03:15`, `Track — 03:15-05:40`).
+        if parsed_entry.is_none() {
+            parsed_entry = parse_trailing_span(&words).and_then(|(lo, hi, byte_start)| {
+                let head = trim_separators(&trimmed[..byte_start]);
+                (!head.is_empty()).then(|| (lo, hi, sanitize_label(head)))
+            });
         }
 
-        let Some((secs, mut label)) = parsed_pair else {
+        let Some((secs, end_secs, mut label)) = parsed_entry else {
             continue;
         };
         let time_ms = secs_to_ms_u32(secs);
@@ -275,6 +369,11 @@ pub fn parse_tracklist_text(raw: &str, max_duration_secs: Option<f64>) -> Vec<Tr
             continue;
         }
         let clamped_ms = max_ms.map_or(time_ms, |cap| time_ms.min(cap));
+        let end_time_ms = end_secs.and_then(|es| {
+            let raw_end = secs_to_ms_u32(es);
+            let clamped_end = max_ms.map_or(raw_end, |cap| raw_end.min(cap));
+            (clamped_end >= clamped_ms.saturating_add(MIN_RANGE_SPAN_MS)).then_some(clamped_end)
+        });
         if label.is_empty() {
             label = format_timestamp_ms(clamped_ms);
         }
@@ -282,10 +381,12 @@ pub fn parse_tracklist_text(raw: &str, max_duration_secs: Option<f64>) -> Vec<Tr
             .iter_mut()
             .find(|b| b.time_ms.abs_diff(clamped_ms) < DEDUP_WINDOW_MS)
         {
+            existing.end_time_ms = end_time_ms;
             existing.label = label;
         } else {
             out.push(TrackBookmark {
                 time_ms: clamped_ms,
+                end_time_ms,
                 label,
             });
             if out.len() >= MAX_BOOKMARKS_PER_TRACK {
@@ -298,26 +399,36 @@ pub fn parse_tracklist_text(raw: &str, max_duration_secs: Option<f64>) -> Vec<Tr
     out
 }
 
-/// Formats bookmarks as portable `MM:SS Label` lines for clipboard export.
+/// Formats bookmarks as portable `MM:SS Label` / `MM:SS–MM:SS Label` lines for clipboard export.
 pub fn format_tracklist_text(items: &[TrackBookmark]) -> String {
     items
         .iter()
-        .map(|b| format!("{} {}", format_timestamp_ms(b.time_ms), b.label))
+        .map(|b| format!("{} {}", format_bookmark_span(b), b.label))
         .collect::<Vec<_>>()
         .join("\n")
 }
 
-/// Returns the most recent bookmark at or before `target_ms` (active chapter/segment).
+/// Returns the active bookmark at `target_ms`: prefers a range containing `target_ms`,
+/// otherwise falls back to the most recent open point bookmark at or before `target_ms`.
 pub fn active_bookmark_at(items: &[TrackBookmark], target_ms: u32) -> Option<&TrackBookmark> {
     if items.is_empty() {
         return None;
     }
     let idx = items.partition_point(|b| b.time_ms <= target_ms);
-    if idx > 0 {
-        Some(&items[idx - 1])
-    } else {
-        None
+    if idx == 0 {
+        return None;
     }
+    if let Some(range_bm) = items[..idx]
+        .iter()
+        .rev()
+        .find(|b| b.end_time_ms.is_some_and(|end| target_ms <= end))
+    {
+        return Some(range_bm);
+    }
+    items[..idx]
+        .iter()
+        .rev()
+        .find(|b| b.end_time_ms.is_none())
 }
 
 impl BookmarkStore {
@@ -377,22 +488,35 @@ impl BookmarkStore {
             .unwrap_or(&[])
     }
 
-    /// Adds a bookmark (or updates label if another bookmark exists within 1 second).
+    /// Adds a point or range bookmark (auto-normalizing reversed start/end to `(min, max)` and
+    /// collapsing ranges shorter than `MIN_RANGE_SPAN_MS` to a single point marker).
     pub fn add_or_update(
         &mut self,
         track_id: u64,
         time_secs: f64,
+        end_secs: Option<f64>,
         label: &str,
         duration_secs: Option<f64>,
     ) -> bool {
         if track_id == 0 {
             return false;
         }
-        let clamped_secs = match duration_secs {
-            Some(d) if d.is_finite() && d > 0.0 => time_secs.clamp(0.0, d),
-            _ => time_secs.max(0.0),
+        let clamp_opt = |s: f64| match duration_secs {
+            Some(d) if d.is_finite() && d > 0.0 => s.clamp(0.0, d),
+            _ => s.max(0.0),
         };
-        let time_ms = secs_to_ms_u32(clamped_secs);
+        let (start_s, end_opt_s) = match end_secs.filter(|e| e.is_finite()) {
+            Some(e) => {
+                let a = clamp_opt(time_secs);
+                let b = clamp_opt(e);
+                (a.min(b), Some(a.max(b)))
+            }
+            None => (clamp_opt(time_secs), None),
+        };
+        let time_ms = secs_to_ms_u32(start_s);
+        let end_time_ms = end_opt_s
+            .map(secs_to_ms_u32)
+            .filter(|&end_ms| end_ms >= time_ms.saturating_add(MIN_RANGE_SPAN_MS));
         let mut clean = sanitize_label(label);
         if clean.is_empty() {
             clean = format_timestamp_ms(time_ms);
@@ -405,6 +529,7 @@ impl BookmarkStore {
             .find(|b| b.time_ms.abs_diff(time_ms) < DEDUP_WINDOW_MS)
         {
             existing.time_ms = time_ms;
+            existing.end_time_ms = end_time_ms;
             existing.label = clean;
         } else {
             if entry.items.len() >= MAX_BOOKMARKS_PER_TRACK {
@@ -412,6 +537,7 @@ impl BookmarkStore {
             }
             entry.items.push(TrackBookmark {
                 time_ms,
+                end_time_ms,
                 label: clean,
             });
         }
@@ -476,7 +602,13 @@ impl BookmarkStore {
         }
         let mut applied = 0usize;
         for bm in parsed {
-            if self.add_or_update(track_id, bm.time_ms as f64 / 1000.0, &bm.label, duration_secs) {
+            if self.add_or_update(
+                track_id,
+                f64::from(bm.time_ms) / 1000.0,
+                bm.end_time_ms.map(|e| f64::from(e) / 1000.0),
+                &bm.label,
+                duration_secs,
+            ) {
                 applied += 1;
             }
         }
@@ -524,8 +656,12 @@ impl BookmarkStore {
                     .iter()
                     .any(|x: &TrackBookmark| x.time_ms.abs_diff(bm.time_ms) < DEDUP_WINDOW_MS)
                 {
+                    let end_time_ms = bm
+                        .end_time_ms
+                        .filter(|&end| end >= bm.time_ms.saturating_add(MIN_RANGE_SPAN_MS));
                     items.push(TrackBookmark {
                         time_ms: bm.time_ms,
+                        end_time_ms,
                         label: lbl,
                     });
                     if items.len() >= MAX_BOOKMARKS_PER_TRACK {
@@ -576,6 +712,12 @@ mod tests {
         assert_eq!(parse_timestamp_secs("not-a-time"), None);
         assert_eq!(format_timestamp_ms(195_000), "03:15");
         assert_eq!(format_timestamp_ms(3_760_000), "1:02:40");
+
+        // Range parsing (forward, reversed, and <1s jitter collapse)
+        assert_eq!(parse_timestamp_range_secs("03:15 - 05:40"), Some((195.0, Some(340.0))));
+        assert_eq!(parse_timestamp_range_secs("05:40–03:15"), Some((195.0, Some(340.0))));
+        assert_eq!(parse_timestamp_range_secs("[01:00 -> 01:00]"), Some((60.0, None)));
+        assert_eq!(parse_timestamp_range_secs("03:15"), Some((195.0, None)));
     }
 
     #[test]
@@ -586,17 +728,22 @@ mod tests {
             07:42 — Track Two\n\
             [12:05] | Deep House ID\n\
             1. 18:30 · Sunset Groove\n\
-            Final Drop — 24:10\n\
+            20:00 - 21:30 Peak Drop\n\
+            Final Drop — 24:10-25:00\n\
             garbage line without timestamp\n";
         let items = parse_tracklist_text(raw, Some(1800.0));
-        assert_eq!(items.len(), 6);
+        assert_eq!(items.len(), 7);
         assert_eq!(items[0].label, "Intro");
         assert_eq!(items[1].label, "Midnight City");
         assert_eq!(items[2].label, "Track Two");
         assert_eq!(items[3].label, "Deep House ID");
         assert_eq!(items[4].label, "Sunset Groove");
-        assert_eq!(items[5].label, "Final Drop");
-        assert_eq!(items[5].time_ms, 1_450_000);
+        assert_eq!(items[5].label, "Peak Drop");
+        assert_eq!(items[5].time_ms, 1_200_000);
+        assert_eq!(items[5].end_time_ms, Some(1_290_000));
+        assert_eq!(items[6].label, "Final Drop");
+        assert_eq!(items[6].time_ms, 1_450_000);
+        assert_eq!(items[6].end_time_ms, Some(1_500_000));
     }
 
     #[test]
@@ -632,9 +779,12 @@ mod tests {
     fn round_trip_persistence_active_chapter_and_mru_eviction() {
         let (dir, cfg) = temp_cfg_path("roundtrip");
         let mut store = BookmarkStore::default();
-        assert!(store.add_or_update(42, 195.0, "Midnight City", Some(600.0)));
-        assert!(store.add_or_update(42, 10.0, "Intro", Some(600.0)));
+        // Reversed range (250s -> 195s) must normalize to (195s..=250s).
+        assert!(store.add_or_update(42, 250.0, Some(195.0), "Midnight City", Some(600.0)));
+        assert!(store.add_or_update(42, 10.0, None, "Intro", Some(600.0)));
         assert_eq!(store.bookmarks_for(42).len(), 2);
+        assert_eq!(store.bookmarks_for(42)[1].time_ms, 195_000);
+        assert_eq!(store.bookmarks_for(42)[1].end_time_ms, Some(250_000));
         assert_eq!(active_bookmark_at(store.bookmarks_for(42), 5_000), None);
         assert_eq!(
             active_bookmark_at(store.bookmarks_for(42), 60_000).map(|b| b.label.as_str()),
@@ -643,6 +793,11 @@ mod tests {
         assert_eq!(
             active_bookmark_at(store.bookmarks_for(42), 220_000).map(|b| b.label.as_str()),
             Some("Midnight City")
+        );
+        // Past the range end (280s > 250s), falls back to the open point bookmark "Intro".
+        assert_eq!(
+            active_bookmark_at(store.bookmarks_for(42), 280_000).map(|b| b.label.as_str()),
+            Some("Intro")
         );
 
         assert!(store.rename_by_time(42, 10_000, "Opening"));
@@ -662,9 +817,10 @@ mod tests {
         let mut loaded = BookmarkStore::load(&cfg);
         assert_eq!(loaded.bookmarks_for(42).len(), 2);
         assert_eq!(loaded.bookmarks_for(42)[0].label, "Opening");
+        assert_eq!(loaded.bookmarks_for(42)[1].end_time_ms, Some(250_000));
         assert_eq!(
             format_tracklist_text(loaded.bookmarks_for(42)),
-            "00:10 Opening\n03:15 Midnight City"
+            "00:10 Opening\n03:15–04:10 Midnight City"
         );
         assert!(loaded.remove_by_time(42, 10_000));
         assert_eq!(loaded.bookmarks_for(42).len(), 1);
@@ -672,7 +828,7 @@ mod tests {
         // MRU cap enforcement
         let mut big = BookmarkStore::default();
         for tid in 1..=(MAX_BOOKMARKED_TRACKS as u64 + 25) {
-            big.add_or_update(tid, 5.0, "T", Some(60.0));
+            big.add_or_update(tid, 5.0, None, "T", Some(60.0));
         }
         assert_eq!(big.entries.len(), MAX_BOOKMARKED_TRACKS);
         assert!(big.bookmarks_for(1).is_empty());

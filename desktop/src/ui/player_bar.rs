@@ -12,7 +12,7 @@ use egui::{
 
 use crate::artwork::ArtworkCache;
 use crate::audio::PlaybackSnapshot;
-use crate::bookmarks::{active_bookmark_at, TrackBookmark};
+use crate::bookmarks::{active_bookmark_at, format_bookmark_span, TrackBookmark};
 use crate::i18n::{tr, view_artist_profile_tip, Language};
 use crate::models::{RepeatMode, StreamQuality, Track};
 use crate::ui::display_text::display_tooltip;
@@ -59,6 +59,7 @@ pub struct PlayerBarProps<'a> {
     pub bookmarks: &'a [TrackBookmark],
     pub bookmarks_popover_open: bool,
     pub drag_seek: &'a mut Option<f64>,
+    pub right_drag_range: &'a mut Option<(f64, f64, f32, f32)>,
     pub volume: &'a mut f32,
     pub muted_restore: &'a mut Option<f32>,
     pub accent: Color32,
@@ -85,12 +86,14 @@ pub struct PlayerBarAction {
     pub toggle_quick_audio: bool,
     pub toggle_cast_popover: bool,
     pub toggle_bookmarks_popover: bool,
-    pub open_bookmarks_at: Option<(f64, Option<egui::Pos2>)>,
+    pub open_bookmarks_at: Option<(f64, Option<f64>, Option<egui::Pos2>)>,
     pub time_mode_toggled: bool,
     pub open_artist: Option<u64>,
 }
 
 const WAVEFORM_BARS: usize = 72;
+const RIGHT_DRAG_MIN_PX: f32 = 6.0;
+const RIGHT_DRAG_MIN_SECS: f64 = 1.0;
 
 fn track_waveform_bars(track_id: u64) -> [f32; WAVEFORM_BARS] {
     let mut raw = [0.0f32; WAVEFORM_BARS];
@@ -248,23 +251,76 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
                     );
                 }
 
-                // Vector bookmark markers on the seekbar (0 textures, 0 heap alloc)
+                // Vector bookmark point markers & range bands on the seekbar (0 textures, 0 heap alloc)
                 if props.enable_bookmarks && !props.bookmarks.is_empty() {
                     for bm in props.bookmarks {
-                        let bm_secs = f64::from(bm.time_ms) / 1000.0;
-                        let bx =
-                            seek_left + ((bm_secs / duration).clamp(0.0, 1.0) as f32) * seek_w;
-                        let marker_col = if bm_secs <= display_pos {
+                        let start_secs = f64::from(bm.time_ms) / 1000.0;
+                        let ax = seek_left
+                            + ((start_secs / duration).clamp(0.0, 1.0) as f32) * seek_w;
+                        let marker_col = if start_secs <= display_pos {
                             Color32::WHITE
                         } else {
                             props.accent
                         };
-                        ui.painter().line_segment(
-                            [pos2(bx, dock.top() + 3.5), pos2(bx, dock.top() + 17.5)],
-                            Stroke::new(1.5_f32, with_alpha(marker_col, 0.85)),
+                        if let Some(end_ms) = bm.end_time_ms {
+                            let end_secs = f64::from(end_ms) / 1000.0;
+                            let bx = seek_left
+                                + ((end_secs / duration).clamp(0.0, 1.0) as f32) * seek_w;
+                            let band = Rect::from_min_max(
+                                pos2(ax.min(bx), dock.top() + 3.5),
+                                pos2(ax.max(bx), dock.top() + 17.5),
+                            );
+                            ui.painter().rect_filled(
+                                band,
+                                CornerRadius::same(3),
+                                with_alpha(props.accent, 0.22),
+                            );
+                            ui.painter().line_segment(
+                                [pos2(ax, dock.top() + 3.5), pos2(ax, dock.top() + 17.5)],
+                                Stroke::new(1.5_f32, with_alpha(marker_col, 0.90)),
+                            );
+                            let end_col = if end_secs <= display_pos {
+                                Color32::WHITE
+                            } else {
+                                props.accent
+                            };
+                            ui.painter().line_segment(
+                                [pos2(bx, dock.top() + 3.5), pos2(bx, dock.top() + 17.5)],
+                                Stroke::new(1.5_f32, with_alpha(end_col, 0.90)),
+                            );
+                        } else {
+                            ui.painter().line_segment(
+                                [pos2(ax, dock.top() + 3.5), pos2(ax, dock.top() + 17.5)],
+                                Stroke::new(1.5_f32, with_alpha(marker_col, 0.85)),
+                            );
+                            ui.painter()
+                                .circle_filled(pos2(ax, dock.top() + 3.5), 2.3, marker_col);
+                        }
+                    }
+                }
+
+                // Live right-drag range highlight while user holds & drags right mouse button
+                if let Some((s_t, e_t, s_x, e_x)) = *props.right_drag_range {
+                    if (e_x - s_x).abs() >= RIGHT_DRAG_MIN_PX
+                        && (e_t - s_t).abs() >= RIGHT_DRAG_MIN_SECS
+                    {
+                        let lo_x = s_x.min(e_x).clamp(seek_left, seek_right);
+                        let hi_x = s_x.max(e_x).clamp(seek_left, seek_right);
+                        let live_band = Rect::from_min_max(
+                            pos2(lo_x, dock.top() + 3.0),
+                            pos2(hi_x, dock.top() + 18.0),
                         );
-                        ui.painter()
-                            .circle_filled(pos2(bx, dock.top() + 3.5), 2.3, marker_col);
+                        ui.painter().rect_filled(
+                            live_band,
+                            CornerRadius::same(3),
+                            with_alpha(props.accent, 0.34),
+                        );
+                        ui.painter().rect_stroke(
+                            live_band,
+                            CornerRadius::same(3),
+                            Stroke::new(1.5_f32, props.accent),
+                            StrokeKind::Inside,
+                        );
                     }
                 }
             }
@@ -289,13 +345,68 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
             let filled_w = seek_w * frac;
 
             if duration > 0.0 {
-                if let Some(p) = seek_resp.interact_pointer_pos() {
-                    let t = ((p.x - seek_left) / seek_w).clamp(0.0, 1.0) as f64 * duration;
-                    if seek_resp.secondary_clicked() {
-                        if props.enable_bookmarks && props.current_track.is_some() {
-                            action.open_bookmarks_at = Some((t, Some(p)));
+                let can_bm = props.enable_bookmarks && props.current_track.is_some();
+                let mut secondary_handled = false;
+
+                if can_bm {
+                    if seek_resp.drag_started_by(egui::PointerButton::Secondary) {
+                        if let Some(p) = seek_resp.interact_pointer_pos() {
+                            let t = ((p.x - seek_left) / seek_w).clamp(0.0, 1.0) as f64 * duration;
+                            *props.right_drag_range = Some((t, t, p.x, p.x));
                         }
-                    } else {
+                        secondary_handled = true;
+                    } else if seek_resp.dragged_by(egui::PointerButton::Secondary) {
+                        if let Some(p) = seek_resp.interact_pointer_pos() {
+                            let t = ((p.x - seek_left) / seek_w).clamp(0.0, 1.0) as f64 * duration;
+                            if let Some((_, cur_t, _, cur_x)) = props.right_drag_range.as_mut() {
+                                *cur_t = t;
+                                *cur_x = p.x;
+                            } else {
+                                *props.right_drag_range = Some((t, t, p.x, p.x));
+                            }
+                        }
+                        secondary_handled = true;
+                    } else if seek_resp.drag_stopped_by(egui::PointerButton::Secondary) {
+                        if let Some((start_t, mut end_t, start_x, mut end_x)) =
+                            props.right_drag_range.take()
+                        {
+                            if let Some(p) = seek_resp.interact_pointer_pos() {
+                                end_t =
+                                    ((p.x - seek_left) / seek_w).clamp(0.0, 1.0) as f64 * duration;
+                                end_x = p.x;
+                            }
+                            let dx = (end_x - start_x).abs();
+                            let dt = (end_t - start_t).abs();
+                            if dx >= RIGHT_DRAG_MIN_PX && dt >= RIGHT_DRAG_MIN_SECS {
+                                let lo = start_t.min(end_t);
+                                let hi = start_t.max(end_t);
+                                let mid_x = ((start_x + end_x) * 0.5).clamp(seek_left, seek_right);
+                                action.open_bookmarks_at =
+                                    Some((lo, Some(hi), Some(pos2(mid_x, hit_rect.top()))));
+                            } else {
+                                action.open_bookmarks_at = Some((
+                                    start_t,
+                                    None,
+                                    Some(pos2(start_x.clamp(seek_left, seek_right), hit_rect.top())),
+                                ));
+                            }
+                        }
+                        secondary_handled = true;
+                    } else if seek_resp.secondary_clicked() {
+                        *props.right_drag_range = None;
+                        if let Some(p) = seek_resp.interact_pointer_pos() {
+                            let t = ((p.x - seek_left) / seek_w).clamp(0.0, 1.0) as f64 * duration;
+                            action.open_bookmarks_at = Some((t, None, Some(p)));
+                        }
+                        secondary_handled = true;
+                    }
+                } else {
+                    *props.right_drag_range = None;
+                }
+
+                if !secondary_handled && props.right_drag_range.is_none() {
+                    if let Some(p) = seek_resp.interact_pointer_pos() {
+                        let t = ((p.x - seek_left) / seek_w).clamp(0.0, 1.0) as f64 * duration;
                         if seek_resp.dragged_by(egui::PointerButton::Primary) {
                             *props.drag_seek = Some(t);
                         }
@@ -307,17 +418,38 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
                         }
                     }
                 }
-                if sh > 0.02 {
+
+                let live_range_tip = props.right_drag_range.and_then(|(s_t, e_t, s_x, e_x)| {
+                    if (e_x - s_x).abs() >= RIGHT_DRAG_MIN_PX
+                        && (e_t - s_t).abs() >= RIGHT_DRAG_MIN_SECS
+                    {
+                        let lo = s_t.min(e_t);
+                        let hi = s_t.max(e_t);
+                        let mid_x = ((s_x + e_x) * 0.5).clamp(seek_left, seek_right);
+                        Some((
+                            format!("{} → {}", format_duration_secs(lo), format_duration_secs(hi)),
+                            mid_x,
+                        ))
+                    } else {
+                        None
+                    }
+                });
+
+                if sh > 0.02 || live_range_tip.is_some() {
                     let over = ctx.layer_painter(egui::LayerId::new(
                         egui::Order::Foreground,
                         Id::new("motly_seek_over"),
                     ));
-                    let knob = pos2(seek_left + filled_w, track_line.center().y);
-                    over.circle_filled(knob, 8.5 * sh, with_alpha(props.accent, 0.30 * sh));
-                    over.circle_filled(knob, 6.0 * sh, props.accent);
-                    over.circle_filled(knob, 2.5 * sh, Color32::WHITE);
+                    if sh > 0.02 {
+                        let knob = pos2(seek_left + filled_w, track_line.center().y);
+                        over.circle_filled(knob, 8.5 * sh, with_alpha(props.accent, 0.30 * sh));
+                        over.circle_filled(knob, 6.0 * sh, props.accent);
+                        over.circle_filled(knob, 2.5 * sh, Color32::WHITE);
+                    }
 
-                    if let Some(hp) = seek_resp.hover_pos() {
+                    let tip_data = if let Some((label, anchor_x)) = live_range_tip {
+                        Some((label, anchor_x, 1.0_f32))
+                    } else if let Some(hp) = seek_resp.hover_pos() {
                         let hover_t =
                             ((hp.x - seek_left) / seek_w).clamp(0.0, 1.0) as f64 * duration;
                         let mut tip_str = format_duration_secs(hover_t);
@@ -328,40 +460,53 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
                                 as u32;
                             if let Some(bm) = active_bookmark_at(props.bookmarks, hover_ms) {
                                 tip_str.push_str(" · ");
+                                if bm.end_time_ms.is_some() {
+                                    tip_str.push('[');
+                                    tip_str.push_str(&format_bookmark_span(bm));
+                                    tip_str.push_str("] ");
+                                }
                                 let mut chars = bm.label.chars();
-                                let preview: String = chars.by_ref().take(34).collect();
+                                let preview: String = chars.by_ref().take(30).collect();
                                 tip_str.push_str(&preview);
                                 if chars.next().is_some() {
                                     tip_str.push('…');
                                 }
                             }
                         }
+                        Some((tip_str, hp.x, sh))
+                    } else {
+                        None
+                    };
+
+                    if let Some((tip_str, raw_x, alpha_k)) = tip_data {
                         let g =
                             ui.painter()
                                 .layout_no_wrap(tip_str, semibold(11.5), Color32::WHITE);
                         let tip_w = g.size().x + 16.0;
                         let tip_h = g.size().y + 8.0;
                         let tip_x =
-                            hp.x.clamp(seek_left + tip_w * 0.5, seek_right - tip_w * 0.5);
+                            raw_x.clamp(seek_left + tip_w * 0.5, seek_right - tip_w * 0.5);
                         let bg = Rect::from_center_size(
                             pos2(tip_x, dock.top() - 12.0),
                             vec2(tip_w, tip_h),
                         );
-                        soft_shadow(&over, bg, 8.0, 12.0, 0.40 * sh);
+                        soft_shadow(&over, bg, 8.0, 12.0, 0.40 * alpha_k);
                         over.rect_filled(
                             bg,
                             CornerRadius::same(8),
-                            with_alpha(GLASS_MODAL, 0.94 * sh),
+                            with_alpha(GLASS_MODAL, 0.94 * alpha_k),
                         );
                         over.rect_stroke(
                             bg,
                             CornerRadius::same(8),
-                            Stroke::new(1.0_f32, glass(0.18 * sh)),
+                            Stroke::new(1.0_f32, glass(0.18 * alpha_k)),
                             StrokeKind::Inside,
                         );
                         over.galley(bg.center() - g.size() * 0.5, g, Color32::WHITE);
                     }
                 }
+            } else {
+                *props.right_drag_range = None;
             }
 
             // Inner layout row inside the floating dock

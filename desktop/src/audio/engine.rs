@@ -2038,6 +2038,23 @@ impl AudioEngine {
         *lock_unpoisoned(&self.ab_loop) = None;
     }
 
+    pub fn set_ab_loop_range(&self, start_secs: f64, end_secs: f64) -> bool {
+        if !self.has_track.load(Ordering::Acquire)
+            || !start_secs.is_finite()
+            || !end_secs.is_finite()
+        {
+            return false;
+        }
+        let a = start_secs.min(end_secs).max(0.0);
+        let b = start_secs.max(end_secs).max(0.0);
+        if b <= a + 0.5 {
+            return false;
+        }
+        *lock_unpoisoned(&self.ab_loop) = Some((a, Some(b)));
+        self.clear_prefetch();
+        true
+    }
+
     fn trigger_sleep_fade_out(&self) {
         let eng = self.clone();
         let start_gen = self.load_gen.load(Ordering::Acquire);

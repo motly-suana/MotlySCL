@@ -56,7 +56,7 @@ use crate::config::{
     TransitionMode,
 };
 use crate::history::{load_recent_history, record_recent_track, save_recent_history};
-use crate::bookmarks::{format_tracklist_text, parse_timestamp_secs, BookmarkStore};
+use crate::bookmarks::{format_tracklist_text, parse_timestamp_range_secs, BookmarkStore};
 use crate::i18n::{
     added_to_queue_toast, audio_output_toast, bookmarks_imported_toast, cast_connect_failed_toast,
     cast_connected_toast, cleared_cache_toast, imported_playlist_toast, play_next_toast,
@@ -277,6 +277,7 @@ pub struct MotlyApp {
     active_load_gen: u64,
     is_buffering: bool,
     drag_seek_secs: Option<f64>,
+    right_drag_range: Option<(f64, f64, f32, f32)>,
     muted_restore: Option<f32>,
     last_media_playing: Option<bool>,
     last_tray_state: Option<(Option<u64>, bool)>,
@@ -633,6 +634,7 @@ impl MotlyApp {
             active_load_gen: 0,
             is_buffering: false,
             drag_seek_secs: None,
+            right_drag_range: None,
             muted_restore: None,
             last_media_playing: None,
             last_tray_state: None,
@@ -970,12 +972,13 @@ impl MotlyApp {
 
     fn close_bookmarks_popover(&mut self) {
         self.bookmarks_open = false;
+        self.right_drag_range = None;
         self.bookmarks_ui.clear_transient();
     }
 
-    fn open_bookmarks_popover(&mut self, secs: f64, anchor_x: Option<f32>) {
+    fn open_bookmarks_popover(&mut self, secs: f64, end_secs: Option<f64>, anchor_x: Option<f32>) {
         self.bookmarks_open = true;
-        self.bookmarks_ui.open_at(secs, anchor_x);
+        self.bookmarks_ui.open_at(secs, end_secs, anchor_x);
         self.quick_audio_open = false;
         self.queue_drawer_open = false;
         self.close_cast_popover();
@@ -1725,7 +1728,7 @@ impl NativeApp for MotlyApp {
                 if self.bookmarks_open {
                     self.close_bookmarks_popover();
                 } else {
-                    self.open_bookmarks_popover(snap.position_secs, None);
+                    self.open_bookmarks_popover(snap.position_secs, None, None);
                 }
             } else if ctx.input(|i| {
                 i.modifiers.command
@@ -1885,6 +1888,7 @@ impl NativeApp for MotlyApp {
                 bookmarks: active_bookmarks,
                 bookmarks_popover_open: self.bookmarks_open,
                 drag_seek: &mut self.drag_seek_secs,
+                right_drag_range: &mut self.right_drag_range,
                 volume: &mut self.config.volume,
                 muted_restore: &mut self.muted_restore,
                 accent: self.accent_color,
@@ -1976,11 +1980,11 @@ impl NativeApp for MotlyApp {
                 }
             }
         }
-        if let (Some((secs, pos)), true) = (
+        if let (Some((secs, end_secs, pos)), true) = (
             bar_action.open_bookmarks_at,
             self.config.enable_bookmarks && current_track_cloned.is_some(),
         ) {
-            self.open_bookmarks_popover(secs, pos.map(|p| p.x));
+            self.open_bookmarks_popover(secs, end_secs, pos.map(|p| p.x));
         }
         if bar_action.toggle_bookmarks_popover
             && self.config.enable_bookmarks
@@ -1989,7 +1993,7 @@ impl NativeApp for MotlyApp {
             if self.bookmarks_open {
                 self.close_bookmarks_popover();
             } else {
-                self.open_bookmarks_popover(snap.position_secs, None);
+                self.open_bookmarks_popover(snap.position_secs, None, None);
             }
         }
         if bar_action.time_mode_toggled {
@@ -2925,6 +2929,7 @@ impl NativeApp for MotlyApp {
                     BookmarksPopoverProps {
                         track_title: &track.title,
                         current_pos_secs: snap.position_secs,
+                        ab_loop: snap.ab_loop,
                         bookmarks: self.bookmarks.bookmarks_for(track.id),
                         state: &mut self.bookmarks_ui,
                         accent: self.accent_color,
@@ -2933,9 +2938,15 @@ impl NativeApp for MotlyApp {
                     },
                 );
                 if let Some((raw_time, raw_label)) = bm_act.add {
-                    match parse_timestamp_secs(&raw_time) {
-                        Some(secs) => {
-                            if self.bookmarks.add_or_update(track.id, secs, &raw_label, dur_opt) {
+                    match parse_timestamp_range_secs(&raw_time) {
+                        Some((start_s, end_s)) => {
+                            if self.bookmarks.add_or_update(
+                                track.id,
+                                start_s,
+                                end_s,
+                                &raw_label,
+                                dur_opt,
+                            ) {
                                 let _ = self.bookmarks.save(&self.cfg_path);
                                 self.bookmarks_ui.label_input.clear();
                                 let msg = tr(self.config.language).bookmarks_toast_saved;
@@ -2950,6 +2961,22 @@ impl NativeApp for MotlyApp {
                 }
                 if let Some(secs) = bm_act.seek_secs {
                     self.seek_to(secs, snap.is_playing);
+                }
+                if let Some((start_s, end_s)) = bm_act.toggle_loop_range {
+                    let already_looping = snap.ab_loop.is_some_and(|(a, b_opt)| {
+                        b_opt.is_some_and(|b| (a - start_s).abs() < 0.5 && (b - end_s).abs() < 0.5)
+                    });
+                    if already_looping {
+                        self.audio.clear_ab_loop();
+                        let msg = tr(self.config.language).bookmarks_toast_loop_off;
+                        self.show_toast(ctx, ToastKind::Info, msg);
+                    } else if self.audio.set_ab_loop_range(start_s, end_s) {
+                        if snap.position_secs < start_s || snap.position_secs > end_s {
+                            self.seek_to(start_s, snap.is_playing);
+                        }
+                        let msg = tr(self.config.language).bookmarks_toast_loop_on;
+                        self.show_toast(ctx, ToastKind::Success, msg);
+                    }
                 }
                 if let Some((time_ms, new_label)) = bm_act.rename {
                     if self.bookmarks.rename_by_time(track.id, time_ms, &new_label) {
