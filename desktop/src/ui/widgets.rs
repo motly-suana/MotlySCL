@@ -1600,15 +1600,28 @@ pub fn track_grid_card(
 
     // Right-click context menu matching track_row
     card_resp.context_menu(|ui| {
-        if ui.button(s.play_next_btn).clicked() {
+        ui.set_min_width(180.0);
+        if ui.button(s.ctx_play_now).clicked() {
+            act.play = true;
+            ui.close();
+        }
+        if ui.button(s.ctx_play_next).clicked() {
             act.play_next = true;
             ui.close();
         }
-        if ui.button(s.add_to_queue_btn).clicked() {
+        if ui.button(s.add_to_queue_tip).clicked() {
             act.enqueue = true;
             ui.close();
         }
-        if track.permalink_url.is_some() && ui.button(s.copy_sc_link_btn).clicked() {
+        if let Some(aid) = track.artist_id.filter(|&id| id > 0) {
+            if ui.button(s.ctx_view_artist).clicked() {
+                act.open_artist = Some(aid);
+                ui.close();
+            }
+        }
+        if track.permalink_url.as_deref().is_some_and(|u| !u.is_empty())
+            && ui.button(s.ctx_copy_link).clicked()
+        {
             act.copy_link = true;
             ui.close();
         }
