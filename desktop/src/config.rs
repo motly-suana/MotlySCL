@@ -1032,7 +1032,7 @@ impl AppConfig {
             Err(_) => {
                 // Keep the damaged file for manual recovery; parsing it to
                 // defaults and saving would destroy the user's settings.
-                let _ = fs::copy(path, path.with_extension("json.bad"));
+                let _ = copy_private_file(path, &path.with_extension("json.bad"));
                 Self::hydrate(Self::default(), path)
             }
         }
@@ -1235,17 +1235,39 @@ pub(crate) fn write_atomic_private_opts(
     }
 
     if keep_backup && path.exists() {
-        let _ = fs::copy(path, path.with_extension("json.bak"));
+        let _ = copy_private_file(path, &path.with_extension("json.bak"));
     }
     if fs::rename(&tmp, path).is_err() {
         // Second chance on filesystems where cross-rename fails.
-        if fs::copy(&tmp, path).is_err() {
+        if copy_private_file(&tmp, path).is_err() {
             let _ = fs::remove_file(&tmp);
             return Err("Failed to commit file".to_string());
         }
         let _ = fs::remove_file(&tmp);
     }
     Ok(())
+}
+
+/// Copies `src` to `dst` while creating `dst` with `0o600` permissions on Unix
+/// (and tightening existing `dst` permissions to `0o600`) so private config
+/// backups/fallbacks never inherit wide permissions.
+fn copy_private_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut reader = fs::File::open(src)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.create(true).write(true).truncate(true).mode(0o600);
+        let mut writer = opts.open(dst)?;
+        std::io::copy(&mut reader, &mut writer)?;
+        fs::set_permissions(dst, fs::Permissions::from_mode(0o600))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        fs::copy(src, dst)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1895,6 +1917,42 @@ mod tests {
 
         fs::write(&path, r#"{"audio_cache_limit_mb":0}"#).unwrap();
         assert_eq!(AppConfig::load_from(&path).audio_cache_limit_mb, DEFAULT_CACHE_LIMIT_MB);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bad_config_backup_and_private_copy_enforce_0600_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "motly_priv_copy_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        fs::write(&cfg_path, "{broken json").unwrap();
+        fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let _ = AppConfig::load_from(&cfg_path);
+        let bad_path = cfg_path.with_extension("json.bad");
+        assert!(bad_path.exists());
+        assert_eq!(
+            fs::metadata(&bad_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let copy_dst = dir.join("copied.json");
+        fs::write(&copy_dst, "old").unwrap();
+        fs::set_permissions(&copy_dst, fs::Permissions::from_mode(0o644)).unwrap();
+        copy_private_file(&cfg_path, &copy_dst).unwrap();
+        assert_eq!(
+            fs::metadata(&copy_dst).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

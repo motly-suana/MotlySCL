@@ -1181,13 +1181,14 @@ impl AudioEngine {
 
         // Stop the previous track immediately and clear active metadata so a device
         // reconnect or slow/failed load can NEVER resume the previous track under the new title.
-        {
-            let mut guard = lock_unpoisoned(&self.player);
-            if let Some(old) = guard.take() {
-                old.stop();
-            }
+        // Drop each MutexGuard before running stop() or file cleanup so locks are never held
+        // across audio-thread teardowns or disk I/O.
+        let old_player = lock_unpoisoned(&self.player).take();
+        if let Some(old) = old_player {
+            old.stop();
         }
-        if let Some(old) = lock_unpoisoned(&self.active).take() {
+        let old_active = lock_unpoisoned(&self.active).take();
+        if let Some(old) = old_active {
             if let Some(cancel) = old.download_cancel {
                 cancel.store(true, Ordering::Release);
             }
@@ -1920,10 +1921,12 @@ impl AudioEngine {
         self.seek_gen.fetch_add(1, Ordering::AcqRel);
         *lock_unpoisoned(&self.pending_seek) = None;
         self.abort_active_live();
-        if let Some(old) = lock_unpoisoned(&self.player).take() {
+        let old_player = lock_unpoisoned(&self.player).take();
+        if let Some(old) = old_player {
             old.stop();
         }
-        if let Some(old) = lock_unpoisoned(&self.active).take() {
+        let old_active = lock_unpoisoned(&self.active).take();
+        if let Some(old) = old_active {
             if let Some(cancel) = old.download_cancel {
                 cancel.store(true, Ordering::Release);
             }

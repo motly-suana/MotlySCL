@@ -426,7 +426,7 @@ impl ArtworkCache {
                     send_cancelled(url);
                     return;
                 }
-                let Ok(resp) = http.get(&candidate).send().await else {
+                let Ok(mut resp) = http.get(&candidate).send().await else {
                     continue;
                 };
                 if !resp.status().is_success() {
@@ -442,10 +442,33 @@ impl ArtworkCache {
                     send_cancelled(url);
                     return;
                 }
-                let Ok(bytes) = resp.bytes().await else {
-                    continue;
-                };
-                if bytes.len() > MAX_ARTWORK_BYTES {
+                let initial_cap = resp
+                    .content_length()
+                    .map(|len| (len as usize).min(256 * 1024))
+                    .unwrap_or(16 * 1024);
+                let mut bytes = Vec::with_capacity(initial_cap);
+                let mut read_ok = true;
+                loop {
+                    match resp.chunk().await {
+                        Ok(Some(chunk)) => {
+                            if is_stale() {
+                                send_cancelled(url);
+                                return;
+                            }
+                            if bytes.len().saturating_add(chunk.len()) > MAX_ARTWORK_BYTES {
+                                read_ok = false;
+                                break;
+                            }
+                            bytes.extend_from_slice(&chunk);
+                        }
+                        Ok(None) => break,
+                        Err(_) => {
+                            read_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !read_ok || bytes.is_empty() {
                     continue;
                 }
                 if is_stale() {

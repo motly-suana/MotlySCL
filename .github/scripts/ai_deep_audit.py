@@ -21,7 +21,7 @@ DEFAULT_BASE_URL = "https://api-sf1.deploy.com/api/v1"
 DEFAULT_FOCUS = "full-security-and-logic"
 DEFAULT_SCOPE = "core-security"
 DEFAULT_CHUNK_BYTES = 400_000  # ~390 KiB (~95K tokens) max per streaming request
-DEFAULT_MAX_TOKENS = 8192
+DEFAULT_MAX_TOKENS = 20000
 DEFAULT_SOCKET_TIMEOUT_SECS = 120
 PROGRESS_INTERVAL_SECS = 15.0
 REPORT_FILENAME = "ai-audit-report.md"
@@ -74,6 +74,7 @@ STRICT RULES:
    - **Location**: exact `path:line` (and symbol name)
    - **Root Cause & Exploit / Failure Scenario**: concrete trace through the code
    - **Concrete Fix**: exact code or workflow change required
+7. Keep internal reasoning concise so token budget is reserved for the final report; always finish cleanly with a compact prioritized summary table (`Severity | Location | Summary`) and never truncate mid-finding.
 """
 
 

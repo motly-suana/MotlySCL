@@ -562,7 +562,7 @@ jobs:
                 continue
               fi
               upload_url="$(jq -r '.data // empty' "$VT_RESP_FILE")"
-              if [[ ! "$upload_url" =~ ^https:// ]]; then
+              if [[ ! "$upload_url" =~ ^https://([a-z0-9-]+\.)?virustotal\.com/ ]]; then
                 echo "WARNING: VirusTotal returned an invalid upload URL for ${fname}; skipping."
                 sleep 16
                 continue
