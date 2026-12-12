@@ -1301,6 +1301,48 @@ pub struct BookmarksPopoverAction {
     pub copy_tracklist: bool,
 }
 
+/// Compact circular Lucide icon button used inside floating popovers.
+fn popover_circle_icon_btn(
+    ui: &mut Ui,
+    size: f32,
+    icon: &[&str],
+    icon_size: f32,
+    color: Color32,
+    hover_alpha: f32,
+    tooltip: Option<&str>,
+) -> bool {
+    let (r, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    let mut resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    if let Some(tip) = tooltip {
+        resp = resp.on_hover_text(tip);
+    }
+    if resp.hovered() {
+        ui.painter()
+            .circle_filled(r.center(), size * 0.46, glass(hover_alpha));
+    }
+    paint_lucide(ui.ctx(), ui.painter(), icon, r.center(), icon_size, color);
+    resp.clicked()
+}
+
+/// Paints a circular hover/active icon button at a pre-computed row slot.
+fn paint_row_circle_icon(
+    ui: &Ui,
+    center: egui::Pos2,
+    icon: &[&str],
+    hovered: bool,
+    active_accent: Option<Color32>,
+    hover_color: Color32,
+) {
+    if let Some(accent) = active_accent {
+        ui.painter()
+            .circle_filled(center, 10.5, with_alpha(accent, 0.22));
+    } else if hovered {
+        ui.painter().circle_filled(center, 10.0, glass(0.14));
+    }
+    let fg = active_accent.unwrap_or(if hovered { hover_color } else { TEXT_MUTED });
+    paint_lucide(ui.ctx(), ui.painter(), icon, center, 12.5, fg);
+}
+
 pub fn render_bookmarks_popover(
     ctx: &egui::Context,
     props: BookmarksPopoverProps<'_>,
@@ -1356,20 +1398,15 @@ pub fn render_bookmarks_popover(
                     );
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let (xr, xresp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
-                    let xresp = xresp.on_hover_cursor(CursorIcon::PointingHand);
-                    if xresp.hovered() {
-                        ui.painter().circle_filled(xr.center(), 12.0, glass(0.14));
-                    }
-                    paint_lucide(
-                        ui.ctx(),
-                        ui.painter(),
+                    if popover_circle_icon_btn(
+                        ui,
+                        26.0,
                         LUCIDE_X,
-                        xr.center(),
                         14.0,
                         TEXT_SECONDARY,
-                    );
-                    if xresp.clicked() {
+                        0.14,
+                        None,
+                    ) {
                         act.close = true;
                     }
                 });
@@ -1461,22 +1498,15 @@ pub fn render_bookmarks_popover(
                         act.copy_tracklist = true;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let (cr, cresp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
-                        let cresp = cresp
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text(s.bookmarks_clear_btn);
-                        if cresp.hovered() {
-                            ui.painter().circle_filled(cr.center(), 11.0, glass(0.12));
-                        }
-                        paint_lucide(
-                            ui.ctx(),
-                            ui.painter(),
+                        if popover_circle_icon_btn(
+                            ui,
+                            24.0,
                             LUCIDE_TRASH,
-                            cr.center(),
                             13.0,
                             TEXT_SECONDARY,
-                        );
-                        if cresp.clicked() {
+                            0.12,
+                            Some(s.bookmarks_clear_btn),
+                        ) {
                             act.clear_all = true;
                         }
                     });
@@ -1511,23 +1541,15 @@ pub fn render_bookmarks_popover(
                     }
                     if !props.bookmarks.is_empty() {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let (cr, cresp) =
-                                ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
-                            let cresp = cresp
-                                .on_hover_cursor(CursorIcon::PointingHand)
-                                .on_hover_text(s.bookmarks_copy_btn);
-                            if cresp.hovered() {
-                                ui.painter().circle_filled(cr.center(), 11.0, glass(0.12));
-                            }
-                            paint_lucide(
-                                ui.ctx(),
-                                ui.painter(),
+                            if popover_circle_icon_btn(
+                                ui,
+                                24.0,
                                 LUCIDE_COPY,
-                                cr.center(),
                                 13.0,
                                 TEXT_SECONDARY,
-                            );
-                            if cresp.clicked() {
+                                0.12,
+                                Some(s.bookmarks_copy_btn),
+                            ) {
                                 act.copy_tracklist = true;
                             }
                         });
@@ -1587,40 +1609,30 @@ pub fn render_bookmarks_popover(
                                 let commit_key = eresp.lost_focus()
                                     && ui.input(|i| i.key_pressed(egui::Key::Enter));
                                 let cancel_key = ui.input(|i| i.key_pressed(egui::Key::Escape));
-                                let (sr, sresp) =
-                                    ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
-                                let sresp = sresp.on_hover_cursor(CursorIcon::PointingHand);
-                                if sresp.hovered() {
-                                    ui.painter().circle_filled(sr.center(), 11.0, glass(0.14));
-                                }
-                                paint_lucide(
-                                    ui.ctx(),
-                                    ui.painter(),
+                                let save_clicked = popover_circle_icon_btn(
+                                    ui,
+                                    24.0,
                                     LUCIDE_CHECK,
-                                    sr.center(),
                                     13.0,
                                     props.accent,
+                                    0.14,
+                                    None,
                                 );
-                                if commit_key || sresp.clicked() {
+                                if commit_key || save_clicked {
                                     let new_lbl = std::mem::take(&mut props.state.edit_buf);
                                     props.state.editing_time_ms = None;
                                     act.rename = Some((bm.time_ms, new_lbl));
                                 }
-                                let (cr, cresp) =
-                                    ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
-                                let cresp = cresp.on_hover_cursor(CursorIcon::PointingHand);
-                                if cresp.hovered() {
-                                    ui.painter().circle_filled(cr.center(), 11.0, glass(0.14));
-                                }
-                                paint_lucide(
-                                    ui.ctx(),
-                                    ui.painter(),
+                                let cancel_clicked = popover_circle_icon_btn(
+                                    ui,
+                                    24.0,
                                     LUCIDE_X,
-                                    cr.center(),
                                     12.5,
                                     TEXT_SECONDARY,
+                                    0.14,
+                                    None,
                                 );
-                                if cancel_key || cresp.clicked() {
+                                if cancel_key || cancel_clicked {
                                     props.state.editing_time_ms = None;
                                     props.state.edit_buf.clear();
                                 }
@@ -1752,28 +1764,13 @@ pub fn render_bookmarks_popover(
                                 } else {
                                     s.bookmarks_loop_tip
                                 });
-                            if is_looping {
-                                ui.painter().circle_filled(
-                                    loop_c,
-                                    10.5,
-                                    with_alpha(props.accent, 0.22),
-                                );
-                            } else if loop_resp.hovered() {
-                                ui.painter().circle_filled(loop_c, 10.0, glass(0.14));
-                            }
-                            paint_lucide(
-                                ui.ctx(),
-                                ui.painter(),
-                                LUCIDE_REPEAT,
+                            paint_row_circle_icon(
+                                ui,
                                 loop_c,
-                                12.5,
-                                if is_looping {
-                                    props.accent
-                                } else if loop_resp.hovered() {
-                                    TEXT_PRIMARY
-                                } else {
-                                    TEXT_MUTED
-                                },
+                                LUCIDE_REPEAT,
+                                loop_resp.hovered(),
+                                is_looping.then_some(props.accent),
+                                TEXT_PRIMARY,
                             );
                             if loop_resp.clicked() {
                                 act.toggle_loop_range = Some((start_s, end_s));
@@ -1781,36 +1778,21 @@ pub fn render_bookmarks_popover(
                         }
 
                         // Edit & Delete icons
-                        if edit_resp.hovered() {
-                            ui.painter().circle_filled(edit_c, 10.0, glass(0.14));
-                        }
-                        paint_lucide(
-                            ui.ctx(),
-                            ui.painter(),
-                            LUCIDE_EDIT,
+                        paint_row_circle_icon(
+                            ui,
                             edit_c,
-                            12.5,
-                            if edit_resp.hovered() {
-                                TEXT_PRIMARY
-                            } else {
-                                TEXT_MUTED
-                            },
+                            LUCIDE_EDIT,
+                            edit_resp.hovered(),
+                            None,
+                            TEXT_PRIMARY,
                         );
-
-                        if del_resp.hovered() {
-                            ui.painter().circle_filled(del_c, 10.0, glass(0.14));
-                        }
-                        paint_lucide(
-                            ui.ctx(),
-                            ui.painter(),
-                            LUCIDE_TRASH,
+                        paint_row_circle_icon(
+                            ui,
                             del_c,
-                            12.5,
-                            if del_resp.hovered() {
-                                Color32::from_rgb(248, 113, 113)
-                            } else {
-                                TEXT_MUTED
-                            },
+                            LUCIDE_TRASH,
+                            del_resp.hovered(),
+                            None,
+                            Color32::from_rgb(248, 113, 113),
                         );
 
                         if seek_resp.clicked() {

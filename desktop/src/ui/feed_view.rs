@@ -12,7 +12,7 @@ use crate::models::{FeedFilter, FeedItem, Track};
 use crate::ui::theme::{bold, regular, ERROR_RED, TEXT_PRIMARY, TEXT_SECONDARY};
 use crate::ui::widgets::{
     chip_toggle, empty_state, layout_mode_toggle, paint_spinner, pill_button, render_track_grid,
-    track_row_with_repost,
+    track_row_with_repost, TrackRowAction,
 };
 
 #[derive(Default)]
@@ -27,6 +27,34 @@ pub struct FeedViewAction {
     pub refresh: bool,
     pub load_more: bool,
     pub layout_changed: bool,
+}
+
+impl FeedViewAction {
+    fn apply_track_action(
+        &mut self,
+        track: &Track,
+        r: TrackRowAction,
+        make_queue: impl FnOnce() -> (usize, Vec<Track>),
+    ) {
+        if r.play {
+            self.play_track_in_list = Some(make_queue());
+        }
+        if r.toggle_like {
+            self.toggle_like = Some((track.id, !track.liked));
+        }
+        if r.enqueue {
+            self.enqueue_track = Some(track.clone());
+        }
+        if r.play_next {
+            self.play_next_track = Some(track.clone());
+        }
+        if r.copy_link {
+            self.copy_track_link = track.permalink_url.clone();
+        }
+        if let Some(aid) = r.open_artist {
+            self.open_artist = Some(aid);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -168,24 +196,7 @@ pub fn render_following_view(
                     lang,
                 ) {
                     if let Some(track) = grid_tracks.get(row_idx) {
-                        if r.play {
-                            action.play_track_in_list = Some((row_idx, grid_tracks.clone()));
-                        }
-                        if r.toggle_like {
-                            action.toggle_like = Some((track.id, !track.liked));
-                        }
-                        if r.enqueue {
-                            action.enqueue_track = Some(track.clone());
-                        }
-                        if r.play_next {
-                            action.play_next_track = Some(track.clone());
-                        }
-                        if r.copy_link {
-                            action.copy_track_link = track.permalink_url.clone();
-                        }
-                        if let Some(aid) = r.open_artist {
-                            action.open_artist = Some(aid);
-                        }
+                        action.apply_track_action(track, r, || (row_idx, grid_tracks.clone()));
                     }
                 }
                 if has_more {
@@ -253,26 +264,11 @@ pub fn render_following_view(
                     repost_badge,
                     item.reposter.as_deref(),
                 );
-                if r.play {
+                action.apply_track_action(&item.track, r, || {
                     let list: Vec<Track> =
                         visible.iter().map(|&idx| items[idx].track.clone()).collect();
-                    action.play_track_in_list = Some((row_idx, list));
-                }
-                if r.toggle_like {
-                    action.toggle_like = Some((item.track.id, !item.track.liked));
-                }
-                if r.enqueue {
-                    action.enqueue_track = Some(item.track.clone());
-                }
-                if r.play_next {
-                    action.play_next_track = Some(item.track.clone());
-                }
-                if r.copy_link {
-                    action.copy_track_link = item.track.permalink_url.clone();
-                }
-                if let Some(aid) = r.open_artist {
-                    action.open_artist = Some(aid);
-                }
+                    (row_idx, list)
+                });
             }
             ui.add_space(16.0);
         });

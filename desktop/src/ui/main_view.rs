@@ -40,7 +40,7 @@ use crate::ui::titlebar::{drag_area, right_controls_width, TITLEBAR_HEIGHT};
 use crate::ui::widgets::{
     chip_toggle, empty_state, layout_mode_toggle, paint_artwork, paint_liquid_glass_panel,
     paint_spinner, pill_button, playlist_card, render_playlist_detail, render_track_grid,
-    text_elided, track_row,
+    render_tracks_in_layout, text_elided, track_row, TrackRowAction,
 };
 use crate::updater::{InstallChannel, UpdateInfo};
 
@@ -189,6 +189,34 @@ pub struct MainViewAction {
     pub profile: ProfileViewAction,
     pub now_playing: NowPlayingAction,
     pub settings: SettingsAction,
+}
+
+impl MainViewAction {
+    fn apply_track_action(
+        &mut self,
+        track: &Track,
+        r: TrackRowAction,
+        make_queue: impl FnOnce() -> (usize, Vec<Track>),
+    ) {
+        if r.play {
+            self.play_track_in_list = Some(make_queue());
+        }
+        if r.toggle_like {
+            self.toggle_like = Some((track.id, !track.liked));
+        }
+        if r.enqueue {
+            self.enqueue_track = Some(track.clone());
+        }
+        if r.play_next {
+            self.play_next_track = Some(track.clone());
+        }
+        if r.copy_link {
+            self.copy_track_link = track.permalink_url.clone();
+        }
+        if let Some(aid) = r.open_artist {
+            self.open_artist = Some(aid);
+        }
+    }
 }
 
 pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainViewAction {
@@ -916,74 +944,21 @@ fn render_search_tab(
                 .id_salt("motly_search_recent_scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    if *track_layout == TrackLayout::Grid {
-                        if let Some((i, r)) = render_track_grid(
-                            ui,
-                            "sr_rec_grid",
-                            recent_history,
-                            None,
-                            current_id,
-                            is_playing,
-                            artwork,
-                            accent,
-                            time,
-                            lang,
-                        ) {
-                            if let Some(t) = recent_history.get(i) {
-                                if r.play {
-                                    action.play_track_in_list = Some((i, recent_history.to_vec()));
-                                }
-                                if r.toggle_like {
-                                    action.toggle_like = Some((t.id, !t.liked));
-                                }
-                                if r.enqueue {
-                                    action.enqueue_track = Some(t.clone());
-                                }
-                                if r.play_next {
-                                    action.play_next_track = Some(t.clone());
-                                }
-                                if r.copy_link {
-                                    action.copy_track_link = t.permalink_url.clone();
-                                }
-                                if let Some(aid) = r.open_artist {
-                                    action.open_artist = Some(aid);
-                                }
-                            }
-                        }
-                    } else {
-                        for (i, t) in recent_history.iter().enumerate() {
-                            let r = track_row(
-                                ui,
-                                ("sr_rec", i, t.id),
-                                i,
-                                t,
-                                current_id == Some(t.id),
-                                is_playing,
-                                false,
-                                compact,
-                                artwork,
-                                accent,
-                                time,
-                                lang,
-                            );
-                            if r.play {
-                                action.play_track_in_list = Some((i, recent_history.to_vec()));
-                            }
-                            if r.toggle_like {
-                                action.toggle_like = Some((t.id, !t.liked));
-                            }
-                            if r.enqueue {
-                                action.enqueue_track = Some(t.clone());
-                            }
-                            if r.play_next {
-                                action.play_next_track = Some(t.clone());
-                            }
-                            if r.copy_link {
-                                action.copy_track_link = t.permalink_url.clone();
-                            }
-                            if let Some(aid) = r.open_artist {
-                                action.open_artist = Some(aid);
-                            }
+                    if let Some((i, r)) = render_tracks_in_layout(
+                        ui,
+                        "sr_rec",
+                        *track_layout,
+                        recent_history,
+                        current_id,
+                        is_playing,
+                        compact,
+                        artwork,
+                        accent,
+                        time,
+                        lang,
+                    ) {
+                        if let Some(t) = recent_history.get(i) {
+                            action.apply_track_action(t, r, || (i, recent_history.to_vec()));
                         }
                     }
                     ui.add_space(20.0);
@@ -1020,74 +995,21 @@ fn render_search_tab(
         .id_salt("motly_search_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            if *track_layout == TrackLayout::Grid {
-                if let Some((i, r)) = render_track_grid(
-                    ui,
-                    "sr_grid",
-                    results,
-                    None,
-                    current_id,
-                    is_playing,
-                    artwork,
-                    accent,
-                    time,
-                    lang,
-                ) {
-                    if let Some(t) = results.get(i) {
-                        if r.play {
-                            action.play_track_in_list = Some((i, results.to_vec()));
-                        }
-                        if r.toggle_like {
-                            action.toggle_like = Some((t.id, !t.liked));
-                        }
-                        if r.enqueue {
-                            action.enqueue_track = Some(t.clone());
-                        }
-                        if r.play_next {
-                            action.play_next_track = Some(t.clone());
-                        }
-                        if r.copy_link {
-                            action.copy_track_link = t.permalink_url.clone();
-                        }
-                        if let Some(aid) = r.open_artist {
-                            action.open_artist = Some(aid);
-                        }
-                    }
-                }
-            } else {
-                for (i, t) in results.iter().enumerate() {
-                    let r = track_row(
-                        ui,
-                        ("sr", i, t.id),
-                        i,
-                        t,
-                        current_id == Some(t.id),
-                        is_playing,
-                        false,
-                        compact,
-                        artwork,
-                        accent,
-                        time,
-                        lang,
-                    );
-                    if r.play {
-                        action.play_track_in_list = Some((i, results.to_vec()));
-                    }
-                    if r.toggle_like {
-                        action.toggle_like = Some((t.id, !t.liked));
-                    }
-                    if r.enqueue {
-                        action.enqueue_track = Some(t.clone());
-                    }
-                    if r.play_next {
-                        action.play_next_track = Some(t.clone());
-                    }
-                    if r.copy_link {
-                        action.copy_track_link = t.permalink_url.clone();
-                    }
-                    if let Some(aid) = r.open_artist {
-                        action.open_artist = Some(aid);
-                    }
+            if let Some((i, r)) = render_tracks_in_layout(
+                ui,
+                "sr",
+                *track_layout,
+                results,
+                current_id,
+                is_playing,
+                compact,
+                artwork,
+                accent,
+                time,
+                lang,
+            ) {
+                if let Some(t) = results.get(i) {
+                    action.apply_track_action(t, r, || (i, results.to_vec()));
                 }
             }
             if has_more {
@@ -1321,24 +1243,7 @@ fn render_likes_tab(
                     lang,
                 ) {
                     if let Some(track) = grid_tracks.get(display_idx) {
-                        if r.play {
-                            action.play_track_in_list = Some((display_idx, grid_tracks.clone()));
-                        }
-                        if r.toggle_like {
-                            action.toggle_like = Some((track.id, !track.liked));
-                        }
-                        if r.enqueue {
-                            action.enqueue_track = Some(track.clone());
-                        }
-                        if r.play_next {
-                            action.play_next_track = Some(track.clone());
-                        }
-                        if r.copy_link {
-                            action.copy_track_link = track.permalink_url.clone();
-                        }
-                        if let Some(aid) = r.open_artist {
-                            action.open_artist = Some(aid);
-                        }
+                        action.apply_track_action(track, r, || (display_idx, grid_tracks.clone()));
                     }
                 }
             } else {
@@ -1360,28 +1265,13 @@ fn render_likes_tab(
                         time,
                         lang,
                     );
-                    if r.play {
+                    action.apply_track_action(track, r, || {
                         let list: Vec<Track> = visible_indices
                             .iter()
                             .filter_map(|&i| tracks.get(i).cloned())
                             .collect();
-                        action.play_track_in_list = Some((display_idx, list));
-                    }
-                    if r.toggle_like {
-                        action.toggle_like = Some((track.id, !track.liked));
-                    }
-                    if r.enqueue {
-                        action.enqueue_track = Some(track.clone());
-                    }
-                    if r.play_next {
-                        action.play_next_track = Some(track.clone());
-                    }
-                    if r.copy_link {
-                        action.copy_track_link = track.permalink_url.clone();
-                    }
-                    if let Some(aid) = r.open_artist {
-                        action.open_artist = Some(aid);
-                    }
+                        (display_idx, list)
+                    });
                 }
             }
             if has_more {
@@ -1814,74 +1704,21 @@ fn render_discover_tab(
                 });
             }
 
-            if *track_layout == TrackLayout::Grid {
-                if let Some((idx, r)) = render_track_grid(
-                    ui,
-                    "disc_grid",
-                    tracks,
-                    None,
-                    current_id,
-                    is_playing,
-                    artwork,
-                    accent,
-                    time,
-                    lang,
-                ) {
-                    if let Some(track) = tracks.get(idx) {
-                        if r.play {
-                            action.play_track_in_list = Some((idx, tracks.to_vec()));
-                        }
-                        if r.toggle_like {
-                            action.toggle_like = Some((track.id, !track.liked));
-                        }
-                        if r.enqueue {
-                            action.enqueue_track = Some(track.clone());
-                        }
-                        if r.play_next {
-                            action.play_next_track = Some(track.clone());
-                        }
-                        if r.copy_link {
-                            action.copy_track_link = track.permalink_url.clone();
-                        }
-                        if let Some(aid) = r.open_artist {
-                            action.open_artist = Some(aid);
-                        }
-                    }
-                }
-            } else {
-                for (idx, track) in tracks.iter().enumerate() {
-                    let r = track_row(
-                        ui,
-                        ("disc", idx, track.id),
-                        idx,
-                        track,
-                        current_id == Some(track.id),
-                        is_playing,
-                        false,
-                        compact,
-                        artwork,
-                        accent,
-                        time,
-                        lang,
-                    );
-                    if r.play {
-                        action.play_track_in_list = Some((idx, tracks.to_vec()));
-                    }
-                    if r.toggle_like {
-                        action.toggle_like = Some((track.id, !track.liked));
-                    }
-                    if r.enqueue {
-                        action.enqueue_track = Some(track.clone());
-                    }
-                    if r.play_next {
-                        action.play_next_track = Some(track.clone());
-                    }
-                    if r.copy_link {
-                        action.copy_track_link = track.permalink_url.clone();
-                    }
-                    if let Some(aid) = r.open_artist {
-                        action.open_artist = Some(aid);
-                    }
+            if let Some((idx, r)) = render_tracks_in_layout(
+                ui,
+                "disc",
+                *track_layout,
+                tracks,
+                current_id,
+                is_playing,
+                compact,
+                artwork,
+                accent,
+                time,
+                lang,
+            ) {
+                if let Some(track) = tracks.get(idx) {
+                    action.apply_track_action(track, r, || (idx, tracks.to_vec()));
                 }
             }
             ui.add_space(20.0);

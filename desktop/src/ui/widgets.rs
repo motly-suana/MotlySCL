@@ -751,6 +751,82 @@ pub struct TrackRowAction {
     pub copy_link: bool,
 }
 
+impl TrackRowAction {
+    pub fn any_triggered(&self) -> bool {
+        self.play
+            || self.play_next
+            || self.toggle_like
+            || self.enqueue
+            || self.remove
+            || self.move_up
+            || self.move_down
+            || self.open_artist.is_some()
+            || self.copy_link
+    }
+}
+
+/// Shared right-click context menu for both List rows (`track_row_with_repost`)
+/// and Web-style Grid cards (`track_grid_card`).
+fn render_track_context_menu(
+    resp: &egui::Response,
+    track: &Track,
+    show_remove: bool,
+    lang: Language,
+    act: &mut TrackRowAction,
+) {
+    let s = tr(lang);
+    resp.context_menu(|ui| {
+        ui.set_min_width(188.0);
+        if ui.button(s.ctx_play_now).clicked() {
+            act.play = true;
+            ui.close();
+        }
+        if ui.button(s.ctx_play_next).clicked() {
+            act.play_next = true;
+            ui.close();
+        }
+        if show_remove {
+            if ui.button(s.ctx_move_up).clicked() {
+                act.move_up = true;
+                ui.close();
+            }
+            if ui.button(s.ctx_move_down).clicked() {
+                act.move_down = true;
+                ui.close();
+            }
+            if ui.button(s.remove_from_queue_tip).clicked() {
+                act.remove = true;
+                ui.close();
+            }
+        } else if ui.button(s.add_to_queue_tip).clicked() {
+            act.enqueue = true;
+            ui.close();
+        }
+        ui.separator();
+        let like_lbl = if track.liked {
+            s.unlike_track_tip
+        } else {
+            s.like_track_tip
+        };
+        if ui.button(like_lbl).clicked() {
+            act.toggle_like = true;
+            ui.close();
+        }
+        if let Some(aid) = track.artist_id.filter(|&id| id > 0) {
+            if ui.button(s.ctx_view_artist).clicked() {
+                act.open_artist = Some(aid);
+                ui.close();
+            }
+        }
+        if track.permalink_url.as_deref().is_some_and(|u| !u.is_empty())
+            && ui.button(s.ctx_copy_link).clicked()
+        {
+            act.copy_link = true;
+            ui.close();
+        }
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn track_row(
     ui: &mut Ui,
@@ -1123,56 +1199,7 @@ pub fn track_row_with_repost(
     if row_resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    row_resp.context_menu(|ui| {
-        ui.set_min_width(188.0);
-        if ui.button(s.ctx_play_now).clicked() {
-            act.play = true;
-            ui.close();
-        }
-        if ui.button(s.ctx_play_next).clicked() {
-            act.play_next = true;
-            ui.close();
-        }
-        if show_remove {
-            if ui.button(s.ctx_move_up).clicked() {
-                act.move_up = true;
-                ui.close();
-            }
-            if ui.button(s.ctx_move_down).clicked() {
-                act.move_down = true;
-                ui.close();
-            }
-            if ui.button(s.remove_from_queue_tip).clicked() {
-                act.remove = true;
-                ui.close();
-            }
-        } else if ui.button(s.add_to_queue_tip).clicked() {
-            act.enqueue = true;
-            ui.close();
-        }
-        ui.separator();
-        let like_lbl = if track.liked {
-            s.unlike_track_tip
-        } else {
-            s.like_track_tip
-        };
-        if ui.button(like_lbl).clicked() {
-            act.toggle_like = true;
-            ui.close();
-        }
-        if let Some(aid) = track.artist_id.filter(|&id| id > 0) {
-            if ui.button(s.ctx_view_artist).clicked() {
-                act.open_artist = Some(aid);
-                ui.close();
-            }
-        }
-        if track.permalink_url.as_deref().is_some_and(|u| !u.is_empty())
-            && ui.button(s.ctx_copy_link).clicked()
-        {
-            act.copy_link = true;
-            ui.close();
-        }
-    });
+    render_track_context_menu(&row_resp, track, show_remove, lang, &mut act);
 
     act
 }
@@ -1594,34 +1621,8 @@ pub fn track_grid_card(
         );
     }
 
-    // Right-click context menu matching track_row
-    card_resp.context_menu(|ui| {
-        ui.set_min_width(180.0);
-        if ui.button(s.ctx_play_now).clicked() {
-            act.play = true;
-            ui.close();
-        }
-        if ui.button(s.ctx_play_next).clicked() {
-            act.play_next = true;
-            ui.close();
-        }
-        if ui.button(s.add_to_queue_tip).clicked() {
-            act.enqueue = true;
-            ui.close();
-        }
-        if let Some(aid) = track.artist_id.filter(|&id| id > 0) {
-            if ui.button(s.ctx_view_artist).clicked() {
-                act.open_artist = Some(aid);
-                ui.close();
-            }
-        }
-        if track.permalink_url.as_deref().is_some_and(|u| !u.is_empty())
-            && ui.button(s.ctx_copy_link).clicked()
-        {
-            act.copy_link = true;
-            ui.close();
-        }
-    });
+    // Right-click context menu shared with track_row
+    render_track_context_menu(&card_resp, track, false, lang, &mut act);
 
     if card_resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
         && !heart_resp.clicked()
@@ -1637,7 +1638,7 @@ pub fn track_grid_card(
 #[allow(clippy::too_many_arguments)]
 pub fn render_track_grid(
     ui: &mut Ui,
-    id_prefix: &'static str,
+    id_prefix: impl std::hash::Hash + Copy,
     tracks: &[Track],
     repost_badges: Option<&[Option<&str>]>,
     current_id: Option<u64>,
@@ -1672,13 +1673,7 @@ pub fn render_track_grid(
                     time,
                     lang,
                 );
-                if r.play
-                    || r.play_next
-                    || r.toggle_like
-                    || r.enqueue
-                    || r.open_artist.is_some()
-                    || r.copy_link
-                {
+                if r.any_triggered() {
                     hit = Some((idx, r));
                 }
             }
@@ -1686,6 +1681,50 @@ pub fn render_track_grid(
         ui.add_space(gap);
     }
 
+    hit
+}
+
+/// Renders a slice of tracks using either the Web-style Grid layout or compact List rows,
+/// returning the first triggered `(index, TrackRowAction)` if any user action occurred.
+#[allow(clippy::too_many_arguments)]
+pub fn render_tracks_in_layout(
+    ui: &mut Ui,
+    id_prefix: impl std::hash::Hash + Copy,
+    layout: TrackLayout,
+    tracks: &[Track],
+    current_id: Option<u64>,
+    is_playing: bool,
+    compact: bool,
+    artwork: &mut ArtworkCache,
+    accent: Color32,
+    time: f64,
+    lang: Language,
+) -> Option<(usize, TrackRowAction)> {
+    if layout == TrackLayout::Grid {
+        return render_track_grid(
+            ui, id_prefix, tracks, None, current_id, is_playing, artwork, accent, time, lang,
+        );
+    }
+    let mut hit: Option<(usize, TrackRowAction)> = None;
+    for (idx, track) in tracks.iter().enumerate() {
+        let r = track_row(
+            ui,
+            (id_prefix, idx, track.id),
+            idx,
+            track,
+            current_id == Some(track.id),
+            is_playing,
+            false,
+            compact,
+            artwork,
+            accent,
+            time,
+            lang,
+        );
+        if r.any_triggered() {
+            hit = Some((idx, r));
+        }
+    }
     hit
 }
 
@@ -1829,56 +1868,20 @@ pub fn render_playlist_detail(
         .id_salt(("motly_pl_tracks", pl.id))
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            if *track_layout == TrackLayout::Grid {
-                if let Some((i, r)) = render_track_grid(
-                    ui,
-                    "pl_grid_t",
-                    &pl.tracks,
-                    None,
-                    current_id,
-                    is_playing,
-                    artwork,
-                    accent,
-                    time,
-                    lang,
-                ) {
-                    if let Some(t) = pl.tracks.get(i) {
-                        if r.play {
-                            act.play_track_at = Some((i, pl.tracks.clone()));
-                        }
-                        if r.toggle_like {
-                            act.toggle_like = Some((t.id, !t.liked));
-                        }
-                        if r.enqueue {
-                            act.enqueue_track = Some(t.clone());
-                        }
-                        if r.play_next {
-                            act.play_next_track = Some(t.clone());
-                        }
-                        if r.copy_link {
-                            act.copy_track_link = t.permalink_url.clone();
-                        }
-                        if let Some(aid) = r.open_artist {
-                            act.open_artist = Some(aid);
-                        }
-                    }
-                }
-            } else {
-                for (i, t) in pl.tracks.iter().enumerate() {
-                    let r = track_row(
-                        ui,
-                        ("pl_t", pl.id, i, t.id),
-                        i,
-                        t,
-                        current_id == Some(t.id),
-                        is_playing,
-                        false,
-                        compact,
-                        artwork,
-                        accent,
-                        time,
-                        lang,
-                    );
+            if let Some((i, r)) = render_tracks_in_layout(
+                ui,
+                ("pl_t", pl.id),
+                *track_layout,
+                &pl.tracks,
+                current_id,
+                is_playing,
+                compact,
+                artwork,
+                accent,
+                time,
+                lang,
+            ) {
+                if let Some(t) = pl.tracks.get(i) {
                     if r.play {
                         act.play_track_at = Some((i, pl.tracks.clone()));
                     }
