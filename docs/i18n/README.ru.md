@@ -153,7 +153,7 @@ irm https://motlysuana.org/install.ps1 | iex
 - **Без телеметрии и аналитики:** Нет сбора статистики, отправки отчётов о сбоях или фоновых загрузчиков.
 - **Шифрование локальных токенов:** Учётные данные никогда не записываются в `config.json` открытым текстом.
 - **Изоляция опциональных модулей:** Тексты (`lrclib.net`), импорт плейлистов (строгий белый список публичных сайтов), Discord Rich Presence (локальный IPC) и LAN Cast/DLNA никогда не получают ваши токены SoundCloud.
-- **Проверяемые сборки и автоаудит безопасности:** GitHub Build Provenance Attestations (`gh attestation verify`), автоматическое сканирование релизов в VirusTotal, CodeQL (`rust` + `actions`), RustSec, Gitleaks, OpenSSF Scorecard и Dependabot.
+- **Проверяемые сборки и автоаудит безопасности:** GitHub Build Provenance Attestations (`gh attestation verify`), автоматическое сканирование релизов в VirusTotal, CodeQL (`rust` + `actions`), RustSec, Gitleaks и Dependabot.
 
 ---
 

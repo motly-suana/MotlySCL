@@ -6,7 +6,7 @@ All notable changes to **MotlySCL** are summarized below. Detailed bilingual rel
 
 - **Security & Supply-Chain Hardening:**
   - Added GitHub Build Provenance Attestations (`actions/attest-build-provenance`) and automated VirusTotal scanning to the release pipeline (`.github/workflows/release.yml`), with preservation in `release-notes.yml`.
-  - Added automated security scanning workflows: RustSec dependency advisory audit + Gitleaks secret scanning (`.github/workflows/security.yml`), CodeQL static analysis for `actions` & `rust` (`.github/workflows/codeql.yml`), OpenSSF Scorecard (`.github/workflows/scorecard.yml`), and weekly Dependabot updates (`.github/dependabot.yml`).
+  - Added automated security scanning workflows: RustSec dependency advisory audit + Gitleaks secret scanning (`.github/workflows/security.yml`), CodeQL static analysis for `actions` & `rust` (`.github/workflows/codeql.yml`), and weekly Dependabot updates (`.github/dependabot.yml`, minor/patch + security updates).
   - Added manual 2-step SignPath Foundation test-signing dry-run workflow (`.github/workflows/signpath-test.yml`).
   - Removed the Firefox `cookies.sqlite` browser profile scanner so MotlySCL never reads browser cookie databases.
   - Cleaned unused Cargo dependencies (`rustls-pki-types`, `tokio/process`, `getrandom 0.2`), migrated Linux Secret Service to `keyring-core` + `zbus-secret-service-keyring-store` (eliminating duplicate `zbus 3` stack), unified `tray-icon 0.28` across all three OSes, and bumped `windows-sys 0.61`, `souvlaki 0.9.3`, and `rustls 0.23.48`.

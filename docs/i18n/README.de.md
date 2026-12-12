@@ -153,7 +153,7 @@ Vollständige Richtlinien: [Datenschutz](../../PRIVACY.md) · [Nutzungsbedingung
 - **Keine Telemetrie oder Analyse:** Kein Tracking, keine Absturzberichte an Server, keine stillen Auto-Downloader.
 - **Verschlüsselte lokale Zugangsdaten:** Gespeicherte Tokens landen niemals im Klartext in `config.json`.
 - **Isolierte Zusatzfunktionen:** Songtexte (`lrclib.net`), Playlist-Import (strikt erlaubte öffentliche Musik-Domains), Discord Rich Presence (lokales IPC) und LAN-Cast/DLNA erhalten niemals deine SoundCloud-Zugangsdaten.
-- **Verifizierbare Builds & automatische Audits:** GitHub Build Provenance Attestations (`gh attestation verify`), automatische VirusTotal-Scans pro Release sowie CodeQL (`rust` + `actions`), RustSec, Gitleaks, OpenSSF Scorecard und Dependabot.
+- **Verifizierbare Builds & automatische Audits:** GitHub Build Provenance Attestations (`gh attestation verify`), automatische VirusTotal-Scans pro Release sowie CodeQL (`rust` + `actions`), RustSec, Gitleaks und Dependabot.
 
 ---
 

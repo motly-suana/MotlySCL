@@ -156,7 +156,7 @@ Full policy: [Privacy Policy](PRIVACY.md) · [Terms of Use](TERMS.md) · [Securi
 - **No telemetry or analytics:** No usage tracking, no crash uploaders, no background auto-downloaders.
 - **Encrypted local credentials:** Saved credentials are never written to `config.json` in plaintext.
 - **Isolated optional features:** Lyrics (`lrclib.net`), playlist import (strictly allowlisted public music URLs), Discord Rich Presence (local IPC), and LAN Cast/DLNA never receive your SoundCloud credentials.
-- **Verifiable builds & continuous audits:** Release binaries are built with `--locked` dependencies and SHA-pinned GitHub Actions, backed by **GitHub Build Provenance Attestations** (`gh attestation verify <file> --owner motly-suana`), automated **VirusTotal** scans on release artifacts, **CodeQL** (`rust` + `actions`), **RustSec** advisory checks, **Gitleaks**, **OpenSSF Scorecard**, and weekly **Dependabot** updates.
+- **Verifiable builds & continuous audits:** Release binaries are built with `--locked` dependencies and SHA-pinned GitHub Actions, backed by **GitHub Build Provenance Attestations** (`gh attestation verify <file> --owner motly-suana`), automated **VirusTotal** scans on release artifacts, **CodeQL** (`rust` + `actions`), **RustSec** advisory checks, **Gitleaks**, and weekly **Dependabot** updates.
 
 ---
 
@@ -201,7 +201,7 @@ Free code signing provided by [SignPath.io](https://signpath.io/), certificate b
 ## Roadmap
 
 - [x] **v1.7:** Windows DPAPI & Linux Secret Service credential storage, Linux AppImage (`MPRIS`, tray), Discover charts, Radio, synced lyrics, playlist importer, 6 themes, Floating Miniplayer, update checker.
-- [x] **v1.8:** macOS Universal `.dmg`/`.zip` (Apple Silicon + Intel), Discord Rich Presence, Google Cast & DLNA speakers, 16 Performance toggles (including Playback Progress Resume), local Motly Wrapped PNG receipt export, Windows per-user Inno Setup + Scoop/Winget & Linux `.deb`/`.rpm` packaging, lower startup & open-window RAM footprint, full album hydration, on-demand Following Feed, 6 UI languages + Arabic RTL shaping, YouTube playlist import, local history & library cache, `mmap` system fonts, GitHub Build Attestations, automated VirusTotal & CodeQL/RustSec/Scorecard CI.
+- [x] **v1.8:** macOS Universal `.dmg`/`.zip` (Apple Silicon + Intel), Discord Rich Presence, Google Cast & DLNA speakers, 16 Performance toggles (including Playback Progress Resume), local Motly Wrapped PNG receipt export, Windows per-user Inno Setup + Scoop/Winget & Linux `.deb`/`.rpm` packaging, lower startup & open-window RAM footprint, full album hydration, on-demand Following Feed, 6 UI languages + Arabic RTL shaping, YouTube playlist import, local history & library cache, `mmap` system fonts, GitHub Build Attestations, automated VirusTotal & CodeQL/RustSec/Gitleaks CI.
 - [ ] **Next:** Remappable global hotkeys, drag-and-drop playlist ordering & pinned playlists, local audio files + mixset cue points, and Homebrew Cask / AUR distribution.
 
 ---

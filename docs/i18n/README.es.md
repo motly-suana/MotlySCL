@@ -153,7 +153,7 @@ Política completa: [Privacidad](../../PRIVACY.md) · [Términos de uso](../../T
 - **Sin telemetría ni analíticas:** Sin rastreadores, sin envío de volcados de fallo ni descargas automáticas en segundo plano.
 - **Credenciales locales cifradas:** Los tokens nunca se escriben en texto plano en `config.json`.
 - **Funciones opcionales aisladas:** Letras (`lrclib.net`), importación de playlists (solo dominios públicos permitidos), Discord Rich Presence (IPC local) y Cast/DLNA en LAN nunca reciben tus credenciales de SoundCloud.
-- **Compilaciones verificables y auditorías automáticas:** GitHub Build Provenance Attestations (`gh attestation verify`), escaneos automáticos de VirusTotal en cada release, CodeQL (`rust` + `actions`), RustSec, Gitleaks, OpenSSF Scorecard y Dependabot.
+- **Compilaciones verificables y auditorías automáticas:** GitHub Build Provenance Attestations (`gh attestation verify`), escaneos automáticos de VirusTotal en cada release, CodeQL (`rust` + `actions`), RustSec, Gitleaks y Dependabot.
 
 ---
 

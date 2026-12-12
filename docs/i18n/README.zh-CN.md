@@ -153,7 +153,7 @@ irm https://motlysuana.org/install.ps1 | iex
 - **无遥测、无分析：** 不采集使用数据，不上传崩溃日志，不后台静默下载更新。
 - **本地凭据加密：** 令牌绝不会以明文形式写入 `config.json`。
 - **可选功能完全隔离：** 歌词（`lrclib.net`）、歌单导入（仅限公开音乐域名白名单）、Discord Rich Presence（本地 IPC）和局域网 Cast/DLNA 绝不接收您的 SoundCloud 凭据。
-- **可验证构建与自动安全审计：** 发行版均附带 GitHub Build Provenance Attestations（`gh attestation verify`）和自动 VirusTotal 扫描报告，CI 持续运行 CodeQL（`rust` + `actions`）、RustSec、Gitleaks、OpenSSF Scorecard 与 Dependabot。
+- **可验证构建与自动安全审计：** 发行版均附带 GitHub Build Provenance Attestations（`gh attestation verify`）和自动 VirusTotal 扫描报告，CI 持续运行 CodeQL（`rust` + `actions`）、RustSec、Gitleaks 与 Dependabot。
 
 ---
 

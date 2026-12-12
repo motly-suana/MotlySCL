@@ -156,7 +156,7 @@ Chi tiết đầy đủ: [Chính sách Quyền riêng tư](PRIVACY.md) · [Đi�
 - **Không telemetry, không quảng cáo:** Không SDK theo dõi, không tự gửi crash dump, không tự tải bản cập nhật ngầm.
 - **Bảo vệ thông tin đăng nhập trên máy:** Token không bao giờ được lưu dạng văn bản thuần trong `config.json`.
 - **Tách biệt hoàn toàn các tích hợp tùy chọn:** Lời bài hát (`lrclib.net`), nhập playlist (chỉ các tên miền nhạc công khai trong allowlist), Discord Rich Presence (IPC cục bộ) và Cast/DLNA mạng LAN không bao giờ nhận thông tin xác thực SoundCloud của bạn.
-- **Bản dựng kiểm chứng được & quét bảo mật tự động:** Toàn bộ bản phát hành build với `--locked` trên GitHub Actions khóa cứng SHA, có **GitHub Build Provenance Attestations** (`gh attestation verify <file> --owner motly-suana`), tự động quét **VirusTotal**, cùng **CodeQL** (`rust` + `actions`), **RustSec**, **Gitleaks**, **OpenSSF Scorecard** và **Dependabot** hàng tuần.
+- **Bản dựng kiểm chứng được & quét bảo mật tự động:** Toàn bộ bản phát hành build với `--locked` trên GitHub Actions khóa cứng SHA, có **GitHub Build Provenance Attestations** (`gh attestation verify <file> --owner motly-suana`), tự động quét **VirusTotal**, cùng **CodeQL** (`rust` + `actions`), **RustSec**, **Gitleaks** và **Dependabot** hàng tuần.
 
 ---
 
@@ -201,7 +201,7 @@ Free code signing provided by [SignPath.io](https://signpath.io/), certificate b
 ## Lộ trình phát triển
 
 - [x] **v1.7:** Mã hóa Windows DPAPI & Linux Secret Service, Linux AppImage (`MPRIS`, tray), Discover, Radio, lời bài hát đồng bộ, nhập playlist, 6 giao diện, Miniplayer, kiểm tra cập nhật.
-- [x] **v1.8:** macOS Universal `.dmg`/`.zip` (Apple Silicon + Intel), Discord Rich Presence, loa Google Cast & DLNA, 16 công tắc Hiệu năng (gồm nhớ mốc nghe tiếp), xuất thẻ Motly Wrapped PNG cục bộ, đóng gói Windows Inno Setup per-user + Scoop/Winget & Linux `.deb`/`.rpm`, tối ưu đỉnh RAM khởi động & nạp đủ bài trong Album, bảng tin Đang theo dõi theo nhu cầu, 6 ngôn ngữ + chữ Ả Rập RTL, nhập playlist YouTube, lịch sử & bộ đệm thư viện cục bộ, nạp font hệ thống bằng `mmap`, GitHub Build Attestations, tự động quét VirusTotal và CI bảo mật CodeQL/RustSec/Scorecard.
+- [x] **v1.8:** macOS Universal `.dmg`/`.zip` (Apple Silicon + Intel), Discord Rich Presence, loa Google Cast & DLNA, 16 công tắc Hiệu năng (gồm nhớ mốc nghe tiếp), xuất thẻ Motly Wrapped PNG cục bộ, đóng gói Windows Inno Setup per-user + Scoop/Winget & Linux `.deb`/`.rpm`, tối ưu đỉnh RAM khởi động & nạp đủ bài trong Album, bảng tin Đang theo dõi theo nhu cầu, 6 ngôn ngữ + chữ Ả Rập RTL, nhập playlist YouTube, lịch sử & bộ đệm thư viện cục bộ, nạp font hệ thống bằng `mmap`, GitHub Build Attestations, tự động quét VirusTotal và CI bảo mật CodeQL/RustSec/Gitleaks.
 - [ ] **Tiếp theo:** Phím tắt toàn cục tùy chỉnh, kéo thả sắp xếp & ghim playlist, phát file nhạc cục bộ + đánh dấu cue cho mixset, và phân phối qua Homebrew Cask / AUR.
 
 ---
