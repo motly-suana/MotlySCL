@@ -449,13 +449,16 @@ pub struct AppConfig {
     /// Per-track YouTube-style resume timestamps (~4.8 KB RAM max; ON by default, OFF in Ultra-Lite).
     #[serde(default = "default_true")]
     pub enable_playback_progress: bool,
+    /// Per-track timestamp bookmarks / chapters for long mixes (stored in local bookmarks.json; ON by default, OFF in Ultra-Lite).
+    #[serde(default = "default_true")]
+    pub enable_bookmarks: bool,
 
     // Discord Rich Presence
     #[serde(default)]
     pub discord_client_id: Option<String>,
 }
 
-pub const PERF_FEATURE_COUNT: usize = 16;
+pub const PERF_FEATURE_COUNT: usize = 17;
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
@@ -490,6 +493,7 @@ impl AppConfig {
         self.enable_wifi_cast = false;
         self.enable_discord_rpc = false;
         self.enable_playback_progress = false;
+        self.enable_bookmarks = false;
     }
 
     pub fn restore_all_features(&mut self) {
@@ -509,6 +513,7 @@ impl AppConfig {
         self.enable_wifi_cast = true;
         self.enable_discord_rpc = true;
         self.enable_playback_progress = true;
+        self.enable_bookmarks = true;
     }
 
     pub fn disabled_feature_count(&self) -> usize {
@@ -529,6 +534,7 @@ impl AppConfig {
             !self.enable_wifi_cast,
             !self.enable_discord_rpc,
             !self.enable_playback_progress,
+            !self.enable_bookmarks,
         ]
         .into_iter()
         .filter(|&off| off)
@@ -589,6 +595,7 @@ impl Default for AppConfig {
             enable_wifi_cast: true,
             enable_discord_rpc: true,
             enable_playback_progress: true,
+            enable_bookmarks: true,
             discord_client_id: None,
         }
     }
@@ -1748,6 +1755,7 @@ mod tests {
         assert!(!reloaded.enable_playlist_import);
         assert!(!reloaded.enable_wifi_cast);
         assert!(!reloaded.enable_discord_rpc);
+        assert!(!reloaded.enable_bookmarks);
         assert!(reloaded.is_ultra_lite());
 
         let id_22 = "1234567890123456789012";
@@ -1824,6 +1832,28 @@ mod tests {
 
         cfg.restore_all_features();
         assert!(cfg.enable_playback_progress);
+        assert!(cfg.enable_bookmarks);
+        assert_eq!(cfg.disabled_feature_count(), 0);
+    }
+
+    #[test]
+    fn bookmarks_toggle_defaults_on_turns_off_in_ultra_lite_and_persists() {
+        let mut cfg = AppConfig::default();
+        assert!(cfg.enable_bookmarks);
+        assert_eq!(cfg.disabled_feature_count(), 0);
+
+        cfg.enable_bookmarks = false;
+        let json = serde_json::to_string(&cfg).unwrap();
+        let parsed = AppConfig::parse_from_str(&json).unwrap();
+        assert!(!parsed.enable_bookmarks);
+        assert_eq!(parsed.disabled_feature_count(), 1);
+
+        cfg.apply_ultra_lite();
+        assert!(!cfg.enable_bookmarks);
+        assert!(cfg.is_ultra_lite());
+
+        cfg.restore_all_features();
+        assert!(cfg.enable_bookmarks);
         assert_eq!(cfg.disabled_feature_count(), 0);
     }
 

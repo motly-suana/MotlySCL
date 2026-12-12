@@ -53,6 +53,8 @@ pub const LUCIDE_CAST: &str =
     "M2 8V6a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-6M2 12a9 9 0 0 1 8 8M2 16a5 5 0 0 1 4 4M2 20h.01";
 pub const LUCIDE_RSS: &str =
     "M4 11a9 9 0 0 1 9 9M4 4a16 16 0 0 1 16 16M5 19a1 1 0 1 0 0.01 0";
+pub const LUCIDE_BOOKMARK: &str = "M19 21l-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z";
+pub const LUCIDE_EDIT: &str = "M12 20h9M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4z";
 
 // ── SVG Path Flattening + 4× Supersampled Coverage Rasterizer ─────────────────
 

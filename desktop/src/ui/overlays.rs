@@ -10,13 +10,14 @@ use egui::{
 
 use crate::audio::eq::PRESETS;
 use crate::audio::SleepTimerStatus;
+use crate::bookmarks::{active_bookmark_at, format_timestamp_ms, TrackBookmark};
 use crate::cast::{CastConnectionState, CastDevice};
 use crate::config::{AppConfig, TransitionMode};
 use crate::i18n::{eq_preset_label, sleep_remaining_label, tr, Language};
 use crate::models::Track;
 use crate::ui::icons::{
-    paint_lucide, LUCIDE_CAST, LUCIDE_CHECK, LUCIDE_REFRESH, LUCIDE_SHUFFLE, LUCIDE_SPEAKER,
-    LUCIDE_TRASH, LUCIDE_X,
+    paint_lucide, LUCIDE_BOOKMARK, LUCIDE_CAST, LUCIDE_CHECK, LUCIDE_COPY, LUCIDE_EDIT,
+    LUCIDE_REFRESH, LUCIDE_SHUFFLE, LUCIDE_SPEAKER, LUCIDE_TRASH, LUCIDE_X,
 };
 use crate::ui::player_bar::PLAYER_BAR_HEIGHT;
 use crate::ui::settings_view::setting_toggle_row;
@@ -776,6 +777,7 @@ pub fn render_shortcuts_modal(
                     ("Lăn chuột lên thanh âm lượng", "Tăng / Giảm âm lượng ±5%"),
                     ("Ctrl + V", "Dán & mở thẳng link SoundCloud"),
                     ("Chuột phải vào bài hát", "Phát tiếp theo, Đẩy lên/xuống, Sao chép link"),
+                    ("B  hoặc  Ctrl + B", "Đánh dấu mốc nhạc (hoặc chuột phải thanh nhạc)"),
                     ("Ctrl + M", "Bật / Tắt Miniplayer nổi"),
                     ("Ctrl + + / - / 0", "Phóng to / Thu nhỏ giao diện"),
                     ("Esc", "Đóng cửa sổ nổi / Now Playing"),
@@ -789,6 +791,7 @@ pub fn render_shortcuts_modal(
                     ("Mausrad auf Lautstärke", "Lautstärke ±5%"),
                     ("Ctrl + V", "SoundCloud-Link einfügen & öffnen"),
                     ("Rechtsklick auf Titel", "Als Nächstes, Verschieben, Link kopieren"),
+                    ("B  oder  Ctrl + B", "Zeitmarken öffnen (oder Rechtsklick Zeitleiste)"),
                     ("Ctrl + M", "Miniplayer ein-/ausblenden"),
                     ("Ctrl + + / - / 0", "Zoom vergrößern / verkleinern / zurücksetzen"),
                     ("Esc", "Overlay / Aktuelle Wiedergabe schließen"),
@@ -802,6 +805,7 @@ pub fn render_shortcuts_modal(
                     ("Колёсико на громкости", "Громкость ±5%"),
                     ("Ctrl + V", "Вставить и открыть ссылку SoundCloud"),
                     ("ПКМ по треку", "Следующим, Переместить, Копировать ссылку"),
+                    ("B  или  Ctrl + B", "Метки трека (или ПКМ по полосе прогресса)"),
                     ("Ctrl + M", "Переключить мини-плеер"),
                     ("Ctrl + + / - / 0", "Масштаб интерфейса"),
                     ("Esc", "Закрыть окно / Экран плеера"),
@@ -815,6 +819,7 @@ pub fn render_shortcuts_modal(
                     ("Rueda en volumen", "Ajustar volumen ±5%"),
                     ("Ctrl + V", "Pegar y abrir enlace de SoundCloud"),
                     ("Clic derecho en pista", "Siguiente, Subir/Bajar, Copiar enlace"),
+                    ("B  o  Ctrl + B", "Marcadores (o clic derecho en la barra)"),
                     ("Ctrl + M", "Alternar minireproductor flotante"),
                     ("Ctrl + + / - / 0", "Zoom de interfaz"),
                     ("Esc", "Cerrar ventana / Reproduciendo"),
@@ -828,6 +833,7 @@ pub fn render_shortcuts_modal(
                     ("在音量条上滚动滚轮", "调节音量 ±5%"),
                     ("Ctrl + V", "粘贴并直接打开 SoundCloud 链接"),
                     ("右键点击曲目", "下一首播放、上下移动、复制链接"),
+                    ("B  或  Ctrl + B", "打开时间书签（或右键点击进度条）"),
                     ("Ctrl + M", "切换悬浮迷你播放器"),
                     ("Ctrl + + / - / 0", "界面缩放 / 重置"),
                     ("Esc", "关闭弹窗 / 正在播放界面"),
@@ -841,6 +847,7 @@ pub fn render_shortcuts_modal(
                     ("Scroll on Volume slider", "Adjust volume ±5%"),
                     ("Ctrl + V", "Paste & open SoundCloud URL"),
                     ("Right-click any track", "Play Next, Move Up/Down, Copy Link"),
+                    ("B  or  Ctrl + B", "Track bookmarks (or right-click seekbar)"),
                     ("Ctrl + M", "Toggle Floating Miniplayer"),
                     ("Ctrl + + / - / 0", "UI Zoom in / out / reset"),
                     ("Esc", "Dismiss overlay / close Now Playing"),
@@ -1204,6 +1211,569 @@ pub fn render_cast_popover(
 
     if panel_rect.width() > 10.0 {
         let bg_layer = egui::LayerId::new(Order::Middle, Id::new("motly_cast_glass_bg"));
+        let p = ctx.layer_painter(bg_layer);
+        paint_liquid_glass_panel(&p, panel_rect, 18, 224, props.dominant_tint, true);
+    }
+    if !act.close && panel_rect.width() > 10.0 && clicked_outside_panel(ctx, panel_rect) {
+        act.close = true;
+    }
+
+    act
+}
+
+#[derive(Default)]
+pub struct BookmarksPopoverState {
+    pub time_input: String,
+    pub label_input: String,
+    pub anchor_x: Option<f32>,
+    pub focus_label_once: bool,
+    pub paste_mode: bool,
+    pub paste_input: String,
+    pub focus_paste_once: bool,
+    pub editing_time_ms: Option<u32>,
+    pub edit_buf: String,
+    pub focus_edit_once: bool,
+}
+
+impl BookmarksPopoverState {
+    pub fn open_at(&mut self, secs: f64, anchor_x: Option<f32>) {
+        let ms = (secs.max(0.0) * 1000.0).round().min(u32::MAX as f64) as u32;
+        self.time_input = format_timestamp_ms(ms);
+        self.label_input.clear();
+        self.anchor_x = anchor_x;
+        self.focus_label_once = true;
+        self.paste_mode = false;
+        self.paste_input.clear();
+        self.editing_time_ms = None;
+        self.edit_buf.clear();
+    }
+
+    pub fn clear_transient(&mut self) {
+        self.label_input.clear();
+        self.paste_input.clear();
+        self.edit_buf.clear();
+        self.paste_mode = false;
+        self.editing_time_ms = None;
+        self.focus_label_once = false;
+        self.focus_paste_once = false;
+        self.focus_edit_once = false;
+    }
+}
+
+pub struct BookmarksPopoverProps<'a> {
+    pub track_title: &'a str,
+    pub current_pos_secs: f64,
+    pub bookmarks: &'a [TrackBookmark],
+    pub state: &'a mut BookmarksPopoverState,
+    pub accent: Color32,
+    pub dominant_tint: Color32,
+    pub lang: Language,
+}
+
+#[derive(Default)]
+pub struct BookmarksPopoverAction {
+    pub close: bool,
+    pub add: Option<(String, String)>,
+    pub seek_secs: Option<f64>,
+    pub rename: Option<(u32, String)>,
+    pub remove_time_ms: Option<u32>,
+    pub clear_all: bool,
+    pub import_tracklist: Option<String>,
+    pub copy_tracklist: bool,
+}
+
+pub fn render_bookmarks_popover(
+    ctx: &egui::Context,
+    props: BookmarksPopoverProps<'_>,
+) -> BookmarksPopoverAction {
+    let mut act = BookmarksPopoverAction::default();
+    let s = tr(props.lang);
+    let screen = ctx.content_rect();
+    let pop_w = (screen.width() - 32.0).clamp(296.0, 396.0);
+    let max_h = (screen.height() - PLAYER_BAR_HEIGHT - TITLEBAR_HEIGHT - 24.0).clamp(250.0, 480.0);
+
+    let area = Area::new(Id::new("motly_bookmarks_popover"))
+        .order(Order::Foreground)
+        .constrain_to(screen);
+    let area = if let Some(ax) = props.state.anchor_x {
+        let left_x = (ax - pop_w * 0.5).clamp(16.0, (screen.width() - pop_w - 16.0).max(16.0));
+        area.anchor(Align2::LEFT_BOTTOM, vec2(left_x, -(PLAYER_BAR_HEIGHT + 8.0)))
+    } else {
+        area.anchor(Align2::RIGHT_BOTTOM, vec2(-16.0, -(PLAYER_BAR_HEIGHT + 8.0)))
+    };
+
+    let mut panel_rect = Rect::NOTHING;
+    area.show(ctx, |ui| {
+        ui.set_max_width(pop_w);
+        ui.set_max_height(max_h);
+        let frame = egui::Frame::NONE
+            .fill(Color32::TRANSPARENT)
+            .inner_margin(egui::Margin::same(16));
+        let resp = frame.show(ui, |ui| {
+            let inner_w = pop_w - 32.0;
+            ui.set_width(inner_w);
+
+            // Header
+            ui.horizontal(|ui| {
+                let (ir, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                paint_lucide(
+                    ui.ctx(),
+                    ui.painter(),
+                    LUCIDE_BOOKMARK,
+                    ir.center(),
+                    15.5,
+                    props.accent,
+                );
+                ui.label(
+                    egui::RichText::new(s.bookmarks_title)
+                        .font(bold(15.0))
+                        .color(TEXT_PRIMARY),
+                );
+                if !props.bookmarks.is_empty() {
+                    ui.label(
+                        egui::RichText::new(format!("({})", props.bookmarks.len()))
+                            .font(semibold(12.0))
+                            .color(props.accent),
+                    );
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (xr, xresp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+                    let xresp = xresp.on_hover_cursor(CursorIcon::PointingHand);
+                    if xresp.hovered() {
+                        ui.painter().circle_filled(xr.center(), 12.0, glass(0.14));
+                    }
+                    paint_lucide(
+                        ui.ctx(),
+                        ui.painter(),
+                        LUCIDE_X,
+                        xr.center(),
+                        14.0,
+                        TEXT_SECONDARY,
+                    );
+                    if xresp.clicked() {
+                        act.close = true;
+                    }
+                });
+            });
+
+            // Subtitle (current track title)
+            let (title_r, _) = ui.allocate_exact_size(vec2(inner_w, 16.0), Sense::hover());
+            text_elided(
+                ui,
+                title_r.min,
+                props.track_title,
+                regular(11.5),
+                TEXT_MUTED,
+                inner_w,
+            );
+            ui.add_space(6.0);
+
+            // Quick-add form: [timestamp] [Now] [label...] [Add]
+            let mut submit_add = false;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let time_resp = ui.add(
+                    egui::TextEdit::singleline(&mut props.state.time_input)
+                        .id_salt("motly_bm_time_in")
+                        .desired_width(60.0)
+                        .char_limit(12)
+                        .hint_text(s.bookmarks_time_hint),
+                );
+                if time_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    submit_add = true;
+                }
+
+                if chip_toggle(ui, s.bookmarks_now_btn, false, props.accent).clicked() {
+                    let ms = (props.current_pos_secs.max(0.0) * 1000.0)
+                        .round()
+                        .min(u32::MAX as f64) as u32;
+                    props.state.time_input = format_timestamp_ms(ms);
+                }
+
+                let label_w = (ui.available_width() - 62.0).max(90.0);
+                let label_resp = ui.add(
+                    egui::TextEdit::singleline(&mut props.state.label_input)
+                        .id_salt("motly_bm_label_in")
+                        .desired_width(label_w)
+                        .char_limit(80)
+                        .hint_text(s.bookmarks_label_hint),
+                );
+                if props.state.focus_label_once {
+                    label_resp.request_focus();
+                    props.state.focus_label_once = false;
+                }
+                if label_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    submit_add = true;
+                }
+
+                if pill_button(ui, s.bookmarks_add_btn, true, props.accent).clicked() {
+                    submit_add = true;
+                }
+            });
+            if submit_add {
+                act.add = Some((
+                    props.state.time_input.clone(),
+                    props.state.label_input.clone(),
+                ));
+            }
+
+            ui.add_space(6.0);
+
+            // Toolbar: Paste list | Copy | Clear
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if chip_toggle(
+                    ui,
+                    s.bookmarks_paste_btn,
+                    props.state.paste_mode,
+                    props.accent,
+                )
+                .clicked()
+                {
+                    props.state.paste_mode = !props.state.paste_mode;
+                    if props.state.paste_mode {
+                        props.state.focus_paste_once = true;
+                    } else {
+                        props.state.paste_input.clear();
+                    }
+                }
+                if !props.bookmarks.is_empty() {
+                    if chip_toggle(ui, s.bookmarks_copy_btn, false, props.accent).clicked() {
+                        act.copy_tracklist = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (cr, cresp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+                        let cresp = cresp
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(s.bookmarks_clear_btn);
+                        if cresp.hovered() {
+                            ui.painter().circle_filled(cr.center(), 11.0, glass(0.12));
+                        }
+                        paint_lucide(
+                            ui.ctx(),
+                            ui.painter(),
+                            LUCIDE_TRASH,
+                            cr.center(),
+                            13.0,
+                            TEXT_SECONDARY,
+                        );
+                        if cresp.clicked() {
+                            act.clear_all = true;
+                        }
+                    });
+                }
+            });
+
+            // Collapsible multiline tracklist paste area
+            if props.state.paste_mode {
+                ui.add_space(6.0);
+                ScrollArea::vertical()
+                    .id_salt("motly_bm_paste_scroll")
+                    .max_height(88.0)
+                    .show(ui, |ui| {
+                        let paste_resp = ui.add(
+                            egui::TextEdit::multiline(&mut props.state.paste_input)
+                                .id_salt("motly_bm_paste_in")
+                                .desired_rows(3)
+                                .desired_width(f32::INFINITY)
+                                .hint_text(s.bookmarks_paste_hint),
+                        );
+                        if props.state.focus_paste_once {
+                            paste_resp.request_focus();
+                            props.state.focus_paste_once = false;
+                        }
+                    });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if pill_button(ui, s.bookmarks_import_btn, true, props.accent).clicked() {
+                        let raw = std::mem::take(&mut props.state.paste_input);
+                        props.state.paste_mode = false;
+                        act.import_tracklist = Some(raw);
+                    }
+                    if !props.bookmarks.is_empty() {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let (cr, cresp) =
+                                ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+                            let cresp = cresp
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text(s.bookmarks_copy_btn);
+                            if cresp.hovered() {
+                                ui.painter().circle_filled(cr.center(), 11.0, glass(0.12));
+                            }
+                            paint_lucide(
+                                ui.ctx(),
+                                ui.painter(),
+                                LUCIDE_COPY,
+                                cr.center(),
+                                13.0,
+                                TEXT_SECONDARY,
+                            );
+                            if cresp.clicked() {
+                                act.copy_tracklist = true;
+                            }
+                        });
+                    }
+                });
+            }
+
+            card_divider(ui);
+
+            // Scrollable bookmarks list
+            let list_max_h = (max_h - if props.state.paste_mode { 255.0 } else { 150.0 }).max(96.0);
+            let cur_ms = (props.current_pos_secs.max(0.0) * 1000.0)
+                .round()
+                .min(u32::MAX as f64) as u32;
+            let active_ms = active_bookmark_at(props.bookmarks, cur_ms).map(|b| b.time_ms);
+
+            ScrollArea::vertical()
+                .id_salt("motly_bookmarks_list_scroll")
+                .max_height(list_max_h)
+                .show(ui, |ui| {
+                    if props.bookmarks.is_empty() {
+                        ui.add_space(8.0);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(s.bookmarks_empty)
+                                    .font(regular(12.0))
+                                    .color(TEXT_MUTED),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(8.0);
+                        return;
+                    }
+
+                    for bm in props.bookmarks {
+                        let is_active = active_ms == Some(bm.time_ms);
+                        let is_editing = props.state.editing_time_ms == Some(bm.time_ms);
+
+                        if is_editing {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format_timestamp_ms(bm.time_ms))
+                                        .font(semibold(11.5))
+                                        .color(props.accent),
+                                );
+                                let ew = (ui.available_width() - 56.0).max(90.0);
+                                let eresp = ui.add(
+                                    egui::TextEdit::singleline(&mut props.state.edit_buf)
+                                        .id_salt(("motly_bm_edit", bm.time_ms))
+                                        .desired_width(ew)
+                                        .char_limit(80),
+                                );
+                                if props.state.focus_edit_once {
+                                    eresp.request_focus();
+                                    props.state.focus_edit_once = false;
+                                }
+                                let commit_key = eresp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                let cancel_key = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                                let (sr, sresp) =
+                                    ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+                                let sresp = sresp.on_hover_cursor(CursorIcon::PointingHand);
+                                if sresp.hovered() {
+                                    ui.painter().circle_filled(sr.center(), 11.0, glass(0.14));
+                                }
+                                paint_lucide(
+                                    ui.ctx(),
+                                    ui.painter(),
+                                    LUCIDE_CHECK,
+                                    sr.center(),
+                                    13.0,
+                                    props.accent,
+                                );
+                                if commit_key || sresp.clicked() {
+                                    let new_lbl = std::mem::take(&mut props.state.edit_buf);
+                                    props.state.editing_time_ms = None;
+                                    act.rename = Some((bm.time_ms, new_lbl));
+                                }
+                                let (cr, cresp) =
+                                    ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+                                let cresp = cresp.on_hover_cursor(CursorIcon::PointingHand);
+                                if cresp.hovered() {
+                                    ui.painter().circle_filled(cr.center(), 11.0, glass(0.14));
+                                }
+                                paint_lucide(
+                                    ui.ctx(),
+                                    ui.painter(),
+                                    LUCIDE_X,
+                                    cr.center(),
+                                    12.5,
+                                    TEXT_SECONDARY,
+                                );
+                                if cancel_key || cresp.clicked() {
+                                    props.state.editing_time_ms = None;
+                                    props.state.edit_buf.clear();
+                                }
+                            });
+                            ui.add_space(4.0);
+                            continue;
+                        }
+
+                        let (row_r, row_resp) = ui.allocate_exact_size(
+                            vec2(ui.available_width(), 34.0),
+                            Sense::hover(),
+                        );
+                        let bg = if is_active {
+                            with_alpha(props.accent, 0.16)
+                        } else if row_resp.hovered() {
+                            glass(0.10)
+                        } else {
+                            glass(0.04)
+                        };
+                        ui.painter().rect_filled(row_r, CornerRadius::same(9), bg);
+                        if is_active {
+                            ui.painter().rect_stroke(
+                                row_r,
+                                CornerRadius::same(9),
+                                Stroke::new(1.0_f32, with_alpha(props.accent, 0.42)),
+                                StrokeKind::Inside,
+                            );
+                        }
+
+                        // Action button rects on the right
+                        let del_c = pos2(row_r.right() - 16.0, row_r.center().y);
+                        let edit_c = pos2(row_r.right() - 40.0, row_r.center().y);
+                        let del_rect = Rect::from_center_size(del_c, Vec2::splat(22.0));
+                        let edit_rect = Rect::from_center_size(edit_c, Vec2::splat(22.0));
+                        let seek_rect = Rect::from_min_max(
+                            row_r.min,
+                            pos2(edit_rect.left() - 4.0, row_r.bottom()),
+                        );
+
+                        let seek_resp = ui
+                            .interact(
+                                seek_rect,
+                                Id::new(("motly_bm_row", bm.time_ms)),
+                                Sense::click(),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand);
+                        let edit_resp = ui
+                            .interact(
+                                edit_rect,
+                                Id::new(("motly_bm_edit_btn", bm.time_ms)),
+                                Sense::click(),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(s.bookmarks_edit_tip);
+                        let del_resp = ui
+                            .interact(
+                                del_rect,
+                                Id::new(("motly_bm_del_btn", bm.time_ms)),
+                                Sense::click(),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(s.bookmarks_delete_tip);
+
+                        // Timestamp pill
+                        let ts_str = format_timestamp_ms(bm.time_ms);
+                        let ts_g = ui.painter().layout_no_wrap(
+                            ts_str,
+                            semibold(11.0),
+                            if is_active {
+                                Color32::WHITE
+                            } else {
+                                props.accent
+                            },
+                        );
+                        let pill_w = (ts_g.size().x + 12.0).max(46.0);
+                        let pill_r = Rect::from_min_size(
+                            pos2(row_r.left() + 7.0, row_r.center().y - 10.0),
+                            vec2(pill_w, 20.0),
+                        );
+                        ui.painter().rect_filled(
+                            pill_r,
+                            CornerRadius::same(6),
+                            if is_active {
+                                props.accent
+                            } else {
+                                with_alpha(props.accent, 0.16)
+                            },
+                        );
+                        ui.painter().galley(
+                            pill_r.center() - ts_g.size() * 0.5,
+                            ts_g,
+                            if is_active {
+                                Color32::WHITE
+                            } else {
+                                props.accent
+                            },
+                        );
+
+                        // Bookmark label
+                        let lbl_x = pill_r.right() + 8.0;
+                        let lbl_w = (seek_rect.right() - lbl_x - 4.0).max(40.0);
+                        text_elided(
+                            ui,
+                            pos2(lbl_x, row_r.center().y - 7.5),
+                            &bm.label,
+                            if is_active {
+                                semibold(12.5)
+                            } else {
+                                regular(12.5)
+                            },
+                            if is_active || seek_resp.hovered() {
+                                TEXT_PRIMARY
+                            } else {
+                                TEXT_SECONDARY
+                            },
+                            lbl_w,
+                        );
+
+                        // Edit & Delete icons
+                        if edit_resp.hovered() {
+                            ui.painter().circle_filled(edit_c, 10.0, glass(0.14));
+                        }
+                        paint_lucide(
+                            ui.ctx(),
+                            ui.painter(),
+                            LUCIDE_EDIT,
+                            edit_c,
+                            12.5,
+                            if edit_resp.hovered() {
+                                TEXT_PRIMARY
+                            } else {
+                                TEXT_MUTED
+                            },
+                        );
+
+                        if del_resp.hovered() {
+                            ui.painter().circle_filled(del_c, 10.0, glass(0.14));
+                        }
+                        paint_lucide(
+                            ui.ctx(),
+                            ui.painter(),
+                            LUCIDE_TRASH,
+                            del_c,
+                            12.5,
+                            if del_resp.hovered() {
+                                Color32::from_rgb(248, 113, 113)
+                            } else {
+                                TEXT_MUTED
+                            },
+                        );
+
+                        if seek_resp.clicked() {
+                            act.seek_secs = Some(bm.time_ms as f64 / 1000.0);
+                        }
+                        if edit_resp.clicked() {
+                            props.state.editing_time_ms = Some(bm.time_ms);
+                            props.state.edit_buf = bm.label.clone();
+                            props.state.focus_edit_once = true;
+                        }
+                        if del_resp.clicked() {
+                            act.remove_time_ms = Some(bm.time_ms);
+                        }
+
+                        ui.add_space(4.0);
+                    }
+                });
+        });
+        panel_rect = resp.response.rect;
+    });
+
+    if panel_rect.width() > 10.0 {
+        let bg_layer = egui::LayerId::new(Order::Middle, Id::new("motly_bookmarks_glass_bg"));
         let p = ctx.layer_painter(bg_layer);
         paint_liquid_glass_panel(&p, panel_rect, 18, 224, props.dominant_tint, true);
     }

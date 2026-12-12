@@ -517,6 +517,29 @@ pub struct Strings {
     pub feed_empty_sub: &'static str,
     pub perf_following_title: &'static str,
     pub perf_following_sub: &'static str,
+
+    // Track Bookmarks / Timestamps
+    pub bookmarks_title: &'static str,
+    pub bookmarks_btn_tip: &'static str,
+    pub bookmarks_empty: &'static str,
+    pub bookmarks_time_hint: &'static str,
+    pub bookmarks_label_hint: &'static str,
+    pub bookmarks_add_btn: &'static str,
+    pub bookmarks_now_btn: &'static str,
+    pub bookmarks_paste_btn: &'static str,
+    pub bookmarks_paste_hint: &'static str,
+    pub bookmarks_import_btn: &'static str,
+    pub bookmarks_copy_btn: &'static str,
+    pub bookmarks_clear_btn: &'static str,
+    pub bookmarks_edit_tip: &'static str,
+    pub bookmarks_delete_tip: &'static str,
+    pub bookmarks_toast_saved: &'static str,
+    pub bookmarks_toast_copied: &'static str,
+    pub bookmarks_toast_cleared: &'static str,
+    pub bookmarks_toast_invalid_time: &'static str,
+    pub bookmarks_toast_none_parsed: &'static str,
+    pub perf_bookmarks_title: &'static str,
+    pub perf_bookmarks_sub: &'static str,
 }
 
 pub const fn tr(lang: Language) -> &'static Strings {
@@ -1014,6 +1037,17 @@ pub fn wrapped_export_failed_toast(lang: Language, err: &str) -> String {
         Language::Russian => format!("Ошибка экспорта Wrapped PNG: {err}"),
         Language::Spanish => format!("Error al exportar Wrapped PNG: {err}"),
         Language::ChineseSimplified => format!("导出 Wrapped PNG 失败：{err}"),
+    }
+}
+
+pub fn bookmarks_imported_toast(lang: Language, count: usize) -> String {
+    match lang {
+        Language::English => format!("Imported {count} timestamp bookmarks"),
+        Language::Vietnamese => format!("Đã nhập {count} mốc đánh dấu"),
+        Language::German => format!("{count} Zeitmarken importiert"),
+        Language::Russian => format!("Импортировано меток: {count}"),
+        Language::Spanish => format!("Se importaron {count} marcadores"),
+        Language::ChineseSimplified => format!("已导入 {count} 个时间书签"),
     }
 }
 

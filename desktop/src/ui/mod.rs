@@ -56,10 +56,11 @@ use crate::config::{
     TransitionMode,
 };
 use crate::history::{load_recent_history, record_recent_track, save_recent_history};
+use crate::bookmarks::{format_tracklist_text, parse_timestamp_secs, BookmarkStore};
 use crate::i18n::{
-    added_to_queue_toast, audio_output_toast, cast_connect_failed_toast, cast_connected_toast,
-    cleared_cache_toast, imported_playlist_toast, play_next_toast, playback_failed_toast,
-    signed_in_oauth_toast, signed_in_toast, tr, update_available_label,
+    added_to_queue_toast, audio_output_toast, bookmarks_imported_toast, cast_connect_failed_toast,
+    cast_connected_toast, cleared_cache_toast, imported_playlist_toast, play_next_toast,
+    playback_failed_toast, signed_in_oauth_toast, signed_in_toast, tr, update_available_label,
     wrapped_export_failed_toast, wrapped_export_saved_toast,
 };
 use crate::library_cache::{clear_library_cache, load_library_cache, save_library_cache};
@@ -81,8 +82,9 @@ use crate::ui::backdrop::DynamicBackdrop;
 use crate::ui::main_view::{render_main_view, LikesFilterCache, MainViewProps};
 use crate::ui::miniplayer::{render_miniplayer, MiniplayerLayout, MiniplayerProps};
 use crate::ui::overlays::{
-    render_cast_popover, render_queue_drawer, render_quick_audio_popover, render_shortcuts_modal,
-    CastPopoverProps, QueueDrawerProps, QuickAudioProps,
+    render_bookmarks_popover, render_cast_popover, render_queue_drawer, render_quick_audio_popover,
+    render_shortcuts_modal, BookmarksPopoverProps, BookmarksPopoverState, CastPopoverProps,
+    QueueDrawerProps, QuickAudioProps,
 };
 use crate::ui::player_bar::{render_player_bar, PlayerBarProps};
 use crate::ui::sidebar::{render_sidebar, SidebarProps};
@@ -255,6 +257,9 @@ pub struct MotlyApp {
     queue_page_recent_tab: bool,
     quick_audio_open: bool,
     cast_popover_open: bool,
+    bookmarks: BookmarkStore,
+    bookmarks_open: bool,
+    bookmarks_ui: BookmarksPopoverState,
     cast_scan_busy: bool,
     cast_scan_gen: u64,
     cast_scan_cancel: Arc<AtomicBool>,
@@ -400,6 +405,11 @@ impl MotlyApp {
             PlaybackProgressStore::load(&cfg_path)
         } else {
             PlaybackProgressStore::default()
+        };
+        let bookmarks = if config.enable_bookmarks {
+            BookmarkStore::load(&cfg_path)
+        } else {
+            BookmarkStore::default()
         };
         let (initial_queue, initial_queue_index, restored_resume_secs) =
             match initial_progress.last_session().cloned() {
@@ -603,6 +613,9 @@ impl MotlyApp {
             queue_page_recent_tab: default_recent_tab,
             quick_audio_open: false,
             cast_popover_open: false,
+            bookmarks,
+            bookmarks_open: false,
+            bookmarks_ui: BookmarksPopoverState::default(),
             cast_scan_busy: false,
             cast_scan_gen: 0,
             cast_scan_cancel: Arc::new(AtomicBool::new(false)),
@@ -828,6 +841,7 @@ impl MotlyApp {
         self.quick_audio_open = false;
         self.queue_drawer_open = false;
         self.close_cast_popover();
+        self.close_bookmarks_popover();
         self.shortcuts_open = false;
         self.update_status_msg = None;
         self.toast = None;
@@ -951,6 +965,39 @@ impl MotlyApp {
         if !self.audio.is_casting() {
             self.cast_devices.clear();
             self.cast_devices.shrink_to_fit();
+        }
+    }
+
+    fn close_bookmarks_popover(&mut self) {
+        self.bookmarks_open = false;
+        self.bookmarks_ui.clear_transient();
+    }
+
+    fn open_bookmarks_popover(&mut self, secs: f64, anchor_x: Option<f32>) {
+        self.bookmarks_open = true;
+        self.bookmarks_ui.open_at(secs, anchor_x);
+        self.quick_audio_open = false;
+        self.queue_drawer_open = false;
+        self.close_cast_popover();
+    }
+
+    fn import_bookmarks_text(
+        &mut self,
+        ctx: &egui::Context,
+        track_id: u64,
+        duration_secs: Option<f64>,
+        raw: &str,
+    ) {
+        let count = self
+            .bookmarks
+            .import_tracklist(track_id, raw, duration_secs);
+        if count > 0 {
+            let _ = self.bookmarks.save(&self.cfg_path);
+            let msg = bookmarks_imported_toast(self.config.language, count);
+            self.show_toast(ctx, ToastKind::Success, msg);
+        } else {
+            let msg = tr(self.config.language).bookmarks_toast_none_parsed;
+            self.show_toast(ctx, ToastKind::Info, msg);
         }
     }
 
@@ -1171,6 +1218,13 @@ impl MotlyApp {
             if store.is_empty() && store.last_session().is_none() {
                 *store = PlaybackProgressStore::load(&self.cfg_path);
             }
+        }
+
+        if !self.config.enable_bookmarks {
+            self.close_bookmarks_popover();
+            self.bookmarks.clear_memory();
+        } else if self.bookmarks.is_empty() {
+            self.bookmarks = BookmarkStore::load(&self.cfg_path);
         }
 
         if !self.config.enable_lyrics {
@@ -1600,6 +1654,13 @@ impl NativeApp for MotlyApp {
             } else if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 if self.shortcuts_open {
                     self.shortcuts_open = false;
+                } else if self.bookmarks_open {
+                    if self.bookmarks_ui.editing_time_ms.is_some() {
+                        self.bookmarks_ui.editing_time_ms = None;
+                        self.bookmarks_ui.edit_buf.clear();
+                    } else {
+                        self.close_bookmarks_popover();
+                    }
                 } else if self.cast_popover_open {
                     self.close_cast_popover();
                 } else if self.quick_audio_open {
@@ -1653,6 +1714,21 @@ impl NativeApp for MotlyApp {
                 }
                 self.audio.set_volume(self.config.volume);
                 self.save_config();
+            } else if self.config.enable_bookmarks
+                && current_track_cloned.is_some()
+                && ctx.input(|i| {
+                    (!i.modifiers.any() && i.key_pressed(egui::Key::B))
+                        || (i.modifiers.command
+                            && !i.modifiers.shift
+                            && !i.modifiers.alt
+                            && i.key_pressed(egui::Key::B))
+                })
+            {
+                if self.bookmarks_open {
+                    self.close_bookmarks_popover();
+                } else {
+                    self.open_bookmarks_popover(snap.position_secs, None);
+                }
             } else if ctx.input(|i| {
                 i.modifiers.command
                     && (i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals))
@@ -1667,13 +1743,22 @@ impl NativeApp for MotlyApp {
                 ctx.set_zoom_factor(1.0);
             }
 
-            if let Some(pasted_url) = ctx.input(|i| {
+            let pasted_text = ctx.input(|i| {
                 i.events.iter().find_map(|ev| match ev {
-                    egui::Event::Paste(s) if is_soundcloud_url(s) => Some(s.trim().to_string()),
+                    egui::Event::Paste(s) => Some(s.clone()),
                     _ => None,
                 })
-            }) {
-                self.resolve_and_open_url(ctx, pasted_url);
+            });
+            if let Some(pasted) = pasted_text {
+                if is_soundcloud_url(&pasted) {
+                    self.resolve_and_open_url(ctx, pasted.trim().to_string());
+                } else if self.config.enable_bookmarks && self.bookmarks_open {
+                    if let Some(ref track) = current_track_cloned {
+                        let dur = (track.duration_ms as f64 / 1000.0).max(snap.duration_secs);
+                        let dur_opt = (dur > 0.0).then_some(dur);
+                        self.import_bookmarks_text(ctx, track.id, dur_opt, &pasted);
+                    }
+                }
             }
         }
 
@@ -1766,6 +1851,14 @@ impl NativeApp for MotlyApp {
             CastConnectionState::Connecting { device_name, .. } => Some(device_name.clone()),
             CastConnectionState::Disconnected => None,
         };
+        let active_bookmarks = if self.config.enable_bookmarks {
+            current_track_cloned
+                .as_ref()
+                .map(|t| self.bookmarks.bookmarks_for(t.id))
+                .unwrap_or(&[])
+        } else {
+            &[]
+        };
         let bar_action = render_player_bar(
             ctx,
             PlayerBarProps {
@@ -1789,6 +1882,9 @@ impl NativeApp for MotlyApp {
                 enable_lyrics: self.config.enable_lyrics,
                 enable_miniplayer: self.config.enable_miniplayer,
                 enable_wifi_cast: self.config.enable_wifi_cast,
+                enable_bookmarks: self.config.enable_bookmarks,
+                bookmarks: active_bookmarks,
+                bookmarks_popover_open: self.bookmarks_open,
                 drag_seek: &mut self.drag_seek_secs,
                 volume: &mut self.config.volume,
                 muted_restore: &mut self.muted_restore,
@@ -1857,6 +1953,7 @@ impl NativeApp for MotlyApp {
             if self.queue_drawer_open {
                 self.quick_audio_open = false;
                 self.close_cast_popover();
+                self.close_bookmarks_popover();
             }
         }
         if bar_action.toggle_quick_audio {
@@ -1864,6 +1961,7 @@ impl NativeApp for MotlyApp {
             if self.quick_audio_open {
                 self.queue_drawer_open = false;
                 self.close_cast_popover();
+                self.close_bookmarks_popover();
             }
         }
         if bar_action.toggle_cast_popover && self.config.enable_wifi_cast {
@@ -1873,9 +1971,25 @@ impl NativeApp for MotlyApp {
                 self.cast_popover_open = true;
                 self.quick_audio_open = false;
                 self.queue_drawer_open = false;
+                self.close_bookmarks_popover();
                 if self.cast_devices.is_empty() || !self.cast_scan_busy {
                     self.start_cast_scan();
                 }
+            }
+        }
+        if let Some((secs, pos)) = bar_action.open_bookmarks_at {
+            if self.config.enable_bookmarks && current_track_cloned.is_some() {
+                self.open_bookmarks_popover(secs, pos.map(|p| p.x));
+            }
+        }
+        if bar_action.toggle_bookmarks_popover
+            && self.config.enable_bookmarks
+            && current_track_cloned.is_some()
+        {
+            if self.bookmarks_open {
+                self.close_bookmarks_popover();
+            } else {
+                self.open_bookmarks_popover(snap.position_secs, None);
             }
         }
         if bar_action.time_mode_toggled {
@@ -2799,6 +2913,75 @@ impl NativeApp for MotlyApp {
             }
             if ca.close {
                 self.close_cast_popover();
+            }
+        }
+
+        if self.config.enable_bookmarks && self.bookmarks_open {
+            if let Some(ref track) = current_track_cloned {
+                let dur = (track.duration_ms as f64 / 1000.0).max(snap.duration_secs);
+                let dur_opt = (dur > 0.0).then_some(dur);
+                let bm_act = render_bookmarks_popover(
+                    ctx,
+                    BookmarksPopoverProps {
+                        track_title: &track.title,
+                        current_pos_secs: snap.position_secs,
+                        bookmarks: self.bookmarks.bookmarks_for(track.id),
+                        state: &mut self.bookmarks_ui,
+                        accent: self.accent_color,
+                        dominant_tint: self.dominant_tint,
+                        lang: self.config.language,
+                    },
+                );
+                if let Some((raw_time, raw_label)) = bm_act.add {
+                    match parse_timestamp_secs(&raw_time) {
+                        Some(secs) => {
+                            if self.bookmarks.add_or_update(track.id, secs, &raw_label, dur_opt) {
+                                let _ = self.bookmarks.save(&self.cfg_path);
+                                self.bookmarks_ui.label_input.clear();
+                                let msg = tr(self.config.language).bookmarks_toast_saved;
+                                self.show_toast(ctx, ToastKind::Success, msg);
+                            }
+                        }
+                        None => {
+                            let msg = tr(self.config.language).bookmarks_toast_invalid_time;
+                            self.show_toast(ctx, ToastKind::Error, msg);
+                        }
+                    }
+                }
+                if let Some(secs) = bm_act.seek_secs {
+                    self.seek_to(secs, snap.is_playing);
+                }
+                if let Some((time_ms, new_label)) = bm_act.rename {
+                    if self.bookmarks.rename_by_time(track.id, time_ms, &new_label) {
+                        let _ = self.bookmarks.save(&self.cfg_path);
+                    }
+                }
+                if let Some(time_ms) = bm_act.remove_time_ms {
+                    if self.bookmarks.remove_by_time(track.id, time_ms) {
+                        let _ = self.bookmarks.save(&self.cfg_path);
+                    }
+                }
+                if bm_act.clear_all && self.bookmarks.clear_track(track.id) {
+                    let _ = self.bookmarks.save(&self.cfg_path);
+                    let msg = tr(self.config.language).bookmarks_toast_cleared;
+                    self.show_toast(ctx, ToastKind::Info, msg);
+                }
+                if let Some(raw) = bm_act.import_tracklist {
+                    self.import_bookmarks_text(ctx, track.id, dur_opt, &raw);
+                }
+                if bm_act.copy_tracklist {
+                    let text = format_tracklist_text(self.bookmarks.bookmarks_for(track.id));
+                    if !text.is_empty() {
+                        ctx.copy_text(text);
+                        let msg = tr(self.config.language).bookmarks_toast_copied;
+                        self.show_toast(ctx, ToastKind::Success, msg);
+                    }
+                }
+                if bm_act.close {
+                    self.close_bookmarks_popover();
+                }
+            } else {
+                self.close_bookmarks_popover();
             }
         }
 

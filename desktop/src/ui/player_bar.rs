@@ -12,14 +12,15 @@ use egui::{
 
 use crate::artwork::ArtworkCache;
 use crate::audio::PlaybackSnapshot;
+use crate::bookmarks::{active_bookmark_at, TrackBookmark};
 use crate::i18n::{tr, view_artist_profile_tip, Language};
 use crate::models::{RepeatMode, StreamQuality, Track};
 use crate::ui::display_text::display_tooltip;
 use crate::ui::icons::{
-    paint_heart, paint_lucide, paint_pause, paint_play, paint_repeat_one, LUCIDE_CAST,
-    LUCIDE_CHEVRON_DOWN, LUCIDE_CHEVRON_UP, LUCIDE_MIC, LUCIDE_PIP, LUCIDE_QUEUE, LUCIDE_REPEAT,
-    LUCIDE_SHUFFLE, LUCIDE_SKIP_BACK, LUCIDE_SKIP_FORWARD, LUCIDE_SLIDERS, LUCIDE_VOLUME_HIGH,
-    LUCIDE_VOLUME_LOW, LUCIDE_VOLUME_MUTE,
+    paint_heart, paint_lucide, paint_pause, paint_play, paint_repeat_one, LUCIDE_BOOKMARK,
+    LUCIDE_CAST, LUCIDE_CHEVRON_DOWN, LUCIDE_CHEVRON_UP, LUCIDE_MIC, LUCIDE_PIP, LUCIDE_QUEUE,
+    LUCIDE_REPEAT, LUCIDE_SHUFFLE, LUCIDE_SKIP_BACK, LUCIDE_SKIP_FORWARD, LUCIDE_SLIDERS,
+    LUCIDE_VOLUME_HIGH, LUCIDE_VOLUME_LOW, LUCIDE_VOLUME_MUTE,
 };
 use crate::ui::theme::{
     anim_bool, bold, ease_out_cubic, format_duration_secs, glass, lerp_color, regular, semibold,
@@ -54,6 +55,9 @@ pub struct PlayerBarProps<'a> {
     pub enable_lyrics: bool,
     pub enable_miniplayer: bool,
     pub enable_wifi_cast: bool,
+    pub enable_bookmarks: bool,
+    pub bookmarks: &'a [TrackBookmark],
+    pub bookmarks_popover_open: bool,
     pub drag_seek: &'a mut Option<f64>,
     pub volume: &'a mut f32,
     pub muted_restore: &'a mut Option<f32>,
@@ -80,6 +84,8 @@ pub struct PlayerBarAction {
     pub toggle_queue_drawer: bool,
     pub toggle_quick_audio: bool,
     pub toggle_cast_popover: bool,
+    pub toggle_bookmarks_popover: bool,
+    pub open_bookmarks_at: Option<(f64, Option<egui::Pos2>)>,
     pub time_mode_toggled: bool,
     pub open_artist: Option<u64>,
 }
@@ -241,6 +247,26 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
                         Stroke::new(1.5_f32, props.accent),
                     );
                 }
+
+                // Vector bookmark markers on the seekbar (0 textures, 0 heap alloc)
+                if props.enable_bookmarks && !props.bookmarks.is_empty() {
+                    for bm in props.bookmarks {
+                        let bm_secs = bm.time_ms as f64 / 1000.0;
+                        let bx =
+                            seek_left + ((bm_secs / duration).clamp(0.0, 1.0) as f32) * seek_w;
+                        let marker_col = if bm_secs <= display_pos {
+                            Color32::WHITE
+                        } else {
+                            props.accent
+                        };
+                        ui.painter().line_segment(
+                            [pos2(bx, dock.top() + 3.5), pos2(bx, dock.top() + 17.5)],
+                            Stroke::new(1.5_f32, with_alpha(marker_col, 0.85)),
+                        );
+                        ui.painter()
+                            .circle_filled(pos2(bx, dock.top() + 3.5), 2.3, marker_col);
+                    }
+                }
             }
 
             // Animated shimmer wave while buffering uncached/HLS seek segments
@@ -265,12 +291,20 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
             if duration > 0.0 {
                 if let Some(p) = seek_resp.interact_pointer_pos() {
                     let t = ((p.x - seek_left) / seek_w).clamp(0.0, 1.0) as f64 * duration;
-                    if seek_resp.dragged() {
-                        *props.drag_seek = Some(t);
-                    }
-                    if seek_resp.drag_stopped() || seek_resp.clicked() {
-                        *props.drag_seek = None;
-                        action.seek_secs = Some(t);
+                    if seek_resp.secondary_clicked() {
+                        if props.enable_bookmarks && props.current_track.is_some() {
+                            action.open_bookmarks_at = Some((t, Some(p)));
+                        }
+                    } else {
+                        if seek_resp.dragged_by(egui::PointerButton::Primary) {
+                            *props.drag_seek = Some(t);
+                        }
+                        if seek_resp.drag_stopped_by(egui::PointerButton::Primary)
+                            || seek_resp.clicked()
+                        {
+                            *props.drag_seek = None;
+                            action.seek_secs = Some(t);
+                        }
                     }
                 }
                 if sh > 0.02 {
@@ -286,7 +320,20 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
                     if let Some(hp) = seek_resp.hover_pos() {
                         let hover_t =
                             ((hp.x - seek_left) / seek_w).clamp(0.0, 1.0) as f64 * duration;
-                        let tip_str = format_duration_secs(hover_t);
+                        let mut tip_str = format_duration_secs(hover_t);
+                        if props.enable_bookmarks && !props.bookmarks.is_empty() {
+                            let hover_ms =
+                                (hover_t.max(0.0) * 1000.0).round().min(u32::MAX as f64) as u32;
+                            if let Some(bm) = active_bookmark_at(props.bookmarks, hover_ms) {
+                                tip_str.push_str(" · ");
+                                let mut chars = bm.label.chars();
+                                let preview: String = chars.by_ref().take(34).collect();
+                                tip_str.push_str(&preview);
+                                if chars.next().is_some() {
+                                    tip_str.push('…');
+                                }
+                            }
+                        }
                         let g =
                             ui.painter()
                                 .layout_no_wrap(tip_str, semibold(11.5), Color32::WHITE);
@@ -879,6 +926,50 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
                     |c, p, pt, sz, col| paint_lucide(c, p, LUCIDE_CAST, pt, sz, col),
                 ) {
                     action.toggle_cast_popover = true;
+                }
+                cursor_x -= 30.0;
+            }
+
+            if props.enable_bookmarks
+                && props.current_track.is_some()
+                && cursor_x - 15.0 >= right_min
+            {
+                let bm_count = props.bookmarks.len();
+                let bm_active = props.bookmarks_popover_open || bm_count > 0;
+                let bm_center = pos2(cursor_x, cy);
+                let bm_tip = crate::i18n::keys(s.bookmarks_btn_tip);
+                if transport_icon(
+                    ui,
+                    bm_center,
+                    28.0,
+                    15.5,
+                    "motly_bar_bookmarks",
+                    &bm_tip,
+                    bm_active,
+                    props.accent,
+                    |c, p, pt, sz, col| paint_lucide(c, p, LUCIDE_BOOKMARK, pt, sz, col),
+                ) {
+                    action.toggle_bookmarks_popover = true;
+                }
+                if bm_count > 0 {
+                    let badge_text = if bm_count > 99 {
+                        "99+".to_string()
+                    } else {
+                        bm_count.to_string()
+                    };
+                    let bg = ui
+                        .painter()
+                        .layout_no_wrap(badge_text, bold(8.5), Color32::WHITE);
+                    let bw = (bg.size().x + 6.0).max(13.0);
+                    let bh = 13.0;
+                    let badge_rect = Rect::from_center_size(
+                        pos2(bm_center.x + 8.5, bm_center.y - 8.5),
+                        vec2(bw, bh),
+                    );
+                    ui.painter()
+                        .rect_filled(badge_rect, CornerRadius::same(7), props.accent);
+                    ui.painter()
+                        .galley(badge_rect.center() - bg.size() * 0.5, bg, Color32::WHITE);
                 }
                 cursor_x -= 30.0;
             }

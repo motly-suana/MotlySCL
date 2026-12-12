@@ -3,6 +3,7 @@
 mod api;
 mod artwork;
 mod audio;
+mod bookmarks;
 mod cast;
 mod config;
 mod history;

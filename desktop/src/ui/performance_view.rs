@@ -246,6 +246,18 @@ pub fn render_performance_tab(
         feature_switch_row(
             ui,
             action,
+            "perf_bookmarks",
+            s.perf_bookmarks_title,
+            s.perf_bookmarks_sub,
+            &mut config.enable_bookmarks,
+            accent,
+        );
+
+        card_divider(ui);
+
+        feature_switch_row(
+            ui,
+            action,
             "perf_lyrics",
             s.perf_lyrics_title,
             s.perf_lyrics_sub,
