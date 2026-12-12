@@ -5,7 +5,7 @@
 
 use egui::{
     pos2, vec2, Align2, Area, Color32, CornerRadius, CursorIcon, Id, Order, Rect, ScrollArea,
-    Sense, Stroke, StrokeKind, Vec2,
+    Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 
 use crate::audio::eq::PRESETS;
