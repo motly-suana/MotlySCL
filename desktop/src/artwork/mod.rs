@@ -331,9 +331,12 @@ impl ArtworkCache {
             return None;
         }
         let url = compact_artwork_url(Some(raw_url))?;
-        if let Some(entry) = self.textures.get_mut(&url) {
-            entry.last_seen_frame = self.frame_seq;
-            return Some(&entry.handle);
+        if self.textures.contains(&url) {
+            let frame_seq = self.frame_seq;
+            return self.textures.get_mut(&url).map(|entry| {
+                entry.last_seen_frame = frame_seq;
+                &entry.handle
+            });
         }
         if self.is_in_failed_cooldown(&url)
             || self.inflight.contains(&url)
