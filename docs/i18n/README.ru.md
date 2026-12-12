@@ -17,8 +17,6 @@
   <a href="https://github.com/motly-suana/MotlySCL/releases/latest"><img src="https://img.shields.io/github/v/release/motly-suana/MotlySCL?style=for-the-badge&label=Release&labelColor=1F2430&color=FF5C1A&logo=github&logoColor=white" alt="Последняя версия" /></a>
   <a href="https://github.com/motly-suana/MotlySCL/releases"><img src="https://img.shields.io/github/downloads/motly-suana/MotlySCL/total?style=for-the-badge&label=Downloads&labelColor=1F2430&color=10B981&logo=github&logoColor=white" alt="Всего скачиваний" /></a>
   <a href="https://github.com/motly-suana/MotlySCL/stargazers"><img src="https://img.shields.io/github/stars/motly-suana/MotlySCL?style=for-the-badge&label=Stars&labelColor=1F2430&color=F59E0B&logo=github&logoColor=white" alt="GitHub Stars" /></a>
-  <a href="https://github.com/motly-suana/MotlySCL/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/motly-suana/MotlySCL/ci.yml?branch=main&style=for-the-badge&label=CI%20Build&labelColor=1F2430&logo=githubactions&logoColor=white" alt="Статус CI" /></a>
-  <a href="../../LICENSE"><img src="https://img.shields.io/badge/%D0%9B%D0%B8%D1%86%D0%B5%D0%BD%D0%B7%D0%B8%D1%8F-GPL--3.0-5B62E8?style=for-the-badge&labelColor=1F2430&logo=gnu&logoColor=white" alt="Лицензия GPL-3.0" /></a>
 </p>
 
 <p>
@@ -29,11 +27,8 @@
 </p>
 
 <p>
-  <a href="../BENCHMARKS.md"><img src="https://img.shields.io/badge/Zero-Electron%20%2F%20WebView-0EA5E9?style=for-the-badge&labelColor=1F2430&logo=speedtest&logoColor=white" alt="Без Electron и WebView" /></a>
-  <a href="../BENCHMARKS.md"><img src="https://img.shields.io/badge/Tray%20RAM-~3.9%20MB%20%C2%B7%200%25%20CPU-10B981?style=for-the-badge&labelColor=1F2430&logo=lightning&logoColor=white" alt="3.9 МБ RAM в трее при 0% CPU" /></a>
   <a href="../../PRIVACY.md"><img src="https://img.shields.io/badge/Privacy-Zero%20Telemetry-16A34A?style=for-the-badge&labelColor=1F2430&logo=adguard&logoColor=white" alt="Без телеметрии" /></a>
   <a href="../../SECURITY.md"><img src="https://img.shields.io/badge/Integrity-SHA--256%20%2B%20SLSA%20Attestations-6366F1?style=for-the-badge&labelColor=1F2430&logo=letsencrypt&logoColor=white" alt="Проверено SHA-256 и Build Attestations" /></a>
-  <a href="https://scorecard.dev/viewer/?uri=github.com/motly-suana/MotlySCL"><img src="https://img.shields.io/ossf-scorecard/github.com/motly-suana/MotlySCL?style=for-the-badge&label=OpenSSF%20Scorecard&labelColor=1F2430&logo=linuxfoundation&logoColor=white" alt="OpenSSF Scorecard" /></a>
   <a href="../../CODE_SIGNING_POLICY.md"><img src="https://img.shields.io/badge/Code%20Signing-SignPath%20Foundation%20(Pending)-0284C7?style=for-the-badge&labelColor=1F2430&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0id2hpdGUiPjxwYXRoIGQ9Ik0xMiAxTDMgNXY2YzAgNS41NSAzLjg0IDEwLjc0IDkgMTIgNS4xNi0xLjI2IDktNi40NSA5LTEyVjVsLTktNHptLTIgMTZsLTQtNCAxLjQxLTEuNDFMMTAgMTQuMTdsNi41OS02LjU5TDE4IDlsLTggOHoiLz48L3N2Zz4%3D" alt="SignPath Foundation Code Signing (Pending)" /></a>
 </p>
 
