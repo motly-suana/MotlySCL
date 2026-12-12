@@ -13,6 +13,14 @@ on:
         required: false
         type: string
         default: "https://api-sf1.deploy.com/api/v1"
+      scope:
+        description: "File scope (core-security excludes UI/i18n for fast turnaround)"
+        required: false
+        type: choice
+        default: "core-security"
+        options:
+          - core-security
+          - full-repo
       focus:
         description: "Audit scope and focus"
         required: false
@@ -36,18 +44,20 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Run full-codebase AI deep audit
+      - name: Run streaming AI deep audit
         env:
           DEPLOY_API_KEY: ${{ secrets.DEPLOY_API_KEY }}
           AUDIT_MODEL: ${{ inputs.model }}
           AUDIT_BASE_URL: ${{ inputs.base_url }}
+          AUDIT_SCOPE: ${{ inputs.scope }}
           AUDIT_FOCUS: ${{ inputs.focus }}
-        run: python3 .github/scripts/ai_deep_audit.py
+        run: python3 -u .github/scripts/ai_deep_audit.py
 
       - name: Upload AI audit report artifact
+        if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: ai-audit-report-${{ inputs.focus }}-${{ github.run_number }}
+          name: ai-audit-report-${{ inputs.scope }}-${{ inputs.focus }}-${{ github.run_number }}
           path: ai-audit-report.md
           retention-days: 7
-          if-no-files-found: error
+          if-no-files-found: warn
