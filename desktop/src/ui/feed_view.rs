@@ -6,11 +6,13 @@
 use egui::{Color32, ScrollArea, Sense, Ui, Vec2};
 
 use crate::artwork::ArtworkCache;
+use crate::config::TrackLayout;
 use crate::i18n::{tr, Language};
 use crate::models::{FeedFilter, FeedItem, Track};
 use crate::ui::theme::{bold, regular, ERROR_RED, TEXT_PRIMARY, TEXT_SECONDARY};
 use crate::ui::widgets::{
-    chip_toggle, empty_state, paint_spinner, pill_button, track_row_with_repost,
+    chip_toggle, empty_state, layout_mode_toggle, paint_spinner, pill_button, render_track_grid,
+    track_row_with_repost,
 };
 
 #[derive(Default)]
@@ -24,6 +26,7 @@ pub struct FeedViewAction {
     pub open_sign_in: bool,
     pub refresh: bool,
     pub load_more: bool,
+    pub layout_changed: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -38,6 +41,7 @@ pub fn render_following_view(
     current_id: Option<u64>,
     is_playing: bool,
     compact: bool,
+    track_layout: &mut TrackLayout,
     artwork: &mut ArtworkCache,
     accent: Color32,
     time: f64,
@@ -66,6 +70,10 @@ pub fn render_following_view(
                 .color(TEXT_PRIMARY),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if layout_mode_toggle(ui, track_layout, accent, lang) {
+                action.layout_changed = true;
+            }
+            ui.add_space(6.0);
             if pill_button(
                 ui,
                 if busy { s.loading } else { s.feed_refresh_btn },
@@ -134,6 +142,70 @@ pub fn render_following_view(
             ui.add_space(28.0);
             empty_state(ui, s.feed_empty_title, s.feed_empty_sub);
         }
+        return action;
+    }
+
+    if *track_layout == TrackLayout::Grid {
+        let grid_tracks: Vec<Track> = visible.iter().map(|&idx| items[idx].track.clone()).collect();
+        let badges: Vec<Option<&str>> = visible
+            .iter()
+            .map(|&idx| items[idx].is_repost.then_some(s.feed_repost_badge))
+            .collect();
+        ScrollArea::vertical()
+            .id_salt("motly_following_feed_grid_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if let Some((row_idx, r)) = render_track_grid(
+                    ui,
+                    "ff_grid",
+                    &grid_tracks,
+                    Some(&badges),
+                    current_id,
+                    is_playing,
+                    artwork,
+                    accent,
+                    time,
+                    lang,
+                ) {
+                    if let Some(track) = grid_tracks.get(row_idx) {
+                        if r.play {
+                            action.play_track_in_list = Some((row_idx, grid_tracks.clone()));
+                        }
+                        if r.toggle_like {
+                            action.toggle_like = Some((track.id, !track.liked));
+                        }
+                        if r.enqueue {
+                            action.enqueue_track = Some(track.clone());
+                        }
+                        if r.play_next {
+                            action.play_next_track = Some(track.clone());
+                        }
+                        if r.copy_link {
+                            action.copy_track_link = track.permalink_url.clone();
+                        }
+                        if let Some(aid) = r.open_artist {
+                            action.open_artist = Some(aid);
+                        }
+                    }
+                }
+                if has_more {
+                    ui.add_space(8.0);
+                    ui.vertical_centered(|ui| {
+                        if pill_button(
+                            ui,
+                            if busy { s.loading } else { s.feed_load_more },
+                            false,
+                            accent,
+                        )
+                        .clicked()
+                            && !busy
+                        {
+                            action.load_more = true;
+                        }
+                    });
+                }
+                ui.add_space(16.0);
+            });
         return action;
     }
 

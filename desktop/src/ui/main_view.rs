@@ -10,8 +10,9 @@ use egui::{
 };
 
 use crate::api::lyrics::TrackLyrics;
+use crate::api::made_for_you::{build_made_for_you_cards, MadeForYouKind, MadeForYouMix};
 use crate::artwork::ArtworkCache;
-use crate::config::AppConfig;
+use crate::config::{AppConfig, TrackLayout};
 use crate::i18n::{import_matching_label, tr, tracks_count, wrapped_export_btn_label, Language};
 use crate::models::{
     FeedFilter, FeedItem, LoginBrowserTab, NavTab, Playlist, ProfileTab, SearchMode, SettingsTab,
@@ -24,7 +25,7 @@ use crate::models::{
 pub type LikesFilterCache = Option<(String, u64, Vec<usize>)>;
 use crate::ui::feed_view::render_following_view;
 use crate::ui::icons::{
-    paint_lucide, LUCIDE_PIP, LUCIDE_REFRESH, LUCIDE_SEARCH, LUCIDE_USER, LUCIDE_X,
+    paint_lucide, paint_play, LUCIDE_PIP, LUCIDE_REFRESH, LUCIDE_SEARCH, LUCIDE_USER, LUCIDE_X,
 };
 use crate::ui::now_playing::{render_now_playing, NowPlayingAction, NowPlayingProps};
 use crate::ui::profile_view::{
@@ -32,13 +33,14 @@ use crate::ui::profile_view::{
 };
 use crate::ui::settings_view::{render_settings_view, SettingsAction, SettingsViewProps};
 use crate::ui::theme::{
-    anim_bool, bold, ease_out_cubic, glass, lerp_color, regular, with_alpha, ERROR_RED, GREEN_GO,
-    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    anim_bool, bold, ease_out_cubic, glass, lerp_color, regular, semibold, shade, with_alpha,
+    ERROR_RED, GREEN_GO, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::ui::titlebar::{drag_area, right_controls_width, TITLEBAR_HEIGHT};
 use crate::ui::widgets::{
-    chip_toggle, empty_state, paint_liquid_glass_panel, paint_spinner, pill_button, playlist_card,
-    render_playlist_detail, track_row,
+    chip_toggle, empty_state, layout_mode_toggle, paint_artwork, paint_liquid_glass_panel,
+    paint_spinner, pill_button, playlist_card, render_playlist_detail, render_track_grid,
+    text_elided, track_row,
 };
 use crate::updater::{InstallChannel, UpdateInfo};
 
@@ -77,6 +79,7 @@ pub struct MainViewProps<'a> {
     pub discover_genre: &'a mut String,
     pub discover_tracks: &'a [Track],
     pub discover_playlists: &'a [Playlist],
+    pub discover_system_mixes: &'a [MadeForYouMix],
     pub selected_discover_playlist: Option<&'a Playlist>,
     pub discover_busy: bool,
     pub discover_error: Option<&'a str>,
@@ -154,6 +157,9 @@ pub struct MainViewAction {
     pub open_discover_playlist: Option<Playlist>,
     pub play_discover_playlist: Option<Playlist>,
     pub close_discover_playlist: bool,
+    pub open_made_for_you: Option<MadeForYouMix>,
+    pub play_made_for_you: Option<MadeForYouMix>,
+    pub track_layout_changed: bool,
     pub start_import_playlist: Option<(String, String)>,
     pub play_track_in_list: Option<(usize, Vec<Track>)>,
     pub play_all_list: Option<Vec<Track>>,
@@ -352,12 +358,16 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                     current_track_id: current_id,
                     is_playing: props.is_playing,
                     compact_rows: compact,
+                    track_layout: &mut props.config.track_layout,
                     artwork: props.artwork,
                     accent: props.accent,
                     time: props.time,
                     lang,
                 },
             );
+            if action.profile.layout_changed {
+                action.track_layout_changed = true;
+            }
         } else {
             match props.active_tab {
                 NavTab::Discover => render_discover_tab(
@@ -366,6 +376,9 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                     props.discover_genre,
                     props.discover_tracks,
                     props.discover_playlists,
+                    props.discover_system_mixes,
+                    props.recent_history,
+                    props.likes_tracks,
                     props.selected_discover_playlist,
                     props.playlists_busy,
                     props.discover_busy,
@@ -373,6 +386,7 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                     current_id,
                     props.is_playing,
                     compact,
+                    &mut props.config.track_layout,
                     props.artwork,
                     props.accent,
                     props.time,
@@ -391,11 +405,15 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                         current_id,
                         props.is_playing,
                         compact,
+                        &mut props.config.track_layout,
                         props.artwork,
                         props.accent,
                         props.time,
                         lang,
                     );
+                    if fa.layout_changed {
+                        action.track_layout_changed = true;
+                    }
                     if fa.play_track_in_list.is_some() {
                         action.play_track_in_list = fa.play_track_in_list;
                     }
@@ -437,6 +455,7 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                     current_id,
                     props.is_playing,
                     compact,
+                    &mut props.config.track_layout,
                     props.artwork,
                     props.accent,
                     props.time,
@@ -456,6 +475,7 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                     current_id,
                     props.is_playing,
                     compact,
+                    &mut props.config.track_layout,
                     props.artwork,
                     props.accent,
                     props.time,
@@ -480,6 +500,7 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                     current_id,
                     props.is_playing,
                     compact,
+                    &mut props.config.track_layout,
                     props.artwork,
                     props.accent,
                     props.time,
@@ -759,6 +780,7 @@ fn render_search_tab(
     current_id: Option<u64>,
     is_playing: bool,
     compact: bool,
+    track_layout: &mut TrackLayout,
     artwork: &mut ArtworkCache,
     accent: Color32,
     time: f64,
@@ -876,6 +898,10 @@ fn render_search_tab(
                     .color(TEXT_PRIMARY),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if layout_mode_toggle(ui, track_layout, accent, lang) {
+                        action.track_layout_changed = true;
+                    }
+                    ui.add_space(6.0);
                     if pill_button(ui, s.clear_history_btn, false, accent).clicked() {
                         action.clear_recent_history = true;
                     }
@@ -890,38 +916,74 @@ fn render_search_tab(
                 .id_salt("motly_search_recent_scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    for (i, t) in recent_history.iter().enumerate() {
-                        let r = track_row(
+                    if *track_layout == TrackLayout::Grid {
+                        if let Some((i, r)) = render_track_grid(
                             ui,
-                            ("sr_rec", i, t.id),
-                            i,
-                            t,
-                            current_id == Some(t.id),
+                            "sr_rec_grid",
+                            recent_history,
+                            None,
+                            current_id,
                             is_playing,
-                            false,
-                            compact,
                             artwork,
                             accent,
                             time,
                             lang,
-                        );
-                        if r.play {
-                            action.play_track_in_list = Some((i, recent_history.to_vec()));
+                        ) {
+                            if let Some(t) = recent_history.get(i) {
+                                if r.play {
+                                    action.play_track_in_list = Some((i, recent_history.to_vec()));
+                                }
+                                if r.toggle_like {
+                                    action.toggle_like = Some((t.id, !t.liked));
+                                }
+                                if r.enqueue {
+                                    action.enqueue_track = Some(t.clone());
+                                }
+                                if r.play_next {
+                                    action.play_next_track = Some(t.clone());
+                                }
+                                if r.copy_link {
+                                    action.copy_track_link = t.permalink_url.clone();
+                                }
+                                if let Some(aid) = r.open_artist {
+                                    action.open_artist = Some(aid);
+                                }
+                            }
                         }
-                        if r.toggle_like {
-                            action.toggle_like = Some((t.id, !t.liked));
-                        }
-                        if r.enqueue {
-                            action.enqueue_track = Some(t.clone());
-                        }
-                        if r.play_next {
-                            action.play_next_track = Some(t.clone());
-                        }
-                        if r.copy_link {
-                            action.copy_track_link = t.permalink_url.clone();
-                        }
-                        if let Some(aid) = r.open_artist {
-                            action.open_artist = Some(aid);
+                    } else {
+                        for (i, t) in recent_history.iter().enumerate() {
+                            let r = track_row(
+                                ui,
+                                ("sr_rec", i, t.id),
+                                i,
+                                t,
+                                current_id == Some(t.id),
+                                is_playing,
+                                false,
+                                compact,
+                                artwork,
+                                accent,
+                                time,
+                                lang,
+                            );
+                            if r.play {
+                                action.play_track_in_list = Some((i, recent_history.to_vec()));
+                            }
+                            if r.toggle_like {
+                                action.toggle_like = Some((t.id, !t.liked));
+                            }
+                            if r.enqueue {
+                                action.enqueue_track = Some(t.clone());
+                            }
+                            if r.play_next {
+                                action.play_next_track = Some(t.clone());
+                            }
+                            if r.copy_link {
+                                action.copy_track_link = t.permalink_url.clone();
+                            }
+                            if let Some(aid) = r.open_artist {
+                                action.open_artist = Some(aid);
+                            }
                         }
                     }
                     ui.add_space(20.0);
@@ -943,6 +1005,10 @@ fn render_search_tab(
                 .color(TEXT_PRIMARY),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if layout_mode_toggle(ui, track_layout, accent, lang) {
+                action.track_layout_changed = true;
+            }
+            ui.add_space(6.0);
             if pill_button(ui, s.play_all, true, accent).clicked() {
                 action.play_all_list = Some(results.to_vec());
             }
@@ -954,38 +1020,74 @@ fn render_search_tab(
         .id_salt("motly_search_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            for (i, t) in results.iter().enumerate() {
-                let r = track_row(
+            if *track_layout == TrackLayout::Grid {
+                if let Some((i, r)) = render_track_grid(
                     ui,
-                    ("sr", i, t.id),
-                    i,
-                    t,
-                    current_id == Some(t.id),
+                    "sr_grid",
+                    results,
+                    None,
+                    current_id,
                     is_playing,
-                    false,
-                    compact,
                     artwork,
                     accent,
                     time,
                     lang,
-                );
-                if r.play {
-                    action.play_track_in_list = Some((i, results.to_vec()));
+                ) {
+                    if let Some(t) = results.get(i) {
+                        if r.play {
+                            action.play_track_in_list = Some((i, results.to_vec()));
+                        }
+                        if r.toggle_like {
+                            action.toggle_like = Some((t.id, !t.liked));
+                        }
+                        if r.enqueue {
+                            action.enqueue_track = Some(t.clone());
+                        }
+                        if r.play_next {
+                            action.play_next_track = Some(t.clone());
+                        }
+                        if r.copy_link {
+                            action.copy_track_link = t.permalink_url.clone();
+                        }
+                        if let Some(aid) = r.open_artist {
+                            action.open_artist = Some(aid);
+                        }
+                    }
                 }
-                if r.toggle_like {
-                    action.toggle_like = Some((t.id, !t.liked));
-                }
-                if r.enqueue {
-                    action.enqueue_track = Some(t.clone());
-                }
-                if r.play_next {
-                    action.play_next_track = Some(t.clone());
-                }
-                if r.copy_link {
-                    action.copy_track_link = t.permalink_url.clone();
-                }
-                if let Some(aid) = r.open_artist {
-                    action.open_artist = Some(aid);
+            } else {
+                for (i, t) in results.iter().enumerate() {
+                    let r = track_row(
+                        ui,
+                        ("sr", i, t.id),
+                        i,
+                        t,
+                        current_id == Some(t.id),
+                        is_playing,
+                        false,
+                        compact,
+                        artwork,
+                        accent,
+                        time,
+                        lang,
+                    );
+                    if r.play {
+                        action.play_track_in_list = Some((i, results.to_vec()));
+                    }
+                    if r.toggle_like {
+                        action.toggle_like = Some((t.id, !t.liked));
+                    }
+                    if r.enqueue {
+                        action.enqueue_track = Some(t.clone());
+                    }
+                    if r.play_next {
+                        action.play_next_track = Some(t.clone());
+                    }
+                    if r.copy_link {
+                        action.copy_track_link = t.permalink_url.clone();
+                    }
+                    if let Some(aid) = r.open_artist {
+                        action.open_artist = Some(aid);
+                    }
                 }
             }
             if has_more {
@@ -1022,6 +1124,7 @@ fn render_likes_tab(
     current_id: Option<u64>,
     is_playing: bool,
     compact: bool,
+    track_layout: &mut TrackLayout,
     artwork: &mut ArtworkCache,
     accent: Color32,
     time: f64,
@@ -1058,6 +1161,10 @@ fn render_likes_tab(
                 .color(TEXT_MUTED),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if layout_mode_toggle(ui, track_layout, accent, lang) {
+                action.track_layout_changed = true;
+            }
+            ui.add_space(6.0);
             let (rr, rresp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
             let rresp = rresp
                 .on_hover_cursor(CursorIcon::PointingHand)
@@ -1196,45 +1303,85 @@ fn render_likes_tab(
         .id_salt("motly_likes_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            for (display_idx, &orig_idx) in visible_indices.iter().enumerate() {
-                let Some(track) = tracks.get(orig_idx) else {
-                    continue;
-                };
-                let r = track_row(
+            if *track_layout == TrackLayout::Grid {
+                let grid_tracks: Vec<Track> = visible_indices
+                    .iter()
+                    .filter_map(|&i| tracks.get(i).cloned())
+                    .collect();
+                if let Some((display_idx, r)) = render_track_grid(
                     ui,
-                    ("lk", orig_idx, track.id),
-                    display_idx,
-                    track,
-                    current_id == Some(track.id),
+                    "lk_grid",
+                    &grid_tracks,
+                    None,
+                    current_id,
                     is_playing,
-                    false,
-                    compact,
                     artwork,
                     accent,
                     time,
                     lang,
-                );
-                if r.play {
-                    let list: Vec<Track> = visible_indices
-                        .iter()
-                        .filter_map(|&i| tracks.get(i).cloned())
-                        .collect();
-                    action.play_track_in_list = Some((display_idx, list));
+                ) {
+                    if let Some(track) = grid_tracks.get(display_idx) {
+                        if r.play {
+                            action.play_track_in_list = Some((display_idx, grid_tracks.clone()));
+                        }
+                        if r.toggle_like {
+                            action.toggle_like = Some((track.id, !track.liked));
+                        }
+                        if r.enqueue {
+                            action.enqueue_track = Some(track.clone());
+                        }
+                        if r.play_next {
+                            action.play_next_track = Some(track.clone());
+                        }
+                        if r.copy_link {
+                            action.copy_track_link = track.permalink_url.clone();
+                        }
+                        if let Some(aid) = r.open_artist {
+                            action.open_artist = Some(aid);
+                        }
+                    }
                 }
-                if r.toggle_like {
-                    action.toggle_like = Some((track.id, !track.liked));
-                }
-                if r.enqueue {
-                    action.enqueue_track = Some(track.clone());
-                }
-                if r.play_next {
-                    action.play_next_track = Some(track.clone());
-                }
-                if r.copy_link {
-                    action.copy_track_link = track.permalink_url.clone();
-                }
-                if let Some(aid) = r.open_artist {
-                    action.open_artist = Some(aid);
+            } else {
+                for (display_idx, &orig_idx) in visible_indices.iter().enumerate() {
+                    let Some(track) = tracks.get(orig_idx) else {
+                        continue;
+                    };
+                    let r = track_row(
+                        ui,
+                        ("lk", orig_idx, track.id),
+                        display_idx,
+                        track,
+                        current_id == Some(track.id),
+                        is_playing,
+                        false,
+                        compact,
+                        artwork,
+                        accent,
+                        time,
+                        lang,
+                    );
+                    if r.play {
+                        let list: Vec<Track> = visible_indices
+                            .iter()
+                            .filter_map(|&i| tracks.get(i).cloned())
+                            .collect();
+                        action.play_track_in_list = Some((display_idx, list));
+                    }
+                    if r.toggle_like {
+                        action.toggle_like = Some((track.id, !track.liked));
+                    }
+                    if r.enqueue {
+                        action.enqueue_track = Some(track.clone());
+                    }
+                    if r.play_next {
+                        action.play_next_track = Some(track.clone());
+                    }
+                    if r.copy_link {
+                        action.copy_track_link = track.permalink_url.clone();
+                    }
+                    if let Some(aid) = r.open_artist {
+                        action.open_artist = Some(aid);
+                    }
                 }
             }
             if has_more {
@@ -1257,6 +1404,110 @@ fn render_likes_tab(
         });
 }
 
+fn made_for_you_card(
+    ui: &mut Ui,
+    idx: usize,
+    mix: &MadeForYouMix,
+    artwork: &mut ArtworkCache,
+    accent: Color32,
+) -> (bool, bool) {
+    let card_w = 166.0;
+    let pad = 10.0;
+    let art_sz = card_w - pad * 2.0;
+    let card_h = pad + art_sz + 52.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(card_w, card_h), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    let h = ease_out_cubic(anim_bool(
+        ui.ctx(),
+        ui.id().with(("mfy_c", idx)),
+        resp.hovered(),
+        0.14,
+    ));
+
+    let tint = match mix.kind {
+        MadeForYouKind::Daily => accent,
+        MadeForYouKind::Weekly => Color32::from_rgb(139, 92, 246),
+        MadeForYouKind::ForYourTaste => Color32::from_rgb(16, 185, 129),
+        MadeForYouKind::SystemMix => Color32::from_rgb(56, 189, 248),
+    };
+
+    ui.painter().rect_filled(
+        rect,
+        CornerRadius::same(14),
+        lerp_color(glass(0.05), with_alpha(tint, 0.14), 0.35 + 0.45 * h),
+    );
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(14),
+        Stroke::new(1.0_f32, with_alpha(tint, 0.24 + 0.28 * h)),
+        StrokeKind::Inside,
+    );
+
+    let art_r = Rect::from_min_size(pos2(rect.left() + pad, rect.top() + pad), Vec2::splat(art_sz));
+    paint_artwork(ui, artwork, mix.artwork_url.as_deref(), art_r, 10.0);
+
+    // Kind pill badge on top-left of mix cover
+    let badge_lbl = match mix.kind {
+        MadeForYouKind::Daily => "DAILY",
+        MadeForYouKind::Weekly => "WEEKLY",
+        MadeForYouKind::ForYourTaste => "FOR YOU",
+        MadeForYouKind::SystemMix => "MIX",
+    };
+    let bg_g = ui
+        .painter()
+        .layout_no_wrap(badge_lbl.to_string(), bold(9.0), Color32::WHITE);
+    let pill_r = Rect::from_min_size(
+        pos2(art_r.left() + 6.0, art_r.top() + 6.0),
+        bg_g.size() + vec2(10.0, 5.0),
+    );
+    ui.painter()
+        .rect_filled(pill_r, CornerRadius::same(6), with_alpha(tint, 0.88));
+    ui.painter()
+        .galley(pill_r.center() - bg_g.size() * 0.5, bg_g, Color32::WHITE);
+
+    // Floating Play button in bottom-right corner of cover
+    let play_c = pos2(art_r.right() - 22.0, art_r.bottom() - 22.0);
+    let play_hit = Rect::from_center_size(play_c, Vec2::splat(34.0));
+    let play_resp = ui
+        .interact(play_hit, ui.id().with(("mfy_play", idx)), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    if h > 0.04 || play_resp.hovered() {
+        let a = h.max(if play_resp.hovered() { 1.0 } else { 0.0 });
+        ui.painter().circle_filled(play_c, 16.5, shade(0.35 * a));
+        ui.painter()
+            .circle_filled(play_c, 15.5, with_alpha(tint, 0.96 * a));
+        paint_play(
+            ui.painter(),
+            play_c + vec2(1.0, 0.0),
+            6.8,
+            with_alpha(Color32::WHITE, a),
+        );
+    }
+
+    let text_x = rect.left() + pad;
+    let text_w = card_w - pad * 2.0;
+    text_elided(
+        ui,
+        pos2(text_x, art_r.bottom() + 8.0),
+        &mix.title,
+        bold(13.5),
+        TEXT_PRIMARY,
+        text_w,
+    );
+    text_elided(
+        ui,
+        pos2(text_x, art_r.bottom() + 27.0),
+        &mix.subtitle,
+        regular(11.5),
+        TEXT_SECONDARY,
+        text_w,
+    );
+
+    let play = play_resp.clicked();
+    let open = resp.clicked() && !play;
+    (open, play)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_discover_tab(
     ui: &mut Ui,
@@ -1264,6 +1515,9 @@ fn render_discover_tab(
     genre: &mut String,
     tracks: &[Track],
     discover_playlists: &[Playlist],
+    discover_system_mixes: &[MadeForYouMix],
+    recent_history: &[Track],
+    likes_tracks: &[Track],
     selected_discover_playlist: Option<&Playlist>,
     pl_tracks_busy: bool,
     busy: bool,
@@ -1271,6 +1525,7 @@ fn render_discover_tab(
     current_id: Option<u64>,
     is_playing: bool,
     compact: bool,
+    track_layout: &mut TrackLayout,
     artwork: &mut ArtworkCache,
     accent: Color32,
     time: f64,
@@ -1297,11 +1552,15 @@ fn render_discover_tab(
             current_id,
             is_playing,
             compact,
+            track_layout,
             artwork,
             accent,
             time,
             lang,
         );
+        if d.layout_changed {
+            action.track_layout_changed = true;
+        }
         if d.back {
             action.close_discover_playlist = true;
         }
@@ -1327,57 +1586,66 @@ fn render_discover_tab(
         return;
     }
 
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-        ui.label(
-            egui::RichText::new(title)
-                .font(bold(22.0))
-                .color(TEXT_PRIMARY),
-        );
-        ui.add_space(4.0);
-        let (trend_lbl, top_lbl) = match lang {
-            Language::Vietnamese => ("Thịnh hành", "Top 50"),
-            Language::German => ("Im Trend", "Top 50"),
-            Language::Russian => ("В тренде", "Топ 50"),
-            Language::Spanish => ("Tendencias", "Top 50"),
-            Language::ChineseSimplified => ("热门趋势", "Top 50"),
-            Language::English => ("Trending", "Top 50"),
-        };
-        if chip_toggle(ui, trend_lbl, kind == "trending", accent).clicked() && kind != "trending" {
-            *kind = "trending".to_string();
-            action.refresh_discover = true;
-        }
-        if chip_toggle(ui, top_lbl, kind == "top", accent).clicked() && kind != "top" {
-            *kind = "top".to_string();
-            action.refresh_discover = true;
-        }
+    ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+            ui.label(
+                egui::RichText::new(title)
+                    .font(bold(22.0))
+                    .color(TEXT_PRIMARY),
+            );
+            ui.add_space(4.0);
+            let (trend_lbl, top_lbl) = match lang {
+                Language::Vietnamese => ("Thịnh hành", "Top 50"),
+                Language::German => ("Im Trend", "Top 50"),
+                Language::Russian => ("В тренде", "Топ 50"),
+                Language::Spanish => ("Tendencias", "Top 50"),
+                Language::ChineseSimplified => ("热门趋势", "Top 50"),
+                Language::English => ("Trending", "Top 50"),
+            };
+            if chip_toggle(ui, trend_lbl, kind == "trending", accent).clicked()
+                && kind != "trending"
+            {
+                *kind = "trending".to_string();
+                action.refresh_discover = true;
+            }
+            if chip_toggle(ui, top_lbl, kind == "top", accent).clicked() && kind != "top" {
+                *kind = "top".to_string();
+                action.refresh_discover = true;
+            }
 
-        if !tracks.is_empty() {
-            if pill_button(ui, s.play_btn, true, accent).clicked() {
-                action.play_track_in_list = Some((0, tracks.to_vec()));
+            if !tracks.is_empty() {
+                if pill_button(ui, s.play_btn, true, accent).clicked() {
+                    action.play_track_in_list = Some((0, tracks.to_vec()));
+                }
+                if pill_button(ui, s.shuffle_btn, false, accent).clicked() {
+                    action.play_shuffled_list = Some(tracks.to_vec());
+                }
             }
-            if pill_button(ui, s.shuffle_btn, false, accent).clicked() {
-                action.play_shuffled_list = Some(tracks.to_vec());
+            let (rr, rresp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+            let rresp = rresp.on_hover_cursor(CursorIcon::PointingHand);
+            ui.painter().circle_filled(
+                rr.center(),
+                15.0,
+                glass(if rresp.hovered() { 0.14 } else { 0.06 }),
+            );
+            paint_lucide(
+                ui.ctx(),
+                ui.painter(),
+                LUCIDE_REFRESH,
+                rr.center(),
+                15.0,
+                TEXT_PRIMARY,
+            );
+            if rresp.clicked() && !busy {
+                action.refresh_discover = true;
             }
-        }
-        let (rr, rresp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
-        let rresp = rresp.on_hover_cursor(CursorIcon::PointingHand);
-        ui.painter().circle_filled(
-            rr.center(),
-            15.0,
-            glass(if rresp.hovered() { 0.14 } else { 0.06 }),
-        );
-        paint_lucide(
-            ui.ctx(),
-            ui.painter(),
-            LUCIDE_REFRESH,
-            rr.center(),
-            15.0,
-            TEXT_PRIMARY,
-        );
-        if rresp.clicked() && !busy {
-            action.refresh_discover = true;
-        }
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if layout_mode_toggle(ui, track_layout, accent, lang) {
+                action.track_layout_changed = true;
+            }
+        });
     });
 
     ui.add_space(8.0);
@@ -1422,7 +1690,18 @@ fn render_discover_tab(
     }
     ui.add_space(8.0);
 
-    if tracks.is_empty() {
+    let made_for_you = build_made_for_you_cards(
+        lang,
+        discover_system_mixes,
+        recent_history,
+        likes_tracks,
+        tracks,
+    );
+    let has_mfy = made_for_you
+        .iter()
+        .any(|m| m.system_urn.is_some() || !m.seed_tracks.is_empty());
+
+    if tracks.is_empty() && !has_mfy {
         if busy {
             ui.add_space(40.0);
             ui.vertical_centered(|ui| {
@@ -1450,6 +1729,36 @@ fn render_discover_tab(
         .id_salt(("motly_discover_scroll", kind.as_str(), genre.as_str()))
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            if has_mfy {
+                ui.label(
+                    egui::RichText::new(s.mfy_section_title)
+                        .font(semibold(15.5))
+                        .color(TEXT_PRIMARY),
+                );
+                ui.add_space(8.0);
+                ScrollArea::horizontal()
+                    .id_salt("motly_discover_mfy_h")
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 12.0;
+                            for (idx, mix) in made_for_you.iter().enumerate() {
+                                if mix.system_urn.is_none() && mix.seed_tracks.is_empty() {
+                                    continue;
+                                }
+                                let (open, play) =
+                                    made_for_you_card(ui, idx, mix, artwork, accent);
+                                if play {
+                                    action.play_made_for_you = Some(mix.clone());
+                                } else if open {
+                                    action.open_made_for_you = Some(mix.clone());
+                                }
+                            }
+                        });
+                    });
+                ui.add_space(16.0);
+            }
+
             if !discover_playlists.is_empty() {
                 ui.label(
                     egui::RichText::new(match lang {
@@ -1460,7 +1769,7 @@ fn render_discover_tab(
                         Language::ChineseSimplified => "推荐歌单",
                         Language::English => "Recommended Playlists",
                     })
-                    .font(crate::ui::theme::semibold(15.5))
+                    .font(semibold(15.5))
                     .color(TEXT_PRIMARY),
                 );
                 ui.add_space(8.0);
@@ -1481,6 +1790,9 @@ fn render_discover_tab(
                         });
                     });
                 ui.add_space(16.0);
+            }
+
+            if !tracks.is_empty() {
                 ui.label(
                     egui::RichText::new(match lang {
                         Language::Vietnamese => "Bảng xếp hạng & Thịnh hành",
@@ -1490,44 +1802,86 @@ fn render_discover_tab(
                         Language::ChineseSimplified => "榜单与热门",
                         Language::English => "Charts & Trending",
                     })
-                    .font(crate::ui::theme::semibold(15.5))
+                    .font(semibold(15.5))
                     .color(TEXT_PRIMARY),
                 );
                 ui.add_space(6.0);
+            } else if busy {
+                ui.add_space(16.0);
+                ui.vertical_centered(|ui| {
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+                    paint_spinner(ui.painter(), r.center(), 10.0, time, accent);
+                });
             }
 
-            for (idx, track) in tracks.iter().enumerate() {
-                let r = track_row(
+            if *track_layout == TrackLayout::Grid {
+                if let Some((idx, r)) = render_track_grid(
                     ui,
-                    ("disc", idx, track.id),
-                    idx,
-                    track,
-                    current_id == Some(track.id),
+                    "disc_grid",
+                    tracks,
+                    None,
+                    current_id,
                     is_playing,
-                    false,
-                    compact,
                     artwork,
                     accent,
                     time,
                     lang,
-                );
-                if r.play {
-                    action.play_track_in_list = Some((idx, tracks.to_vec()));
+                ) {
+                    if let Some(track) = tracks.get(idx) {
+                        if r.play {
+                            action.play_track_in_list = Some((idx, tracks.to_vec()));
+                        }
+                        if r.toggle_like {
+                            action.toggle_like = Some((track.id, !track.liked));
+                        }
+                        if r.enqueue {
+                            action.enqueue_track = Some(track.clone());
+                        }
+                        if r.play_next {
+                            action.play_next_track = Some(track.clone());
+                        }
+                        if r.copy_link {
+                            action.copy_track_link = track.permalink_url.clone();
+                        }
+                        if let Some(aid) = r.open_artist {
+                            action.open_artist = Some(aid);
+                        }
+                    }
                 }
-                if r.toggle_like {
-                    action.toggle_like = Some((track.id, !track.liked));
-                }
-                if r.enqueue {
-                    action.enqueue_track = Some(track.clone());
-                }
-                if r.play_next {
-                    action.play_next_track = Some(track.clone());
-                }
-                if r.copy_link {
-                    action.copy_track_link = track.permalink_url.clone();
-                }
-                if let Some(aid) = r.open_artist {
-                    action.open_artist = Some(aid);
+            } else {
+                for (idx, track) in tracks.iter().enumerate() {
+                    let r = track_row(
+                        ui,
+                        ("disc", idx, track.id),
+                        idx,
+                        track,
+                        current_id == Some(track.id),
+                        is_playing,
+                        false,
+                        compact,
+                        artwork,
+                        accent,
+                        time,
+                        lang,
+                    );
+                    if r.play {
+                        action.play_track_in_list = Some((idx, tracks.to_vec()));
+                    }
+                    if r.toggle_like {
+                        action.toggle_like = Some((track.id, !track.liked));
+                    }
+                    if r.enqueue {
+                        action.enqueue_track = Some(track.clone());
+                    }
+                    if r.play_next {
+                        action.play_next_track = Some(track.clone());
+                    }
+                    if r.copy_link {
+                        action.copy_track_link = track.permalink_url.clone();
+                    }
+                    if let Some(aid) = r.open_artist {
+                        action.open_artist = Some(aid);
+                    }
                 }
             }
             ui.add_space(20.0);
@@ -1553,6 +1907,7 @@ fn render_playlists_tab(
     current_id: Option<u64>,
     is_playing: bool,
     compact: bool,
+    track_layout: &mut TrackLayout,
     artwork: &mut ArtworkCache,
     accent: Color32,
     time: f64,
@@ -1571,11 +1926,15 @@ fn render_playlists_tab(
             current_id,
             is_playing,
             compact,
+            track_layout,
             artwork,
             accent,
             time,
             lang,
         );
+        if d.layout_changed {
+            action.track_layout_changed = true;
+        }
         if d.back {
             action.close_playlist = true;
         }

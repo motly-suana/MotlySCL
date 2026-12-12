@@ -42,9 +42,10 @@ use crate::api::importer::{
     save_imported_playlists,
 };
 use crate::api::lyrics::{fetch_lyrics_for_track, TrackLyrics};
+use crate::api::made_for_you::MadeForYouMix;
 use crate::api::oauth_login::run_browser_oauth_flow;
 use crate::api::{SoundCloudClient, MOTLY_AUTH_API_HOST};
-use crate::artwork::{ArtworkCache, ArtworkPalette};
+use crate::artwork::{ArtworkCache, ArtworkPalette, THUMB_SIZE_GRID_PX, THUMB_SIZE_LIST_PX};
 use crate::audio::headless::compute_next_track_hint;
 use crate::audio::{
     list_output_devices, AudioEngine, EqParams, HeadlessController, MediaAction, MediaController,
@@ -52,7 +53,7 @@ use crate::audio::{
 };
 use crate::cast::{CastConnectionState, CastDevice, CastManager};
 use crate::config::{
-    extract_smart_token, normalize_oauth_token, AppConfig, ArtworkMode, BackdropStyle,
+    extract_smart_token, normalize_oauth_token, AppConfig, ArtworkMode, BackdropStyle, TrackLayout,
     TransitionMode,
 };
 use crate::history::{load_recent_history, record_recent_track, save_recent_history};
@@ -199,14 +200,16 @@ pub struct MotlyApp {
     playlists_busy: bool,
     playlists_error: Option<String>,
 
-    // Discover charts & recommended playlists
+    // Discover charts, recommended playlists & Made For You system mixes
     discover_kind: String,
     discover_genre: String,
     discover_tracks: Vec<Track>,
     discover_playlists: Vec<Playlist>,
+    discover_system_mixes: Vec<MadeForYouMix>,
     selected_discover_playlist: Option<Playlist>,
     discover_busy: bool,
     discover_gen: u64,
+    mfy_gen: u64,
     discover_error: Option<String>,
 
     // Following Feed (strictly on-demand, cleared on tab leave / tray / disable)
@@ -392,6 +395,10 @@ impl MotlyApp {
             window_hidden.clone(),
         );
         artwork.set_mode(config.artwork_mode);
+        artwork.set_thumb_size_px(match config.track_layout {
+            TrackLayout::List => THUMB_SIZE_LIST_PX,
+            TrackLayout::Grid => THUMB_SIZE_GRID_PX,
+        });
         let media =
             MediaController::start(hwnd_ptr, media_tx, window_hidden.clone(), wake_ui.clone());
         media.set_allow_cover_url(config.artwork_mode != ArtworkMode::Off);
@@ -572,9 +579,11 @@ impl MotlyApp {
             discover_genre: "all-music".to_string(),
             discover_tracks: Vec::new(),
             discover_playlists: Vec::new(),
+            discover_system_mixes: Vec::new(),
             selected_discover_playlist: None,
             discover_busy: false,
             discover_gen: 0,
+            mfy_gen: 0,
             discover_error: None,
             feed_items: Vec::new(),
             feed_filter: crate::models::FeedFilter::All,
@@ -865,12 +874,15 @@ impl MotlyApp {
         }
         if self.active_tab != NavTab::Discover {
             self.discover_gen = self.discover_gen.wrapping_add(1);
+            self.mfy_gen = self.mfy_gen.wrapping_add(1);
             self.discover_busy = false;
             self.discover_error = None;
             self.discover_tracks.clear();
             self.discover_tracks.shrink_to_fit();
             self.discover_playlists.clear();
             self.discover_playlists.shrink_to_fit();
+            self.discover_system_mixes.clear();
+            self.discover_system_mixes.shrink_to_fit();
             self.selected_discover_playlist = None;
         }
         // Always release Following Feed buffer on tray/minimize idle (zero background RAM).
@@ -1178,12 +1190,15 @@ impl MotlyApp {
 
         if !self.config.enable_discover {
             self.discover_gen = self.discover_gen.wrapping_add(1);
+            self.mfy_gen = self.mfy_gen.wrapping_add(1);
             self.discover_busy = false;
             self.discover_error = None;
             self.discover_tracks.clear();
             self.discover_tracks.shrink_to_fit();
             self.discover_playlists.clear();
             self.discover_playlists.shrink_to_fit();
+            self.discover_system_mixes.clear();
+            self.discover_system_mixes.shrink_to_fit();
             self.selected_discover_playlist = None;
             if self.active_tab == NavTab::Discover {
                 self.active_tab = if self.user.is_some() {
@@ -1547,6 +1562,7 @@ impl NativeApp for MotlyApp {
         if self.hide_requested || self.explicit_quit_requested() {
             return;
         }
+        self.artwork.begin_frame();
         self.artwork.drain_ready(ctx);
 
         let mut snap = self.audio.snapshot();
@@ -2060,6 +2076,8 @@ impl NativeApp for MotlyApp {
                     self.discover_tracks.shrink_to_fit();
                     self.discover_playlists.clear();
                     self.discover_playlists.shrink_to_fit();
+                    self.discover_system_mixes.clear();
+                    self.discover_system_mixes.shrink_to_fit();
                     self.selected_discover_playlist = None;
                 }
                 if left_following {
@@ -2160,6 +2178,7 @@ impl NativeApp for MotlyApp {
                 discover_genre: &mut self.discover_genre,
                 discover_tracks: &self.discover_tracks,
                 discover_playlists: &self.discover_playlists,
+                discover_system_mixes: &self.discover_system_mixes,
                 selected_discover_playlist: self.selected_discover_playlist.as_ref(),
                 discover_busy: self.discover_busy,
                 discover_error: self.discover_error.as_deref(),
@@ -2258,6 +2277,20 @@ impl NativeApp for MotlyApp {
         }
         if main_action.close_discover_playlist {
             self.selected_discover_playlist = None;
+        }
+        if let Some(mix) = main_action.open_made_for_you {
+            self.trigger_made_for_you(mix, false);
+        }
+        if let Some(mix) = main_action.play_made_for_you {
+            self.trigger_made_for_you(mix, true);
+        }
+        if main_action.track_layout_changed {
+            let px = match self.config.track_layout {
+                TrackLayout::List => THUMB_SIZE_LIST_PX,
+                TrackLayout::Grid => THUMB_SIZE_GRID_PX,
+            };
+            self.artwork.set_thumb_size_px(px);
+            self.save_config();
         }
         if let Some((raw_input, custom_name)) = main_action.start_import_playlist {
             self.trigger_import_playlist(raw_input, custom_name);
@@ -3026,6 +3059,11 @@ impl NativeApp for MotlyApp {
         // ── 5. Frameless Window Controls + Toast Overlay ─────────────────────
         render_window_controls(ctx, self.frameless, self.config.language);
         let toast_active = self.render_toast(ctx, now);
+        self.artwork.evict_offscreen(
+            current_track_cloned
+                .as_ref()
+                .and_then(|t| t.artwork_url.as_deref().or(t.artist_avatar_url.as_deref())),
+        );
 
         // ── 6. Ultra-Low-CPU Frame Pacing ────────────────────────────────────
         // Never uses ControlFlow::Poll; idles at 0.0% CPU when paused or in System Tray.
@@ -3061,7 +3099,7 @@ impl MotlyApp {
                 && !self.profile_view_open
                 && self.config.enable_discover
                 && self.active_tab == NavTab::Discover
-                && self.discover_busy)
+                && (self.discover_busy || self.playlists_busy))
             || (!self.now_playing_open
                 && !self.profile_view_open
                 && self.config.enable_following_feed

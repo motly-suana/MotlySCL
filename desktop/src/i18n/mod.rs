@@ -544,6 +544,17 @@ pub struct Strings {
     pub bookmarks_toast_none_parsed: &'static str,
     pub perf_bookmarks_title: &'static str,
     pub perf_bookmarks_sub: &'static str,
+
+    // Made For You & Track Layout (List / Grid)
+    pub mfy_section_title: &'static str,
+    pub mfy_daily_title: &'static str,
+    pub mfy_daily_sub: &'static str,
+    pub mfy_weekly_title: &'static str,
+    pub mfy_weekly_sub: &'static str,
+    pub mfy_taste_title: &'static str,
+    pub mfy_taste_sub: &'static str,
+    pub layout_list_tip: &'static str,
+    pub layout_grid_tip: &'static str,
 }
 
 pub const fn tr(lang: Language) -> &'static Strings {

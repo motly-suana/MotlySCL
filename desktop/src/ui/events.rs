@@ -457,6 +457,7 @@ impl MotlyApp {
                     gen,
                     tracks,
                     playlists,
+                    system_mixes,
                 } => {
                     if gen != self.discover_gen || !self.config.enable_discover {
                         continue;
@@ -467,6 +468,7 @@ impl MotlyApp {
                     self.scan_playlists_scripts(&playlists);
                     self.discover_tracks = tracks;
                     self.discover_playlists = playlists;
+                    self.discover_system_mixes = system_mixes;
                 }
                 AppEvent::DiscoverFailed { gen, error } => {
                     if gen != self.discover_gen || !self.config.enable_discover {
@@ -474,6 +476,44 @@ impl MotlyApp {
                     }
                     self.discover_busy = false;
                     self.discover_error = Some(error.clone());
+                    self.show_toast(ctx, ToastKind::Error, error);
+                }
+                AppEvent::MadeForYouLoaded {
+                    gen,
+                    mut playlist,
+                    autoplay,
+                } => {
+                    if gen != self.mfy_gen || !self.config.enable_discover {
+                        continue;
+                    }
+                    self.playlists_busy = false;
+                    for t in &mut playlist.tracks {
+                        if self.likes_tracks.iter().any(|lt| lt.id == t.id) {
+                            t.liked = true;
+                        }
+                    }
+                    self.scan_tracks_scripts(&playlist.tracks);
+                    if autoplay {
+                        if !playlist.tracks.is_empty() {
+                            self.queue = playlist.tracks;
+                            self.play_queue_at(0);
+                        }
+                    } else {
+                        self.selected_discover_playlist = Some(playlist);
+                    }
+                }
+                AppEvent::MadeForYouFailed { gen, error } => {
+                    if gen != self.mfy_gen {
+                        continue;
+                    }
+                    self.playlists_busy = false;
+                    if self
+                        .selected_discover_playlist
+                        .as_ref()
+                        .is_some_and(|p| p.id == 0 && p.tracks.is_empty())
+                    {
+                        self.selected_discover_playlist = None;
+                    }
                     self.show_toast(ctx, ToastKind::Error, error);
                 }
                 AppEvent::FeedLoaded {

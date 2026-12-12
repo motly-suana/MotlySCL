@@ -364,8 +364,18 @@ pub enum AppEvent {
         gen: u64,
         tracks: Vec<Track>,
         playlists: Vec<Playlist>,
+        system_mixes: Vec<crate::api::made_for_you::MadeForYouMix>,
     },
     DiscoverFailed {
+        gen: u64,
+        error: String,
+    },
+    MadeForYouLoaded {
+        gen: u64,
+        playlist: Playlist,
+        autoplay: bool,
+    },
+    MadeForYouFailed {
         gen: u64,
         error: String,
     },

@@ -130,6 +130,15 @@ impl ArtworkMode {
     }
 }
 
+/// Track list display layout across Discover, Likes, Search, Following, and Playlists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackLayout {
+    #[default]
+    List,
+    Grid,
+}
+
 /// Visual theme preset controlling panel surface colors, contrast, and layout feel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -403,6 +412,8 @@ pub struct AppConfig {
     pub bg_brightness: f32,
     pub accent_mode: AccentMode,
     pub compact_rows: bool,
+    #[serde(default)]
+    pub track_layout: TrackLayout,
     #[serde(default = "default_frameless")]
     pub frameless_titlebar: bool,
 
@@ -574,6 +585,7 @@ impl Default for AppConfig {
             bg_brightness: 1.0,
             accent_mode: AccentMode::Dynamic,
             compact_rows: false,
+            track_layout: TrackLayout::List,
             frameless_titlebar: default_frameless(),
             close_to_tray: default_close_to_tray(),
             sidebar_collapsed: false,
@@ -1855,6 +1867,16 @@ mod tests {
         cfg.restore_all_features();
         assert!(cfg.enable_bookmarks);
         assert_eq!(cfg.disabled_feature_count(), 0);
+    }
+
+    #[test]
+    fn track_layout_defaults_to_list_and_round_trips_grid() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.track_layout, TrackLayout::List);
+        cfg.track_layout = TrackLayout::Grid;
+        let json = serde_json::to_string(&cfg).unwrap();
+        let parsed = AppConfig::parse_from_str(&json).unwrap();
+        assert_eq!(parsed.track_layout, TrackLayout::Grid);
     }
 
     #[test]

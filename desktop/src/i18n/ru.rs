@@ -407,4 +407,14 @@ pub(super) static STRINGS: Strings = Strings {
     bookmarks_toast_none_parsed: "Не найдено таймкодов во вставленном тексте",
     perf_bookmarks_title: "Метки времени (Закладки)",
     perf_bookmarks_sub: "Ставьте таймкоды на полосе прогресса (ПКМ или клавиша B). Хранятся локально в bookmarks.json без фоновой нагрузки; отключение сразу освобождает память.",
+
+    mfy_section_title: "Для вас",
+    mfy_daily_title: "Микс дня",
+    mfy_daily_sub: "Свежие треки в вашем стиле на сегодня",
+    mfy_weekly_title: "Микс недели",
+    mfy_weekly_sub: "Новые открытия по вашему вкусу за неделю",
+    mfy_taste_title: "По вашему вкусу",
+    mfy_taste_sub: "Треки, похожие на то, что вы слушаете",
+    layout_list_tip: "Компактный список (обложки 96px)",
+    layout_grid_tip: "Крупные веб-карточки (обложки 128px)",
 };

@@ -571,9 +571,10 @@ impl MotlyApp {
         let tx = self.event_tx.clone();
         let wake = self.wake_ui_closure();
         self.rt.spawn(async move {
-            let (tracks_res, pls_res) = tokio::join!(
+            let (tracks_res, pls_res, system_mixes) = tokio::join!(
                 client.fetch_discover_charts(&kind, &genre, 35),
                 client.fetch_discover_playlists(&genre, 12),
+                client.fetch_made_for_you_system_mixes(),
             );
             match tracks_res {
                 Ok(tracks) => {
@@ -582,19 +583,64 @@ impl MotlyApp {
                         gen,
                         tracks,
                         playlists,
+                        system_mixes,
                     });
                 }
                 Err(error) => {
                     let playlists = pls_res.unwrap_or_default();
-                    if !playlists.is_empty() {
+                    if !playlists.is_empty() || !system_mixes.is_empty() {
                         let _ = tx.send(AppEvent::DiscoverLoaded {
                             gen,
                             tracks: Vec::new(),
                             playlists,
+                            system_mixes,
                         });
                     } else {
                         let _ = tx.send(AppEvent::DiscoverFailed { gen, error });
                     }
+                }
+            }
+            wake();
+        });
+    }
+
+    pub(super) fn trigger_made_for_you(
+        &mut self,
+        mix: crate::api::made_for_you::MadeForYouMix,
+        autoplay: bool,
+    ) {
+        if !self.config.enable_discover {
+            return;
+        }
+        self.mfy_gen = self.mfy_gen.wrapping_add(1);
+        let gen = self.mfy_gen;
+        self.playlists_busy = true;
+        if !autoplay {
+            self.selected_discover_playlist = Some(Playlist {
+                id: 0,
+                title: mix.title.clone(),
+                creator: mix.subtitle.clone(),
+                creator_id: None,
+                is_album: false,
+                artwork_url: mix.artwork_url.clone(),
+                track_count: 0,
+                tracks: Vec::new(),
+            });
+        }
+        let client = self.client.clone();
+        let tx = self.event_tx.clone();
+        let wake = self.wake_ui_closure();
+        self.rt.spawn(async move {
+            match client.load_made_for_you_playlist(&mix).await {
+                Ok(playlist) => {
+                    let _ = tx.send(AppEvent::MadeForYouLoaded {
+                        gen,
+                        playlist,
+                        autoplay,
+                    });
+                }
+                Err(error) => {
+                    let _ = tx.send(AppEvent::MadeForYouFailed { gen, error });
                 }
             }
             wake();

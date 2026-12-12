@@ -407,4 +407,14 @@ pub(super) static STRINGS: Strings = Strings {
     bookmarks_toast_none_parsed: "未在粘贴文本中找到有效时间戳",
     perf_bookmarks_title: "曲目时间书签（章节标记）",
     perf_bookmarks_sub: "在进度条上标记时间点与歌单章节（右键进度条或按 B）。本地保存于 bookmarks.json，零后台 CPU；关闭后立即释放内存。",
+
+    mfy_section_title: "为你推荐",
+    mfy_daily_title: "每日推荐",
+    mfy_daily_sub: "今日契合你听歌口味的新鲜曲目",
+    mfy_weekly_title: "每周精选",
+    mfy_weekly_sub: "本周为你深度挖掘的宝藏歌单",
+    mfy_taste_title: "符合你的口味",
+    mfy_taste_sub: "与你常听曲目风格相近的精选",
+    layout_list_tip: "紧凑列表视图（96px 封面）",
+    layout_grid_tip: "网页大图卡片视图（128px 封面）",
 };

@@ -407,4 +407,14 @@ pub(super) static STRINGS: Strings = Strings {
     bookmarks_toast_none_parsed: "No timestamps found in pasted text",
     perf_bookmarks_title: "Track Bookmarks (Timestamps)",
     perf_bookmarks_sub: "Mark timestamps & chapters on the seekbar (right-click bar or press B). Stored locally in bookmarks.json with zero background CPU; turning off frees memory immediately.",
+
+    mfy_section_title: "Made For You",
+    mfy_daily_title: "Daily Mix",
+    mfy_daily_sub: "Fresh tracks matching your vibe today",
+    mfy_weekly_title: "Weekly Mix",
+    mfy_weekly_sub: "This week's deeper picks for your taste",
+    mfy_taste_title: "Matches Your Taste",
+    mfy_taste_sub: "Tracks just like what you've been playing",
+    layout_list_tip: "Compact List view (96px covers)",
+    layout_grid_tip: "Large Web Cards grid view (128px covers)",
 };

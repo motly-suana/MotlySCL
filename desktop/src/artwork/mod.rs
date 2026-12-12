@@ -13,8 +13,10 @@ use crate::api::catalog::compact_artwork_url;
 use crate::config::ArtworkMode;
 
 pub const ARTWORK_LRU_CAPACITY: usize = 22;
-const THUMB_SIZE_PX: u32 = 96;
+pub const THUMB_SIZE_LIST_PX: u32 = 96;
+pub const THUMB_SIZE_GRID_PX: u32 = 128;
 const HERO_SIZE_PX: u32 = 320;
+const OFFSCREEN_GRACE_FRAMES: u64 = 6;
 const MAX_CONCURRENT_DOWNLOADS: usize = 2;
 const MAX_INFLIGHT_DOWNLOADS: usize = 10;
 const MAX_FAILED_CACHE: usize = 96;
@@ -60,11 +62,18 @@ struct LoadedArtwork {
     palette: Option<ArtworkPalette>,
 }
 
-/// Asynchronous cover-art loader backed by a strict 28-entry LRU texture cache
-/// (`96×96` RGBA ≈ 1.03 MB total) plus at most 1 active `320×320` hero texture (≈ 0.40 MB)
-/// and tiny `ArtworkPalette` structs (12 bytes/track) for the moving Liquid Glass backdrop.
+struct CachedThumb {
+    handle: TextureHandle,
+    last_seen_frame: u64,
+}
+
+/// Asynchronous cover-art loader backed by a strict 22-entry LRU texture cache
+/// (`96×96` in List mode ≈ 36 KB/img, `128×128` in Grid mode ≈ 64 KB/img) with
+/// buffered viewport eviction (keeps ~1 row above/below scroll area, drops scrolled-away
+/// textures) plus at most 1 active `320×320` hero texture (≈ 400 KB) and tiny
+/// `ArtworkPalette` structs (12 bytes/track) for the moving Liquid Glass backdrop.
 pub struct ArtworkCache {
-    textures: lru::LruCache<String, TextureHandle>,
+    textures: lru::LruCache<String, CachedThumb>,
     /// Bounded LRU of extracted colors: an unbounded `HashMap` here grew
     /// forever, including accents of long-gone hero artworks.
     accents: lru::LruCache<String, Color32>,
@@ -86,6 +95,8 @@ pub struct ArtworkCache {
     mode_atomic: Arc<AtomicU8>,
     fetch_gen: Arc<AtomicU64>,
     hero_gen: Arc<AtomicU64>,
+    thumb_size_px: u32,
+    frame_seq: u64,
 }
 
 impl ArtworkCache {
@@ -114,6 +125,53 @@ impl ArtworkCache {
             mode_atomic: Arc::new(AtomicU8::new(ArtworkMode::Full.as_u8())),
             fetch_gen: Arc::new(AtomicU64::new(0)),
             hero_gen: Arc::new(AtomicU64::new(0)),
+            thumb_size_px: THUMB_SIZE_LIST_PX,
+            frame_seq: 0,
+        }
+    }
+
+    /// Switches thumbnail decode target (`96` for List, `128` for Grid), dropping stale-sized
+    /// GPU thumbnails cleanly without touching the active Now Playing hero texture.
+    pub fn set_thumb_size_px(&mut self, size_px: u32) {
+        let clamped = size_px.clamp(THUMB_SIZE_LIST_PX, THUMB_SIZE_GRID_PX);
+        if self.thumb_size_px == clamped {
+            return;
+        }
+        self.thumb_size_px = clamped;
+        self.fetch_gen.fetch_add(1, Ordering::AcqRel);
+        self.textures.clear();
+        self.inflight.clear();
+        self.inflight.shrink_to_fit();
+    }
+
+    /// Advances the visible frame counter used by buffered viewport eviction.
+    pub fn begin_frame(&mut self) {
+        self.frame_seq = self.frame_seq.wrapping_add(1);
+    }
+
+    /// Evicts thumbnail GPU textures that have left both the viewport and its 1-row buffer
+    /// for more than `OFFSCREEN_GRACE_FRAMES` rendered frames, while preserving the active
+    /// track's Player Bar thumbnail.
+    pub fn evict_offscreen(&mut self, active_raw_url: Option<&str>) {
+        if self.textures.is_empty() {
+            return;
+        }
+        let active_compact = compact_artwork_url(active_raw_url);
+        let now_seq = self.frame_seq;
+        let stale_keys: Vec<String> = self
+            .textures
+            .iter()
+            .filter_map(|(k, v)| {
+                let is_active = active_compact.as_deref() == Some(k.as_str());
+                if !is_active && now_seq.wrapping_sub(v.last_seen_frame) > OFFSCREEN_GRACE_FRAMES {
+                    Some(k.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for key in stale_keys {
+            self.textures.pop(&key);
         }
     }
 
@@ -206,7 +264,11 @@ impl ArtworkCache {
             if let Some(color_img) = item.image {
                 self.failed.remove(&item.url);
                 let handle = ctx.load_texture(&item.url, color_img, TextureOptions::LINEAR);
-                if let Some((evicted_url, _)) = self.textures.push(item.url.clone(), handle) {
+                let entry = CachedThumb {
+                    handle,
+                    last_seen_frame: self.frame_seq,
+                };
+                if let Some((evicted_url, _)) = self.textures.push(item.url.clone(), entry) {
                     if evicted_url != item.url {
                         self.accents.pop(&evicted_url);
                     }
@@ -269,8 +331,9 @@ impl ArtworkCache {
             return None;
         }
         let url = compact_artwork_url(Some(raw_url))?;
-        if self.textures.contains(&url) {
-            return self.textures.get(&url);
+        if let Some(entry) = self.textures.get_mut(&url) {
+            entry.last_seen_frame = self.frame_seq;
+            return Some(&entry.handle);
         }
         if self.is_in_failed_cooldown(&url)
             || self.inflight.contains(&url)
@@ -280,7 +343,7 @@ impl ArtworkCache {
         }
 
         self.inflight.insert(url.clone());
-        self.spawn_fetch(ctx.clone(), url, THUMB_SIZE_PX, false, priority);
+        self.spawn_fetch(ctx.clone(), url, self.thumb_size_px, false, priority);
         None
     }
 
@@ -542,7 +605,13 @@ impl ArtworkCache {
     ) {
         if let Some(compact) = compact_artwork_url(Some(raw_url)) {
             let handle = ctx.load_texture(&compact, color_img, TextureOptions::LINEAR);
-            self.textures.put(compact.clone(), handle);
+            self.textures.put(
+                compact.clone(),
+                CachedThumb {
+                    handle,
+                    last_seen_frame: self.frame_seq,
+                },
+            );
             self.accents.put(compact.clone(), accent);
             self.palettes.put(compact, palette);
         }
@@ -619,7 +688,7 @@ fn artwork_fallback_candidates(url: &str, is_hero: bool) -> Vec<String> {
 pub fn decode_and_resize_rgba(bytes: &[u8]) -> Option<ColorImage> {
     let img = image::load_from_memory(bytes).ok()?;
     let resized = img
-        .resize_to_fill(THUMB_SIZE_PX, THUMB_SIZE_PX, FilterType::Triangle)
+        .resize_to_fill(THUMB_SIZE_LIST_PX, THUMB_SIZE_LIST_PX, FilterType::Triangle)
         .to_rgba8();
     let size = [resized.width() as usize, resized.height() as usize];
     Some(ColorImage::from_rgba_unmultiplied(size, resized.as_raw()))
@@ -993,5 +1062,63 @@ mod tests {
         );
         assert!(cache.hero_inflight.is_none());
         assert!(cache.inflight.is_empty());
+    }
+
+    #[test]
+    fn offscreen_eviction_keeps_active_and_buffer_and_size_switch_clears_thumbs() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let http = reqwest::Client::new();
+        let hidden = Arc::new(AtomicBool::new(false));
+        let mut cache = ArtworkCache::new(rt.handle().clone(), http, hidden);
+        let ctx = Context::default();
+
+        let mk = |name: &str| {
+            ctx.load_texture(
+                name,
+                ColorImage::new([4, 4], vec![Color32::WHITE; 16]),
+                TextureOptions::LINEAR,
+            )
+        };
+
+        let active_raw = "https://i1.sndcdn.com/artworks-active-large.jpg";
+        let active_key = compact_artwork_url(Some(active_raw)).unwrap();
+        let visible_key = "https://i1.sndcdn.com/artworks-vis-t200x200.jpg".to_string();
+        let offscreen_key = "https://i1.sndcdn.com/artworks-old-t200x200.jpg".to_string();
+
+        cache.begin_frame(); // frame 1
+        cache.textures.put(
+            active_key.clone(),
+            CachedThumb {
+                handle: mk("active"),
+                last_seen_frame: 1,
+            },
+        );
+        cache.textures.put(
+            offscreen_key.clone(),
+            CachedThumb {
+                handle: mk("old"),
+                last_seen_frame: 1,
+            },
+        );
+
+        for _ in 0..8 {
+            cache.begin_frame();
+        }
+        cache.textures.put(
+            visible_key.clone(),
+            CachedThumb {
+                handle: mk("vis"),
+                last_seen_frame: cache.frame_seq,
+            },
+        );
+
+        cache.evict_offscreen(Some(active_raw));
+        assert!(cache.textures.contains(&active_key), "active track cover must stay");
+        assert!(cache.textures.contains(&visible_key), "visible/buffer cover must stay");
+        assert!(!cache.textures.contains(&offscreen_key), "offscreen stale cover must evict");
+
+        cache.set_thumb_size_px(THUMB_SIZE_GRID_PX);
+        assert_eq!(cache.thumb_size_px, THUMB_SIZE_GRID_PX);
+        assert!(cache.textures.is_empty(), "switching 96->128 clears old sized thumbs");
     }
 }

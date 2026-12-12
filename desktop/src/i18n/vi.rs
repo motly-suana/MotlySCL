@@ -407,4 +407,14 @@ pub(super) static STRINGS: Strings = Strings {
     bookmarks_toast_none_parsed: "Không tìm thấy mốc thời gian hợp lệ trong nội dung đã dán",
     perf_bookmarks_title: "Đánh dấu mốc nhạc (Bookmarks)",
     perf_bookmarks_sub: "Đánh dấu đoạn nhạc / tracklist trên thanh tua (chuột phải lên thanh hoặc nhấn B). Lưu cục bộ trong bookmarks.json, 0% CPU chạy nền; tắt đi sẽ giải phóng RAM ngay lập tức.",
+
+    mfy_section_title: "Dành riêng cho bạn",
+    mfy_daily_title: "Gợi ý hằng ngày",
+    mfy_daily_sub: "Nhạc mới hợp gu bạn hôm nay",
+    mfy_weekly_title: "Tuyển tập hằng tuần",
+    mfy_weekly_sub: "Khám phá sâu đúng gu tuần này",
+    mfy_taste_title: "Hợp gu bạn",
+    mfy_taste_sub: "Những bài giống hệt nhạc bạn hay nghe",
+    layout_list_tip: "Dạng danh sách gọn (ảnh 96px)",
+    layout_grid_tip: "Dạng thẻ lớn kiểu Web (ảnh 128px)",
 };

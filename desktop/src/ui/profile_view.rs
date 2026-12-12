@@ -9,6 +9,7 @@ use egui::{
 };
 
 use crate::artwork::ArtworkCache;
+use crate::config::TrackLayout;
 use crate::i18n::{followers_tracks, profile_stats_line, tr, Language};
 use crate::models::{Playlist, ProfileTab, Track, UserProfile};
 use crate::ui::display_text::{display_rich_text, display_text};
@@ -44,6 +45,7 @@ pub struct ProfileViewProps<'a> {
     pub current_track_id: Option<u64>,
     pub is_playing: bool,
     pub compact_rows: bool,
+    pub track_layout: &'a mut TrackLayout,
     pub artwork: &'a mut ArtworkCache,
     pub accent: Color32,
     pub time: f64,
@@ -63,6 +65,7 @@ pub struct ProfileViewAction {
     pub toggle_like: Option<(u64, bool)>,
     pub enqueue_track: Option<Track>,
     pub play_next_track: Option<Track>,
+    pub layout_changed: bool,
     pub open_artist: Option<u64>,
     pub open_playlist: Option<Playlist>,
     pub play_playlist: Option<Playlist>,
@@ -208,11 +211,15 @@ pub fn render_profile_view(ui: &mut Ui, props: ProfileViewProps<'_>) -> ProfileV
             props.current_track_id,
             props.is_playing,
             props.compact_rows,
+            props.track_layout,
             props.artwork,
             props.accent,
             props.time,
             props.lang,
         );
+        if d.layout_changed {
+            action.layout_changed = true;
+        }
         if d.back {
             action.close_playlist = true;
         }

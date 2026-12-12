@@ -4,6 +4,7 @@ pub mod feed;
 pub mod hls_crypto;
 pub mod importer;
 pub mod lyrics;
+pub mod made_for_you;
 pub mod oauth_login;
 pub mod oauth_stream;
 pub mod stream;

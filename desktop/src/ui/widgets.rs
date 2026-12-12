@@ -11,6 +11,7 @@ use egui::{
 };
 
 use crate::artwork::ArtworkCache;
+use crate::config::TrackLayout;
 use crate::i18n::{
     back_to_tip, playlist_subtitle, tr, tracks_count, view_artist_profile_tip, Language,
 };
@@ -18,7 +19,8 @@ use crate::models::{Playlist, StreamQuality, Track};
 use crate::playback_progress::PlaybackProgressStore;
 use crate::ui::display_text::{display_rich_text, display_text, display_tooltip, elided_text};
 use crate::ui::icons::{
-    paint_heart, paint_lucide, paint_music_placeholder, paint_play, LUCIDE_PLUS, LUCIDE_X,
+    paint_heart, paint_lucide, paint_music_placeholder, paint_pause, paint_play,
+    LUCIDE_LAYOUT_GRID, LUCIDE_LIST, LUCIDE_PLUS, LUCIDE_X,
 };
 use crate::ui::theme::{
     anim_bool, bold, ease_out_cubic, format_duration_ms, glass, lerp_color, regular, semibold,
@@ -430,6 +432,8 @@ pub fn ambient_backdrop(painter: &Painter, screen: Rect, accent: Color32, bright
     vgradient(painter, screen, shade(0.06), shade(0.42));
 }
 
+const ARTWORK_VIEWPORT_BUFFER_Y: f32 = 220.0;
+
 pub fn paint_artwork(
     ui: &Ui,
     artwork: &mut ArtworkCache,
@@ -437,23 +441,33 @@ pub fn paint_artwork(
     rect: Rect,
     radius: f32,
 ) {
+    // Only fetch/keep artwork within the visible scroll viewport plus ~1 row buffer above/below.
+    let buffered_rect = rect.expand2(vec2(0.0, ARTWORK_VIEWPORT_BUFFER_Y));
+    if !ui.is_rect_visible(buffered_rect) {
+        return;
+    }
     let cr = CornerRadius::same(radius.round() as u8);
+    let draw_visible = ui.is_rect_visible(rect);
     if let Some(u) = url {
         if let Some(tex) = artwork.get_or_request(ui.ctx(), u) {
-            ui.painter().add(
-                egui::epaint::RectShape::filled(rect, cr, Color32::WHITE)
-                    .with_texture(tex.id(), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0))),
-            );
-            ui.painter().rect_stroke(
-                rect,
-                cr,
-                Stroke::new(0.8_f32, glass(0.14)),
-                StrokeKind::Inside,
-            );
+            if draw_visible {
+                ui.painter().add(
+                    egui::epaint::RectShape::filled(rect, cr, Color32::WHITE)
+                        .with_texture(tex.id(), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0))),
+                );
+                ui.painter().rect_stroke(
+                    rect,
+                    cr,
+                    Stroke::new(0.8_f32, glass(0.14)),
+                    StrokeKind::Inside,
+                );
+            }
             return;
         }
     }
-    paint_music_placeholder(ui.ctx(), ui.painter(), rect, cr);
+    if draw_visible {
+        paint_music_placeholder(ui.ctx(), ui.painter(), rect, cr);
+    }
 }
 
 /// Paints the active track artwork in Player Bar / Miniplayer so `ArtworkMode::NowPlayingOnly`
@@ -1270,6 +1284,400 @@ pub struct PlaylistDetailAction {
     pub play_next_track: Option<Track>,
     pub open_artist: Option<u64>,
     pub copy_track_link: Option<String>,
+    pub layout_changed: bool,
+}
+
+/// Compact corner pill toggle switching between Compact List (`96px`) and Web Grid (`128px`).
+pub fn layout_mode_toggle(
+    ui: &mut Ui,
+    layout: &mut TrackLayout,
+    accent: Color32,
+    lang: Language,
+) -> bool {
+    let s = tr(lang);
+    let mut changed = false;
+    let total_sz = vec2(62.0, 28.0);
+    let (pill_r, _) = ui.allocate_exact_size(total_sz, Sense::hover());
+    ui.painter()
+        .rect_filled(pill_r, CornerRadius::same(14), glass(0.07));
+    ui.painter().rect_stroke(
+        pill_r,
+        CornerRadius::same(14),
+        Stroke::new(1.0_f32, glass(0.14)),
+        StrokeKind::Inside,
+    );
+
+    let list_r = Rect::from_min_size(
+        pos2(pill_r.left() + 2.0, pill_r.top() + 2.0),
+        vec2(28.0, 24.0),
+    );
+    let grid_r = Rect::from_min_size(
+        pos2(pill_r.left() + 32.0, pill_r.top() + 2.0),
+        vec2(28.0, 24.0),
+    );
+
+    let list_resp = ui
+        .interact(list_r, ui.id().with("motly_layout_list"), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(s.layout_list_tip);
+    let grid_resp = ui
+        .interact(grid_r, ui.id().with("motly_layout_grid"), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(s.layout_grid_tip);
+
+    let is_list = *layout == TrackLayout::List;
+    if is_list {
+        ui.painter().rect_filled(
+            list_r,
+            CornerRadius::same(12),
+            with_alpha(accent, 0.28),
+        );
+    } else if list_resp.hovered() {
+        ui.painter()
+            .rect_filled(list_r, CornerRadius::same(12), glass(0.10));
+    }
+    paint_lucide(
+        ui.ctx(),
+        ui.painter(),
+        LUCIDE_LIST,
+        list_r.center(),
+        13.5,
+        if is_list {
+            Color32::WHITE
+        } else {
+            TEXT_SECONDARY
+        },
+    );
+
+    if !is_list {
+        ui.painter().rect_filled(
+            grid_r,
+            CornerRadius::same(12),
+            with_alpha(accent, 0.28),
+        );
+    } else if grid_resp.hovered() {
+        ui.painter()
+            .rect_filled(grid_r, CornerRadius::same(12), glass(0.10));
+    }
+    paint_lucide(
+        ui.ctx(),
+        ui.painter(),
+        LUCIDE_LAYOUT_GRID,
+        grid_r.center(),
+        13.5,
+        if !is_list {
+            Color32::WHITE
+        } else {
+            TEXT_SECONDARY
+        },
+    );
+
+    if list_resp.clicked() && *layout != TrackLayout::List {
+        *layout = TrackLayout::List;
+        changed = true;
+    } else if grid_resp.clicked() && *layout != TrackLayout::Grid {
+        *layout = TrackLayout::Grid;
+        changed = true;
+    }
+    changed
+}
+
+/// Large Web-style square track card (`128×128` buffered viewport cover + bold title + play overlay).
+#[allow(clippy::too_many_arguments)]
+pub fn track_grid_card(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    width: f32,
+    track: &Track,
+    is_current: bool,
+    is_playing: bool,
+    repost_badge: Option<&str>,
+    artwork: &mut ArtworkCache,
+    accent: Color32,
+    time: f64,
+    lang: Language,
+) -> TrackRowAction {
+    let mut act = TrackRowAction::default();
+    let s = tr(lang);
+    let pad = 10.0;
+    let art_sz = (width - pad * 2.0).max(96.0);
+    let card_h = pad + art_sz + 58.0;
+    let (card_r, card_resp) = ui.allocate_exact_size(vec2(width, card_h), Sense::click());
+
+    // Keep buffered viewport artwork hot, skip heavy painting for fully offscreen cards.
+    let art_r = Rect::from_min_size(pos2(card_r.left() + pad, card_r.top() + pad), Vec2::splat(art_sz));
+    let cover_url = track
+        .artwork_url
+        .as_deref()
+        .or(track.artist_avatar_url.as_deref());
+    if !ui.is_rect_visible(card_r.expand2(vec2(0.0, ARTWORK_VIEWPORT_BUFFER_Y))) {
+        return act;
+    }
+
+    let id = ui.id().with(id_salt);
+    let hovered = card_resp.hovered();
+    let h = ease_out_cubic(anim_bool(ui.ctx(), id.with("gh"), hovered, 0.14));
+
+    if ui.is_rect_visible(card_r) {
+        let bg = if is_current {
+            with_alpha(accent, 0.16 + 0.06 * h)
+        } else {
+            glass(0.045 + 0.065 * h)
+        };
+        ui.painter().rect_filled(card_r, CornerRadius::same(14), bg);
+        let border = if is_current {
+            with_alpha(accent, 0.45)
+        } else {
+            glass(0.08 + 0.10 * h)
+        };
+        ui.painter().rect_stroke(
+            card_r,
+            CornerRadius::same(14),
+            Stroke::new(1.0_f32, border),
+            StrokeKind::Inside,
+        );
+    }
+
+    paint_artwork(ui, artwork, cover_url, art_r, 10.0);
+
+    if !ui.is_rect_visible(card_r) {
+        return act;
+    }
+
+    // Subtle YouTube-style resume bar along bottom edge of cover art
+    if let Some(frac) = FRAME_PROGRESS_STORE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .and_then(|s_arc| s_arc.lock().ok().and_then(|st| st.fraction_for(track.id)))
+    }) {
+        let bar_h = 2.5;
+        let bar_bg = Rect::from_min_max(
+            pos2(art_r.left() + 4.0, art_r.bottom() - bar_h - 3.0),
+            pos2(art_r.right() - 4.0, art_r.bottom() - 3.0),
+        );
+        ui.painter()
+            .rect_filled(bar_bg, CornerRadius::same(2), shade(0.50));
+        let fill_w = (bar_bg.width() * frac).max(2.0);
+        ui.painter().rect_filled(
+            Rect::from_min_size(bar_bg.min, vec2(fill_w, bar_h)),
+            CornerRadius::same(2),
+            accent,
+        );
+    }
+
+    // Repost badge pill at top-left of cover when applicable
+    if let Some(badge) = repost_badge {
+        let bg_g = ui
+            .painter()
+            .layout_no_wrap(badge.to_string(), bold(9.0), Color32::WHITE);
+        let pill_r = Rect::from_min_size(
+            pos2(art_r.left() + 6.0, art_r.top() + 6.0),
+            bg_g.size() + vec2(10.0, 5.0),
+        );
+        ui.painter()
+            .rect_filled(pill_r, CornerRadius::same(6), shade(0.66));
+        ui.painter()
+            .galley(pill_r.center() - bg_g.size() * 0.5, bg_g, Color32::WHITE);
+    }
+
+    // Floating heart button in top-right corner of cover (visible on hover or when liked)
+    let heart_c = pos2(art_r.right() - 16.0, art_r.top() + 16.0);
+    let heart_r = Rect::from_center_size(heart_c, Vec2::splat(26.0));
+    let heart_resp = ui
+        .interact(heart_r, id.with("glike"), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(if track.liked {
+            s.unlike_tip
+        } else {
+            s.like_tip
+        });
+    if track.liked || h > 0.05 || heart_resp.hovered() {
+        let a = if track.liked { 0.72 } else { 0.58 * h.max(if heart_resp.hovered() { 1.0 } else { 0.0 }) };
+        ui.painter().circle_filled(heart_c, 12.0, shade(a));
+        let hcol = if track.liked {
+            accent
+        } else {
+            Color32::WHITE
+        };
+        paint_heart(ui.ctx(), ui.painter(), heart_c, 13.0, track.liked, hcol);
+    }
+    if heart_resp.clicked() {
+        act.toggle_like = true;
+    }
+
+    // Floating circular Play/Pause overlay in bottom-right of cover
+    let play_c = pos2(art_r.right() - 22.0, art_r.bottom() - 22.0);
+    if is_current || h > 0.04 {
+        let a = if is_current { 0.96 } else { h };
+        ui.painter().circle_filled(
+            play_c,
+            17.0 * (0.90 + 0.10 * a),
+            with_alpha(accent, 0.94 * a),
+        );
+        if is_current && is_playing {
+            paint_pause(ui.painter(), play_c, 6.8, Color32::WHITE);
+        } else {
+            paint_play(
+                ui.painter(),
+                play_c + vec2(1.0, 0.0),
+                7.2,
+                with_alpha(Color32::WHITE, a),
+            );
+        }
+    }
+
+    // Larger bold track title + clickable artist name + duration
+    let text_x = card_r.left() + pad;
+    let text_w = (width - pad * 2.0).max(60.0);
+    let title_y = art_r.bottom() + 9.0;
+    let title_col = if is_current { accent } else { TEXT_PRIMARY };
+    text_elided(
+        ui,
+        pos2(text_x, title_y),
+        &track.title,
+        bold(13.5),
+        title_col,
+        text_w,
+    );
+
+    let dur_str = format_duration_ms(track.duration_ms);
+    let dur_g = ui
+        .painter()
+        .layout_no_wrap(dur_str, regular(11.0), TEXT_MUTED);
+    let artist_y = title_y + 21.0;
+    let artist_max_w = (text_w - dur_g.size().x - 8.0).max(40.0);
+    let artist_r = Rect::from_min_size(pos2(text_x, artist_y), vec2(artist_max_w, 16.0));
+    let mut artist_clicked = false;
+    if let Some(aid) = track.artist_id.filter(|&a| a > 0) {
+        let aresp = ui
+            .interact(artist_r, id.with("gart"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let aresp = display_tooltip(aresp, &view_artist_profile_tip(lang, &track.artist));
+        text_elided(
+            ui,
+            artist_r.min,
+            &track.artist,
+            regular(12.0),
+            if aresp.hovered() {
+                TEXT_PRIMARY
+            } else {
+                TEXT_SECONDARY
+            },
+            artist_max_w,
+        );
+        if aresp.clicked() {
+            act.open_artist = Some(aid);
+            artist_clicked = true;
+        }
+    } else {
+        text_elided(
+            ui,
+            artist_r.min,
+            &track.artist,
+            regular(12.0),
+            TEXT_SECONDARY,
+            artist_max_w,
+        );
+    }
+
+    ui.painter().galley(
+        pos2(card_r.right() - pad - dur_g.size().x, artist_y + 1.0),
+        dur_g,
+        TEXT_MUTED,
+    );
+
+    // Playing subtle indicator pulse on active card
+    if is_current && is_playing {
+        let eq_c = pos2(art_r.left() + 14.0, art_r.bottom() - 14.0);
+        ui.painter().circle_filled(eq_c, 10.5, shade(0.68));
+        paint_equalizer_bars(
+            ui.painter(),
+            Rect::from_center_size(eq_c, vec2(12.0, 12.0)),
+            time,
+            accent,
+        );
+    }
+
+    // Right-click context menu matching track_row
+    card_resp.context_menu(|ui| {
+        if ui.button(s.play_next_btn).clicked() {
+            act.play_next = true;
+            ui.close();
+        }
+        if ui.button(s.add_to_queue_btn).clicked() {
+            act.enqueue = true;
+            ui.close();
+        }
+        if track.permalink_url.is_some() && ui.button(s.copy_sc_link_btn).clicked() {
+            act.copy_link = true;
+            ui.close();
+        }
+    });
+
+    if card_resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+        && !heart_resp.clicked()
+        && !artist_clicked
+    {
+        act.play = true;
+    }
+
+    act
+}
+
+/// Renders a responsive multi-column grid of large Web-style track cards.
+#[allow(clippy::too_many_arguments)]
+pub fn render_track_grid(
+    ui: &mut Ui,
+    id_prefix: &'static str,
+    tracks: &[Track],
+    repost_badges: Option<&[Option<&str>]>,
+    current_id: Option<u64>,
+    is_playing: bool,
+    artwork: &mut ArtworkCache,
+    accent: Color32,
+    time: f64,
+    lang: Language,
+) -> Option<(usize, TrackRowAction)> {
+    let gap = 12.0;
+    let avail_w = ui.available_width().max(180.0);
+    let cols = ((avail_w + gap) / (174.0 + gap)).floor().clamp(2.0, 7.0) as usize;
+    let card_w = ((avail_w - gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(132.0);
+    let mut hit: Option<(usize, TrackRowAction)> = None;
+
+    for (row_idx, chunk) in tracks.chunks(cols).enumerate() {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for (col_idx, t) in chunk.iter().enumerate() {
+                let idx = row_idx * cols + col_idx;
+                let badge = repost_badges.and_then(|arr| arr.get(idx).copied().flatten());
+                let r = track_grid_card(
+                    ui,
+                    (id_prefix, idx, t.id),
+                    card_w,
+                    t,
+                    current_id == Some(t.id),
+                    is_playing,
+                    badge,
+                    artwork,
+                    accent,
+                    time,
+                    lang,
+                );
+                if r.play
+                    || r.play_next
+                    || r.toggle_like
+                    || r.enqueue
+                    || r.open_artist.is_some()
+                    || r.copy_link
+                {
+                    hit = Some((idx, r));
+                }
+            }
+        });
+        ui.add_space(gap);
+    }
+
+    hit
 }
 
 /// Shared Playlist / Album detail hero and scrollable tracklist view.
@@ -1283,6 +1691,7 @@ pub fn render_playlist_detail(
     current_id: Option<u64>,
     is_playing: bool,
     compact: bool,
+    track_layout: &mut TrackLayout,
     artwork: &mut ArtworkCache,
     accent: Color32,
     time: f64,
@@ -1317,6 +1726,11 @@ pub fn render_playlist_detail(
         }
         ui.add_space(6.0);
         ui.label(display_rich_text(ui, back_label, semibold(13.5), TEXT_SECONDARY));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if layout_mode_toggle(ui, track_layout, accent, lang) {
+                act.layout_changed = true;
+            }
+        });
     });
     ui.add_space(12.0);
 
@@ -1406,38 +1820,74 @@ pub fn render_playlist_detail(
         .id_salt(("motly_pl_tracks", pl.id))
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            for (i, t) in pl.tracks.iter().enumerate() {
-                let r = track_row(
+            if *track_layout == TrackLayout::Grid {
+                if let Some((i, r)) = render_track_grid(
                     ui,
-                    ("pl_t", pl.id, i, t.id),
-                    i,
-                    t,
-                    current_id == Some(t.id),
+                    "pl_grid_t",
+                    &pl.tracks,
+                    None,
+                    current_id,
                     is_playing,
-                    false,
-                    compact,
                     artwork,
                     accent,
                     time,
                     lang,
-                );
-                if r.play {
-                    act.play_track_at = Some((i, pl.tracks.clone()));
+                ) {
+                    if let Some(t) = pl.tracks.get(i) {
+                        if r.play {
+                            act.play_track_at = Some((i, pl.tracks.clone()));
+                        }
+                        if r.toggle_like {
+                            act.toggle_like = Some((t.id, !t.liked));
+                        }
+                        if r.enqueue {
+                            act.enqueue_track = Some(t.clone());
+                        }
+                        if r.play_next {
+                            act.play_next_track = Some(t.clone());
+                        }
+                        if r.copy_link {
+                            act.copy_track_link = t.permalink_url.clone();
+                        }
+                        if let Some(aid) = r.open_artist {
+                            act.open_artist = Some(aid);
+                        }
+                    }
                 }
-                if r.toggle_like {
-                    act.toggle_like = Some((t.id, !t.liked));
-                }
-                if r.enqueue {
-                    act.enqueue_track = Some(t.clone());
-                }
-                if r.play_next {
-                    act.play_next_track = Some(t.clone());
-                }
-                if r.copy_link {
-                    act.copy_track_link = t.permalink_url.clone();
-                }
-                if let Some(aid) = r.open_artist {
-                    act.open_artist = Some(aid);
+            } else {
+                for (i, t) in pl.tracks.iter().enumerate() {
+                    let r = track_row(
+                        ui,
+                        ("pl_t", pl.id, i, t.id),
+                        i,
+                        t,
+                        current_id == Some(t.id),
+                        is_playing,
+                        false,
+                        compact,
+                        artwork,
+                        accent,
+                        time,
+                        lang,
+                    );
+                    if r.play {
+                        act.play_track_at = Some((i, pl.tracks.clone()));
+                    }
+                    if r.toggle_like {
+                        act.toggle_like = Some((t.id, !t.liked));
+                    }
+                    if r.enqueue {
+                        act.enqueue_track = Some(t.clone());
+                    }
+                    if r.play_next {
+                        act.play_next_track = Some(t.clone());
+                    }
+                    if r.copy_link {
+                        act.copy_track_link = t.permalink_url.clone();
+                    }
+                    if let Some(aid) = r.open_artist {
+                        act.open_artist = Some(aid);
+                    }
                 }
             }
             if busy && pl.tracks.len() < pl.track_count {

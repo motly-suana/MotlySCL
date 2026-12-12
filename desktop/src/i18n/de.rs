@@ -407,4 +407,14 @@ pub(super) static STRINGS: Strings = Strings {
     bookmarks_toast_none_parsed: "Keine gültigen Zeitmarken gefunden",
     perf_bookmarks_title: "Titel-Lesezeichen (Zeitmarken)",
     perf_bookmarks_sub: "Zeitmarken auf der Zeitleiste setzen (Rechtsklick oder Taste B). Lokal in bookmarks.json ohne Hintergrund-CPU; beim Deaktivieren sofort aus dem RAM entfernt.",
+
+    mfy_section_title: "Für dich erstellt",
+    mfy_daily_title: "Daily Mix",
+    mfy_daily_sub: "Frische Tracks passend zu deinem Geschmack heute",
+    mfy_weekly_title: "Weekly Mix",
+    mfy_weekly_sub: "Deine wöchentlichen Entdeckungen",
+    mfy_taste_title: "Passend zu deinem Geschmack",
+    mfy_taste_sub: "Ähnlich zu dem, was du zuletzt gehört hast",
+    layout_list_tip: "Kompakte Listenansicht (96px Cover)",
+    layout_grid_tip: "Große Web-Kartenansicht (128px Cover)",
 };

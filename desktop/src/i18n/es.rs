@@ -407,4 +407,14 @@ pub(super) static STRINGS: Strings = Strings {
     bookmarks_toast_none_parsed: "No se encontraron marcas de tiempo válidas",
     perf_bookmarks_title: "Marcadores de pista (Tiempos)",
     perf_bookmarks_sub: "Marca capítulos en la barra de progreso (clic derecho o tecla B). Guardado local en bookmarks.json sin CPU en segundo plano; desactivarlo libera RAM al instante.",
+
+    mfy_section_title: "Hecho para ti",
+    mfy_daily_title: "Mix diario",
+    mfy_daily_sub: "Pistas frescas para tu estilo hoy",
+    mfy_weekly_title: "Mix semanal",
+    mfy_weekly_sub: "Descubrimientos semanales a tu gusto",
+    mfy_taste_title: "Según tus gustos",
+    mfy_taste_sub: "Pistas muy parecidas a las que escuchas",
+    layout_list_tip: "Vista de lista compacta (portadas 96px)",
+    layout_grid_tip: "Vista de tarjetas grandes tipo Web (portadas 128px)",
 };
