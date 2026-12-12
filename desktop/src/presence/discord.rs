@@ -587,8 +587,8 @@ async fn run_connected_session(
 
                     if snapshot.track.is_some() || activity_active {
                         let live = snapshot.materialized_at(now);
-                        *nonce = nonce.wrapping_add(1);
-                        let payload = build_set_activity_payload(&live, current_unix_secs(), pid, *nonce);
+                        *req_seq = req_seq.wrapping_add(1);
+                        let payload = build_set_activity_payload(&live, current_unix_secs(), pid, *req_seq);
                         if write_frame(&mut writer, OP_FRAME, &payload, IPC_IO_TIMEOUT)
                             .await
                             .is_err()
