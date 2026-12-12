@@ -46,6 +46,29 @@ pub fn record_recent_track(tracks: &mut Vec<Track>, track: Track) {
     }
 }
 
+/// Merges remote SoundCloud web/mobile play history (ordered newest-first) with local history,
+/// deduplicating by `track.id` and strictly enforcing `MAX_RECENT_TRACKS` (50).
+/// Returns `true` if the local list changed.
+pub fn merge_remote_history(local: &mut Vec<Track>, remote: Vec<Track>) -> bool {
+    if remote.is_empty() {
+        return false;
+    }
+    let old_ids: Vec<u64> = local.iter().map(|t| t.id).collect();
+    let mut merged: Vec<Track> = Vec::with_capacity(MAX_RECENT_TRACKS);
+    for t in remote.into_iter().chain(std::mem::take(local)) {
+        if t.id > 0 && !merged.iter().any(|existing| existing.id == t.id) {
+            merged.push(t);
+            if merged.len() >= MAX_RECENT_TRACKS {
+                break;
+            }
+        }
+    }
+    let changed = merged.len() != old_ids.len()
+        || merged.iter().zip(old_ids.iter()).any(|(t, &id)| t.id != id);
+    *local = merged;
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -104,5 +127,19 @@ mod tests {
         assert_eq!(loaded[1].id, 202);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_remote_history_deduplicates_and_caps_at_50() {
+        let mut local = vec![dummy_track(10), dummy_track(20), dummy_track(30)];
+        let remote = vec![dummy_track(99), dummy_track(20), dummy_track(88)];
+        assert!(merge_remote_history(&mut local, remote));
+        let ids: Vec<u64> = local.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![99, 20, 88, 10, 30]);
+
+        let huge_remote: Vec<Track> = (1..=80).map(dummy_track).collect();
+        assert!(merge_remote_history(&mut local, huge_remote));
+        assert_eq!(local.len(), MAX_RECENT_TRACKS);
+        assert_eq!(local[0].id, 1);
     }
 }

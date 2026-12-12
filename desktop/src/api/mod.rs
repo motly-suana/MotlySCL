@@ -7,6 +7,7 @@ pub mod lyrics;
 pub mod made_for_you;
 pub mod oauth_login;
 pub mod oauth_stream;
+pub mod play_history;
 pub mod stream;
 pub mod users;
 pub mod youtube_import;

@@ -379,6 +379,10 @@ pub enum AppEvent {
         gen: u64,
         error: String,
     },
+    PlayHistorySynced {
+        auth_gen: u64,
+        tracks: Vec<Track>,
+    },
     FeedLoaded {
         gen: u64,
         append: bool,

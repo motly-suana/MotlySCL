@@ -312,6 +312,21 @@ impl MotlyApp {
                     }
                     self.persist_library_cache();
                 }
+                AppEvent::PlayHistorySynced { auth_gen, tracks } => {
+                    if auth_gen != self.auth_session_gen {
+                        continue;
+                    }
+                    let mut synced = tracks;
+                    for t in &mut synced {
+                        if self.likes_tracks.iter().any(|l| l.id == t.id) {
+                            t.liked = true;
+                        }
+                    }
+                    if merge_remote_history(&mut self.recent_history, synced) {
+                        self.scan_tracks_scripts(&self.recent_history);
+                        let _ = save_recent_history(&self.cfg_path, &self.recent_history);
+                    }
+                }
                 AppEvent::LikesFailed { auth_gen, error } => {
                     if auth_gen != self.auth_session_gen {
                         continue;
@@ -987,5 +1002,6 @@ impl MotlyApp {
         self.show_toast(ctx, ToastKind::Success, welcome);
         self.trigger_likes(false);
         self.trigger_playlists();
+        self.trigger_play_history_sync();
     }
 }

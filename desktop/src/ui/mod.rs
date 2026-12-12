@@ -56,7 +56,9 @@ use crate::config::{
     extract_smart_token, normalize_oauth_token, AppConfig, ArtworkMode, BackdropStyle, TrackLayout,
     TransitionMode,
 };
-use crate::history::{load_recent_history, record_recent_track, save_recent_history};
+use crate::history::{
+    load_recent_history, merge_remote_history, record_recent_track, save_recent_history,
+};
 use crate::bookmarks::{format_tracklist_text, parse_timestamp_range_secs, BookmarkStore};
 use crate::i18n::{
     added_to_queue_toast, audio_output_toast, bookmarks_imported_toast, cast_connect_failed_toast,
@@ -2658,6 +2660,7 @@ impl NativeApp for MotlyApp {
         if st.refresh_library {
             self.trigger_likes(false);
             self.trigger_playlists();
+            self.trigger_play_history_sync();
             let msg = tr(self.config.language).toast_syncing_library;
             self.show_toast(ctx, ToastKind::Info, msg);
         }

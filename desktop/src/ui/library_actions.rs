@@ -373,6 +373,24 @@ impl MotlyApp {
         });
     }
 
+    pub(super) fn trigger_play_history_sync(&mut self) {
+        if self.user.is_none() {
+            return;
+        }
+        let auth_gen = self.auth_session_gen;
+        let client = self.client.clone();
+        let tx = self.event_tx.clone();
+        let wake = self.wake_ui_closure();
+        self.rt.spawn(async move {
+            if let Ok(tracks) = client.fetch_play_history().await {
+                if !tracks.is_empty() {
+                    let _ = tx.send(AppEvent::PlayHistorySynced { auth_gen, tracks });
+                    wake();
+                }
+            }
+        });
+    }
+
     pub(super) fn trigger_playlists(&mut self) {
         let Some(uid) = self.user.as_ref().map(|u| u.id) else {
             return;
