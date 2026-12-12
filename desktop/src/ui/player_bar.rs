@@ -251,7 +251,7 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
                 // Vector bookmark markers on the seekbar (0 textures, 0 heap alloc)
                 if props.enable_bookmarks && !props.bookmarks.is_empty() {
                     for bm in props.bookmarks {
-                        let bm_secs = bm.time_ms as f64 / 1000.0;
+                        let bm_secs = f64::from(bm.time_ms) / 1000.0;
                         let bx =
                             seek_left + ((bm_secs / duration).clamp(0.0, 1.0) as f32) * seek_w;
                         let marker_col = if bm_secs <= display_pos {
@@ -322,8 +322,10 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
                             ((hp.x - seek_left) / seek_w).clamp(0.0, 1.0) as f64 * duration;
                         let mut tip_str = format_duration_secs(hover_t);
                         if props.enable_bookmarks && !props.bookmarks.is_empty() {
-                            let hover_ms =
-                                (hover_t.max(0.0) * 1000.0).round().min(u32::MAX as f64) as u32;
+                            let hover_ms = (hover_t.max(0.0) * 1000.0)
+                                .round()
+                                .min(f64::from(u32::MAX))
+                                as u32;
                             if let Some(bm) = active_bookmark_at(props.bookmarks, hover_ms) {
                                 tip_str.push_str(" · ");
                                 let mut chars = bm.label.chars();

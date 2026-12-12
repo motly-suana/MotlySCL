@@ -1717,11 +1717,9 @@ impl NativeApp for MotlyApp {
             } else if self.config.enable_bookmarks
                 && current_track_cloned.is_some()
                 && ctx.input(|i| {
-                    (!i.modifiers.any() && i.key_pressed(egui::Key::B))
-                        || (i.modifiers.command
-                            && !i.modifiers.shift
-                            && !i.modifiers.alt
-                            && i.key_pressed(egui::Key::B))
+                    i.key_pressed(egui::Key::B)
+                        && (!i.modifiers.any()
+                            || (i.modifiers.command && !i.modifiers.shift && !i.modifiers.alt))
                 })
             {
                 if self.bookmarks_open {
@@ -1752,12 +1750,13 @@ impl NativeApp for MotlyApp {
             if let Some(pasted) = pasted_text {
                 if is_soundcloud_url(&pasted) {
                     self.resolve_and_open_url(ctx, pasted.trim().to_string());
-                } else if self.config.enable_bookmarks && self.bookmarks_open {
-                    if let Some(ref track) = current_track_cloned {
-                        let dur = (track.duration_ms as f64 / 1000.0).max(snap.duration_secs);
-                        let dur_opt = (dur > 0.0).then_some(dur);
-                        self.import_bookmarks_text(ctx, track.id, dur_opt, &pasted);
-                    }
+                } else if let (true, Some(ref track)) = (
+                    self.config.enable_bookmarks && self.bookmarks_open,
+                    &current_track_cloned,
+                ) {
+                    let dur = (track.duration_ms as f64 / 1000.0).max(snap.duration_secs);
+                    let dur_opt = (dur > 0.0).then_some(dur);
+                    self.import_bookmarks_text(ctx, track.id, dur_opt, &pasted);
                 }
             }
         }
@@ -1977,10 +1976,11 @@ impl NativeApp for MotlyApp {
                 }
             }
         }
-        if let Some((secs, pos)) = bar_action.open_bookmarks_at {
-            if self.config.enable_bookmarks && current_track_cloned.is_some() {
-                self.open_bookmarks_popover(secs, pos.map(|p| p.x));
-            }
+        if let (Some((secs, pos)), true) = (
+            bar_action.open_bookmarks_at,
+            self.config.enable_bookmarks && current_track_cloned.is_some(),
+        ) {
+            self.open_bookmarks_popover(secs, pos.map(|p| p.x));
         }
         if bar_action.toggle_bookmarks_popover
             && self.config.enable_bookmarks

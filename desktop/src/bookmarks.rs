@@ -63,15 +63,14 @@ pub fn bookmarks_path(cfg_path: &Path) -> PathBuf {
 fn now_unix_secs_u32() -> u32 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs().min(u32::MAX as u64) as u32)
-        .unwrap_or(0)
+        .map_or(0, |d| d.as_secs().min(u64::from(u32::MAX)) as u32)
 }
 
 fn secs_to_ms_u32(secs: f64) -> u32 {
     if !secs.is_finite() || secs <= 0.0 {
         return 0;
     }
-    (secs * 1000.0).round().min(u32::MAX as f64) as u32
+    (secs * 1000.0).round().min(f64::from(u32::MAX)) as u32
 }
 
 /// Sanitizes a single bookmark label (strips control chars, collapses whitespace, caps length).
@@ -121,7 +120,7 @@ pub fn format_timestamp_ms(ms: u32) -> String {
 pub fn parse_timestamp_secs(raw: &str) -> Option<f64> {
     let cleaned = raw
         .trim()
-        .trim_matches(|c| matches!(c, '[' | ']' | '(' | ')' | '{' | '}' | '<' | '>'));
+        .trim_matches(['[', ']', '(', ')', '{', '}', '<', '>']);
     if cleaned.is_empty() {
         return None;
     }
@@ -188,12 +187,9 @@ fn extract_colon_timestamp(token: &str) -> Option<f64> {
     if !token.contains(':') {
         return None;
     }
-    let trimmed = token.trim_matches(|c: char| {
-        matches!(
-            c,
-            '[' | ']' | '(' | ')' | '{' | '}' | '<' | '>' | ',' | ';' | '-' | '–' | '—' | '|' | '•' | '·'
-        )
-    });
+    let trimmed = token.trim_matches([
+        '[', ']', '(', ')', '{', '}', '<', '>', ',', ';', '-', '–', '—', '|', '•', '·',
+    ]);
     parse_timestamp_secs(trimmed)
 }
 
@@ -246,7 +242,7 @@ pub fn parse_tracklist_text(raw: &str, max_duration_secs: Option<f64>) -> Vec<Tr
                 parsed_pair = Some((secs, sanitize_label(rest)));
             } else if words.len() >= 2 {
                 // Allow optional leading list numbering like `1.` or `01)` before timestamp.
-                let idx_digits = first_tok.trim_end_matches(|c| matches!(c, '.' | ')' | ':'));
+                let idx_digits = first_tok.trim_end_matches(['.', ')', ':']);
                 let is_index = !idx_digits.is_empty()
                     && idx_digits.chars().all(|c| c.is_ascii_digit());
                 if is_index {
@@ -261,26 +257,24 @@ pub fn parse_tracklist_text(raw: &str, max_duration_secs: Option<f64>) -> Vec<Tr
 
         // Case 2: Timestamp at end of line (`Track Name — 03:15`, `Track Name [03:15]`).
         if parsed_pair.is_none() {
-            if let Some((last_start, _e, last_tok)) = words.last().copied() {
-                if let Some(secs) = extract_colon_timestamp(last_tok) {
+            parsed_pair = words
+                .last()
+                .copied()
+                .and_then(|(last_start, _e, last_tok)| {
+                    let secs = extract_colon_timestamp(last_tok)?;
                     let head = trim_separators(&trimmed[..last_start]);
-                    if !head.is_empty() {
-                        parsed_pair = Some((secs, sanitize_label(head)));
-                    }
-                }
-            }
+                    (!head.is_empty()).then(|| (secs, sanitize_label(head)))
+                });
         }
 
         let Some((secs, mut label)) = parsed_pair else {
             continue;
         };
         let time_ms = secs_to_ms_u32(secs);
-        if let Some(cap) = max_ms {
-            if time_ms > cap.saturating_add(1_000) {
-                continue;
-            }
+        if max_ms.is_some_and(|cap| time_ms > cap.saturating_add(1_000)) {
+            continue;
         }
-        let clamped_ms = max_ms.map(|cap| time_ms.min(cap)).unwrap_or(time_ms);
+        let clamped_ms = max_ms.map_or(time_ms, |cap| time_ms.min(cap));
         if label.is_empty() {
             label = format_timestamp_ms(clamped_ms);
         }
@@ -333,10 +327,11 @@ impl BookmarkStore {
         let Ok(file) = fs::File::open(&path) else {
             return Self::default();
         };
-        if let Ok(meta) = file.metadata() {
-            if meta.len() > MAX_BOOKMARKS_FILE_BYTES {
-                return Self::default();
-            }
+        if file
+            .metadata()
+            .is_ok_and(|meta| meta.len() > MAX_BOOKMARKS_FILE_BYTES)
+        {
+            return Self::default();
         }
         let mut buf = Vec::new();
         let mut limited = file.take(MAX_BOOKMARKS_FILE_BYTES + 1);
@@ -606,9 +601,10 @@ mod tests {
 
     #[test]
     fn paste_parser_enforces_64kib_and_500_line_guards() {
+        use std::fmt::Write;
         let mut huge = String::new();
         for i in 0..800 {
-            huge.push_str(&format!("{:02}:{:02} - Track {}\n", i / 60, i % 60, i));
+            let _ = writeln!(huge, "{:02}:{:02} - Track {i}", i / 60, i % 60);
         }
         // Should finish immediately and cap to MAX_BOOKMARKS_PER_TRACK.
         let items = parse_tracklist_text(&huge, None);

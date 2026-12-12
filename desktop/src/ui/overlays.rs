@@ -1237,7 +1237,9 @@ pub struct BookmarksPopoverState {
 
 impl BookmarksPopoverState {
     pub fn open_at(&mut self, secs: f64, anchor_x: Option<f32>) {
-        let ms = (secs.max(0.0) * 1000.0).round().min(u32::MAX as f64) as u32;
+        let ms = (secs.max(0.0) * 1000.0)
+            .round()
+            .min(f64::from(u32::MAX)) as u32;
         self.time_input = format_timestamp_ms(ms);
         self.label_input.clear();
         self.anchor_x = anchor_x;
@@ -1386,7 +1388,7 @@ pub fn render_bookmarks_popover(
                 if chip_toggle(ui, s.bookmarks_now_btn, false, props.accent).clicked() {
                     let ms = (props.current_pos_secs.max(0.0) * 1000.0)
                         .round()
-                        .min(u32::MAX as f64) as u32;
+                        .min(f64::from(u32::MAX)) as u32;
                     props.state.time_input = format_timestamp_ms(ms);
                 }
 
@@ -1522,7 +1524,7 @@ pub fn render_bookmarks_popover(
             let list_max_h = (max_h - if props.state.paste_mode { 255.0 } else { 150.0 }).max(96.0);
             let cur_ms = (props.current_pos_secs.max(0.0) * 1000.0)
                 .round()
-                .min(u32::MAX as f64) as u32;
+                .min(f64::from(u32::MAX)) as u32;
             let active_ms = active_bookmark_at(props.bookmarks, cur_ms).map(|b| b.time_ms);
 
             ScrollArea::vertical()
@@ -1754,7 +1756,7 @@ pub fn render_bookmarks_popover(
                         );
 
                         if seek_resp.clicked() {
-                            act.seek_secs = Some(bm.time_ms as f64 / 1000.0);
+                            act.seek_secs = Some(f64::from(bm.time_ms) / 1000.0);
                         }
                         if edit_resp.clicked() {
                             props.state.editing_time_ms = Some(bm.time_ms);
