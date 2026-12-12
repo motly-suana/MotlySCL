@@ -1305,7 +1305,7 @@ pub struct BookmarksPopoverAction {
 fn popover_circle_icon_btn(
     ui: &mut Ui,
     size: f32,
-    icon: &[&str],
+    icon: &'static str,
     icon_size: f32,
     color: Color32,
     hover_alpha: f32,
@@ -1328,7 +1328,7 @@ fn popover_circle_icon_btn(
 fn paint_row_circle_icon(
     ui: &Ui,
     center: egui::Pos2,
-    icon: &[&str],
+    icon: &'static str,
     hovered: bool,
     active_accent: Option<Color32>,
     hover_color: Color32,
