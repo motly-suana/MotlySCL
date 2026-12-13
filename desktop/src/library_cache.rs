@@ -125,7 +125,7 @@ mod tests {
             is_go_plus: false,
         };
         let likes: Vec<Track> = (1..=250).map(sample_track).collect();
-        let playlists = vec![Playlist {
+        let playlist = Playlist {
             id: 99,
             title: "My Mix".to_string(),
             creator: "Tester".to_string(),
@@ -134,10 +134,10 @@ mod tests {
             artwork_url: None,
             track_count: 80,
             tracks: (1..=80).map(sample_track).collect(),
-        }];
+        };
 
-        let pl_refs: Vec<&Playlist> = playlists.iter().collect();
-        save_library_cache_refs(&cfg_path, Some(&user), &likes, &pl_refs).expect("save cache");
+        save_library_cache_refs(&cfg_path, Some(&user), &likes, &[&playlist])
+            .expect("save cache");
         let loaded = load_library_cache(&cfg_path).expect("load cache");
         assert_eq!(loaded.user.as_ref().map(|u| u.id), Some(42));
         assert_eq!(loaded.likes_tracks.len(), MAX_CACHED_LIKES);
