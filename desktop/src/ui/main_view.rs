@@ -37,15 +37,14 @@ use crate::ui::profile_view::{
 };
 use crate::ui::settings_view::{render_settings_view, SettingsAction, SettingsViewProps};
 use crate::ui::theme::{
-    anim_bool, bold, ease_out_cubic, glass, lerp_color, regular, semibold, with_alpha, ERROR_RED,
-    GREEN_GO, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    anim_bool, bold, ease_out_cubic, glass, lerp_color, regular, with_alpha, ERROR_RED, GREEN_GO,
+    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::ui::titlebar::{drag_area, right_controls_width, TITLEBAR_HEIGHT};
 use crate::ui::widgets::{
-    chip_toggle, empty_state, layout_mode_toggle, paint_artwork, paint_liquid_glass_panel,
-    paint_spinner, pill_button, playlist_card, render_playlist_detail,
-    render_track_grid_virtualized,
-    render_tracks_in_layout, text_elided, track_row, TrackRowAction,
+    chip_toggle, empty_state, layout_mode_toggle, paint_liquid_glass_panel, paint_spinner,
+    pill_button, playlist_card, render_playlist_detail, render_track_grid_virtualized,
+    render_tracks_in_layout, track_row, TrackRowAction,
 };
 use crate::updater::{InstallChannel, UpdateInfo};
 

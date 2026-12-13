@@ -24,7 +24,7 @@ const SHELF_VIEWPORT_BUFFER_Y: f32 = 220.0;
 
 fn paint_chevron(painter: &egui::Painter, center: Pos2, size: f32, right: bool, color: Color32) {
     let dx = if right { size * 0.45 } else { -size * 0.45 };
-    let stroke = Stroke::new(1.9, color);
+    let stroke = Stroke::new(1.9_f32, color);
     painter.line_segment(
         [
             pos2(center.x - dx * 0.5, center.y - size * 0.72),
@@ -63,7 +63,7 @@ fn shelf_arrow_button(
         center,
         btn_sz * 0.5,
         Stroke::new(
-            1.0,
+            1.0_f32,
             if resp.hovered() {
                 with_alpha(accent, 0.7)
             } else {
@@ -207,14 +207,14 @@ pub fn web_shelf_card(
         ui.painter().rect_stroke(
             art_r,
             CornerRadius::same(8),
-            Stroke::new(1.5, with_alpha(accent, 0.85)),
+            Stroke::new(1.5_f32, with_alpha(accent, 0.85)),
             StrokeKind::Inside,
         );
     } else if h > 0.02 {
         ui.painter().rect_stroke(
             art_r,
             CornerRadius::same(8),
-            Stroke::new(1.0, glass(0.14 * h)),
+            Stroke::new(1.0_f32, glass(0.14 * h)),
             StrokeKind::Inside,
         );
     }
