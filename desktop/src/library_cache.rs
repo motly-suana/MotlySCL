@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::write_atomic_private;
+use crate::config::write_atomic_private_opts;
 use crate::models::{Playlist, Track, User};
 
 pub const MAX_CACHED_LIKES: usize = 200;
@@ -57,12 +57,24 @@ pub fn save_library_cache(
     likes: &[Track],
     playlists: &[Playlist],
 ) -> Result<(), String> {
+    let refs: Vec<&Playlist> = playlists.iter().take(MAX_CACHED_PLAYLISTS).collect();
+    save_library_cache_refs(cfg_path, user, likes, &refs)
+}
+
+/// Atomically persists a bounded library snapshot from borrowed playlist references,
+/// avoiding redundant intermediate `Vec<Playlist>` clones and UI-blocking `sync_all`.
+pub fn save_library_cache_refs(
+    cfg_path: &Path,
+    user: Option<&User>,
+    likes: &[Track],
+    playlists: &[&Playlist],
+) -> Result<(), String> {
     let likes_tracks = likes[..likes.len().min(MAX_CACHED_LIKES)].to_vec();
     let playlists = playlists
         .iter()
         .take(MAX_CACHED_PLAYLISTS)
         .map(|pl| {
-            let mut copy = pl.clone();
+            let mut copy = (*pl).clone();
             copy.tracks.truncate(MAX_CACHED_TRACKS_PER_PLAYLIST);
             copy
         })
@@ -74,7 +86,7 @@ pub fn save_library_cache(
     };
     let bytes = serde_json::to_vec(&payload)
         .map_err(|e| format!("Failed to serialize library cache: {e}"))?;
-    write_atomic_private(&library_cache_path(cfg_path), &bytes, false)
+    write_atomic_private_opts(&library_cache_path(cfg_path), &bytes, false, false)
 }
 
 /// Removes the local library cache from disk (called on logout).
