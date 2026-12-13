@@ -50,17 +50,6 @@ pub fn load_library_cache(cfg_path: &Path) -> Option<CachedLibrary> {
     Some(cached)
 }
 
-/// Atomically persists a bounded snapshot of the signed-in user's likes & playlists.
-pub fn save_library_cache(
-    cfg_path: &Path,
-    user: Option<&User>,
-    likes: &[Track],
-    playlists: &[Playlist],
-) -> Result<(), String> {
-    let refs: Vec<&Playlist> = playlists.iter().take(MAX_CACHED_PLAYLISTS).collect();
-    save_library_cache_refs(cfg_path, user, likes, &refs)
-}
-
 /// Atomically persists a bounded library snapshot from borrowed playlist references,
 /// avoiding redundant intermediate `Vec<Playlist>` clones and UI-blocking `sync_all`.
 pub fn save_library_cache_refs(
@@ -147,7 +136,8 @@ mod tests {
             tracks: (1..=80).map(sample_track).collect(),
         }];
 
-        save_library_cache(&cfg_path, Some(&user), &likes, &playlists).expect("save cache");
+        let pl_refs: Vec<&Playlist> = playlists.iter().collect();
+        save_library_cache_refs(&cfg_path, Some(&user), &likes, &pl_refs).expect("save cache");
         let loaded = load_library_cache(&cfg_path).expect("load cache");
         assert_eq!(loaded.user.as_ref().map(|u| u.id), Some(42));
         assert_eq!(loaded.likes_tracks.len(), MAX_CACHED_LIKES);
