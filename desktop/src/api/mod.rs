@@ -131,10 +131,6 @@ impl SoundCloudClient {
         req
     }
 
-    pub fn http_client(&self) -> Client {
-        self.http.clone()
-    }
-
     pub fn media_http_client(&self) -> Client {
         self.http.clone()
     }
@@ -585,10 +581,13 @@ pub(crate) fn strip_https_prefix(url: &str) -> Result<&str, String> {
 /// Validates that `raw` is a clean `https://` URL (no embedded credentials,
 /// whitespace/control chars, or raw `..` traversal) before passing it to the OS browser.
 pub(crate) fn is_safe_external_https_url(raw: &str) -> bool {
+    if raw.chars().any(char::is_control) {
+        return false;
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.contains("..")
-        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+        || trimmed.chars().any(char::is_whitespace)
     {
         return false;
     }
@@ -602,11 +601,10 @@ pub(crate) fn is_safe_external_https_url(raw: &str) -> bool {
 
 /// Opens `raw` in the default system browser strictly after verifying it is a clean `https://` URL.
 pub(crate) fn open_safe_https_url(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    if !is_safe_external_https_url(trimmed) {
+    if !is_safe_external_https_url(raw) {
         return false;
     }
-    webbrowser::open(trimmed).is_ok()
+    webbrowser::open(raw.trim()).is_ok()
 }
 
 /// Strictly verifies HTTPS + SoundCloud domain ownership before attaching an
