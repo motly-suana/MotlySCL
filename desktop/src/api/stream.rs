@@ -958,6 +958,14 @@ async fn stream_hls_from_offset_inner(
     Ok((actual_start_secs, is_complete, resolved_dur))
 }
 
+struct PreviewFallbackCtx<'a> {
+    track_id: u64,
+    initial_transcodings: &'a [Transcoding],
+    initial_auth: Option<&'a str>,
+    initial_doc_dur_ms: Option<u64>,
+    prefetched_anon: Option<ResolvedTrackDto>,
+}
+
 impl SoundCloudClient {
     async fn resolve_transcoding_media_url_inner(
         &self,
@@ -1118,14 +1126,17 @@ impl SoundCloudClient {
 
     async fn try_stream_preview_fallback(
         &self,
-        track_id: u64,
-        initial_transcodings: &[Transcoding],
-        initial_auth: Option<&str>,
-        initial_doc_dur_ms: Option<u64>,
-        prefetched_anon: Option<ResolvedTrackDto>,
+        ctx: PreviewFallbackCtx<'_>,
         start_offset_secs: f64,
         sink: &dyn StreamSink,
     ) -> Option<OffsetStreamOutcome> {
+        let PreviewFallbackCtx {
+            track_id,
+            initial_transcodings,
+            initial_auth,
+            initial_doc_dur_ms,
+            prefetched_anon,
+        } = ctx;
         let hint_secs = initial_doc_dur_ms
             .filter(|&ms| (5_000..=45_000).contains(&ms))
             .map(|ms| ms as f64 / 1000.0)
@@ -1483,11 +1494,13 @@ impl SoundCloudClient {
 
         if let Some(preview_outcome) = self
             .try_stream_preview_fallback(
-                track_id,
-                &initial_transcodings,
-                initial_auth.as_deref(),
-                initial_dur_ms,
-                prefetched_anon,
+                PreviewFallbackCtx {
+                    track_id,
+                    initial_transcodings: &initial_transcodings,
+                    initial_auth: initial_auth.as_deref(),
+                    initial_doc_dur_ms: initial_dur_ms,
+                    prefetched_anon,
+                },
                 start_offset_secs,
                 sink,
             )
