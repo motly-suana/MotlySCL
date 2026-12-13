@@ -632,7 +632,10 @@ pub(crate) fn is_allowed_web_discover_url(url: &str) -> bool {
     let Some(host_raw) = parsed.host_str() else {
         return false;
     };
-    if host_raw.trim_end_matches('.').to_ascii_lowercase() != "api-v2.soundcloud.com" {
+    if !host_raw
+        .trim_end_matches('.')
+        .eq_ignore_ascii_case("api-v2.soundcloud.com")
+    {
         return false;
     }
     let path = parsed.path();

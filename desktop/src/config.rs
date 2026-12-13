@@ -2114,9 +2114,11 @@ mod tests {
         let cfg_path = dir.join("config.json");
         let synthetic_tok = ["2-295100-", "111222333-", "WebBoostSecretTok99"].concat();
 
-        let mut cfg = AppConfig::default();
-        cfg.oauth_session_id = Some("sess-primary-123".to_string());
-        cfg.web_discover_token = Some(synthetic_tok.clone());
+        let cfg = AppConfig {
+            oauth_session_id: Some("sess-primary-123".to_string()),
+            web_discover_token: Some(synthetic_tok.clone()),
+            ..Default::default()
+        };
         let _ = cfg.save_to(&cfg_path).unwrap();
 
         let on_disk = fs::read_to_string(&cfg_path).unwrap();
