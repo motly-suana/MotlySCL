@@ -2465,6 +2465,7 @@ impl AudioEngine {
                         }
                     }
                 });
+                let dl_abort = dl_task.abort_handle();
 
                 // Wait up to ~6s for complete download (fast networks get full file + AutoMix),
                 // or promote live streaming `.part` once >= STREAM_START_BYTES is buffered.
@@ -2527,7 +2528,7 @@ impl AudioEngine {
                     }
                     in_part_path = Some(part_path);
                     in_live = Some(live_ref);
-                    in_dl_abort = Some(dl_task.abort_handle());
+                    in_dl_abort = Some(dl_abort);
                 }
             }
 

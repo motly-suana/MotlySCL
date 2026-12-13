@@ -1414,7 +1414,7 @@ async fn run_dlna_session(
     }
 }
 
-async fn remove_part_with_retry(path: PathBuf) {
+async fn remove_part_with_retry(path: std::path::PathBuf) {
     for _ in 0..6 {
         match tokio::fs::remove_file(&path).await {
             Ok(()) => return,

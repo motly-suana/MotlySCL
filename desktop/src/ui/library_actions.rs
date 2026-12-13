@@ -659,13 +659,21 @@ impl MotlyApp {
         if !self.config.enable_discover {
             return;
         }
-        if self.playlists_busy && self.mfy_inflight_id.as_deref() == Some(mix.id.as_str()) {
+        let mix_key = mix
+            .system_urn
+            .clone()
+            .or_else(|| mix.playlist_id.map(|id| format!("pl:{id}")))
+            .unwrap_or_else(|| {
+                let seed0 = mix.seed_tracks.first().map_or(0, |t| t.id);
+                format!("{:?}:{seed0}:{}", mix.kind, mix.title)
+            });
+        if self.playlists_busy && self.mfy_inflight_id.as_deref() == Some(mix_key.as_str()) {
             return;
         }
         self.mfy_gen = self.mfy_gen.wrapping_add(1);
         let gen = self.mfy_gen;
         self.playlists_busy = true;
-        self.mfy_inflight_id = Some(mix.id.clone());
+        self.mfy_inflight_id = Some(mix_key);
         if !autoplay {
             self.selected_discover_playlist = Some(Playlist {
                 id: 0,
