@@ -41,7 +41,7 @@ pub struct LoginViewProps<'a> {
 pub fn render_account_login_card(
     ui: &mut Ui,
     action: &mut SettingsAction,
-    props: LoginViewProps<'_>,
+    mut props: LoginViewProps<'_>,
 ) {
     let s = tr(props.lang);
 
