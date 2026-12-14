@@ -47,6 +47,7 @@ mod win {
         item_quit: MenuItem,
         hwnd: isize,
         hidden: Arc<AtomicBool>,
+        minimized: Arc<AtomicBool>,
         quit_flag: Arc<AtomicBool>,
         bg_tx: Arc<Mutex<Option<Sender<BgAction>>>>,
         last_tooltip: Mutex<String>,
@@ -101,12 +102,14 @@ mod win {
                 .build()
                 .ok()?;
 
+            let minimized = Arc::new(AtomicBool::new(false));
             let quit_flag = Arc::new(AtomicBool::new(false));
             let bg_tx: Arc<Mutex<Option<Sender<BgAction>>>> = Arc::new(Mutex::new(None));
 
             // Left click on tray icon: restores window cleanly if hidden via `wake_tray()`,
             // or requests hide-to-tray when visible.
             let hid_click = hidden.clone();
+            let min_click = minimized.clone();
             let tx_click = action_tx.clone();
             let wake_click = wake_tray.clone();
             TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
@@ -116,7 +119,7 @@ mod win {
                     ..
                 } = event
                 {
-                    if hid_click.load(Ordering::Acquire) {
+                    if hid_click.load(Ordering::Acquire) || min_click.load(Ordering::Acquire) {
                         show_hwnd(hwnd);
                         let _ = tx_click.send(TrayAction::ShowRequested);
                         wake_click();
@@ -128,12 +131,13 @@ mod win {
             }));
 
             let hid_menu = hidden.clone();
+            let min_menu = minimized.clone();
             let quit_menu = quit_flag.clone();
             let bg_menu = bg_tx.clone();
             let wake_menu = wake_tray;
             let _ = MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
                 if event.id == id_toggle {
-                    if hid_menu.load(Ordering::Acquire) {
+                    if hid_menu.load(Ordering::Acquire) || min_menu.load(Ordering::Acquire) {
                         show_hwnd(hwnd);
                         let _ = action_tx.send(TrayAction::ShowRequested);
                         wake_menu();
@@ -188,6 +192,7 @@ mod win {
                 item_quit,
                 hwnd,
                 hidden,
+                minimized,
                 quit_flag,
                 bg_tx,
                 last_tooltip: Mutex::new("MotlySCL".to_string()),
@@ -203,7 +208,8 @@ mod win {
         pub fn set_language(&self, lang: Language) {
             *self.lang.lock().unwrap_or_else(|e| e.into_inner()) = lang;
             let s = tr(lang);
-            let is_hidden = self.hidden.load(Ordering::Acquire);
+            let is_hidden =
+                self.hidden.load(Ordering::Acquire) || self.minimized.load(Ordering::Acquire);
             self.item_toggle
                 .set_text(if is_hidden { s.tray_show } else { s.tray_hide });
             let playing = self.last_playing.load(Ordering::Relaxed);
@@ -217,6 +223,7 @@ mod win {
         /// Hides the window cleanly WITHOUT calling `SetProcessWorkingSetSize(-1, -1)`
         /// (which previously evicted resident pages to 2.9 MB and caused constant page-fault CPU churn).
         pub fn hide_now(&self) {
+            self.minimized.store(false, Ordering::Release);
             self.hidden.store(true, Ordering::Release);
             let lang = *self.lang.lock().unwrap_or_else(|e| e.into_inner());
             self.item_toggle.set_text(tr(lang).tray_show);
@@ -226,11 +233,13 @@ mod win {
         }
 
         pub fn mark_minimized(&self) {
+            self.minimized.store(true, Ordering::Release);
             let lang = *self.lang.lock().unwrap_or_else(|e| e.into_inner());
             self.item_toggle.set_text(tr(lang).tray_show);
         }
 
         pub fn mark_shown(&self) {
+            self.minimized.store(false, Ordering::Release);
             let lang = *self.lang.lock().unwrap_or_else(|e| e.into_inner());
             self.item_toggle.set_text(tr(lang).tray_hide);
         }
@@ -308,6 +317,7 @@ mod linux {
         previous: MenuItem,
         quit: MenuItem,
         hidden: Arc<AtomicBool>,
+        minimized: Arc<AtomicBool>,
         quit_flag: Arc<AtomicBool>,
         bg_tx: Arc<Mutex<Option<Sender<BgAction>>>>,
         lang: Mutex<Language>,
@@ -358,9 +368,11 @@ mod linux {
                 .build()
                 .ok()?;
             let bg_tx: Arc<Mutex<Option<Sender<BgAction>>>> = Arc::new(Mutex::new(None));
+            let minimized = Arc::new(AtomicBool::new(false));
             let quit_flag = Arc::new(AtomicBool::new(false));
 
             let hidden_click = hidden.clone();
+            let min_click = minimized.clone();
             let tx_click = action_tx.clone();
             let wake_click = wake.clone();
             TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
@@ -370,7 +382,9 @@ mod linux {
                     ..
                 } = event
                 {
-                    let action = if hidden_click.load(Ordering::Acquire) {
+                    let action = if hidden_click.load(Ordering::Acquire)
+                        || min_click.load(Ordering::Acquire)
+                    {
                         TrayAction::ShowRequested
                     } else {
                         TrayAction::HideRequested
@@ -381,16 +395,19 @@ mod linux {
             }));
 
             let menu_hidden = hidden.clone();
+            let menu_min = minimized.clone();
             let menu_bg = bg_tx.clone();
             let menu_quit = quit_flag.clone();
             let menu_wake = wake;
             let _ = MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
                 let action = if event.id == id_toggle {
-                    Some(if menu_hidden.load(Ordering::Acquire) {
-                        TrayAction::ShowRequested
-                    } else {
-                        TrayAction::HideRequested
-                    })
+                    Some(
+                        if menu_hidden.load(Ordering::Acquire) || menu_min.load(Ordering::Acquire) {
+                            TrayAction::ShowRequested
+                        } else {
+                            TrayAction::HideRequested
+                        },
+                    )
                 } else if event.id == id_play {
                     Some(TrayAction::PlayPause)
                 } else if event.id == id_next {
@@ -443,6 +460,7 @@ mod linux {
                 previous,
                 quit,
                 hidden,
+                minimized,
                 quit_flag,
                 bg_tx,
                 lang: Mutex::new(Language::English),
@@ -458,11 +476,15 @@ mod linux {
             *self.lang.lock().unwrap_or_else(|e| e.into_inner()) = lang;
             let labels = tr(lang);
             self.toggle
-                .set_text(if self.hidden.load(Ordering::Acquire) {
-                    labels.tray_show
-                } else {
-                    labels.tray_hide
-                });
+                .set_text(
+                    if self.hidden.load(Ordering::Acquire)
+                        || self.minimized.load(Ordering::Acquire)
+                    {
+                        labels.tray_show
+                    } else {
+                        labels.tray_hide
+                    },
+                );
             self.play.set_text(if self.playing.load(Ordering::Relaxed) {
                 labels.tray_pause
             } else {
@@ -473,15 +495,18 @@ mod linux {
             self.quit.set_text(labels.tray_quit);
         }
         pub fn hide_now(&self) {
+            self.minimized.store(false, Ordering::Release);
             self.hidden.store(true, Ordering::Release);
             let lang = *self.lang.lock().unwrap_or_else(|e| e.into_inner());
             self.toggle.set_text(tr(lang).tray_show);
         }
         pub fn mark_minimized(&self) {
+            self.minimized.store(true, Ordering::Release);
             let lang = *self.lang.lock().unwrap_or_else(|e| e.into_inner());
             self.toggle.set_text(tr(lang).tray_show);
         }
         pub fn mark_shown(&self) {
+            self.minimized.store(false, Ordering::Release);
             let lang = *self.lang.lock().unwrap_or_else(|e| e.into_inner());
             self.toggle.set_text(tr(lang).tray_hide);
         }
@@ -532,6 +557,7 @@ mod macos {
         previous: MenuItem,
         quit: MenuItem,
         hidden: Arc<AtomicBool>,
+        minimized: Arc<AtomicBool>,
         quit_flag: Arc<AtomicBool>,
         bg_tx: Arc<Mutex<Option<Sender<BgAction>>>>,
         lang: Mutex<Language>,
@@ -590,19 +616,23 @@ mod macos {
                 .ok()?;
 
             let bg_tx: Arc<Mutex<Option<Sender<BgAction>>>> = Arc::new(Mutex::new(None));
+            let minimized = Arc::new(AtomicBool::new(false));
             let quit_flag = Arc::new(AtomicBool::new(false));
 
             let menu_hidden = hidden.clone();
+            let menu_min = minimized.clone();
             let menu_bg = bg_tx.clone();
             let menu_quit = quit_flag.clone();
             let menu_wake = wake;
             let _ = MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
                 let action = if event.id == id_toggle {
-                    Some(if menu_hidden.load(Ordering::Acquire) {
-                        TrayAction::ShowRequested
-                    } else {
-                        TrayAction::HideRequested
-                    })
+                    Some(
+                        if menu_hidden.load(Ordering::Acquire) || menu_min.load(Ordering::Acquire) {
+                            TrayAction::ShowRequested
+                        } else {
+                            TrayAction::HideRequested
+                        },
+                    )
                 } else if event.id == id_play {
                     Some(TrayAction::PlayPause)
                 } else if event.id == id_next {
@@ -658,6 +688,7 @@ mod macos {
                 previous,
                 quit,
                 hidden,
+                minimized,
                 quit_flag,
                 bg_tx,
                 lang: Mutex::new(Language::English),
@@ -674,11 +705,15 @@ mod macos {
             *self.lang.lock().unwrap_or_else(|e| e.into_inner()) = lang;
             let labels = tr(lang);
             self.toggle
-                .set_text(if self.hidden.load(Ordering::Acquire) {
-                    labels.tray_show
-                } else {
-                    labels.tray_hide
-                });
+                .set_text(
+                    if self.hidden.load(Ordering::Acquire)
+                        || self.minimized.load(Ordering::Acquire)
+                    {
+                        labels.tray_show
+                    } else {
+                        labels.tray_hide
+                    },
+                );
             self.play.set_text(if self.playing.load(Ordering::Relaxed) {
                 labels.tray_pause
             } else {
@@ -692,6 +727,7 @@ mod macos {
         /// Called when the window is parked in the menu bar. The Dock icon is
         /// dropped so the app lives exactly where the user expects it.
         pub fn hide_now(&self) {
+            self.minimized.store(false, Ordering::Release);
             self.hidden.store(true, Ordering::Release);
             macos_app::set_dock_icon_visible(false);
             let lang = *self.lang.lock().unwrap_or_else(|e| e.into_inner());
@@ -700,12 +736,14 @@ mod macos {
 
         /// Updates menu label when minimized to Dock without hiding the Dock icon.
         pub fn mark_minimized(&self) {
+            self.minimized.store(true, Ordering::Release);
             let lang = *self.lang.lock().unwrap_or_else(|e| e.into_inner());
             self.toggle.set_text(tr(lang).tray_show);
         }
 
         /// Called when the window comes back from the menu bar.
         pub fn mark_shown(&self) {
+            self.minimized.store(false, Ordering::Release);
             macos_app::set_dock_icon_visible(true);
             let lang = *self.lang.lock().unwrap_or_else(|e| e.into_inner());
             self.toggle.set_text(tr(lang).tray_hide);
