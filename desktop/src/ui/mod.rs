@@ -2453,6 +2453,12 @@ impl NativeApp for MotlyApp {
         {
             self.remove_queue_at(idx);
         }
+        if let Some(target) = main_action
+            .remove_list_track
+            .or(main_action.profile.remove_track)
+        {
+            self.remove_track_from_list(ctx, target);
+        }
         if let Some((idx, delta)) = main_action
             .move_queue_item
             .or(main_action.now_playing.move_queue_item)
@@ -2937,6 +2943,9 @@ impl NativeApp for MotlyApp {
             }
             if let Some(idx) = qd.remove_queue_index {
                 self.remove_queue_at(idx);
+            }
+            if let Some(idx) = qd.remove_recent_index {
+                self.remove_track_from_list(ctx, widgets::RemoveTrackTarget::RecentHistory(idx));
             }
             if let Some((idx, list)) = qd.play_track_in_list {
                 self.queue = list;

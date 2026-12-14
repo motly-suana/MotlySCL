@@ -258,7 +258,7 @@ impl MotlyApp {
                 );
             }
         }
-        self.queue.remove(idx);
+        remove_and_shrink(&mut self.queue, idx);
         if let Some(cur) = self.queue_index {
             if idx == cur {
                 if self.queue.is_empty() {
@@ -504,6 +504,81 @@ impl MotlyApp {
         });
     }
 
+    pub(super) fn remove_track_from_list(
+        &mut self,
+        ctx: &egui::Context,
+        target: widgets::RemoveTrackTarget,
+    ) {
+        use widgets::RemoveTrackTarget;
+        match target {
+            RemoveTrackTarget::Search(idx) => {
+                remove_and_shrink(&mut self.search_results, idx);
+            }
+            RemoveTrackTarget::RecentHistory(idx) => {
+                if remove_and_shrink(&mut self.recent_history, idx) {
+                    self.recent_history_rev = self.recent_history_rev.wrapping_add(1);
+                    let _ = save_recent_history(&self.cfg_path, &self.recent_history);
+                }
+            }
+            RemoveTrackTarget::Likes(idx) => {
+                if remove_and_shrink(&mut self.likes_tracks, idx) {
+                    self.likes_rev = self.likes_rev.wrapping_add(1);
+                    self.likes_filtered_cache = None;
+                }
+            }
+            RemoveTrackTarget::DiscoverCharts(idx) => {
+                if remove_and_shrink(&mut self.discover_tracks, idx) {
+                    self.discover_rev = self.discover_rev.wrapping_add(1);
+                }
+            }
+            RemoveTrackTarget::DiscoverPlaylist(idx) => {
+                if let Some(pl) = self.selected_discover_playlist.as_mut() {
+                    remove_track_from_playlist(pl, idx);
+                }
+            }
+            RemoveTrackTarget::Playlist { playlist_id, index } => {
+                if let Some(pl) = self.playlists.iter_mut().find(|p| p.id == playlist_id) {
+                    remove_track_from_playlist(pl, index);
+                }
+                let imported_changed = self
+                    .imported_playlists
+                    .iter_mut()
+                    .find(|p| p.id == playlist_id)
+                    .is_some_and(|ip| remove_track_from_playlist(ip, index));
+                if !imported_changed {
+                    return;
+                }
+                if let Err(e) = save_imported_playlists(&self.cfg_path, &self.imported_playlists) {
+                    let warn = format!(
+                        "{} ({e})",
+                        tr(self.config.language).toast_import_save_failed
+                    );
+                    self.show_toast(ctx, ToastKind::Error, warn);
+                }
+            }
+            RemoveTrackTarget::FollowingFeed(idx) => {
+                remove_and_shrink(&mut self.feed_items, idx);
+            }
+            RemoveTrackTarget::ProfilePopular(idx) => {
+                remove_and_shrink(&mut self.profile_popular, idx);
+            }
+            RemoveTrackTarget::ProfileTracks(idx) => {
+                remove_and_shrink(&mut self.profile_tracks, idx);
+            }
+            RemoveTrackTarget::ProfileReposts(idx) => {
+                remove_and_shrink(&mut self.profile_reposts, idx);
+            }
+            RemoveTrackTarget::ProfileLikes(idx) => {
+                remove_and_shrink(&mut self.profile_likes, idx);
+            }
+            RemoveTrackTarget::ProfilePlaylist(idx) => {
+                if let Some(pl) = self.profile_selected_playlist.as_mut() {
+                    remove_track_from_playlist(pl, idx);
+                }
+            }
+        }
+    }
+
     pub(super) fn apply_like_state(&mut self, track_id: u64, liked: bool) {
         for list in [
             &mut self.discover_tracks,
@@ -545,5 +620,83 @@ impl MotlyApp {
         self.likes_rev = self.likes_rev.wrapping_add(1);
         self.likes_filtered_cache = None;
         self.persist_library_cache();
+    }
+}
+
+fn remove_and_shrink<T>(list: &mut Vec<T>, idx: usize) -> bool {
+    if idx >= list.len() {
+        return false;
+    }
+    list.remove(idx);
+    if list.is_empty() || (list.capacity() > 64 && list.capacity() > list.len().saturating_mul(2)) {
+        list.shrink_to_fit();
+    }
+    true
+}
+
+fn remove_track_from_playlist(pl: &mut Playlist, idx: usize) -> bool {
+    if remove_and_shrink(&mut pl.tracks, idx) {
+        pl.track_count = pl.tracks.len();
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remove_and_shrink_handles_bounds_and_reclaims_excess_capacity() {
+        let mut items: Vec<u32> = (0..100).collect();
+        assert!(!remove_and_shrink(&mut items, 100));
+        assert_eq!(items.len(), 100);
+
+        assert!(remove_and_shrink(&mut items, 0));
+        assert_eq!(items.len(), 99);
+        assert_eq!(items[0], 1);
+
+        // Removing past half capacity shrinks backing allocation to keep RAM lean.
+        while items.len() > 30 {
+            assert!(remove_and_shrink(&mut items, 0));
+        }
+        assert!(items.capacity() < 100);
+
+        while !items.is_empty() {
+            assert!(remove_and_shrink(&mut items, 0));
+        }
+        assert_eq!(items.capacity(), 0);
+    }
+
+    #[test]
+    fn remove_track_from_playlist_syncs_track_count() {
+        let mut pl = Playlist {
+            id: 42,
+            title: "Imported".into(),
+            creator: "User".into(),
+            creator_id: None,
+            artwork_url: None,
+            track_count: 2,
+            is_album: false,
+            tracks: vec![
+                Track {
+                    id: 1,
+                    title: "A".into(),
+                    ..Track::default()
+                },
+                Track {
+                    id: 2,
+                    title: "B".into(),
+                    ..Track::default()
+                },
+            ],
+        };
+
+        assert!(remove_track_from_playlist(&mut pl, 0));
+        assert_eq!(pl.track_count, 1);
+        assert_eq!(pl.tracks.len(), 1);
+        assert_eq!(pl.tracks[0].id, 2);
+        assert!(!remove_track_from_playlist(&mut pl, 5));
     }
 }
