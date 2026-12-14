@@ -490,13 +490,20 @@ impl MotlyApp {
                 AppEvent::PlaylistTracksLoaded {
                     auth_gen,
                     playlist_id,
-                    tracks,
+                    mut tracks,
                 } => {
                     if auth_gen != self.auth_session_gen {
                         continue;
                     }
                     self.playlists_busy = false;
                     self.profile_busy = false;
+                    if let Some((_, removed_ids)) = self
+                        .pending_playlist_removed
+                        .take()
+                        .filter(|(pid, _)| *pid == playlist_id)
+                    {
+                        tracks.retain(|t| !removed_ids.contains(&t.id));
+                    }
                     self.scan_tracks_scripts(&tracks);
                     for pl in self
                         .playlists
@@ -528,6 +535,7 @@ impl MotlyApp {
                     }
                     self.playlists_busy = false;
                     self.pending_play_playlist_id = None;
+                    self.pending_playlist_removed = None;
                     self.playlists_error = Some(error.clone());
                     self.show_toast(ctx, ToastKind::Error, error);
                 }

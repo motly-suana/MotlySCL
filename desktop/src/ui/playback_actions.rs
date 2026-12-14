@@ -504,6 +504,22 @@ impl MotlyApp {
         });
     }
 
+    fn record_hydrating_playlist_removal(&mut self, playlist_id: u64, track_id: u64) {
+        if !(self.playlists_busy || self.profile_busy) {
+            return;
+        }
+        match self.pending_playlist_removed.as_mut() {
+            Some((pid, ids)) if *pid == playlist_id => {
+                if !ids.contains(&track_id) && ids.len() < 64 {
+                    ids.push(track_id);
+                }
+            }
+            _ => {
+                self.pending_playlist_removed = Some((playlist_id, vec![track_id]));
+            }
+        }
+    }
+
     pub(super) fn remove_track_from_list(
         &mut self,
         ctx: &egui::Context,
@@ -515,9 +531,15 @@ impl MotlyApp {
                 remove_and_shrink(&mut self.search_results, idx);
             }
             RemoveTrackTarget::RecentHistory(idx) => {
-                if remove_and_shrink(&mut self.recent_history, idx) {
-                    self.recent_history_rev = self.recent_history_rev.wrapping_add(1);
-                    let _ = save_recent_history(&self.cfg_path, &self.recent_history);
+                if idx < self.recent_history.len() {
+                    let removed = self.recent_history.remove(idx);
+                    if let Err(e) = save_recent_history(&self.cfg_path, &self.recent_history) {
+                        self.recent_history.insert(idx, removed);
+                        self.show_toast(ctx, ToastKind::Error, e);
+                    } else {
+                        shrink_excess_capacity(&mut self.recent_history);
+                        self.recent_history_rev = self.recent_history_rev.wrapping_add(1);
+                    }
                 }
             }
             RemoveTrackTarget::Likes(idx) => {
@@ -532,19 +554,29 @@ impl MotlyApp {
                 }
             }
             RemoveTrackTarget::DiscoverPlaylist(idx) => {
-                if let Some(pl) = self.selected_discover_playlist.as_mut() {
-                    remove_track_from_playlist(pl, idx);
+                let removed = self
+                    .selected_discover_playlist
+                    .as_mut()
+                    .and_then(|pl| remove_track_from_playlist(pl, idx).map(|tid| (pl.id, tid)));
+                if let Some((pid, tid)) = removed {
+                    self.record_hydrating_playlist_removal(pid, tid);
                 }
             }
             RemoveTrackTarget::Playlist { playlist_id, index } => {
-                if let Some(pl) = self.playlists.iter_mut().find(|p| p.id == playlist_id) {
-                    remove_track_from_playlist(pl, index);
-                }
+                let removed_tid = self
+                    .playlists
+                    .iter_mut()
+                    .find(|p| p.id == playlist_id)
+                    .and_then(|pl| remove_track_from_playlist(pl, index));
                 let imported_changed = self
                     .imported_playlists
                     .iter_mut()
                     .find(|p| p.id == playlist_id)
-                    .is_some_and(|ip| remove_track_from_playlist(ip, index));
+                    .and_then(|ip| remove_track_from_playlist(ip, index))
+                    .is_some();
+                if let Some(tid) = removed_tid.filter(|_| !imported_changed) {
+                    self.record_hydrating_playlist_removal(playlist_id, tid);
+                }
                 if !imported_changed {
                     return;
                 }
@@ -576,8 +608,12 @@ impl MotlyApp {
                 remove_and_shrink(&mut self.profile_likes, idx);
             }
             RemoveTrackTarget::ProfilePlaylist(idx) => {
-                if let Some(pl) = self.profile_selected_playlist.as_mut() {
-                    remove_track_from_playlist(pl, idx);
+                let removed = self
+                    .profile_selected_playlist
+                    .as_mut()
+                    .and_then(|pl| remove_track_from_playlist(pl, idx).map(|tid| (pl.id, tid)));
+                if let Some((pid, tid)) = removed {
+                    self.record_hydrating_playlist_removal(pid, tid);
                 }
             }
         }
@@ -627,24 +663,29 @@ impl MotlyApp {
     }
 }
 
+fn shrink_excess_capacity<T>(list: &mut Vec<T>) {
+    if list.is_empty() || (list.capacity() > 64 && list.capacity() > list.len().saturating_mul(2)) {
+        list.shrink_to_fit();
+    }
+}
+
 fn remove_and_shrink<T>(list: &mut Vec<T>, idx: usize) -> bool {
     if idx >= list.len() {
         return false;
     }
     list.remove(idx);
-    if list.is_empty() || (list.capacity() > 64 && list.capacity() > list.len().saturating_mul(2)) {
-        list.shrink_to_fit();
-    }
+    shrink_excess_capacity(list);
     true
 }
 
-fn remove_track_from_playlist(pl: &mut Playlist, idx: usize) -> bool {
-    if remove_and_shrink(&mut pl.tracks, idx) {
-        pl.track_count = pl.track_count.saturating_sub(1).max(pl.tracks.len());
-        true
-    } else {
-        false
+fn remove_track_from_playlist(pl: &mut Playlist, idx: usize) -> Option<u64> {
+    if idx >= pl.tracks.len() {
+        return None;
     }
+    let removed_id = pl.tracks.remove(idx).id;
+    shrink_excess_capacity(&mut pl.tracks);
+    pl.track_count = pl.track_count.saturating_sub(1).max(pl.tracks.len());
+    Some(removed_id)
 }
 
 #[cfg(test)]
@@ -697,15 +738,15 @@ mod tests {
             ],
         };
 
-        assert!(remove_track_from_playlist(&mut pl, 0));
+        assert_eq!(remove_track_from_playlist(&mut pl, 0), Some(1));
         assert_eq!(pl.track_count, 1);
         assert_eq!(pl.tracks.len(), 1);
         assert_eq!(pl.tracks[0].id, 2);
-        assert!(!remove_track_from_playlist(&mut pl, 5));
+        assert_eq!(remove_track_from_playlist(&mut pl, 5), None);
 
         // Partial preview playlist preserves hydration completeness (track_count > tracks.len()).
         pl.track_count = 50;
-        assert!(remove_track_from_playlist(&mut pl, 0));
+        assert_eq!(remove_track_from_playlist(&mut pl, 0), Some(2));
         assert_eq!(pl.track_count, 49);
         assert!(pl.tracks.is_empty());
     }

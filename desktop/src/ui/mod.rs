@@ -220,6 +220,7 @@ pub struct MotlyApp {
     imported_playlists: Vec<Playlist>,
     selected_playlist_id: Option<u64>,
     pending_play_playlist_id: Option<u64>,
+    pending_playlist_removed: Option<(u64, Vec<u64>)>,
     playlists_busy: bool,
     playlists_error: Option<String>,
 
@@ -621,6 +622,7 @@ impl MotlyApp {
             imported_playlists,
             selected_playlist_id: None,
             pending_play_playlist_id: None,
+            pending_playlist_removed: None,
             playlists_busy: false,
             playlists_error: None,
             discover_kind: "trending".to_string(),
@@ -936,6 +938,7 @@ impl MotlyApp {
         self.toast = None;
         self.likes_filtered_cache = None;
         self.discover_shelves_cache = None;
+        self.pending_playlist_removed = None;
         self.artwork.release_gpu_textures();
         self.waveform.clear();
         self.backdrop.release_texture();
