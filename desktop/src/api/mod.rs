@@ -50,6 +50,15 @@ pub(crate) enum WebDiscoverRequestError {
     Other(String),
 }
 
+/// `rustls 0.23.48` deprecated `ring::default_provider` in favor of post-quantum `aws-lc-rs`,
+/// which needs CMake/C++ tooling we deliberately avoid for clean static cross-platform builds.
+#[allow(deprecated)]
+fn ring_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()))
+}
+
 /// Process-wide shared `rustls::ClientConfig` (`RootCertStore` + `WebPkiServerVerifier` +
 /// `ring` `CryptoProvider` + 256-slot TLS session resumption cache) reused across every
 /// HTTPS `reqwest::Client` in MotlySCL so multiple clients never duplicate parsed root CAs
@@ -59,9 +68,7 @@ pub fn shared_rustls_client_config() -> &'static rustls::ClientConfig {
     TLS_CFG.get_or_init(|| {
         let mut root_store = rustls::RootCertStore::empty();
         root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let provider = rustls::crypto::CryptoProvider::get_default()
-            .cloned()
-            .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
+        let provider = ring_crypto_provider();
         let mut tls = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .expect("valid default TLS versions")

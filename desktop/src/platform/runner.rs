@@ -795,7 +795,7 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
         });
     }
 
-    fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
+    fn new_events(&mut self, _event_loop: &ActiveEventLoop, cause: StartCause) {
         let Some(st) = self.state.as_mut() else {
             return;
         };
