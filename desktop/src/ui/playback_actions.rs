@@ -181,6 +181,10 @@ impl MotlyApp {
     }
 
     pub(super) fn record_history(&mut self, track: Track) {
+        if !self.removed_history_ids.is_empty() {
+            self.removed_history_ids.retain(|&id| id != track.id);
+            shrink_excess_capacity(&mut self.removed_history_ids);
+        }
         let should_log_wrapped = !self.config.is_ultra_lite();
         let wrapped_track = should_log_wrapped.then(|| track.clone());
         record_recent_track(&mut self.recent_history, track);
@@ -504,6 +508,16 @@ impl MotlyApp {
         });
     }
 
+    pub(super) fn remember_removed_history_id(&mut self, track_id: u64) {
+        if track_id == 0 || self.removed_history_ids.contains(&track_id) {
+            return;
+        }
+        if self.removed_history_ids.len() >= 50 {
+            self.removed_history_ids.remove(0);
+        }
+        self.removed_history_ids.push(track_id);
+    }
+
     fn record_hydrating_playlist_removal(&mut self, playlist_id: u64, track_id: u64) {
         if !(self.playlists_busy || self.profile_busy) {
             return;
@@ -537,6 +551,7 @@ impl MotlyApp {
                         self.recent_history.insert(idx, removed);
                         self.show_toast(ctx, ToastKind::Error, e);
                     } else {
+                        self.remember_removed_history_id(removed.id);
                         shrink_excess_capacity(&mut self.recent_history);
                         self.recent_history_rev = self.recent_history_rev.wrapping_add(1);
                     }

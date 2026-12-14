@@ -437,15 +437,25 @@ impl MotlyApp {
                     }
                     self.persist_library_cache();
                 }
-                AppEvent::PlayHistorySynced { auth_gen, tracks } => {
+                AppEvent::PlayHistorySynced {
+                    auth_gen,
+                    history_rev,
+                    tracks,
+                } => {
                     if auth_gen != self.auth_session_gen {
                         continue;
                     }
                     self.play_history_busy = false;
-                    if tracks.is_empty() {
+                    if history_rev != self.recent_history_rev || tracks.is_empty() {
                         continue;
                     }
                     let mut synced = tracks;
+                    if !self.removed_history_ids.is_empty() {
+                        synced.retain(|t| !self.removed_history_ids.contains(&t.id));
+                    }
+                    if synced.is_empty() {
+                        continue;
+                    }
                     for t in &mut synced {
                         if self.likes_tracks.iter().any(|l| l.id == t.id) {
                             t.liked = true;

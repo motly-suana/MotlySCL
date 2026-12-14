@@ -280,6 +280,9 @@ pub struct MotlyApp {
     queue_index: Option<usize>,
     recent_history: Vec<Track>,
     recent_history_rev: u64,
+    /// Session-scoped IDs explicitly removed from Recently Played (capped at 50; 0 B heap when
+    /// unused) so subsequent remote play-history syncs do not re-add them unless replayed.
+    removed_history_ids: Vec<u64>,
     progress: Arc<Mutex<PlaybackProgressStore>>,
     progress_saver: ProgressDiskSaver,
     restored_resume_secs: Option<f64>,
@@ -669,6 +672,7 @@ impl MotlyApp {
             queue_index: initial_queue_index,
             recent_history,
             recent_history_rev: 0,
+            removed_history_ids: Vec::new(),
             progress,
             progress_saver,
             restored_resume_secs,
@@ -918,7 +922,10 @@ impl MotlyApp {
     }
 
     fn clear_recent_history(&mut self) {
-        self.recent_history.clear();
+        let cleared = std::mem::take(&mut self.recent_history);
+        for t in cleared {
+            self.remember_removed_history_id(t.id);
+        }
         self.recent_history_rev = self.recent_history_rev.wrapping_add(1);
         let _ = save_recent_history(&self.cfg_path, &self.recent_history);
         let cfg_path = self.cfg_path.clone();

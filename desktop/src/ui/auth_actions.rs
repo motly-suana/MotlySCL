@@ -276,6 +276,8 @@ impl MotlyApp {
         }
         self.pending_play_playlist_id = None;
         self.pending_playlist_removed = None;
+        self.removed_history_ids.clear();
+        self.removed_history_ids.shrink_to_fit();
         let client = self.client.clone();
         self.rt.block_on(async {
             client.set_oauth_token(None).await;

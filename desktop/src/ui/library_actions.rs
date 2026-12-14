@@ -399,6 +399,7 @@ impl MotlyApp {
         self.play_history_busy = true;
         let auth_gen = self.auth_session_gen;
         let boost_gen = self.web_boost_gen;
+        let history_rev = self.recent_history_rev;
         let client = self.client.clone();
         let tx = self.event_tx.clone();
         let wake = self.wake_ui_closure();
@@ -411,7 +412,11 @@ impl MotlyApp {
                 });
             }
             let tracks = res.unwrap_or_default();
-            let _ = tx.send(AppEvent::PlayHistorySynced { auth_gen, tracks });
+            let _ = tx.send(AppEvent::PlayHistorySynced {
+                auth_gen,
+                history_rev,
+                tracks,
+            });
             wake();
         });
     }
@@ -639,6 +644,7 @@ impl MotlyApp {
         let gen = self.discover_gen;
         let auth_gen = self.auth_session_gen;
         let boost_gen = self.web_boost_gen;
+        let history_rev = self.recent_history_rev;
         let client = self.client.clone();
         let kind = self.discover_kind.clone();
         let genre = self.discover_genre.clone();
@@ -722,6 +728,7 @@ impl MotlyApp {
         }
         let auth_gen = self.auth_session_gen;
         let boost_gen = self.web_boost_gen;
+        let history_rev = self.recent_history_rev;
         let client = self.client.clone();
         let tx = self.event_tx.clone();
         let wake = self.wake_ui_closure();
