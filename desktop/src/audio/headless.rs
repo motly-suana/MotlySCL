@@ -35,6 +35,17 @@ pub enum BgAction {
         generation: u64,
         quality: StreamQuality,
     },
+    TrackBuffering {
+        generation: u64,
+        buffering: bool,
+    },
+    TrackLoadReady {
+        generation: u64,
+        quality: StreamQuality,
+    },
+    TrackLoadFailed {
+        generation: u64,
+    },
     Play,
     Pause,
     Toggle,
@@ -216,7 +227,7 @@ impl HeadlessController {
             queue_index: g.queue_index,
             active_load_gen: g.active_load_gen,
             is_buffering: g.is_buffering,
-            quality: g.quality.take(),
+            quality: g.quality,
         })
     }
 }
@@ -482,6 +493,83 @@ fn handle_bg_action(
                     sync_tray(current_tray_meta(state), false);
                     let artwork_off = state.lock().unwrap_or_else(|e| e.into_inner()).artwork_off;
                     presence.update_playback(None, false, 0.0, false, artwork_off);
+                }
+            }
+        }
+        BgAction::TrackBuffering {
+            generation,
+            buffering,
+        } => {
+            let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+            if generation >= g.active_load_gen {
+                g.active_load_gen = generation;
+                g.is_buffering = buffering;
+                g.dirty = true;
+            }
+        }
+        BgAction::TrackLoadReady {
+            generation,
+            quality,
+        } => {
+            let update = {
+                let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+                if generation < g.active_load_gen {
+                    None
+                } else {
+                    let entered_preview = quality.is_preview() && !g.is_preview;
+                    g.active_load_gen = generation;
+                    g.is_buffering = false;
+                    g.quality = Some(quality);
+                    g.is_preview = quality.is_preview();
+                    g.dirty = true;
+                    let track = g.queue_index.and_then(|i| g.queue.get(i)).cloned();
+                    Some((track, entered_preview, g.is_preview, g.artwork_off))
+                }
+            };
+            if let Some((Some(track), entered_preview, is_preview, artwork_off)) = update {
+                let snap = audio.snapshot();
+                if entered_preview {
+                    media.set_metadata(
+                        &track.title,
+                        &track.artist,
+                        snap.duration_secs,
+                        track.artwork_url.as_deref(),
+                    );
+                    media.set_playback(snap.is_playing, snap.position_secs);
+                }
+                presence.update_playback(
+                    Some(&track),
+                    snap.is_playing,
+                    snap.position_secs,
+                    is_preview,
+                    artwork_off,
+                );
+            }
+        }
+        BgAction::TrackLoadFailed { generation } => {
+            let became_failed = {
+                let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+                if generation == g.active_load_gen {
+                    g.is_buffering = false;
+                    g.dirty = true;
+                    true
+                } else {
+                    false
+                }
+            };
+            if became_failed {
+                let snap = audio.snapshot();
+                if !snap.is_playing {
+                    media.set_playback(false, snap.position_secs);
+                    sync_tray(current_tray_meta(state), false);
+                    let (track, is_preview, artwork_off) = current_presence_state(state);
+                    presence.update_playback(
+                        track.as_ref(),
+                        false,
+                        snap.position_secs,
+                        is_preview,
+                        artwork_off,
+                    );
                 }
             }
         }
