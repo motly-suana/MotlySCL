@@ -3032,34 +3032,41 @@ impl AudioEngine {
     }
 
     fn emit_track_load_event(&self, ev: AppEvent) {
-        if self.window_hidden.load(Ordering::Acquire) {
+        let ev = if self.window_hidden.load(Ordering::Acquire) {
             if let Some(ref tx) = *lock_unpoisoned(&self.bg_tx) {
-                let bg = match ev {
+                match ev {
                     AppEvent::TrackBuffering {
                         generation,
                         buffering,
-                    } => Some(BgAction::TrackBuffering {
-                        generation,
-                        buffering,
-                    }),
+                    } => {
+                        let _ = tx.send(BgAction::TrackBuffering {
+                            generation,
+                            buffering,
+                        });
+                        return;
+                    }
                     AppEvent::TrackLoadReady {
                         generation,
                         quality,
-                    } => Some(BgAction::TrackLoadReady {
-                        generation,
-                        quality,
-                    }),
-                    AppEvent::TrackLoadFailed { generation, error } => {
-                        Some(BgAction::TrackLoadFailed { generation, error })
+                    } => {
+                        let _ = tx.send(BgAction::TrackLoadReady {
+                            generation,
+                            quality,
+                        });
+                        return;
                     }
-                    _ => None,
-                };
-                if let Some(bg) = bg {
-                    let _ = tx.send(bg);
-                    return;
+                    AppEvent::TrackLoadFailed { generation, error } => {
+                        let _ = tx.send(BgAction::TrackLoadFailed { generation, error });
+                        return;
+                    }
+                    other => other,
                 }
+            } else {
+                ev
             }
-        }
+        } else {
+            ev
+        };
         let _ = self.event_tx.send(ev);
         (self.repaint_notify)();
     }
