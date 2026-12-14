@@ -177,6 +177,7 @@ pub struct MotlyApp {
     search_tracks_query: String,
     search_users_query: String,
     search_results: Vec<Track>,
+    search_tracks_offset: usize,
     search_has_more: bool,
     search_users: Vec<UserProfile>,
     search_users_has_more: bool,
@@ -187,6 +188,7 @@ pub struct MotlyApp {
     active_profile: Option<UserProfile>,
     profile_tab: ProfileTab,
     profile_popular: Vec<Track>,
+    profile_popular_cleared: bool,
     profile_tracks: Vec<Track>,
     profile_tracks_next: Option<String>,
     profile_reposts: Vec<Track>,
@@ -581,6 +583,7 @@ impl MotlyApp {
             search_tracks_query: String::new(),
             search_users_query: String::new(),
             search_results: Vec::new(),
+            search_tracks_offset: 0,
             search_has_more: false,
             search_users: Vec::new(),
             search_users_has_more: false,
@@ -590,6 +593,7 @@ impl MotlyApp {
             active_profile: None,
             profile_tab: ProfileTab::Popular,
             profile_popular: Vec::new(),
+            profile_popular_cleared: false,
             profile_tracks: Vec::new(),
             profile_tracks_next: None,
             profile_reposts: Vec::new(),
@@ -878,6 +882,7 @@ impl MotlyApp {
         self.search_users_query.shrink_to_fit();
         self.search_results.clear();
         self.search_results.shrink_to_fit();
+        self.search_tracks_offset = 0;
         self.search_users.clear();
         self.search_users.shrink_to_fit();
     }
@@ -899,6 +904,7 @@ impl MotlyApp {
         self.profile_likes_loaded = false;
         self.profile_popular.clear();
         self.profile_popular.shrink_to_fit();
+        self.profile_popular_cleared = false;
         self.profile_tracks.clear();
         self.profile_tracks.shrink_to_fit();
         self.profile_reposts.clear();
@@ -2269,6 +2275,7 @@ impl NativeApp for MotlyApp {
                 active_profile: self.active_profile.as_ref(),
                 profile_tab: &mut self.profile_tab,
                 profile_popular: &self.profile_popular,
+                profile_popular_cleared: self.profile_popular_cleared,
                 profile_tracks: &self.profile_tracks,
                 profile_tracks_has_more: self.profile_tracks_next.is_some(),
                 profile_tracks_busy: self.profile_tracks_busy,

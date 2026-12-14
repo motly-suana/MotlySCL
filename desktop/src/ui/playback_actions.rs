@@ -560,7 +560,11 @@ impl MotlyApp {
                 remove_and_shrink(&mut self.feed_items, idx);
             }
             RemoveTrackTarget::ProfilePopular(idx) => {
-                remove_and_shrink(&mut self.profile_popular, idx);
+                if remove_and_shrink(&mut self.profile_popular, idx)
+                    && self.profile_popular.is_empty()
+                {
+                    self.profile_popular_cleared = true;
+                }
             }
             RemoveTrackTarget::ProfileTracks(idx) => {
                 remove_and_shrink(&mut self.profile_tracks, idx);
@@ -636,7 +640,7 @@ fn remove_and_shrink<T>(list: &mut Vec<T>, idx: usize) -> bool {
 
 fn remove_track_from_playlist(pl: &mut Playlist, idx: usize) -> bool {
     if remove_and_shrink(&mut pl.tracks, idx) {
-        pl.track_count = pl.tracks.len();
+        pl.track_count = pl.track_count.saturating_sub(1).max(pl.tracks.len());
         true
     } else {
         false
@@ -698,5 +702,11 @@ mod tests {
         assert_eq!(pl.tracks.len(), 1);
         assert_eq!(pl.tracks[0].id, 2);
         assert!(!remove_track_from_playlist(&mut pl, 5));
+
+        // Partial preview playlist preserves hydration completeness (track_count > tracks.len()).
+        pl.track_count = 50;
+        assert!(remove_track_from_playlist(&mut pl, 0));
+        assert_eq!(pl.track_count, 49);
+        assert!(pl.tracks.is_empty());
     }
 }

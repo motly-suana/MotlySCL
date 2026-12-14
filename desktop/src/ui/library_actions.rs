@@ -40,6 +40,7 @@ impl MotlyApp {
             if self.search_tracks_query != trimmed || mode == SearchMode::Tracks {
                 self.search_results.clear();
                 self.search_results.shrink_to_fit();
+                self.search_tracks_offset = 0;
                 self.search_has_more = false;
                 self.search_tracks_query.clear();
             }
@@ -59,7 +60,7 @@ impl MotlyApp {
         let offset = match mode {
             SearchMode::Tracks => {
                 if append {
-                    self.search_results.len()
+                    self.search_tracks_offset
                 } else {
                     0
                 }

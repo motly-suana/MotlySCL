@@ -218,9 +218,13 @@ impl MotlyApp {
                     self.search_tracks_query = query;
                     self.search_has_more = has_more;
                     self.scan_tracks_scripts(&tracks);
+                    let fetched_len = tracks.len();
                     if append {
+                        self.search_tracks_offset =
+                            self.search_tracks_offset.saturating_add(fetched_len);
                         self.search_results.extend(tracks);
                     } else {
+                        self.search_tracks_offset = fetched_len;
                         self.search_results = tracks;
                     }
                 }
@@ -288,6 +292,7 @@ impl MotlyApp {
                         self.profile_error = None;
                         self.active_profile = Some(*profile);
                         self.profile_popular = popular;
+                        self.profile_popular_cleared = false;
                         self.profile_tracks = tracks;
                         self.profile_tracks_next = tracks_next;
                         self.profile_playlists = playlists;

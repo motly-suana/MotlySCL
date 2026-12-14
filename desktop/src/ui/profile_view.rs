@@ -36,6 +36,7 @@ pub struct ProfileViewProps<'a> {
     pub error: Option<&'a str>,
     pub active_tab: &'a mut ProfileTab,
     pub popular: &'a [Track],
+    pub popular_cleared: bool,
     pub tracks: &'a [Track],
     pub tracks_has_more: bool,
     pub tracks_busy: bool,
@@ -533,7 +534,7 @@ pub fn render_profile_view(ui: &mut Ui, props: ProfileViewProps<'_>) -> ProfileV
 
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        let play_src = if !props.popular.is_empty() {
+                        let play_src = if !props.popular.is_empty() || props.popular_cleared {
                             props.popular
                         } else {
                             props.tracks
@@ -682,7 +683,7 @@ pub fn render_profile_view(ui: &mut Ui, props: ProfileViewProps<'_>) -> ProfileV
         let (scroll_id, list, has_more, busy, empty_title, empty_sub, show_more) = match active_tab
         {
             ProfileTab::Popular => {
-                let list = if !props.popular.is_empty() {
+                let list = if !props.popular.is_empty() || props.popular_cleared {
                     props.popular
                 } else {
                     props.tracks
@@ -726,7 +727,7 @@ pub fn render_profile_view(ui: &mut Ui, props: ProfileViewProps<'_>) -> ProfileV
             ),
             ProfileTab::Playlists => unreachable!(),
         };
-        let popular_non_empty = !props.popular.is_empty();
+        let use_popular_list = !props.popular.is_empty() || props.popular_cleared;
         if render_profile_track_list(
             ui,
             scroll_id,
@@ -748,7 +749,7 @@ pub fn render_profile_view(ui: &mut Ui, props: ProfileViewProps<'_>) -> ProfileV
             &mut action,
             show_more,
             |idx| match active_tab {
-                ProfileTab::Popular if popular_non_empty => RemoveTrackTarget::ProfilePopular(idx),
+                ProfileTab::Popular if use_popular_list => RemoveTrackTarget::ProfilePopular(idx),
                 ProfileTab::Popular | ProfileTab::Tracks => RemoveTrackTarget::ProfileTracks(idx),
                 ProfileTab::Reposts => RemoveTrackTarget::ProfileReposts(idx),
                 ProfileTab::Likes => RemoveTrackTarget::ProfileLikes(idx),
