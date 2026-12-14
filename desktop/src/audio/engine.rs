@@ -3049,8 +3049,8 @@ impl AudioEngine {
                         generation,
                         quality,
                     }),
-                    AppEvent::TrackLoadFailed { generation, .. } => {
-                        Some(BgAction::TrackLoadFailed { generation })
+                    AppEvent::TrackLoadFailed { generation, error } => {
+                        Some(BgAction::TrackLoadFailed { generation, error })
                     }
                     _ => None,
                 };

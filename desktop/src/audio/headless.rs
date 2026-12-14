@@ -45,6 +45,7 @@ pub enum BgAction {
     },
     TrackLoadFailed {
         generation: u64,
+        error: String,
     },
     Play,
     Pause,
@@ -75,6 +76,7 @@ pub struct HeadlessSnapshot {
     pub active_load_gen: u64,
     pub is_buffering: bool,
     pub quality: Option<StreamQuality>,
+    pub load_error: Option<String>,
 }
 
 #[derive(Default)]
@@ -88,6 +90,7 @@ struct SharedInner {
     active_load_gen: u64,
     is_buffering: bool,
     quality: Option<StreamQuality>,
+    load_error: Option<String>,
     is_preview: bool,
     artwork_off: bool,
     progress_enabled: bool,
@@ -210,6 +213,8 @@ impl HeadlessController {
         g.transitions_enabled = transitions_enabled;
         g.active_load_gen = active_load_gen;
         g.is_buffering = is_buffering;
+        g.quality = None;
+        g.load_error = None;
         g.is_preview = is_preview;
         g.artwork_off = artwork_off;
         g.progress_enabled = progress_enabled;
@@ -227,7 +232,8 @@ impl HeadlessController {
             queue_index: g.queue_index,
             active_load_gen: g.active_load_gen,
             is_buffering: g.is_buffering,
-            quality: g.quality,
+            quality: g.quality.take(),
+            load_error: g.load_error.take(),
         })
     }
 }
@@ -504,6 +510,9 @@ fn handle_bg_action(
             if generation >= g.active_load_gen {
                 g.active_load_gen = generation;
                 g.is_buffering = buffering;
+                if buffering {
+                    g.load_error = None;
+                }
                 g.dirty = true;
             }
         }
@@ -520,6 +529,7 @@ fn handle_bg_action(
                     g.active_load_gen = generation;
                     g.is_buffering = false;
                     g.quality = Some(quality);
+                    g.load_error = None;
                     g.is_preview = quality.is_preview();
                     g.dirty = true;
                     let track = g.queue_index.and_then(|i| g.queue.get(i)).cloned();
@@ -546,11 +556,13 @@ fn handle_bg_action(
                 );
             }
         }
-        BgAction::TrackLoadFailed { generation } => {
+        BgAction::TrackLoadFailed { generation, error } => {
             let became_failed = {
                 let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
-                if generation == g.active_load_gen {
+                if generation >= g.active_load_gen {
+                    g.active_load_gen = generation;
                     g.is_buffering = false;
+                    g.load_error = Some(error);
                     g.dirty = true;
                     true
                 } else {
@@ -595,6 +607,7 @@ fn handle_bg_action(
                     g.active_load_gen = generation;
                     g.is_buffering = false;
                     g.quality = Some(quality);
+                    g.load_error = None;
                     g.is_preview = quality.is_preview();
                     g.dirty = true;
                     let tr_opt = g.queue.get(idx).cloned();
@@ -731,6 +744,7 @@ fn play_index_locked(
         g.queue_index = Some(idx);
         g.is_buffering = true;
         g.quality = None;
+        g.load_error = None;
         g.is_preview = false;
         g.dirty = true;
         let hint = if g.transitions_enabled {
