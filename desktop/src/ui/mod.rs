@@ -2122,6 +2122,7 @@ impl NativeApp for MotlyApp {
                 now_playing_open: self.now_playing_open,
                 profile_view_open: self.profile_view_open,
             };
+            let sidebar_likes_count = self.effective_likes_len();
             let sidebar_update = self
                 .available_update
                 .as_ref()
@@ -2135,7 +2136,7 @@ impl NativeApp for MotlyApp {
                     artwork: &mut self.artwork,
                     playlists: &self.playlists,
                     selected_playlist_id: self.selected_playlist_id,
-                    likes_count: self.effective_likes_len(),
+                    likes_count: sidebar_likes_count,
                     queue_count: self.queue.len(),
                     accent: self.accent_color,
                     dominant_tint: self.dominant_tint,
