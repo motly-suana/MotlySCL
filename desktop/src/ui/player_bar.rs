@@ -31,8 +31,8 @@ use crate::ui::theme::{
     TEXT_SECONDARY,
 };
 use crate::ui::widgets::{
-    paint_artwork_active, paint_liquid_glass_panel, paint_spinner, quality_pill, soft_shadow,
-    text_elided,
+    attach_like_hover, paint_artwork_active, paint_liquid_glass_panel, paint_spinner, quality_pill,
+    soft_shadow, text_elided,
 };
 
 pub const PLAYER_BAR_HEIGHT: f32 = 90.0;
@@ -828,14 +828,12 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
                         if heart_x - 16.0 >= text_right + 2.0 {
                             let heart_c = pos2(heart_x, cy);
                             let heart_r = Rect::from_center_size(heart_c, Vec2::splat(32.0));
-                            let hresp = ui
-                                .interact(heart_r, Id::new("motly_bar_like"), Sense::click())
-                                .on_hover_cursor(CursorIcon::PointingHand)
-                                .on_hover_text(if track.liked {
-                                    s.unlike_tip
-                                } else {
-                                    s.like_tip
-                                });
+                            let hresp = attach_like_hover(
+                                ui.interact(heart_r, Id::new("motly_bar_like"), Sense::click())
+                                    .on_hover_cursor(CursorIcon::PointingHand),
+                                track.likes_count,
+                                if track.liked { s.unlike_tip } else { s.like_tip },
+                            );
                             let hh = ease_out_cubic(anim_bool(
                                 ctx,
                                 Id::new("motly_bar_like_h"),

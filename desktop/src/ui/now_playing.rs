@@ -24,8 +24,8 @@ use crate::ui::theme::{
 };
 use crate::ui::titlebar::{drag_area, right_controls_width, TITLEBAR_HEIGHT};
 use crate::ui::widgets::{
-    chip_toggle, paint_artwork_hero, paint_liquid_glass_card, paint_spinner, quality_pill,
-    soft_shadow, track_row,
+    attach_like_hover, chip_toggle, paint_artwork_hero, paint_liquid_glass_card, paint_spinner,
+    quality_pill, soft_shadow, track_row,
 };
 
 pub struct NowPlayingProps<'a> {
@@ -333,13 +333,15 @@ pub fn render_now_playing(ui: &mut Ui, props: NowPlayingProps<'_>) -> NowPlaying
 
                         // Like action button
                         let (lr, lresp) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
-                        let lresp = lresp
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text(if track.liked {
+                        let lresp = attach_like_hover(
+                            lresp.on_hover_cursor(CursorIcon::PointingHand),
+                            track.likes_count,
+                            if track.liked {
                                 s.unlike_track_tip
                             } else {
                                 s.like_track_tip
-                            });
+                            },
+                        );
                         let lh = anim_bool(ui.ctx(), lresp.id.with("h"), lresp.hovered(), 0.14);
                         ui.painter()
                             .circle_filled(lr.center(), 17.0, glass(0.08 + 0.08 * lh));

@@ -1122,14 +1122,12 @@ pub fn track_row_with_repost(
 
     let like_center = pos2(dur_right - 72.0, rect.center().y);
     let like_rect = Rect::from_center_size(like_center, vec2(30.0, 30.0));
-    let like_resp = ui
-        .interact(like_rect, id.with("like"), Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(if track.liked {
-            s.unlike_tip
-        } else {
-            s.like_tip
-        });
+    let like_resp = attach_like_hover(
+        ui.interact(like_rect, id.with("like"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand),
+        track.likes_count,
+        if track.liked { s.unlike_tip } else { s.like_tip },
+    );
     let lh = ease_out_cubic(anim_bool(
         ui.ctx(),
         id.with("lh"),
@@ -1591,14 +1589,12 @@ pub fn track_grid_card(
     // Floating heart button in top-right corner of cover (visible on hover or when liked)
     let heart_c = pos2(art_r.right() - 16.0, art_r.top() + 16.0);
     let heart_r = Rect::from_center_size(heart_c, Vec2::splat(26.0));
-    let heart_resp = ui
-        .interact(heart_r, id.with("glike"), Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(if track.liked {
-            s.unlike_tip
-        } else {
-            s.like_tip
-        });
+    let heart_resp = attach_like_hover(
+        ui.interact(heart_r, id.with("glike"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand),
+        track.likes_count,
+        if track.liked { s.unlike_tip } else { s.like_tip },
+    );
     if track.liked || h > 0.05 || heart_resp.hovered() {
         let a = if track.liked { 0.72 } else { 0.58 * h.max(if heart_resp.hovered() { 1.0 } else { 0.0 }) };
         ui.painter().circle_filled(heart_c, 12.0, shade(a));
@@ -2269,6 +2265,33 @@ pub fn render_playlist_detail(
     act
 }
 
+pub fn format_grouped_count(n: u64) -> String {
+    let digits = n.to_string();
+    let len = digits.len();
+    if len <= 3 {
+        return digits;
+    }
+    let mut out = String::with_capacity(len + (len - 1) / 3);
+    for (idx, b) in digits.bytes().enumerate() {
+        if idx > 0 && (len - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(b as char);
+    }
+    out
+}
+
+/// Attaches a zero-idle-cost hover tooltip showing the localized Like/Unlike label
+/// and (when > 0) the exact thousand-grouped like count. Only formats while hovered.
+pub fn attach_like_hover(resp: Response, likes_count: u64, tip: &'static str) -> Response {
+    if likes_count == 0 {
+        return resp.on_hover_text(tip);
+    }
+    resp.on_hover_ui(move |ui| {
+        ui.label(format!("{tip} · {}", format_grouped_count(likes_count)));
+    })
+}
+
 pub fn empty_state(ui: &mut Ui, title: &str, subtitle: &str) {
     ui.add_space(56.0);
     ui.vertical_centered(|ui| {
@@ -2284,4 +2307,19 @@ pub fn empty_state(ui: &mut Ui, title: &str, subtitle: &str) {
                 .color(TEXT_SECONDARY),
         );
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_grouped_count_inserts_thousand_separators() {
+        assert_eq!(format_grouped_count(0), "0");
+        assert_eq!(format_grouped_count(7), "7");
+        assert_eq!(format_grouped_count(999), "999");
+        assert_eq!(format_grouped_count(1_000), "1,000");
+        assert_eq!(format_grouped_count(1_241), "1,241");
+        assert_eq!(format_grouped_count(1_234_567), "1,234,567");
+    }
 }

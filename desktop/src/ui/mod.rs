@@ -28,7 +28,7 @@ pub mod titlebar;
 pub mod wave_card;
 pub mod widgets;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -113,6 +113,13 @@ use crate::updater::{
 use crate::waveform::WaveformCache;
 
 const SEARCH_PAGE_SIZE: usize = 25;
+
+pub(super) struct PendingLikeToggle {
+    pub req_gen: u64,
+    pub target_liked: bool,
+    pub removed_from_likes: Option<(usize, Track)>,
+    pub removed_from_profile_likes: Option<(usize, Track)>,
+}
 
 pub struct MotlyApp {
     rt: tokio::runtime::Handle,
@@ -314,7 +321,7 @@ pub struct MotlyApp {
     current_quality: Option<StreamQuality>,
     active_load_gen: u64,
     is_buffering: bool,
-    like_toggle_gens: HashMap<u64, u64>,
+    like_toggle_gens: HashMap<u64, PendingLikeToggle>,
     next_like_toggle_gen: u64,
     drag_seek_secs: Option<f64>,
     right_drag_range: Option<(f64, f64, f32, f32)>,
