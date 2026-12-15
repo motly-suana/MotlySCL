@@ -482,12 +482,12 @@ impl MotlyApp {
             self.show_toast(ctx, ToastKind::Info, msg);
             return;
         };
-        let (prev_likes, prev_profile_likes) = match self.like_toggle_gens.remove(&track_id) {
-            Some(prev) => (prev.removed_from_likes, prev.removed_from_profile_likes),
-            None => (None, None),
-        };
-        let (removed_from_likes, removed_from_profile_likes) =
-            self.apply_like_state(track_id, now_liked, prev_likes, prev_profile_likes);
+        let prev_rollback = self
+            .like_toggle_gens
+            .remove(&track_id)
+            .map(|prev| prev.rollback)
+            .unwrap_or_default();
+        let rollback = self.apply_like_state(track_id, now_liked, prev_rollback);
         self.next_like_toggle_gen = self.next_like_toggle_gen.wrapping_add(1);
         let req_gen = self.next_like_toggle_gen;
         self.like_toggle_gens.insert(
@@ -495,8 +495,7 @@ impl MotlyApp {
             PendingLikeToggle {
                 req_gen,
                 target_liked: now_liked,
-                removed_from_likes,
-                removed_from_profile_likes,
+                rollback,
             },
         );
 
@@ -692,9 +691,8 @@ impl MotlyApp {
         &mut self,
         track_id: u64,
         liked: bool,
-        restore_likes: Option<(usize, Track)>,
-        restore_profile_likes: Option<(usize, Track)>,
-    ) -> (Option<(usize, Track)>, Option<(usize, Track)>) {
+        restore: LikeRollbackSlots,
+    ) -> LikeRollbackSlots {
         let is_own_profile = self
             .user
             .as_ref()
@@ -702,8 +700,8 @@ impl MotlyApp {
             .is_some_and(|(u, p)| u.id == p.id);
         let sync_own_profile_likes = is_own_profile && self.profile_likes_loaded;
         let need_candidate = liked
-            && (restore_likes.is_none()
-                || (sync_own_profile_likes && restore_profile_likes.is_none()));
+            && (restore.likes.is_none()
+                || (sync_own_profile_likes && restore.profile_likes.is_none()));
 
         let mut any_changed = false;
         let mut candidate: Option<Track> = None;
@@ -724,7 +722,7 @@ impl MotlyApp {
             None
         };
         let (likes_changed, removed_from_likes) =
-            sync_likes_vec(&mut self.likes_tracks, track_id, liked, candidate, restore_likes);
+            sync_likes_vec(&mut self.likes_tracks, track_id, liked, candidate, restore.likes);
 
         let (profile_likes_changed, removed_from_profile_likes) = if sync_own_profile_likes {
             sync_likes_vec(
@@ -732,7 +730,7 @@ impl MotlyApp {
                 track_id,
                 liked,
                 profile_candidate,
-                restore_profile_likes,
+                restore.profile_likes,
             )
         } else {
             (false, None)
@@ -753,7 +751,10 @@ impl MotlyApp {
         self.likes_rev = self.likes_rev.wrapping_add(1);
         self.likes_filtered_cache = None;
         self.persist_library_cache();
-        (removed_from_likes, removed_from_profile_likes)
+        LikeRollbackSlots {
+            likes: removed_from_likes,
+            profile_likes: removed_from_profile_likes,
+        }
     }
 
     pub(super) fn finalize_like_toggle_success(&mut self, track_id: u64, req_gen: u64) {
@@ -878,8 +879,8 @@ pub(super) fn reconcile_loaded_likes(
     let mut filtered = Vec::with_capacity(incoming.len());
     for t in incoming {
         if let Some(p) = pending.get_mut(&t.id).filter(|p| !p.target_liked) {
-            if p.removed_from_likes.is_none() {
-                p.removed_from_likes = Some((base_idx + filtered.len(), t));
+            if p.rollback.likes.is_none() {
+                p.rollback.likes = Some((base_idx + filtered.len(), t));
             }
             continue;
         }
@@ -1095,8 +1096,7 @@ mod tests {
             PendingLikeToggle {
                 req_gen: 1,
                 target_liked: true,
-                removed_from_likes: None,
-                removed_from_profile_likes: None,
+                rollback: LikeRollbackSlots::default(),
             },
         );
         pending.insert(
@@ -1104,8 +1104,7 @@ mod tests {
             PendingLikeToggle {
                 req_gen: 2,
                 target_liked: false,
-                removed_from_likes: None,
-                removed_from_profile_likes: None,
+                rollback: LikeRollbackSlots::default(),
             },
         );
 
@@ -1121,7 +1120,7 @@ mod tests {
         assert_eq!(
             pending
                 .get(&2)
-                .and_then(|p| p.removed_from_likes.as_ref())
+                .and_then(|p| p.rollback.likes.as_ref())
                 .map(|(idx, t)| (*idx, t.id)),
             Some((1, 2))
         );

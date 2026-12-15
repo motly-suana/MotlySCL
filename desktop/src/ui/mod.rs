@@ -114,11 +114,16 @@ use crate::waveform::WaveformCache;
 
 const SEARCH_PAGE_SIZE: usize = 25;
 
+#[derive(Default)]
+pub(super) struct LikeRollbackSlots {
+    pub likes: Option<(usize, Track)>,
+    pub profile_likes: Option<(usize, Track)>,
+}
+
 pub(super) struct PendingLikeToggle {
     pub req_gen: u64,
     pub target_liked: bool,
-    pub removed_from_likes: Option<(usize, Track)>,
-    pub removed_from_profile_likes: Option<(usize, Track)>,
+    pub rollback: LikeRollbackSlots,
 }
 
 pub struct MotlyApp {

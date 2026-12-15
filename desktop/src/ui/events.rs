@@ -568,20 +568,15 @@ impl MotlyApp {
                     {
                         continue;
                     }
-                    let pending = self.like_toggle_gens.remove(&track_id);
+                    let rollback = self
+                        .like_toggle_gens
+                        .remove(&track_id)
+                        .map(|p| p.rollback)
+                        .unwrap_or_default();
                     if self.like_toggle_gens.is_empty() {
                         self.like_toggle_gens.shrink_to_fit();
                     }
-                    let (restore_likes, restore_profile_likes) = match pending {
-                        Some(p) => (p.removed_from_likes, p.removed_from_profile_likes),
-                        None => (None, None),
-                    };
-                    self.apply_like_state(
-                        track_id,
-                        revert_to,
-                        restore_likes,
-                        restore_profile_likes,
-                    );
+                    self.apply_like_state(track_id, revert_to, rollback);
                     playback_actions::shrink_excess_capacity(&mut self.likes_tracks);
                     playback_actions::shrink_excess_capacity(&mut self.profile_likes);
                     let msg = if error == crate::api::catalog::DIRECT_TOKEN_LIKE_BLOCKED_ERR {
