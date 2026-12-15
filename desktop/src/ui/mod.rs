@@ -114,10 +114,19 @@ use crate::waveform::WaveformCache;
 
 const SEARCH_PAGE_SIZE: usize = 25;
 
+pub(super) struct RemovedLikeSlot {
+    pub idx: usize,
+    pub rank: usize,
+    pub track: Track,
+}
+
 #[derive(Default)]
 pub(super) struct LikeRollbackSlots {
-    pub likes: Option<(usize, Track)>,
-    pub profile_likes: Option<(usize, Track)>,
+    pub likes: Option<RemovedLikeSlot>,
+    pub profile_likes: Option<RemovedLikeSlot>,
+    /// `profile_load_gen` that received the optimistic own-profile count/list mutation,
+    /// or `None` if no own-profile snapshot was modified when the toggle started.
+    pub own_profile_gen: Option<u64>,
 }
 
 pub(super) struct PendingLikeToggle {
@@ -328,6 +337,8 @@ pub struct MotlyApp {
     is_buffering: bool,
     like_toggle_gens: HashMap<u64, PendingLikeToggle>,
     next_like_toggle_gen: u64,
+    confirmed_like_rev: u64,
+    likes_cache_dirty: bool,
     drag_seek_secs: Option<f64>,
     right_drag_range: Option<(f64, f64, f32, f32)>,
     muted_restore: Option<f32>,
@@ -718,6 +729,8 @@ impl MotlyApp {
             is_buffering: false,
             like_toggle_gens: HashMap::new(),
             next_like_toggle_gen: 0,
+            confirmed_like_rev: 0,
+            likes_cache_dirty: false,
             drag_seek_secs: None,
             right_drag_range: None,
             muted_restore: None,

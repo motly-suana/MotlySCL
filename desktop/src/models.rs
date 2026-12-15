@@ -356,6 +356,7 @@ pub enum AppEvent {
     },
     LikesLoaded {
         auth_gen: u64,
+        confirmed_like_rev: u64,
         tracks: Vec<Track>,
         next_href: Option<String>,
         append: bool,

@@ -371,6 +371,7 @@ impl MotlyApp {
         self.likes_busy = true;
         self.likes_error = None;
         let auth_gen = self.auth_session_gen;
+        let confirmed_like_rev = self.confirmed_like_rev;
         let client = self.client.clone();
         let tx = self.event_tx.clone();
         let wake = self.wake_ui_closure();
@@ -379,6 +380,7 @@ impl MotlyApp {
                 Ok((tracks, next_href)) => {
                     let _ = tx.send(AppEvent::LikesLoaded {
                         auth_gen,
+                        confirmed_like_rev,
                         tracks,
                         next_href,
                         append,

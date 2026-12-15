@@ -296,6 +296,10 @@ impl MotlyApp {
                         self.scan_playlists_scripts(&playlists);
                         self.profile_busy = false;
                         self.profile_error = None;
+                        for p in self.like_toggle_gens.values_mut() {
+                            p.rollback.own_profile_gen = None;
+                            p.rollback.profile_likes = None;
+                        }
                         self.active_profile = Some(*profile);
                         self.profile_popular = popular;
                         self.profile_popular_cleared = false;
@@ -363,6 +367,11 @@ impl MotlyApp {
                         let (busy_slot, list_slot, next_slot) = match kind {
                             ProfileTrackListKind::Likes => {
                                 self.profile_likes_loaded = true;
+                                if !append {
+                                    for p in self.like_toggle_gens.values_mut() {
+                                        p.rollback.profile_likes = None;
+                                    }
+                                }
                                 (
                                     &mut self.profile_likes_busy,
                                     &mut self.profile_likes,
@@ -421,6 +430,7 @@ impl MotlyApp {
                 }
                 AppEvent::LikesLoaded {
                     auth_gen,
+                    confirmed_like_rev,
                     tracks,
                     next_href,
                     append,
@@ -429,7 +439,12 @@ impl MotlyApp {
                         continue;
                     }
                     self.likes_busy = false;
-                    let full_snapshot = !append && next_href.is_none();
+                    if confirmed_like_rev != self.confirmed_like_rev {
+                        // A like write settled after this request started; refetch once so
+                        // stale pre-write pages cannot overwrite confirmed Likes membership.
+                        self.trigger_likes(append);
+                        continue;
+                    }
                     self.likes_next_href = next_href;
                     self.scan_tracks_scripts(&tracks);
                     playback_actions::reconcile_loaded_likes(
@@ -438,10 +453,15 @@ impl MotlyApp {
                         append,
                         &mut self.like_toggle_gens,
                     );
-                    self.sync_loaded_likes_across_lists(full_snapshot);
+                    self.sync_loaded_likes_across_lists();
                     self.likes_rev = self.likes_rev.wrapping_add(1);
                     self.likes_filtered_cache = None;
-                    self.persist_library_cache();
+                    if self.like_toggle_gens.is_empty() {
+                        self.likes_cache_dirty = false;
+                        self.persist_library_cache();
+                    } else {
+                        self.likes_cache_dirty = true;
+                    }
                 }
                 AppEvent::PlayHistorySynced {
                     auth_gen,
@@ -573,12 +593,16 @@ impl MotlyApp {
                         .remove(&track_id)
                         .map(|p| p.rollback)
                         .unwrap_or_default();
-                    if self.like_toggle_gens.is_empty() {
-                        self.like_toggle_gens.shrink_to_fit();
-                    }
-                    self.apply_like_state(track_id, revert_to, rollback);
+                    self.apply_like_state(track_id, revert_to, rollback, true);
                     playback_actions::shrink_excess_capacity(&mut self.likes_tracks);
                     playback_actions::shrink_excess_capacity(&mut self.profile_likes);
+                    if self.like_toggle_gens.is_empty() {
+                        self.like_toggle_gens.shrink_to_fit();
+                        if self.likes_cache_dirty {
+                            self.likes_cache_dirty = false;
+                            self.persist_library_cache();
+                        }
+                    }
                     let msg = if error == crate::api::catalog::DIRECT_TOKEN_LIKE_BLOCKED_ERR {
                         tr(self.config.language)
                             .toast_direct_token_like_blocked
