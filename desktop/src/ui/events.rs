@@ -296,8 +296,10 @@ impl MotlyApp {
                         self.scan_playlists_scripts(&playlists);
                         self.profile_busy = false;
                         self.profile_error = None;
+                        self.active_profile_snapshot_gen =
+                            self.active_profile_snapshot_gen.wrapping_add(1);
                         for p in self.like_toggle_gens.values_mut() {
-                            p.rollback.own_profile_gen = None;
+                            p.rollback.own_profile_snapshot_gen = None;
                             p.rollback.profile_likes = None;
                         }
                         self.active_profile = Some(*profile);
@@ -364,48 +366,64 @@ impl MotlyApp {
                         self.sync_liked_flags(&mut tracks);
                         self.scan_tracks_scripts(&tracks);
                         const MAX_PROFILE_LIST_TRACKS: usize = 200;
-                        let (busy_slot, list_slot, next_slot) = match kind {
-                            ProfileTrackListKind::Likes => {
-                                self.profile_likes_loaded = true;
-                                if !append {
-                                    for p in self.like_toggle_gens.values_mut() {
-                                        p.rollback.profile_likes = None;
-                                    }
-                                }
-                                (
-                                    &mut self.profile_likes_busy,
-                                    &mut self.profile_likes,
-                                    &mut self.profile_likes_next,
-                                )
-                            }
-                            ProfileTrackListKind::Reposts => {
-                                self.profile_reposts_loaded = true;
-                                (
-                                    &mut self.profile_reposts_busy,
-                                    &mut self.profile_reposts,
-                                    &mut self.profile_reposts_next,
-                                )
-                            }
-                        };
-                        *busy_slot = false;
-                        if !append {
-                            list_slot.clear();
-                        }
-                        let mut seen: std::collections::HashSet<u64> =
-                            list_slot.iter().map(|t| t.id).collect();
-                        for t in tracks {
-                            if list_slot.len() >= MAX_PROFILE_LIST_TRACKS {
-                                break;
-                            }
-                            if seen.insert(t.id) {
-                                list_slot.push(t);
-                            }
-                        }
-                        *next_slot = if list_slot.len() >= MAX_PROFILE_LIST_TRACKS {
-                            None
+                        let is_own_profile = self.user.as_ref().is_some_and(|u| u.id == user_id);
+                        if kind == ProfileTrackListKind::Likes && is_own_profile {
+                            self.profile_likes_loaded = true;
+                            self.profile_likes_busy = false;
+                            playback_actions::reconcile_loaded_likes(
+                                &mut self.profile_likes,
+                                tracks,
+                                append,
+                                &mut self.like_toggle_gens,
+                                playback_actions::LikeRollbackTarget::ProfileLikes,
+                                Some(MAX_PROFILE_LIST_TRACKS),
+                                Some(&self.likes_tracks),
+                            );
+                            self.profile_likes_next =
+                                if self.profile_likes.len() >= MAX_PROFILE_LIST_TRACKS {
+                                    None
+                                } else {
+                                    next_href
+                                };
                         } else {
-                            next_href
-                        };
+                            let (busy_slot, list_slot, next_slot) = match kind {
+                                ProfileTrackListKind::Likes => {
+                                    self.profile_likes_loaded = true;
+                                    (
+                                        &mut self.profile_likes_busy,
+                                        &mut self.profile_likes,
+                                        &mut self.profile_likes_next,
+                                    )
+                                }
+                                ProfileTrackListKind::Reposts => {
+                                    self.profile_reposts_loaded = true;
+                                    (
+                                        &mut self.profile_reposts_busy,
+                                        &mut self.profile_reposts,
+                                        &mut self.profile_reposts_next,
+                                    )
+                                }
+                            };
+                            *busy_slot = false;
+                            if !append {
+                                list_slot.clear();
+                            }
+                            let mut seen: std::collections::HashSet<u64> =
+                                list_slot.iter().map(|t| t.id).collect();
+                            for t in tracks {
+                                if list_slot.len() >= MAX_PROFILE_LIST_TRACKS {
+                                    break;
+                                }
+                                if seen.insert(t.id) {
+                                    list_slot.push(t);
+                                }
+                            }
+                            *next_slot = if list_slot.len() >= MAX_PROFILE_LIST_TRACKS {
+                                None
+                            } else {
+                                next_href
+                            };
+                        }
                     }
                 }
                 AppEvent::FollowToggleResult {
@@ -452,16 +470,14 @@ impl MotlyApp {
                         tracks,
                         append,
                         &mut self.like_toggle_gens,
+                        playback_actions::LikeRollbackTarget::MainLikes,
+                        None,
+                        None,
                     );
                     self.sync_loaded_likes_across_lists();
                     self.likes_rev = self.likes_rev.wrapping_add(1);
                     self.likes_filtered_cache = None;
-                    if self.like_toggle_gens.is_empty() {
-                        self.likes_cache_dirty = false;
-                        self.persist_library_cache();
-                    } else {
-                        self.likes_cache_dirty = true;
-                    }
+                    self.persist_library_cache();
                 }
                 AppEvent::PlayHistorySynced {
                     auth_gen,
@@ -486,7 +502,7 @@ impl MotlyApp {
                     self.scan_tracks_scripts(&synced);
                     if merge_remote_history(&mut self.recent_history, synced) {
                         self.recent_history_rev = self.recent_history_rev.wrapping_add(1);
-                        let _ = save_recent_history(&self.cfg_path, &self.recent_history);
+                        self.persist_recent_history_confirmed();
                     }
                 }
                 AppEvent::LikesFailed { auth_gen, error } => {
@@ -578,39 +594,9 @@ impl MotlyApp {
                 AppEvent::LikeToggleFailed {
                     track_id,
                     req_gen,
-                    revert_to,
                     error,
                 } => {
-                    if self
-                        .like_toggle_gens
-                        .get(&track_id)
-                        .is_none_or(|p| p.req_gen != req_gen)
-                    {
-                        continue;
-                    }
-                    let rollback = self
-                        .like_toggle_gens
-                        .remove(&track_id)
-                        .map(|p| p.rollback)
-                        .unwrap_or_default();
-                    self.apply_like_state(track_id, revert_to, rollback, true);
-                    playback_actions::shrink_excess_capacity(&mut self.likes_tracks);
-                    playback_actions::shrink_excess_capacity(&mut self.profile_likes);
-                    if self.like_toggle_gens.is_empty() {
-                        self.like_toggle_gens.shrink_to_fit();
-                        if self.likes_cache_dirty {
-                            self.likes_cache_dirty = false;
-                            self.persist_library_cache();
-                        }
-                    }
-                    let msg = if error == crate::api::catalog::DIRECT_TOKEN_LIKE_BLOCKED_ERR {
-                        tr(self.config.language)
-                            .toast_direct_token_like_blocked
-                            .to_string()
-                    } else {
-                        error
-                    };
-                    self.show_toast(ctx, ToastKind::Error, msg);
+                    self.handle_like_toggle_failed(ctx, track_id, req_gen, error);
                 }
                 AppEvent::TrackBuffering {
                     generation,

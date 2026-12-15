@@ -189,7 +189,7 @@ impl MotlyApp {
         let wrapped_track = should_log_wrapped.then(|| track.clone());
         record_recent_track(&mut self.recent_history, track);
         self.recent_history_rev = self.recent_history_rev.wrapping_add(1);
-        let _ = save_recent_history(&self.cfg_path, &self.recent_history);
+        self.persist_recent_history_confirmed();
         if let Some(wrapped_track) = wrapped_track {
             let cfg_path = self.cfg_path.clone();
             self.rt.spawn_blocking(move || {
@@ -198,13 +198,38 @@ impl MotlyApp {
         }
     }
 
-    pub(super) fn persist_library_cache(&self) {
+    pub(super) fn persist_recent_history_confirmed_result(&mut self) -> Result<(), String> {
+        if self.like_toggle_gens.is_empty() {
+            self.history_cache_dirty = false;
+            return save_recent_history(&self.cfg_path, &self.recent_history);
+        }
+        self.history_cache_dirty = true;
+        let mut confirmed = self.recent_history.clone();
+        for t in &mut confirmed {
+            if let Some(p) = self.like_toggle_gens.get(&t.id) {
+                let preserve_zero = p.confirmed_liked && p.rollback.clamped_zero;
+                apply_track_like_change_opts(t, p.confirmed_liked, preserve_zero);
+            }
+        }
+        save_recent_history(&self.cfg_path, &confirmed)
+    }
+
+    pub(super) fn persist_recent_history_confirmed(&mut self) {
+        let _ = self.persist_recent_history_confirmed_result();
+    }
+
+    pub(super) fn persist_library_cache(&mut self) {
         if self.user.is_none()
             && self.config.oauth_token.is_none()
             && self.config.oauth_session_id.is_none()
         {
             return;
         }
+        if !self.like_toggle_gens.is_empty() {
+            self.likes_cache_dirty = true;
+            return;
+        }
+        self.likes_cache_dirty = false;
         let sc_playlists: Vec<&Playlist> = self
             .playlists
             .iter()
@@ -475,35 +500,12 @@ impl MotlyApp {
         }
     }
 
-    pub(super) fn toggle_like(&mut self, ctx: &egui::Context, track_id: u64, now_liked: bool) {
-        let Some(uid) = self.user.as_ref().map(|u| u.id) else {
-            self.enter_settings(SettingsTab::Account);
-            let msg = tr(self.config.language).toast_signin_to_like;
-            self.show_toast(ctx, ToastKind::Info, msg);
-            return;
-        };
-        let prev_rollback = self
-            .like_toggle_gens
-            .remove(&track_id)
-            .map(|prev| prev.rollback)
-            .unwrap_or_default();
-        let rollback = self.apply_like_state(track_id, now_liked, prev_rollback, false);
-        self.next_like_toggle_gen = self.next_like_toggle_gen.wrapping_add(1);
-        let req_gen = self.next_like_toggle_gen;
-        self.like_toggle_gens.insert(
-            track_id,
-            PendingLikeToggle {
-                req_gen,
-                target_liked: now_liked,
-                rollback,
-            },
-        );
-
+    fn spawn_like_toggle_request(&self, uid: u64, track_id: u64, req_gen: u64, liked: bool) {
         let client = self.client.clone();
         let tx = self.event_tx.clone();
         let wake = self.wake_ui_closure();
         self.rt.spawn(async move {
-            match client.set_track_liked(uid, track_id, now_liked).await {
+            match client.set_track_liked(uid, track_id, liked).await {
                 Ok(()) => {
                     let _ = tx.send(AppEvent::LikeToggleSucceeded { track_id, req_gen });
                 }
@@ -511,13 +513,49 @@ impl MotlyApp {
                     let _ = tx.send(AppEvent::LikeToggleFailed {
                         track_id,
                         req_gen,
-                        revert_to: !now_liked,
                         error: e,
                     });
                 }
             }
             wake();
         });
+    }
+
+    pub(super) fn toggle_like(&mut self, ctx: &egui::Context, track_id: u64, now_liked: bool) {
+        let Some(uid) = self.user.as_ref().map(|u| u.id) else {
+            self.enter_settings(SettingsTab::Account);
+            let msg = tr(self.config.language).toast_signin_to_like;
+            self.show_toast(ctx, ToastKind::Info, msg);
+            return;
+        };
+        if let Some(mut prev) = self.like_toggle_gens.remove(&track_id) {
+            // Serialize writes per track: update optimistic UI immediately, keep the single
+            // in-flight HTTP request running, and send a follow-up write only after it settles.
+            prev.rollback = self.apply_like_state(track_id, now_liked, prev.rollback, false);
+            prev.target_liked = now_liked;
+            self.like_toggle_gens.insert(track_id, prev);
+            return;
+        }
+
+        let rollback = self.apply_like_state(
+            track_id,
+            now_liked,
+            LikeRollbackSlots::default(),
+            false,
+        );
+        self.next_like_toggle_gen = self.next_like_toggle_gen.wrapping_add(1);
+        let req_gen = self.next_like_toggle_gen;
+        self.like_toggle_gens.insert(
+            track_id,
+            PendingLikeToggle {
+                req_gen,
+                in_flight_target: now_liked,
+                target_liked: now_liked,
+                confirmed_liked: !now_liked,
+                rollback,
+            },
+        );
+        self.spawn_like_toggle_request(uid, track_id, req_gen, now_liked);
     }
 
     pub(super) fn remember_removed_history_id(&mut self, track_id: u64) {
@@ -559,7 +597,7 @@ impl MotlyApp {
             RemoveTrackTarget::RecentHistory(idx) => {
                 if idx < self.recent_history.len() {
                     let removed = self.recent_history.remove(idx);
-                    if let Err(e) = save_recent_history(&self.cfg_path, &self.recent_history) {
+                    if let Err(e) = self.persist_recent_history_confirmed_result() {
                         self.recent_history.insert(idx, removed);
                         self.show_toast(ctx, ToastKind::Error, e);
                     } else {
@@ -716,27 +754,29 @@ impl MotlyApp {
             .as_ref()
             .zip(self.active_profile.as_ref())
             .is_some_and(|(u, p)| u.id == p.id);
-        let same_profile_snapshot = restore.own_profile_gen == Some(self.profile_load_gen);
-        // On rollback, only reverse the own-profile count/list mutation if the active
-        // profile is still the exact snapshot that received the optimistic delta.
-        let apply_to_own_profile = is_own_profile && (!is_rollback || same_profile_snapshot);
-        let sync_own_profile_likes = apply_to_own_profile && self.profile_likes_loaded;
-        let restore_profile_slot = if same_profile_snapshot {
-            restore.profile_likes
-        } else {
-            None
-        };
+        let same_profile_snapshot =
+            restore.own_profile_snapshot_gen == Some(self.active_profile_snapshot_gen);
+        // On rollback, only reverse the own-profile count delta if the displayed profile
+        // is still the exact snapshot that received the optimistic delta.
+        let apply_own_profile_count = is_own_profile && (!is_rollback || same_profile_snapshot);
+        let sync_own_profile_likes = is_own_profile && self.profile_likes_loaded;
+        let preserve_zero_track = liked && restore.clamped_zero;
+        let preserve_zero_profile = liked && restore.profile_clamped_zero;
         let need_candidate = liked
             && (restore.likes.is_none()
-                || (sync_own_profile_likes && restore_profile_slot.is_none()));
+                || (sync_own_profile_likes && restore.profile_likes.is_none()));
 
         let mut any_changed = false;
+        let mut clamped_zero = false;
         let mut candidate: Option<Track> = None;
         self.for_each_secondary_track_mut(!sync_own_profile_likes, |t| {
             if t.id == track_id {
-                if apply_track_like_change(t, liked) {
+                let (changed, hit_zero) =
+                    apply_track_like_change_opts(t, liked, preserve_zero_track);
+                if changed {
                     any_changed = true;
                 }
+                clamped_zero |= hit_zero;
                 if need_candidate && candidate.is_none() {
                     candidate = Some(t.clone());
                 }
@@ -752,20 +792,25 @@ impl MotlyApp {
             &mut self.likes_tracks,
             track_id,
             liked,
+            preserve_zero_track,
             candidate,
             restore.likes,
             self.like_toggle_gens
                 .values_mut()
                 .map(|p| &mut p.rollback.likes),
         );
+        if !liked && removed_from_likes.as_ref().is_some_and(|s| s.track.likes_count == 0) {
+            clamped_zero = true;
+        }
 
         let (profile_likes_changed, removed_from_profile_likes) = if sync_own_profile_likes {
             sync_likes_vec(
                 &mut self.profile_likes,
                 track_id,
                 liked,
+                preserve_zero_track,
                 profile_candidate,
-                restore_profile_slot,
+                restore.profile_likes,
                 self.like_toggle_gens
                     .values_mut()
                     .map(|p| &mut p.rollback.profile_likes),
@@ -773,17 +818,29 @@ impl MotlyApp {
         } else {
             (false, None)
         };
+        if !liked
+            && removed_from_profile_likes
+                .as_ref()
+                .is_some_and(|s| s.track.likes_count == 0)
+        {
+            clamped_zero = true;
+        }
 
-        let mut mutated_own_profile_gen = None;
+        let mut mutated_own_profile_snapshot_gen = None;
+        let mut profile_clamped_zero = false;
         if let Some(prof) = self.active_profile.as_mut().filter(|_| {
-            apply_to_own_profile && (any_changed || likes_changed || profile_likes_changed)
+            apply_own_profile_count && (any_changed || likes_changed || profile_likes_changed)
         }) {
             if liked {
-                prof.likes_count = prof.likes_count.saturating_add(1);
+                if !preserve_zero_profile {
+                    prof.likes_count = prof.likes_count.saturating_add(1);
+                }
+            } else if prof.likes_count == 0 {
+                profile_clamped_zero = true;
             } else {
-                prof.likes_count = prof.likes_count.saturating_sub(1);
+                prof.likes_count -= 1;
             }
-            mutated_own_profile_gen = Some(self.profile_load_gen);
+            mutated_own_profile_snapshot_gen = Some(self.active_profile_snapshot_gen);
         }
 
         self.likes_rev = self.likes_rev.wrapping_add(1);
@@ -791,7 +848,9 @@ impl MotlyApp {
         LikeRollbackSlots {
             likes: removed_from_likes,
             profile_likes: removed_from_profile_likes,
-            own_profile_gen: mutated_own_profile_gen,
+            own_profile_snapshot_gen: mutated_own_profile_snapshot_gen,
+            clamped_zero,
+            profile_clamped_zero,
         }
     }
 
@@ -799,18 +858,91 @@ impl MotlyApp {
         if self
             .like_toggle_gens
             .get(&track_id)
-            .is_some_and(|p| p.req_gen == req_gen)
+            .is_none_or(|p| p.req_gen != req_gen)
         {
-            self.like_toggle_gens.remove(&track_id);
-            self.confirmed_like_rev = self.confirmed_like_rev.wrapping_add(1);
-            self.likes_cache_dirty = true;
-            shrink_excess_capacity(&mut self.likes_tracks);
-            shrink_excess_capacity(&mut self.profile_likes);
-            if self.like_toggle_gens.is_empty() {
-                self.like_toggle_gens.shrink_to_fit();
-                self.likes_cache_dirty = false;
+            return;
+        }
+        self.confirmed_like_rev = self.confirmed_like_rev.wrapping_add(1);
+        self.likes_cache_dirty = true;
+        if self.recent_history.iter().any(|t| t.id == track_id) {
+            self.history_cache_dirty = true;
+        }
+
+        let follow_up = self.like_toggle_gens.get_mut(&track_id).and_then(|p| {
+            p.confirmed_liked = p.in_flight_target;
+            if p.target_liked != p.confirmed_liked {
+                self.next_like_toggle_gen = self.next_like_toggle_gen.wrapping_add(1);
+                let next_gen = self.next_like_toggle_gen;
+                p.req_gen = next_gen;
+                p.in_flight_target = p.target_liked;
+                Some((next_gen, p.target_liked))
+            } else {
+                None
+            }
+        });
+
+        if let Some(((next_gen, next_liked), uid)) =
+            follow_up.zip(self.user.as_ref().map(|u| u.id))
+        {
+            self.spawn_like_toggle_request(uid, track_id, next_gen, next_liked);
+            return;
+        }
+
+        self.like_toggle_gens.remove(&track_id);
+        shrink_excess_capacity(&mut self.likes_tracks);
+        shrink_excess_capacity(&mut self.profile_likes);
+        if self.like_toggle_gens.is_empty() {
+            self.like_toggle_gens.shrink_to_fit();
+            if self.likes_cache_dirty {
                 self.persist_library_cache();
             }
+            if self.history_cache_dirty {
+                self.persist_recent_history_confirmed();
+            }
+        }
+    }
+
+    pub(super) fn handle_like_toggle_failed(
+        &mut self,
+        ctx: &egui::Context,
+        track_id: u64,
+        req_gen: u64,
+        error: String,
+    ) {
+        if self
+            .like_toggle_gens
+            .get(&track_id)
+            .is_none_or(|p| p.req_gen != req_gen)
+        {
+            return;
+        }
+        let Some(pending) = self.like_toggle_gens.remove(&track_id) else {
+            return;
+        };
+        let needs_revert = pending.target_liked != pending.confirmed_liked;
+        if needs_revert {
+            self.apply_like_state(track_id, pending.confirmed_liked, pending.rollback, true);
+        }
+        shrink_excess_capacity(&mut self.likes_tracks);
+        shrink_excess_capacity(&mut self.profile_likes);
+        if self.like_toggle_gens.is_empty() {
+            self.like_toggle_gens.shrink_to_fit();
+            if self.likes_cache_dirty {
+                self.persist_library_cache();
+            }
+            if self.history_cache_dirty {
+                self.persist_recent_history_confirmed();
+            }
+        }
+        if needs_revert {
+            let msg = if error == crate::api::catalog::DIRECT_TOKEN_LIKE_BLOCKED_ERR {
+                tr(self.config.language)
+                    .toast_direct_token_like_blocked
+                    .to_string()
+            } else {
+                error
+            };
+            self.show_toast(ctx, ToastKind::Error, msg);
         }
     }
 
@@ -864,17 +996,52 @@ impl MotlyApp {
     }
 }
 
-pub(super) fn apply_track_like_change(t: &mut Track, liked: bool) -> bool {
-    if t.liked == liked {
-        return false;
+#[derive(Clone, Copy)]
+pub(super) enum LikeRollbackTarget {
+    MainLikes,
+    ProfileLikes,
+}
+
+impl LikeRollbackSlots {
+    fn slot(&self, target: LikeRollbackTarget) -> Option<&RemovedLikeSlot> {
+        match target {
+            LikeRollbackTarget::MainLikes => self.likes.as_ref(),
+            LikeRollbackTarget::ProfileLikes => self.profile_likes.as_ref(),
+        }
     }
+
+    fn slot_mut(&mut self, target: LikeRollbackTarget) -> &mut Option<RemovedLikeSlot> {
+        match target {
+            LikeRollbackTarget::MainLikes => &mut self.likes,
+            LikeRollbackTarget::ProfileLikes => &mut self.profile_likes,
+        }
+    }
+}
+
+pub(super) fn apply_track_like_change_opts(
+    t: &mut Track,
+    liked: bool,
+    preserve_zero: bool,
+) -> (bool, bool) {
+    if t.liked == liked {
+        return (false, false);
+    }
+    let mut clamped_zero = false;
     if liked {
-        t.likes_count = t.likes_count.saturating_add(1);
+        if !preserve_zero {
+            t.likes_count = t.likes_count.saturating_add(1);
+        }
+    } else if t.likes_count == 0 {
+        clamped_zero = true;
     } else {
-        t.likes_count = t.likes_count.saturating_sub(1);
+        t.likes_count -= 1;
     }
     t.liked = liked;
-    true
+    (true, clamped_zero)
+}
+
+pub(super) fn apply_track_like_change(t: &mut Track, liked: bool) -> bool {
+    apply_track_like_change_opts(t, liked, false).0
 }
 
 /// Adjusts pending removed slots after removing the element at `at_idx`, and returns
@@ -929,23 +1096,27 @@ pub(super) fn sync_likes_vec<'a>(
     likes: &mut Vec<Track>,
     track_id: u64,
     liked: bool,
+    preserve_zero: bool,
     candidate: Option<Track>,
     restore_slot: Option<RemovedLikeSlot>,
     pending_slots: impl Iterator<Item = &'a mut Option<RemovedLikeSlot>>,
 ) -> (bool, Option<RemovedLikeSlot>) {
     if liked {
         if let Some(existing) = likes.iter_mut().find(|t| t.id == track_id) {
-            return (apply_track_like_change(existing, true), None);
+            return (
+                apply_track_like_change_opts(existing, true, preserve_zero).0,
+                None,
+            );
         }
         if let Some(mut restored) = restore_slot {
-            apply_track_like_change(&mut restored.track, true);
+            apply_track_like_change_opts(&mut restored.track, true, preserve_zero);
             let pos = restored.idx.min(likes.len());
             likes.insert(pos, restored.track);
             rebase_slots_on_insert(pending_slots, pos, Some(restored.rank));
             return (true, None);
         }
         if let Some(mut track) = candidate {
-            apply_track_like_change(&mut track, true);
+            apply_track_like_change_opts(&mut track, true, preserve_zero);
             likes.insert(0, track);
             rebase_slots_on_insert(pending_slots, 0, None);
             return (true, None);
@@ -955,16 +1126,28 @@ pub(super) fn sync_likes_vec<'a>(
     if let Some(idx) = likes.iter().position(|t| t.id == track_id) {
         let track = likes.remove(idx);
         let rank = rebase_slots_on_remove(pending_slots, idx);
-        return (true, Some(RemovedLikeSlot { idx, rank, track }));
+        return (
+            true,
+            Some(RemovedLikeSlot {
+                idx,
+                rank,
+                provisional: false,
+                track,
+            }),
+        );
     }
     (false, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn reconcile_loaded_likes(
     current: &mut Vec<Track>,
     incoming: Vec<Track>,
     append: bool,
     pending: &mut HashMap<u64, PendingLikeToggle>,
+    target: LikeRollbackTarget,
+    max_items: Option<usize>,
+    optimistic_fallback: Option<&[Track]>,
 ) {
     let base_idx = if append { current.len() } else { 0 };
     let mut seen: HashSet<u64> = if append {
@@ -976,8 +1159,8 @@ pub(super) fn reconcile_loaded_likes(
     let mut skipped_at_cur: usize = if append {
         pending
             .values()
-            .filter_map(|p| p.rollback.likes.as_ref())
-            .filter(|s| s.idx == base_idx)
+            .filter_map(|p| p.rollback.slot(target))
+            .filter(|s| !s.provisional && s.idx == base_idx)
             .map(|s| s.rank.saturating_add(1))
             .max()
             .unwrap_or(0)
@@ -989,14 +1172,15 @@ pub(super) fn reconcile_loaded_likes(
     for t in incoming {
         if let Some(p) = pending.get_mut(&t.id).filter(|p| !p.target_liked) {
             let should_capture = if append {
-                p.rollback.likes.is_none()
+                p.rollback.slot(target).is_none_or(|s| s.provisional)
             } else {
                 !refreshed_unlikes.contains(&p.req_gen)
             };
             if should_capture {
-                p.rollback.likes = Some(RemovedLikeSlot {
+                *p.rollback.slot_mut(target) = Some(RemovedLikeSlot {
                     idx: base_idx + filtered.len(),
                     rank: skipped_at_cur,
+                    provisional: false,
                     track: t,
                 });
                 skipped_at_cur = skipped_at_cur.saturating_add(1);
@@ -1004,6 +1188,9 @@ pub(super) fn reconcile_loaded_likes(
                     refreshed_unlikes.insert(p.req_gen);
                 }
             }
+            continue;
+        }
+        if max_items.is_some_and(|cap| base_idx + filtered.len() >= cap) {
             continue;
         }
         if seen.insert(t.id) {
@@ -1014,6 +1201,21 @@ pub(super) fn reconcile_loaded_likes(
 
     if append {
         current.extend(filtered);
+        // Keep still-provisional slots parked at the tail of all loaded pages so unlocated
+        // entries never jump ahead of newly appended rows.
+        let tail_idx = current.len();
+        let mut tail_rank = skipped_at_cur;
+        let mut provisional_slots: Vec<&mut RemovedLikeSlot> = pending
+            .values_mut()
+            .filter_map(|p| p.rollback.slot_mut(target).as_mut())
+            .filter(|s| s.provisional)
+            .collect();
+        provisional_slots.sort_by_key(|s| (s.idx, s.rank));
+        for slot in provisional_slots {
+            slot.idx = tail_idx;
+            slot.rank = tail_rank;
+            tail_rank = tail_rank.saturating_add(1);
+        }
         return;
     }
 
@@ -1030,34 +1232,44 @@ pub(super) fn reconcile_loaded_likes(
         .collect();
     unrefreshed.sort_by_key(|p| {
         p.rollback
-            .likes
-            .as_ref()
+            .slot(target)
             .map_or((usize::MAX, usize::MAX), |s| (s.idx, s.rank))
     });
     for p in unrefreshed {
-        if let Some(slot) = p.rollback.likes.as_mut() {
+        if let Some(slot) = p.rollback.slot_mut(target).as_mut() {
             slot.idx = tail_idx;
             slot.rank = tail_rank;
+            slot.provisional = true;
             tail_rank = tail_rank.saturating_add(1);
         }
     }
 
-    let incoming_ids: HashSet<u64> = filtered.iter().map(|t| t.id).collect();
+    let mut merged_ids: HashSet<u64> = filtered.iter().map(|t| t.id).collect();
     let mut merged = Vec::with_capacity(filtered.len() + pending.len());
     for t in current.drain(..) {
-        if pending.get(&t.id).is_some_and(|p| p.target_liked) && !incoming_ids.contains(&t.id) {
+        if pending.get(&t.id).is_some_and(|p| p.target_liked) && merged_ids.insert(t.id) {
             merged.push(t);
+        }
+    }
+    if let Some(fallback) = optimistic_fallback {
+        for t in fallback {
+            if pending.get(&t.id).is_some_and(|p| p.target_liked) && merged_ids.insert(t.id) {
+                merged.push(t.clone());
+            }
         }
     }
     let prepended = merged.len();
     if prepended > 0 {
         for p in pending.values_mut() {
-            if let Some(slot) = p.rollback.likes.as_mut() {
+            if let Some(slot) = p.rollback.slot_mut(target).as_mut() {
                 slot.idx = slot.idx.saturating_add(prepended);
             }
         }
     }
     merged.extend(filtered);
+    if let Some(cap) = max_items {
+        merged.truncate(cap);
+    }
     *current = merged;
 }
 
@@ -1170,17 +1382,23 @@ mod tests {
         assert!(!t.liked);
         assert_eq!(t.likes_count, 142);
 
-        // Zero likes saturates cleanly without underflow.
+        // Zero likes saturates cleanly without underflow, and rollback preserves 0.
         let mut zero = Track {
             id: 8,
             likes_count: 0,
             liked: true,
             ..Track::default()
         };
-        assert!(apply_track_like_change(&mut zero, false));
+        let (changed, clamped_zero) = apply_track_like_change_opts(&mut zero, false, false);
+        assert!(changed);
+        assert!(clamped_zero);
         assert_eq!(zero.likes_count, 0);
-        assert!(apply_track_like_change(&mut zero, true));
-        assert_eq!(zero.likes_count, 1);
+        assert_eq!(
+            apply_track_like_change_opts(&mut zero, true, clamped_zero),
+            (true, false)
+        );
+        assert!(zero.liked);
+        assert_eq!(zero.likes_count, 0);
     }
 
     #[test]
@@ -1206,8 +1424,15 @@ mod tests {
         let mut likes = vec![t1, t2];
 
         // Liking a new track prepends it and marks it liked with incremented count.
-        let (changed, removed) =
-            sync_likes_vec(&mut likes, 3, true, Some(t3), None, std::iter::empty());
+        let (changed, removed) = sync_likes_vec(
+            &mut likes,
+            3,
+            true,
+            false,
+            Some(t3),
+            None,
+            std::iter::empty(),
+        );
         assert!(changed);
         assert!(removed.is_none());
         assert_eq!(likes.iter().map(|t| t.id).collect::<Vec<_>>(), vec![3, 1, 2]);
@@ -1215,8 +1440,15 @@ mod tests {
         assert_eq!(likes[0].likes_count, 31);
 
         // Unliking index 1 removes track 1 and captures its original slot & liked state.
-        let (changed, removed) =
-            sync_likes_vec(&mut likes, 1, false, None, None, std::iter::empty());
+        let (changed, removed) = sync_likes_vec(
+            &mut likes,
+            1,
+            false,
+            false,
+            None,
+            None,
+            std::iter::empty(),
+        );
         assert!(changed);
         assert_eq!(likes.iter().map(|t| t.id).collect::<Vec<_>>(), vec![3, 2]);
         let saved = removed.expect("removed slot");
@@ -1225,8 +1457,15 @@ mod tests {
         assert_eq!(saved.track.likes_count, 10);
 
         // Rollback restores track 1 at index 1 without double-incrementing likes_count.
-        let (changed, _) =
-            sync_likes_vec(&mut likes, 1, true, None, Some(saved), std::iter::empty());
+        let (changed, _) = sync_likes_vec(
+            &mut likes,
+            1,
+            true,
+            false,
+            None,
+            Some(saved),
+            std::iter::empty(),
+        );
         assert!(changed);
         assert_eq!(likes.iter().map(|t| t.id).collect::<Vec<_>>(), vec![3, 1, 2]);
         assert_eq!(likes[1].likes_count, 10);
@@ -1272,6 +1511,7 @@ mod tests {
                         &mut likes,
                         tid,
                         false,
+                        false,
                         None,
                         None,
                         pending.values_mut().map(|p| &mut p.rollback.likes),
@@ -1281,11 +1521,12 @@ mod tests {
                         tid,
                         PendingLikeToggle {
                             req_gen: (seq + 1) as u64,
+                            in_flight_target: false,
                             target_liked: false,
+                            confirmed_liked: true,
                             rollback: LikeRollbackSlots {
                                 likes: removed,
-                                profile_likes: None,
-                                own_profile_gen: None,
+                                ..LikeRollbackSlots::default()
                             },
                         },
                     );
@@ -1296,6 +1537,7 @@ mod tests {
                         &mut likes,
                         tid,
                         true,
+                        false,
                         None,
                         slot,
                         pending.values_mut().map(|p| &mut p.rollback.likes),
@@ -1312,7 +1554,7 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_loaded_likes_preserves_inflight_toggles_order_and_dedups_append() {
+    fn reconcile_loaded_likes_preserves_inflight_toggles_order_and_updates_provisional_slots() {
         let mk = |id: u64, count: u64| Track {
             id,
             likes_count: count,
@@ -1325,7 +1567,9 @@ mod tests {
             99,
             PendingLikeToggle {
                 req_gen: 1,
+                in_flight_target: true,
                 target_liked: true,
+                confirmed_liked: false,
                 rollback: LikeRollbackSlots::default(),
             },
         );
@@ -1333,7 +1577,9 @@ mod tests {
             1,
             PendingLikeToggle {
                 req_gen: 2,
+                in_flight_target: false,
                 target_liked: false,
+                confirmed_liked: true,
                 rollback: LikeRollbackSlots::default(),
             },
         );
@@ -1341,56 +1587,141 @@ mod tests {
             2,
             PendingLikeToggle {
                 req_gen: 3,
+                in_flight_target: false,
                 target_liked: false,
+                confirmed_liked: true,
                 rollback: LikeRollbackSlots::default(),
             },
         );
+        // Track 50 was unliked from a previously loaded later page.
+        pending.insert(
+            50,
+            PendingLikeToggle {
+                req_gen: 4,
+                in_flight_target: false,
+                target_liked: false,
+                confirmed_liked: true,
+                rollback: LikeRollbackSlots {
+                    likes: Some(RemovedLikeSlot {
+                        idx: 5,
+                        rank: 0,
+                        provisional: false,
+                        track: mk(50, 500),
+                    }),
+                    ..LikeRollbackSlots::default()
+                },
+            },
+        );
 
-        // Fresh page 1 snapshot lacks optimistic like 99 and contains both pending unlikes 1 & 2.
+        // Fresh page 1 lacks 99 and 50, and contains pending unlikes 1 & 2.
         reconcile_loaded_likes(
             &mut current,
             vec![mk(1, 10), mk(2, 20), mk(3, 30)],
             false,
             &mut pending,
+            LikeRollbackTarget::MainLikes,
+            None,
+            None,
         );
         assert_eq!(current.iter().map(|t| t.id).collect::<Vec<_>>(), vec![99, 3]);
+        assert!(pending[&50].rollback.likes.as_ref().unwrap().provisional);
 
-        // Appending page 2 deduplicates track 3 and skips pending unlike 2.
+        // Page 2 brings [3 (dup), 4, 50]: replaces track 50's provisional slot after 4.
         reconcile_loaded_likes(
             &mut current,
-            vec![mk(3, 30), mk(2, 20), mk(4, 40)],
+            vec![mk(3, 30), mk(4, 40), mk(50, 500)],
             true,
             &mut pending,
+            LikeRollbackTarget::MainLikes,
+            None,
+            None,
         );
         assert_eq!(
             current.iter().map(|t| t.id).collect::<Vec<_>>(),
             vec![99, 3, 4]
         );
+        assert!(!pending[&50].rollback.likes.as_ref().unwrap().provisional);
 
-        // Rolling back 1 before 2 must restore exact [99, 1, 2, 3, 4] order (not [99, 2, 1, 3, 4]).
-        let slot1 = pending.remove(&1).and_then(|p| p.rollback.likes);
-        let (changed1, _) = sync_likes_vec(
-            &mut current,
-            1,
-            true,
-            None,
-            slot1,
-            pending.values_mut().map(|p| &mut p.rollback.likes),
-        );
-        assert!(changed1);
-        let slot2 = pending.remove(&2).and_then(|p| p.rollback.likes);
-        let (changed2, _) = sync_likes_vec(
-            &mut current,
-            2,
-            true,
-            None,
-            slot2,
-            pending.values_mut().map(|p| &mut p.rollback.likes),
-        );
-        assert!(changed2);
+        // Rolling back 1, then 2, then 50 restores exact [99, 1, 2, 3, 4, 50] order.
+        for tid in [1u64, 2, 50] {
+            let slot = pending.remove(&tid).and_then(|p| p.rollback.likes);
+            let (changed, _) = sync_likes_vec(
+                &mut current,
+                tid,
+                true,
+                false,
+                None,
+                slot,
+                pending.values_mut().map(|p| &mut p.rollback.likes),
+            );
+            assert!(changed);
+        }
         assert_eq!(
             current.iter().map(|t| t.id).collect::<Vec<_>>(),
-            vec![99, 1, 2, 3, 4]
+            vec![99, 1, 2, 3, 4, 50]
+        );
+    }
+
+    #[test]
+    fn reconcile_loaded_likes_for_own_profile_prepends_pending_likes_and_filters_unlikes() {
+        let mk = |id: u64| Track {
+            id,
+            likes_count: id * 10,
+            liked: true,
+            ..Track::default()
+        };
+        let main_likes = vec![mk(99), mk(3)];
+        let mut profile_likes: Vec<Track> = Vec::new();
+        let mut pending = HashMap::new();
+        pending.insert(
+            99,
+            PendingLikeToggle {
+                req_gen: 1,
+                in_flight_target: true,
+                target_liked: true,
+                confirmed_liked: false,
+                rollback: LikeRollbackSlots::default(),
+            },
+        );
+        pending.insert(
+            2,
+            PendingLikeToggle {
+                req_gen: 2,
+                in_flight_target: false,
+                target_liked: false,
+                confirmed_liked: true,
+                rollback: LikeRollbackSlots::default(),
+            },
+        );
+
+        reconcile_loaded_likes(
+            &mut profile_likes,
+            vec![mk(1), mk(2), mk(3)],
+            false,
+            &mut pending,
+            LikeRollbackTarget::ProfileLikes,
+            Some(200),
+            Some(&main_likes),
+        );
+        assert_eq!(
+            profile_likes.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![99, 1, 3]
+        );
+        // Rollback of track 2 restores it into profile_likes at exact slot between 1 and 3.
+        let slot2 = pending.remove(&2).and_then(|p| p.rollback.profile_likes);
+        let (changed, _) = sync_likes_vec(
+            &mut profile_likes,
+            2,
+            true,
+            false,
+            None,
+            slot2,
+            pending.values_mut().map(|p| &mut p.rollback.profile_likes),
+        );
+        assert!(changed);
+        assert_eq!(
+            profile_likes.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![99, 1, 2, 3]
         );
     }
 }

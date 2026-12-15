@@ -389,7 +389,6 @@ pub enum AppEvent {
     LikeToggleFailed {
         track_id: u64,
         req_gen: u64,
-        revert_to: bool,
         error: String,
     },
     TrackBuffering {

@@ -117,6 +117,7 @@ const SEARCH_PAGE_SIZE: usize = 25;
 pub(super) struct RemovedLikeSlot {
     pub idx: usize,
     pub rank: usize,
+    pub provisional: bool,
     pub track: Track,
 }
 
@@ -124,14 +125,20 @@ pub(super) struct RemovedLikeSlot {
 pub(super) struct LikeRollbackSlots {
     pub likes: Option<RemovedLikeSlot>,
     pub profile_likes: Option<RemovedLikeSlot>,
-    /// `profile_load_gen` that received the optimistic own-profile count/list mutation,
-    /// or `None` if no own-profile snapshot was modified when the toggle started.
-    pub own_profile_gen: Option<u64>,
+    /// `active_profile_snapshot_gen` that received the optimistic own-profile count
+    /// mutation, or `None` if no own-profile snapshot was modified when the toggle started.
+    pub own_profile_snapshot_gen: Option<u64>,
+    /// True when an unlike clamped `track.likes_count` at 0 (so restoring `true` keeps 0).
+    pub clamped_zero: bool,
+    /// True when an unlike clamped `active_profile.likes_count` at 0.
+    pub profile_clamped_zero: bool,
 }
 
 pub(super) struct PendingLikeToggle {
     pub req_gen: u64,
+    pub in_flight_target: bool,
     pub target_liked: bool,
+    pub confirmed_liked: bool,
     pub rollback: LikeRollbackSlots,
 }
 
@@ -180,6 +187,7 @@ pub struct MotlyApp {
     oauth_flow_gen: u64,
     auth_session_gen: u64,
     profile_load_gen: u64,
+    active_profile_snapshot_gen: u64,
     has_session_auth: bool,
     web_boost_input: String,
     web_boost_busy: bool,
@@ -339,6 +347,7 @@ pub struct MotlyApp {
     next_like_toggle_gen: u64,
     confirmed_like_rev: u64,
     likes_cache_dirty: bool,
+    history_cache_dirty: bool,
     drag_seek_secs: Option<f64>,
     right_drag_range: Option<(f64, f64, f32, f32)>,
     muted_restore: Option<f32>,
@@ -594,6 +603,7 @@ impl MotlyApp {
             oauth_flow_gen: 0,
             auth_session_gen: 0,
             profile_load_gen: 0,
+            active_profile_snapshot_gen: 0,
             has_session_auth,
             web_boost_input: String::new(),
             web_boost_busy: false,
@@ -731,6 +741,7 @@ impl MotlyApp {
             next_like_toggle_gen: 0,
             confirmed_like_rev: 0,
             likes_cache_dirty: false,
+            history_cache_dirty: false,
             drag_seek_secs: None,
             right_drag_range: None,
             muted_restore: None,
@@ -920,6 +931,7 @@ impl MotlyApp {
 
     fn clear_profile_state(&mut self) {
         self.profile_load_gen = self.profile_load_gen.wrapping_add(1);
+        self.active_profile_snapshot_gen = self.active_profile_snapshot_gen.wrapping_add(1);
         self.profile_busy = false;
         self.profile_tracks_busy = false;
         self.profile_reposts_busy = false;
