@@ -22,7 +22,8 @@ use crate::ui::theme::{
     TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::ui::widgets::{
-    attach_like_hover, paint_artwork_active, paint_liquid_glass_panel, text_elided,
+    attach_like_hover, effective_track_like, paint_artwork_active, paint_liquid_glass_panel,
+    text_elided,
 };
 
 /// Visual density mode for the floating Miniplayer window.
@@ -382,6 +383,7 @@ fn render_card(ctx: &egui::Context, props: MiniplayerProps<'_>) -> MiniplayerAct
 
         // Like heart
         if let Some(track) = props.current_track {
+            let (liked, likes_count) = effective_track_like(track);
             let heart_c = pos2(inner.right() - 16.0, ctrl_y);
             let s = tr(props.lang);
             let hresp = attach_like_hover(
@@ -391,23 +393,23 @@ fn render_card(ctx: &egui::Context, props: MiniplayerProps<'_>) -> MiniplayerAct
                     Sense::click(),
                 )
                 .on_hover_cursor(CursorIcon::PointingHand),
-                track.likes_count,
-                if track.liked { s.unlike_tip } else { s.like_tip },
+                likes_count,
+                if liked { s.unlike_tip } else { s.like_tip },
             );
             paint_heart(
                 ctx,
                 ui.painter(),
                 heart_c,
                 14.5,
-                track.liked,
-                if track.liked {
+                liked,
+                if liked {
                     props.accent
                 } else {
                     TEXT_SECONDARY
                 },
             );
             if hresp.clicked() {
-                action.toggle_like = Some((track.id, !track.liked));
+                action.toggle_like = Some((track.id, !liked));
             }
         }
 

@@ -322,6 +322,7 @@ pub enum AppEvent {
     },
     ProfileLoaded {
         gen: u64,
+        confirmed_like_rev: u64,
         profile: Box<UserProfile>,
         popular: Vec<Track>,
         tracks: Vec<Track>,
@@ -344,6 +345,7 @@ pub enum AppEvent {
     ProfileTrackListPage {
         kind: ProfileTrackListKind,
         gen: u64,
+        confirmed_like_rev: u64,
         user_id: u64,
         tracks: Vec<Track>,
         next_href: Option<String>,
