@@ -290,7 +290,6 @@ fn insert_deduped_font(
                         if let Ok(canon) = std::fs::canonicalize(&p) {
                             seen_paths.insert(canon, key.to_string());
                         }
-                        seen_paths.insert(p, key.to_string());
                     }
                 }
             }

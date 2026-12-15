@@ -1313,13 +1313,8 @@ fn render_likes_tab(
             .enumerate()
             .filter(|(_, t)| {
                 needle.is_empty()
-                    || if needle_ascii {
-                        contains_ascii_icase(&t.title, &needle)
-                            || contains_ascii_icase(&t.artist, &needle)
-                    } else {
-                        t.title.to_lowercase().contains(&needle)
-                            || t.artist.to_lowercase().contains(&needle)
-                    }
+                    || matches_filter(&t.title, &needle, needle_ascii)
+                    || matches_filter(&t.artist, &needle, needle_ascii)
             })
             .map(|(i, _)| i)
             .collect();
@@ -2245,6 +2240,14 @@ fn render_queue_tab(
                 }
             }
         });
+}
+
+fn matches_filter(field: &str, needle_lower: &str, needle_ascii: bool) -> bool {
+    if needle_ascii && field.is_ascii() {
+        contains_ascii_icase(field, needle_lower)
+    } else {
+        field.to_lowercase().contains(needle_lower)
+    }
 }
 
 fn contains_ascii_icase(haystack: &str, needle_lower_ascii: &str) -> bool {
