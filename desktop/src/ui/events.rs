@@ -299,17 +299,27 @@ impl MotlyApp {
                         self.scan_playlists_scripts(&playlists);
                         self.profile_busy = false;
                         self.profile_error = None;
-                        self.active_profile = Some(*profile);
+                        let mut incoming_profile = *profile;
+                        let stale_own_count =
+                            is_own_profile && confirmed_like_rev != self.confirmed_like_rev;
+                        if let Some(existing_count) = self
+                            .active_profile
+                            .as_ref()
+                            .filter(|p| stale_own_count && p.id == prof_id)
+                            .map(|p| p.likes_count)
+                        {
+                            incoming_profile.likes_count = existing_count;
+                        }
+                        self.active_profile = Some(incoming_profile);
                         self.profile_popular = popular;
                         self.profile_popular_cleared = false;
                         self.profile_tracks = tracks;
                         self.profile_tracks_next = tracks_next;
                         self.profile_playlists = playlists;
-                        if is_own_profile && confirmed_like_rev != self.confirmed_like_rev {
-                            // A like write settled while this own-profile load was in flight;
-                            // refetch once so `active_profile.likes_count` reconciles cleanly.
-                            self.open_profile(prof_id, true);
-                        } else if self.profile_tab == ProfileTab::Reposts
+                        if stale_own_count {
+                            self.refresh_own_profile_likes_count(prof_id);
+                        }
+                        if self.profile_tab == ProfileTab::Reposts
                             && !self.profile_reposts_loaded
                             && !self.profile_reposts_busy
                         {
@@ -320,6 +330,25 @@ impl MotlyApp {
                         {
                             self.load_profile_track_list(ProfileTrackListKind::Likes, false);
                         }
+                    }
+                }
+                AppEvent::OwnProfileLikesCountSynced {
+                    auth_gen,
+                    confirmed_like_rev,
+                    user_id,
+                    likes_count,
+                } => {
+                    if auth_gen != self.auth_session_gen {
+                        continue;
+                    }
+                    if confirmed_like_rev != self.confirmed_like_rev {
+                        if self.active_profile.as_ref().is_some_and(|p| p.id == user_id) {
+                            self.refresh_own_profile_likes_count(user_id);
+                        }
+                        continue;
+                    }
+                    if let Some(prof) = self.active_profile.as_mut().filter(|p| p.id == user_id) {
+                        prof.likes_count = likes_count;
                     }
                 }
                 AppEvent::ProfileFailed { gen, error } => {

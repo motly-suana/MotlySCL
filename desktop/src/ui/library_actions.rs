@@ -200,6 +200,28 @@ impl MotlyApp {
         });
     }
 
+    pub(super) fn refresh_own_profile_likes_count(&self, user_id: u64) {
+        if user_id == 0 {
+            return;
+        }
+        let auth_gen = self.auth_session_gen;
+        let confirmed_like_rev = self.confirmed_like_rev;
+        let client = self.client.clone();
+        let tx = self.event_tx.clone();
+        let wake = self.wake_ui_closure();
+        self.rt.spawn(async move {
+            if let Ok(profile) = client.fetch_user_profile(user_id).await {
+                let _ = tx.send(AppEvent::OwnProfileLikesCountSynced {
+                    auth_gen,
+                    confirmed_like_rev,
+                    user_id,
+                    likes_count: profile.likes_count,
+                });
+                wake();
+            }
+        });
+    }
+
     pub(super) fn load_more_profile_tracks(&mut self) {
         let Some(uid) = self.active_profile.as_ref().map(|p| p.id) else {
             return;
@@ -365,13 +387,8 @@ impl MotlyApp {
             return;
         }
         // If a confirmed Like/Unlike shifted native numeric page offsets (`scnative_page:`),
-        // restart from page 0 so no boundary track is skipped.
-        let append = if append && self.likes_native_paging_shifted {
-            self.likes_native_paging_shifted = false;
-            false
-        } else {
-            append
-        };
+        // restart from page 0 so no boundary track is skipped; cleared once page 0 loads.
+        let append = append && !self.likes_native_paging_shifted;
         let next = if append {
             self.likes_next_href.clone()
         } else {

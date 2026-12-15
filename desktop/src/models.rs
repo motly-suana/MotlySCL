@@ -329,6 +329,12 @@ pub enum AppEvent {
         tracks_next: Option<String>,
         playlists: Vec<Playlist>,
     },
+    OwnProfileLikesCountSynced {
+        auth_gen: u64,
+        confirmed_like_rev: u64,
+        user_id: u64,
+        likes_count: u64,
+    },
     ProfileFailed {
         gen: u64,
         error: String,

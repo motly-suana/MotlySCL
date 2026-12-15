@@ -549,25 +549,17 @@ impl MotlyApp {
             self.show_toast(ctx, ToastKind::Info, msg);
             return;
         };
-        let snap_if_needed = now_liked
-            .then(|| self.find_confirmed_track(track_id).cloned())
-            .flatten();
+        let track_snapshot = self.find_confirmed_track(track_id).cloned();
         if let Some(prev) = self.like_toggle_gens.get_mut(&track_id) {
             // Coalesce rapid clicks per track: update the read-time display target immediately,
             // keep the single in-flight HTTP write running, and send a follow-up only after it settles.
             prev.target_liked = now_liked;
             if prev.track_snapshot.is_none() {
-                prev.track_snapshot = snap_if_needed;
+                prev.track_snapshot = track_snapshot;
             }
             return;
         }
 
-        let confirmed_liked = self
-            .find_confirmed_track(track_id)
-            .map_or(!now_liked, |t| t.liked);
-        if confirmed_liked == now_liked {
-            return;
-        }
         self.next_like_toggle_gen = self.next_like_toggle_gen.wrapping_add(1);
         let req_gen = self.next_like_toggle_gen;
         self.like_toggle_gens.insert(
@@ -576,8 +568,8 @@ impl MotlyApp {
                 req_gen,
                 in_flight_target: now_liked,
                 target_liked: now_liked,
-                confirmed_liked,
-                track_snapshot: snap_if_needed,
+                confirmed_liked: !now_liked,
+                track_snapshot,
             },
         );
         self.spawn_like_toggle_request(uid, track_id, req_gen, now_liked);
@@ -839,10 +831,13 @@ impl MotlyApp {
         if history_touched {
             let _ = save_recent_history(&self.cfg_path, &self.recent_history);
         }
+        if let Some(uid) = self.user.as_ref().map(|u| u.id).filter(|_| is_own_profile) {
+            self.refresh_own_profile_likes_count(uid);
+        }
     }
 
     pub(super) fn finalize_like_toggle_success(&mut self, track_id: u64, req_gen: u64) {
-        let Some((committed, desired, was_confirmed, snapshot)) = self
+        let Some((committed, desired, was_confirmed, mut snapshot)) = self
             .like_toggle_gens
             .get_mut(&track_id)
             .filter(|p| p.req_gen == req_gen)
@@ -858,6 +853,11 @@ impl MotlyApp {
             return;
         };
 
+        if let Some(ref mut snap) = snapshot {
+            apply_track_like_change(snap, committed);
+        }
+        let retained_for_followup = (desired != committed).then(|| snapshot.clone()).flatten();
+
         self.commit_confirmed_like(track_id, committed, was_confirmed, snapshot);
 
         if let Some(uid) = self
@@ -866,9 +866,8 @@ impl MotlyApp {
             .map(|u| u.id)
             .filter(|_| desired != committed)
         {
-            let next_snap = desired
-                .then(|| self.find_confirmed_track(track_id).cloned())
-                .flatten();
+            let next_snap = retained_for_followup
+                .or_else(|| self.find_confirmed_track(track_id).cloned());
             self.next_like_toggle_gen = self.next_like_toggle_gen.wrapping_add(1);
             let next_gen = self.next_like_toggle_gen;
             if let Some(p) = self.like_toggle_gens.get_mut(&track_id) {
@@ -903,37 +902,18 @@ impl MotlyApp {
         {
             return;
         }
-        let Some(pending) = self.like_toggle_gens.remove(&track_id) else {
-            return;
-        };
+        self.like_toggle_gens.remove(&track_id);
         if self.like_toggle_gens.is_empty() {
             self.like_toggle_gens.shrink_to_fit();
         }
-        // Ambiguous transport error (e.g. lost response after server mutation): reconcile once.
-        if error != crate::api::catalog::DIRECT_TOKEN_LIKE_BLOCKED_ERR
-            && !error.starts_with("HTTP ")
-        {
-            self.trigger_likes(false);
-            if let Some(uid) = self
-                .user
-                .as_ref()
-                .zip(self.active_profile.as_ref())
-                .filter(|(u, p)| u.id == p.id)
-                .map(|(u, _)| u.id)
-            {
-                self.open_profile(uid, true);
-            }
-        }
-        if pending.target_liked != pending.confirmed_liked {
-            let msg = if error == crate::api::catalog::DIRECT_TOKEN_LIKE_BLOCKED_ERR {
-                tr(self.config.language)
-                    .toast_direct_token_like_blocked
-                    .to_string()
-            } else {
-                error
-            };
-            self.show_toast(ctx, ToastKind::Error, msg);
-        }
+        let msg = if error == crate::api::catalog::DIRECT_TOKEN_LIKE_BLOCKED_ERR {
+            tr(self.config.language)
+                .toast_direct_token_like_blocked
+                .to_string()
+        } else {
+            error
+        };
+        self.show_toast(ctx, ToastKind::Error, msg);
     }
 
     pub(super) fn stamp_confirmed_likes(&self, tracks: &mut [Track]) {
