@@ -32,8 +32,8 @@ use crate::ui::theme::{
 };
 use crate::ui::titlebar::TITLEBAR_HEIGHT;
 use crate::ui::widgets::{
-    card_divider, chip_toggle, effective_track_like, empty_state, paint_liquid_glass_panel,
-    paint_spinner, pill_button, soft_shadow, text_elided, track_row,
+    card_divider, chip_toggle, effective_track_like, empty_state, fill_foreground_glass_slots,
+    paint_floating_glass_panel, paint_spinner, pill_button, soft_shadow, text_elided, track_row,
 };
 
 #[derive(Default)]
@@ -78,6 +78,9 @@ pub fn render_quick_audio_popover(
         .anchor(Align2::RIGHT_BOTTOM, vec2(-16.0, -(PLAYER_BAR_HEIGHT + 8.0)))
         .constrain_to(screen)
         .show(ctx, |ui| {
+            let unclipped = ui.painter().with_clip_rect(screen);
+            let shadow_slot = unclipped.add(egui::Shape::Noop);
+            let glass_slot = unclipped.add(egui::Shape::Noop);
             ui.set_max_width(pop_w);
             ui.set_max_height(max_h);
             let frame = egui::Frame::NONE
@@ -409,16 +412,19 @@ pub fn render_quick_audio_popover(
                     });
             });
             panel_rect = resp.response.rect;
+            if panel_rect.width() > 10.0 {
+                fill_foreground_glass_slots(
+                    &unclipped,
+                    shadow_slot,
+                    glass_slot,
+                    panel_rect,
+                    20,
+                    224,
+                    props.dominant_tint,
+                );
+            }
         });
 
-    // Paint Liquid Glass card background cleanly behind the Foreground layer content
-    // by inserting into the same foreground Area background if possible — wait:
-    // Area draws shapes immediately, so draw the frame first using egui::Area layer!
-    if panel_rect.width() > 10.0 {
-        let bg_layer = egui::LayerId::new(Order::Middle, Id::new("motly_qa_glass_bg"));
-        let p = ctx.layer_painter(bg_layer);
-        paint_liquid_glass_panel(&p, panel_rect, 18, 224, props.dominant_tint, true);
-    }
     if !act.close && panel_rect.width() > 10.0 && clicked_outside_panel(ctx, panel_rect) {
         act.close = true;
     }
@@ -479,21 +485,24 @@ pub fn render_queue_drawer(ctx: &egui::Context, props: QueueDrawerProps<'_>) -> 
     let drawer_h = (screen.height() - top_y - PLAYER_BAR_HEIGHT - 8.0).max(200.0);
     let left_x = (screen.right() - drawer_w - 10.0).max(10.0);
 
-    let bg_layer = egui::LayerId::new(Order::Middle, Id::new("motly_qdrawer_bg"));
     let rect = Rect::from_min_size(pos2(left_x, top_y), vec2(drawer_w, drawer_h));
-    paint_liquid_glass_panel(
-        &ctx.layer_painter(bg_layer),
-        rect,
-        20,
-        226,
-        props.dominant_tint,
-        true,
-    );
 
     Area::new(Id::new("motly_queue_drawer"))
         .order(Order::Foreground)
         .fixed_pos(rect.min + vec2(12.0, 12.0))
         .show(ctx, |ui| {
+            let unclipped = ui.painter().with_clip_rect(screen);
+            paint_floating_glass_panel(
+                &unclipped,
+                rect,
+                22,
+                226,
+                props.dominant_tint,
+                true,
+                crate::ui::glass_gl::GlassVariant::RegularPanel,
+                crate::ui::glass_gl::GlassPass::Foreground,
+                1.0,
+            );
             ui.set_width(drawer_w - 24.0);
             ui.set_max_height(drawer_h - 24.0);
 
@@ -732,14 +741,24 @@ pub fn render_shortcuts_modal(
 
     // Dimmed modal scrim that blocks background clicks and dismisses on outside click
     Area::new(Id::new("motly_shortcuts_scrim"))
-        .order(Order::Middle)
+        .order(Order::Foreground)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
             let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
             ui.painter()
-                .rect_filled(rect, 0.0, Color32::from_black_alpha(150));
-            soft_shadow(ui.painter(), mrect, 20.0, 26.0, 0.50);
-            paint_liquid_glass_panel(ui.painter(), mrect, 20, 236, dominant_tint, true);
+                .rect_filled(rect, 0.0, Color32::from_black_alpha(140));
+            soft_shadow(ui.painter(), mrect, 22.0, 28.0, 0.48);
+            paint_floating_glass_panel(
+                ui.painter(),
+                mrect,
+                22,
+                232,
+                dominant_tint,
+                true,
+                crate::ui::glass_gl::GlassVariant::RegularPanel,
+                crate::ui::glass_gl::GlassPass::Foreground,
+                1.0,
+            );
             if resp.clicked()
                 && !ctx.input(|i| i.pointer.interact_pos().is_some_and(|p| mrect.contains(p)))
             {
@@ -934,6 +953,9 @@ pub fn render_cast_popover(
         .anchor(Align2::RIGHT_BOTTOM, vec2(-16.0, -(PLAYER_BAR_HEIGHT + 8.0)))
         .constrain_to(screen)
         .show(ctx, |ui| {
+            let unclipped = ui.painter().with_clip_rect(screen);
+            let shadow_slot = unclipped.add(egui::Shape::Noop);
+            let glass_slot = unclipped.add(egui::Shape::Noop);
             ui.set_max_width(pop_w);
             ui.set_max_height(max_h);
             let frame = egui::Frame::NONE
@@ -1218,13 +1240,19 @@ pub fn render_cast_popover(
                     });
             });
             panel_rect = resp.response.rect;
+            if panel_rect.width() > 10.0 {
+                fill_foreground_glass_slots(
+                    &unclipped,
+                    shadow_slot,
+                    glass_slot,
+                    panel_rect,
+                    20,
+                    224,
+                    props.dominant_tint,
+                );
+            }
         });
 
-    if panel_rect.width() > 10.0 {
-        let bg_layer = egui::LayerId::new(Order::Middle, Id::new("motly_cast_glass_bg"));
-        let p = ctx.layer_painter(bg_layer);
-        paint_liquid_glass_panel(&p, panel_rect, 18, 224, props.dominant_tint, true);
-    }
     if !act.close && panel_rect.width() > 10.0 && clicked_outside_panel(ctx, panel_rect) {
         act.close = true;
     }
@@ -1374,6 +1402,9 @@ pub fn render_bookmarks_popover(
 
     let mut panel_rect = Rect::NOTHING;
     area.show(ctx, |ui| {
+        let unclipped = ui.painter().with_clip_rect(screen);
+        let shadow_slot = unclipped.add(egui::Shape::Noop);
+        let glass_slot = unclipped.add(egui::Shape::Noop);
         ui.set_max_width(pop_w);
         ui.set_max_height(max_h);
         let frame = egui::Frame::NONE
@@ -1821,13 +1852,19 @@ pub fn render_bookmarks_popover(
                 });
         });
         panel_rect = resp.response.rect;
+        if panel_rect.width() > 10.0 {
+            fill_foreground_glass_slots(
+                &unclipped,
+                shadow_slot,
+                glass_slot,
+                panel_rect,
+                20,
+                224,
+                props.dominant_tint,
+            );
+        }
     });
 
-    if panel_rect.width() > 10.0 {
-        let bg_layer = egui::LayerId::new(Order::Middle, Id::new("motly_bookmarks_glass_bg"));
-        let p = ctx.layer_painter(bg_layer);
-        paint_liquid_glass_panel(&p, panel_rect, 18, 224, props.dominant_tint, true);
-    }
     if !act.close && panel_rect.width() > 10.0 && clicked_outside_panel(ctx, panel_rect) {
         act.close = true;
     }

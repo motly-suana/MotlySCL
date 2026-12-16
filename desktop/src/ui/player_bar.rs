@@ -9,8 +9,8 @@
 //! - Right: elapsed/total time, EQ/Speed, Queue, sleek Volume bar, Expand Now Playing.
 
 use egui::{
-    pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, Id, Margin, Rect, Sense, Stroke,
-    StrokeKind, Vec2,
+    pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, Id, Rect, Sense, Stroke, StrokeKind,
+    Vec2,
 };
 
 use crate::artwork::ArtworkCache;
@@ -31,11 +31,17 @@ use crate::ui::theme::{
     TEXT_SECONDARY,
 };
 use crate::ui::widgets::{
-    attach_like_hover, effective_track_like, paint_artwork_active, paint_liquid_glass_panel,
+    attach_like_hover, effective_track_like, paint_artwork_active, paint_floating_glass_panel,
     paint_spinner, quality_pill, soft_shadow, text_elided,
 };
 
-pub const PLAYER_BAR_HEIGHT: f32 = 90.0;
+/// Total bottom vertical footprint reserved for popovers & drawers above the floating Player Capsule.
+pub const PLAYER_BAR_HEIGHT: f32 = 96.0;
+/// Bottom padding added inside scrollable views so the final item scrolls cleanly above the capsule.
+pub const FLOATING_BAR_CLEARANCE: f32 = 112.0;
+const CAPSULE_HEIGHT: f32 = 82.0;
+const CAPSULE_BOTTOM_FLOAT: f32 = 14.0;
+const CAPSULE_MAX_WIDTH: f32 = 960.0;
 
 pub struct PlayerBarProps<'a> {
     pub artwork: &'a mut ArtworkCache,
@@ -67,6 +73,8 @@ pub struct PlayerBarProps<'a> {
     pub muted_restore: &'a mut Option<f32>,
     pub accent: Color32,
     pub dominant_tint: Color32,
+    /// Left edge of the main content region so the floating capsule centers cleanly beside the sidebar.
+    pub content_left_x: f32,
     pub time: f64,
     pub lang: Language,
 }
@@ -128,23 +136,37 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
     let mut action = PlayerBarAction::default();
     let s = tr(props.lang);
 
-    let frame = egui::Frame::NONE
-        .fill(Color32::TRANSPARENT)
-        .inner_margin(Margin {
-            left: 10,
-            right: 10,
-            top: 2,
-            bottom: 10,
-        });
+    let screen = ctx.content_rect();
+    let region_left = props.content_left_x.clamp(screen.left(), screen.right() - 320.0);
+    let region_w = (screen.right() - region_left).max(320.0);
+    let h_margin = 16.0;
+    let capsule_w = (region_w - h_margin * 2.0).clamp(300.0, CAPSULE_MAX_WIDTH);
+    let capsule_x = region_left + (region_w - capsule_w) * 0.5;
+    let capsule_y = (screen.bottom() - CAPSULE_HEIGHT - CAPSULE_BOTTOM_FLOAT).max(screen.top() + 8.0);
+    let dock = Rect::from_min_size(pos2(capsule_x, capsule_y), vec2(capsule_w, CAPSULE_HEIGHT));
 
-    egui::TopBottomPanel::bottom("motly_player_bar")
-        .exact_height(PLAYER_BAR_HEIGHT)
-        .resizable(false)
-        .frame(frame)
-        .show_separator_line(false)
+    // Detached Apple HIG Clear Liquid Glass Player Capsule floating on Order::Middle
+    // strictly ABOVE the full-bleed scrollable Content Layer so album art refracts behind it.
+    egui::Area::new(Id::new("motly_player_bar"))
+        .order(egui::Order::Middle)
+        .fixed_pos(dock.min)
         .show(ctx, |ui| {
-            let dock = ui.max_rect();
-            paint_liquid_glass_panel(ui.painter(), dock, 22, 152, props.dominant_tint, true);
+            ui.set_min_size(dock.size());
+            ui.set_max_size(dock.size());
+            let _ = ui.allocate_exact_size(dock.size(), Sense::hover());
+
+            let unclipped = ui.painter().with_clip_rect(screen);
+            paint_floating_glass_panel(
+                &unclipped,
+                dock,
+                28,
+                164,
+                props.dominant_tint,
+                true,
+                crate::ui::glass_gl::GlassVariant::ClearCapsule,
+                crate::ui::glass_gl::GlassPass::Middle,
+                1.0,
+            );
 
             let duration = props.snap.duration_secs.max(0.0);
             let display_pos = props
@@ -158,8 +180,8 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
             };
 
             // ── 1. Inset Rounded Pill Seek Progress Bar ─────────────────────
-            let seek_left = dock.left() + 24.0;
-            let seek_right = dock.right() - 24.0;
+            let seek_left = dock.left() + 28.0;
+            let seek_right = dock.right() - 28.0;
             let seek_w = (seek_right - seek_left).max(60.0);
             let hit_rect =
                 Rect::from_min_size(pos2(seek_left, dock.top() + 3.0), vec2(seek_w, 16.0));

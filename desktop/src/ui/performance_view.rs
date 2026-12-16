@@ -12,7 +12,9 @@ use egui::{pos2, vec2, Color32, CornerRadius, Sense, Ui};
 
 use crate::config::{AppConfig, ArtworkMode};
 use crate::i18n::{perf_custom_status_label, tr};
-use crate::ui::settings_view::{section_card, setting_toggle_row, SettingsAction};
+use crate::ui::settings_view::{
+    render_gpu_fallback_hint, section_card, setting_toggle_row, SettingsAction,
+};
 use crate::ui::theme::{regular, semibold, with_alpha, GREEN_GO, TEXT_PRIMARY, TEXT_SECONDARY};
 use crate::ui::widgets::{card_divider, chip_toggle, pill_button};
 
@@ -102,6 +104,19 @@ pub fn render_performance_tab(
             &mut config.enable_backdrop_effects,
             accent,
         );
+
+        card_divider(ui);
+
+        feature_switch_row(
+            ui,
+            action,
+            "perf_liquid_glass_shader",
+            s.perf_liquid_glass_title,
+            s.perf_liquid_glass_sub,
+            &mut config.enable_liquid_glass_shader,
+            accent,
+        );
+        render_gpu_fallback_hint(ui, s.perf_liquid_glass_unsupported);
 
         card_divider(ui);
 

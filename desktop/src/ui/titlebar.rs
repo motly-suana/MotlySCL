@@ -90,7 +90,7 @@ pub fn render_window_controls(ctx: &egui::Context, frameless: bool, lang: Langua
     let maximized = is_window_maximized();
     let total_w = 3.0 * BTN_W + 2.0 * BTN_GAP + 12.0;
     let notch_h = BTN_H + 8.0;
-    let inset = 10.0;
+    let inset = 12.0;
     let notch_rect = Rect::from_min_max(
         pos2(screen.right() - total_w - inset, screen.top() + inset),
         pos2(screen.right() - inset, screen.top() + inset + notch_h),
@@ -103,15 +103,13 @@ pub fn render_window_controls(ctx: &egui::Context, frameless: bool, lang: Langua
             ui.set_clip_rect(screen);
             ui.allocate_rect(notch_rect, Sense::hover());
             let p = ui.painter();
-            p.rect_filled(
+            let pill_cr = CornerRadius::same(18);
+            p.rect_filled(notch_rect, pill_cr, glass(0.08));
+            p.rect_stroke(
                 notch_rect,
-                CornerRadius {
-                    nw: 0,
-                    ne: 20,
-                    sw: 14,
-                    se: 0,
-                },
-                glass(0.05),
+                pill_cr,
+                Stroke::new(1.0_f32, glass(0.14)),
+                StrokeKind::Inside,
             );
 
             let start_x = notch_rect.right() - 6.0 - (3.0 * BTN_W + 2.0 * BTN_GAP);

@@ -650,7 +650,8 @@ pub fn render_track_wave_virtualized<'a, F>(
 where
     F: FnMut(usize) -> Option<(&'a Track, Option<&'a str>, Option<&'a str>)>,
 {
-    let total_rows = count + usize::from(load_more_label.is_some());
+    let load_more_row = usize::from(load_more_label.is_some());
+    let total_rows = count + load_more_row + 1;
     let mut hit = None;
     let mut load_more_clicked = false;
     let mut near_bottom = false;
@@ -662,7 +663,7 @@ where
             .auto_shrink([false, false])
             .show_rows(ui, WAVE_ROW_H, total_rows, |ui, row_range| {
                 for row_idx in row_range {
-                    if row_idx == count {
+                    if row_idx == count && load_more_label.is_some() {
                         if let Some(label) = load_more_label {
                             ui.allocate_ui(vec2(ui.available_width(), WAVE_ROW_H), |ui| {
                                 ui.add_space(16.0);
@@ -673,6 +674,10 @@ where
                                 });
                             });
                         }
+                        continue;
+                    }
+                    if row_idx >= count + load_more_row {
+                        let _ = ui.allocate_exact_size(vec2(1.0, WAVE_ROW_H), Sense::hover());
                         continue;
                     }
                     if let Some((t, badge, reposter)) = get_item(row_idx) {

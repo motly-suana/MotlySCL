@@ -5,8 +5,8 @@
 //! icon-rail collapse, smooth sliding active-tab glass pill, Lucide icons, and playlists.
 
 use egui::{
-    pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, Id, Margin, Rect, ScrollArea, Sense,
-    Stroke, StrokeKind, Ui, Vec2,
+    pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, Id, Rect, ScrollArea, Sense, Stroke,
+    StrokeKind, Ui, Vec2,
 };
 
 use crate::artwork::ArtworkCache;
@@ -22,10 +22,24 @@ use crate::ui::theme::{
     anim_bool, bold, ease_in_out, ease_out_cubic, glass, lerp_color, regular, semibold, with_alpha,
     TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
-use crate::ui::widgets::{paint_artwork, paint_liquid_glass_panel, text_elided};
+use crate::ui::widgets::{
+    paint_artwork, paint_floating_glass_panel, paint_luminous_tab_pill, text_elided,
+};
 
-pub const SIDEBAR_FULL_W: f32 = 248.0;
-pub const SIDEBAR_RAIL_W: f32 = 82.0;
+pub const SIDEBAR_FULL_W: f32 = 244.0;
+pub const SIDEBAR_RAIL_W: f32 = 76.0;
+pub const SIDEBAR_OUTER_INSET: f32 = 12.0;
+
+/// Returns the current animated width of the floating sidebar island.
+pub fn sidebar_width(ctx: &egui::Context, collapsed: bool) -> f32 {
+    let t = ease_in_out(anim_bool(
+        ctx,
+        Id::new("motly_sidebar_collapse"),
+        collapsed,
+        0.24,
+    ));
+    egui::lerp(SIDEBAR_FULL_W..=SIDEBAR_RAIL_W, t)
+}
 
 pub struct SidebarProps<'a> {
     pub active_tab: &'a mut NavTab,
@@ -69,31 +83,40 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
     let panel_alpha = props.opacity_mul.clamp(0.0, 1.0);
     let label_alpha = (((1.0 - t) * 1.6 - 0.6).clamp(0.0, 1.0)) * panel_alpha;
 
-    // Outer transparent margin creates a true floating island over the moving cover backdrop.
-    let frame = egui::Frame::NONE
-        .fill(Color32::TRANSPARENT)
-        .inner_margin(Margin {
-            left: 10,
-            right: 5,
-            top: 10,
-            bottom: 6,
-        });
+    let screen = ctx.content_rect();
+    let glass_rect = Rect::from_min_size(
+        pos2(
+            screen.left() + SIDEBAR_OUTER_INSET,
+            screen.top() + SIDEBAR_OUTER_INSET,
+        ),
+        vec2(
+            width,
+            (screen.height() - SIDEBAR_OUTER_INSET * 2.0).max(160.0),
+        ),
+    );
 
-    egui::SidePanel::left("motly_sidebar")
-        .exact_width(width)
-        .resizable(false)
-        .frame(frame)
-        .show_separator_line(false)
+    // Floating Apple HIG macOS Tahoe Sidebar Island on Order::Middle (paints AFTER full-bleed content).
+    egui::Area::new(Id::new("motly_sidebar"))
+        .order(egui::Order::Middle)
+        .fixed_pos(glass_rect.min)
+        .interactable(panel_alpha > 0.05)
         .show(ctx, |ui| {
-            let glass_rect = ui.max_rect();
-            let base_a = (124.0 * panel_alpha).round() as u8;
-            paint_liquid_glass_panel(
-                ui.painter(),
+            ui.set_min_size(glass_rect.size());
+            ui.set_max_size(glass_rect.size());
+            let _ = ui.allocate_exact_size(glass_rect.size(), Sense::hover());
+
+            let base_a = (156.0 * panel_alpha).round() as u8;
+            let unclipped = ui.painter().with_clip_rect(screen);
+            paint_floating_glass_panel(
+                &unclipped,
                 glass_rect,
-                20,
+                22,
                 base_a,
                 props.dominant_tint,
                 panel_alpha > 0.25,
+                crate::ui::glass_gl::GlassVariant::RegularPanel,
+                crate::ui::glass_gl::GlassPass::Middle,
+                panel_alpha,
             );
 
             let inner = glass_rect.shrink2(vec2(10.0, 12.0));
@@ -213,25 +236,26 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
             if !props.now_playing_open {
                 if let Some(idx) = active_top_idx {
                     let target_y = nav_start_y + idx as f32 * row_stride;
-                    let pill_y = ctx.animate_value_with_time(
-                        Id::new("motly_sidebar_nav_slide_y"),
+                    let (pill_y, pill_vel) = crate::ui::spring::spring_f32(
+                        ctx,
+                        Id::new("motly_sidebar_nav_spring_y"),
                         target_y,
-                        0.22,
+                        380.0,
+                        28.0,
+                        0.15,
                     );
+                    let stretch = (pill_vel.abs() * 0.0045).min(4.0);
                     let pill_rect = Rect::from_min_size(
-                        pos2(body.min_rect().left(), pill_y),
-                        vec2(body.available_width(), row_h),
+                        pos2(body.min_rect().left(), pill_y - stretch * 0.5),
+                        vec2(body.available_width(), row_h + stretch),
                     );
-                    body.painter().rect_filled(
+                    paint_luminous_tab_pill(
+                        body.painter(),
                         pill_rect,
-                        CornerRadius::same(12),
-                        with_alpha(Color32::WHITE, 0.11 * panel_alpha),
-                    );
-                    body.painter().rect_stroke(
-                        pill_rect,
-                        CornerRadius::same(12),
-                        Stroke::new(1.0_f32, glass(0.16 * panel_alpha)),
-                        StrokeKind::Inside,
+                        12,
+                        props.accent,
+                        panel_alpha,
+                        false,
                     );
                     let bar = Rect::from_center_size(
                         pos2(pill_rect.left() + 3.0, pill_rect.center().y),

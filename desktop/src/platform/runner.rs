@@ -318,6 +318,7 @@ impl MotlyRunner {
         }
         st.shutdown_done = true;
         st.app.on_exit(&st.gl_state.window);
+        crate::ui::glass_gl::destroy_all(&st.gl_state.gl);
         st.painter.destroy();
     }
 
@@ -375,6 +376,7 @@ impl MotlyRunner {
         #[cfg(not(target_os = "windows"))]
         st.gl_state.window.set_visible(false);
         st.app.on_hide_to_tray(&st.egui_ctx, &st.gl_state.window);
+        crate::ui::glass_gl::release_fbo_resources(&st.gl_state.gl);
         Self::flush_and_trim_working_set(st);
         let settle_at = Instant::now() + IDLE_SETTLE_TRIM_DELAY;
         st.idle_settle_trim_at = Some(settle_at);
@@ -399,6 +401,7 @@ impl MotlyRunner {
         // Release GPU textures, heavy CJK fonts, and trim working set while keeping
         // the Taskbar button intact and routing track changes via HeadlessController.
         st.app.on_minimize_to_taskbar(&st.egui_ctx);
+        crate::ui::glass_gl::release_fbo_resources(&st.gl_state.gl);
         Self::flush_and_trim_working_set(st);
         let settle_at = Instant::now() + IDLE_SETTLE_TRIM_DELAY;
         st.idle_settle_trim_at = Some(settle_at);
@@ -716,6 +719,11 @@ impl MotlyRunner {
 
         let dims: [u32; 2] = win.inner_size().into();
         if !st.occluded && dims[0] > 0 && dims[1] > 0 && win.is_minimized() != Some(true) {
+            if crate::ui::glass_gl::should_use_shader() {
+                let _ = crate::ui::glass_gl::begin_frame();
+            } else {
+                crate::ui::glass_gl::release_fbo_resources_if_allocated(&st.gl_state.gl);
+            }
             let clipped = st.egui_ctx.tessellate(shapes, pixels_per_point);
             st.painter.clear(dims, [0.03, 0.03, 0.05, 1.0]);
             st.painter
@@ -790,6 +798,7 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
                 return;
             }
         };
+        let _ = crate::ui::glass_gl::probe_gpu_support(&gl_state.gl);
 
         let egui_ctx = egui::Context::default();
         let max_tex = painter.max_texture_side();

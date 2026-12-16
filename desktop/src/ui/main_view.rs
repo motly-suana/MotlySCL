@@ -8,8 +8,8 @@
 //!   and Settings pages — and hides the search bar completely when Now Playing is open.
 
 use egui::{
-    pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, Id, Margin, Rect, ScrollArea, Sense,
-    Stroke, StrokeKind, Ui, Vec2,
+    pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, Id, Rect, ScrollArea, Sense, Stroke,
+    StrokeKind, Ui, Vec2,
 };
 
 use crate::api::lyrics::TrackLyrics;
@@ -38,6 +38,7 @@ use crate::ui::icons::{
     paint_lucide, LUCIDE_PIP, LUCIDE_REFRESH, LUCIDE_SEARCH, LUCIDE_USER, LUCIDE_X,
 };
 use crate::ui::now_playing::{render_now_playing, NowPlayingAction, NowPlayingProps};
+use crate::ui::player_bar::FLOATING_BAR_CLEARANCE;
 use crate::ui::profile_view::{
     render_profile_view, user_card, ProfileViewAction, ProfileViewProps,
 };
@@ -48,10 +49,10 @@ use crate::ui::theme::{
 };
 use crate::ui::titlebar::{drag_area, right_controls_width, TITLEBAR_HEIGHT};
 use crate::ui::widgets::{
-    chip_toggle, effective_track_like, empty_state, layout_mode_toggle, paint_liquid_glass_panel,
-    paint_spinner, pill_button, playlist_card, render_playlist_detail, render_track_context_menu,
-    render_tracks_in_layout, render_tracks_virtualized, track_row, RemoveTrackTarget,
-    TrackListActions, TrackRowAction,
+    chip_toggle, effective_track_like, empty_state, layout_mode_toggle, paint_floating_glass_panel,
+    paint_scroll_edge_fade, paint_spinner, pill_button, playlist_card, render_playlist_detail,
+    render_track_context_menu, render_tracks_in_layout, render_tracks_virtualized, track_row,
+    RemoveTrackTarget, TrackListActions, TrackRowAction,
 };
 use crate::updater::{InstallChannel, UpdateInfo};
 use crate::waveform::WaveformCache;
@@ -166,7 +167,7 @@ pub struct MainViewProps<'a> {
     pub accent: Color32,
     pub dominant_tint: Color32,
     pub now_playing_t: f32,
-    pub sidebar_hidden: bool,
+    pub content_left_x: f32,
     pub time: f64,
     pub frameless: bool,
 }
@@ -301,32 +302,27 @@ impl MainViewAction {
 
 pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainViewAction {
     let mut action = MainViewAction::default();
+    let screen = ctx.content_rect();
+    let content_left = props
+        .content_left_x
+        .clamp(screen.left(), (screen.right() - 280.0).max(screen.left()));
 
-    let frame = egui::Frame::NONE
-        .fill(Color32::TRANSPARENT)
-        .inner_margin(Margin {
-            left: if props.sidebar_hidden { 10 } else { 5 },
-            right: 10,
-            top: 10,
-            bottom: 6,
-        });
+    // Apple HIG Layer 1 (Content Layer): full-bleed transparent CentralPanel on Order::Background.
+    // Zero Liquid Glass here — sharp colorful artwork & lists scroll directly beneath the floating
+    // Order::Middle Liquid Glass Player Bar Capsule & Sidebar Island.
+    let frame = egui::Frame::NONE.fill(Color32::TRANSPARENT);
+    let mut top_bar_rect_opt: Option<Rect> = None;
 
     egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
-        let stage = ui.max_rect();
-        let base_alpha = if props.now_playing_open { 126 } else { 108 };
-        paint_liquid_glass_panel(
-            ui.painter(),
-            stage,
-            20,
-            base_alpha,
-            props.dominant_tint,
-            true,
-        );
-        ui.set_clip_rect(stage.shrink(1.5));
+        let stage = Rect::from_min_max(pos2(content_left, screen.top()), screen.max);
+        ui.set_clip_rect(stage);
 
         // Smooth animated slide-up Now Playing sheet (260ms cubic ease-out)
         if props.now_playing_open || props.now_playing_t > 0.35 {
-            let np_rect = stage.shrink2(vec2(4.0, 2.0));
+            let np_rect = Rect::from_min_max(
+                pos2(stage.left() + 14.0, stage.top() + 8.0),
+                pos2(stage.right() - 14.0, stage.bottom()),
+            );
             let mut np_ui = ui.new_child(egui::UiBuilder::new().max_rect(np_rect));
             action.now_playing = render_now_playing(
                 &mut np_ui,
@@ -352,10 +348,16 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                     lang: props.config.language,
                 },
             );
+            paint_scroll_edge_fade(
+                ui.painter(),
+                Rect::from_min_max(pos2(stage.left(), stage.bottom() - 36.0), stage.max),
+                false,
+                0.22,
+            );
             return;
         }
 
-        // Frameless top drag strip across the top of the rounded stage (excluding top-right controls)
+        // Frameless top drag strip across the top of the content area (excluding top-right controls)
         let right_win_w = right_controls_width(props.frameless);
         drag_area(
             ui,
@@ -370,23 +372,11 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
             props.frameless,
         );
 
-        // ── Top Bar: Floating Glass Search Pill + Account Avatar ─────────
         let top_rect = Rect::from_min_size(
             pos2(stage.left() + 20.0, stage.top() + 12.0),
             vec2((stage.width() - 40.0 - right_win_w).max(200.0), 38.0),
         );
-        render_top_bar(
-            ui,
-            top_rect,
-            props.search_query,
-            props.search_busy,
-            props.user,
-            props.config.enable_miniplayer,
-            props.accent,
-            props.time,
-            props.config.language,
-            &mut action,
-        );
+        top_bar_rect_opt = Some(top_rect);
 
         // ── Smooth Page-Enter Slide Transition on Tab / Playlist / Profile Change
         let page_key = (
@@ -433,10 +423,10 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
             (1.0 - eased) * 11.0
         };
 
-        // ── Main Scrollable Page Body ────────────────────────────────────
+        // ── Main Scrollable Page Body (extends full-bleed down to screen.bottom() behind Player Capsule)
         let body_rect = Rect::from_min_max(
-            pos2(stage.left() + 22.0, top_rect.bottom() + 10.0 + slide_y),
-            pos2(stage.right() - 18.0, stage.bottom() - 8.0),
+            pos2(stage.left() + 20.0, top_rect.bottom() + 10.0 + slide_y),
+            pos2(stage.right() - 18.0, stage.bottom()),
         );
         let mut body = ui.new_child(egui::UiBuilder::new().max_rect(body_rect));
         let current_id = props.current_track.map(|t| t.id);
@@ -678,215 +668,290 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                 }
             }
         }
+
+        // Apple HIG soft scroll-edge feather at the bottom edge of the Content Layer
+        // (paints right before Order::Middle floating Player Capsule captures FBO 0).
+        paint_scroll_edge_fade(
+            ui.painter(),
+            Rect::from_min_max(pos2(stage.left(), stage.bottom() - 36.0), stage.max),
+            false,
+            0.24,
+        );
     });
+
+    // Floating Liquid Glass Top Search Capsule & Action Cluster on Order::Middle
+    // (leaves the open strip between them clear so frameless window dragging still works).
+    if let Some(top_rect) = top_bar_rect_opt {
+        render_floating_top_bar(
+            ctx,
+            top_rect,
+            props.search_query,
+            props.search_busy,
+            props.user,
+            props.config.enable_miniplayer,
+            props.accent,
+            props.dominant_tint,
+            props.time,
+            props.config.language,
+            &mut action,
+        );
+    }
 
     action
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_top_bar(
-    ui: &mut Ui,
+fn render_floating_top_bar(
+    ctx: &egui::Context,
     rect: Rect,
     search_query: &mut String,
     search_busy: bool,
     user: Option<&User>,
     enable_miniplayer: bool,
     accent: Color32,
+    dominant_tint: Color32,
     time: f64,
     lang: Language,
     action: &mut MainViewAction,
 ) {
     let s = tr(lang);
+    let screen = ctx.content_rect();
     let right_btns_w = if enable_miniplayer { 94.0 } else { 56.0 };
     let pill_w = (rect.width() - right_btns_w).clamp(110.0, 480.0);
     let pill_rect = Rect::from_min_size(rect.min, vec2(pill_w, 36.0));
-    let pill_r = 18.0;
+    let pill_r = 18u8;
 
-    let field_resp = ui
-        .interact(pill_rect, Id::new("motly_search_pill"), Sense::click())
-        .on_hover_cursor(CursorIcon::Text);
+    egui::Area::new(Id::new("motly_top_search_float"))
+        .order(egui::Order::Middle)
+        .fixed_pos(pill_rect.min)
+        .show(ctx, |ui| {
+            ui.set_min_size(pill_rect.size());
+            ui.set_max_size(pill_rect.size());
+            let _ = ui.allocate_exact_size(pill_rect.size(), Sense::hover());
 
-    let edit_id = Id::new("motly_search_input");
-    let focused = ui.ctx().memory(|m| m.has_focus(edit_id));
-    let fh = anim_bool(ui.ctx(), Id::new("motly_search_focus"), focused, 0.16);
+            let edit_id = Id::new("motly_search_input");
+            let focused = ui.ctx().memory(|m| m.has_focus(edit_id));
+            let fh = anim_bool(ui.ctx(), Id::new("motly_search_focus"), focused, 0.16);
 
-    ui.painter().rect_filled(
-        pill_rect,
-        CornerRadius::same(pill_r as u8),
-        glass(0.085 + 0.045 * fh),
-    );
-    ui.painter().rect_stroke(
-        pill_rect,
-        CornerRadius::same(pill_r as u8),
-        Stroke::new(
-            1.0_f32,
-            lerp_color(glass(0.13), with_alpha(accent, 0.72), fh),
-        ),
-        StrokeKind::Inside,
-    );
-
-    paint_lucide(
-        ui.ctx(),
-        ui.painter(),
-        LUCIDE_SEARCH,
-        pos2(pill_rect.left() + 18.0, pill_rect.center().y),
-        15.5,
-        lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, fh),
-    );
-
-    let clearable = !search_query.is_empty();
-    let right_pad = if clearable || search_busy { 34.0 } else { 14.0 };
-    let text_rect = Rect::from_min_max(
-        pos2(pill_rect.left() + 36.0, pill_rect.top() + 5.0),
-        pos2(pill_rect.right() - right_pad, pill_rect.bottom() - 5.0),
-    );
-    let edit = ui.put(
-        text_rect,
-        egui::TextEdit::singleline(search_query)
-            .id(edit_id)
-            .frame(false)
-            .font(regular(13.5))
-            .text_color(TEXT_PRIMARY)
-            .hint_text(
-                egui::RichText::new(s.search_placeholder)
-                    .font(regular(13.5))
-                    .color(TEXT_SECONDARY),
-            ),
-    );
-
-    if field_resp.clicked() || ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F)) {
-        edit.request_focus();
-    }
-    if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-        let q = search_query.trim().to_string();
-        if !q.is_empty() {
-            action.submit_search = Some(q);
-        }
-    }
-
-    if search_busy {
-        paint_spinner(
-            ui.painter(),
-            pos2(pill_rect.right() - 18.0, pill_rect.center().y),
-            6.5,
-            time,
-            accent,
-        );
-    } else if clearable {
-        let xr = Rect::from_center_size(
-            pos2(pill_rect.right() - 18.0, pill_rect.center().y),
-            Vec2::splat(24.0),
-        );
-        let xresp = ui
-            .interact(xr, Id::new("motly_search_clear"), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(s.search_clear);
-        if xresp.hovered() {
-            ui.painter().circle_filled(xr.center(), 11.0, glass(0.12));
-        }
-        paint_lucide(
-            ui.ctx(),
-            ui.painter(),
-            LUCIDE_X,
-            xr.center(),
-            13.0,
-            TEXT_SECONDARY,
-        );
-        if xresp.clicked() {
-            search_query.clear();
-            action.clear_search = true;
-            edit.request_focus();
-        }
-    }
-
-    // Always-visible Compact / Miniplayer toggle right next to the Account avatar
-    if enable_miniplayer {
-        let mini_center = pos2(rect.right() - 60.0, pill_rect.center().y);
-        let mini_rect = Rect::from_center_size(mini_center, Vec2::splat(34.0));
-        let mini_tip = crate::i18n::keys(match lang {
-            Language::Vietnamese => "Chế độ cửa sổ gọn / Miniplayer (Ctrl+M)",
-            Language::German => "Kompaktmodus / Miniplayer (Ctrl+M)",
-            Language::Russian => "Компактный режим / Мини-плеер (Ctrl+M)",
-            Language::Spanish => "Modo compacto / Minireproductor (Ctrl+M)",
-            Language::ChineseSimplified => "精简窗口 / 迷你播放器 (Ctrl+M)",
-            Language::English => "Compact view / Miniplayer (Ctrl+M)",
-        });
-        let mini_resp = ui
-            .interact(mini_rect, Id::new("motly_top_miniplayer"), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(mini_tip.as_ref());
-        let mh = anim_bool(ui.ctx(), mini_resp.id.with("h"), mini_resp.hovered(), 0.14);
-        ui.painter()
-            .circle_filled(mini_center, 16.5, glass(0.08 + 0.08 * mh));
-        paint_lucide(
-            ui.ctx(),
-            ui.painter(),
-            LUCIDE_PIP,
-            mini_center,
-            15.5,
-            lerp_color(TEXT_SECONDARY, Color32::WHITE, mh),
-        );
-        if mini_resp.clicked() {
-            action.toggle_miniplayer = true;
-        }
-    }
-
-    // Single compact Account avatar circle on the right (identical to ytm-rs!)
-    let av_center = pos2(rect.right() - 18.0, pill_rect.center().y);
-    let av_rect = Rect::from_center_size(av_center, Vec2::splat(34.0));
-    let tip = match user {
-        Some(u) if u.is_go_plus => format!("{} (Go+) · {}", u.username, s.account_settings_suffix),
-        Some(u) => format!("{} · {}", u.username, s.account_settings_suffix),
-        None => s.account_signin_tip.to_string(),
-    };
-    let av_resp = ui
-        .interact(av_rect, Id::new("motly_top_account"), Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(tip);
-    let ah = anim_bool(ui.ctx(), av_resp.id.with("h"), av_resp.hovered(), 0.14);
-
-    if let Some(u) = user {
-        ui.painter().circle_filled(
-            av_center,
-            16.5,
-            lerp_color(accent, Color32::BLACK, 0.32 - 0.10 * ah),
-        );
-        if u.is_go_plus {
-            ui.painter().circle_stroke(
-                av_center,
-                17.5,
-                Stroke::new(1.5_f32, with_alpha(GREEN_GO, 0.78)),
+            let unclipped = ui.painter().with_clip_rect(screen);
+            paint_floating_glass_panel(
+                &unclipped,
+                pill_rect,
+                pill_r,
+                148,
+                dominant_tint,
+                true,
+                crate::ui::glass_gl::GlassVariant::ClearPill,
+                crate::ui::glass_gl::GlassPass::Middle,
+                1.0,
             );
-        }
-        let ch = u
-            .username
-            .chars()
-            .next()
-            .unwrap_or('S')
-            .to_uppercase()
-            .to_string();
-        ui.painter().text(
-            av_center,
-            Align2::CENTER_CENTER,
-            ch,
-            bold(14.0),
-            Color32::WHITE,
-        );
-    } else {
-        ui.painter()
-            .circle_filled(av_center, 16.5, glass(0.10 + 0.08 * ah));
-        paint_lucide(
-            ui.ctx(),
-            ui.painter(),
-            LUCIDE_USER,
-            av_center,
-            16.0,
-            lerp_color(TEXT_SECONDARY, Color32::WHITE, ah),
-        );
-    }
-    if av_resp.clicked() {
-        action.open_account_settings = true;
-    }
+            if fh > 0.02 {
+                ui.painter().rect_stroke(
+                    pill_rect,
+                    CornerRadius::same(pill_r),
+                    Stroke::new(1.25_f32, with_alpha(accent, 0.72 * fh)),
+                    StrokeKind::Inside,
+                );
+            }
+
+            let field_resp = ui
+                .interact(pill_rect, Id::new("motly_search_pill"), Sense::click())
+                .on_hover_cursor(CursorIcon::Text);
+
+            paint_lucide(
+                ui.ctx(),
+                ui.painter(),
+                LUCIDE_SEARCH,
+                pos2(pill_rect.left() + 18.0, pill_rect.center().y),
+                15.5,
+                lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, fh),
+            );
+
+            let clearable = !search_query.is_empty();
+            let right_pad = if clearable || search_busy { 34.0 } else { 14.0 };
+            let text_rect = Rect::from_min_max(
+                pos2(pill_rect.left() + 36.0, pill_rect.top() + 5.0),
+                pos2(pill_rect.right() - right_pad, pill_rect.bottom() - 5.0),
+            );
+            let edit = ui.put(
+                text_rect,
+                egui::TextEdit::singleline(search_query)
+                    .id(edit_id)
+                    .frame(false)
+                    .font(regular(13.5))
+                    .text_color(TEXT_PRIMARY)
+                    .hint_text(
+                        egui::RichText::new(s.search_placeholder)
+                            .font(regular(13.5))
+                            .color(TEXT_SECONDARY),
+                    ),
+            );
+
+            if field_resp.clicked()
+                || ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F))
+            {
+                edit.request_focus();
+            }
+            if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                let q = search_query.trim().to_string();
+                if !q.is_empty() {
+                    action.submit_search = Some(q);
+                }
+            }
+
+            if search_busy {
+                paint_spinner(
+                    ui.painter(),
+                    pos2(pill_rect.right() - 18.0, pill_rect.center().y),
+                    6.5,
+                    time,
+                    accent,
+                );
+            } else if clearable {
+                let xr = Rect::from_center_size(
+                    pos2(pill_rect.right() - 18.0, pill_rect.center().y),
+                    Vec2::splat(24.0),
+                );
+                let xresp = ui
+                    .interact(xr, Id::new("motly_search_clear"), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(s.search_clear);
+                if xresp.hovered() {
+                    ui.painter().circle_filled(xr.center(), 11.0, glass(0.12));
+                }
+                paint_lucide(
+                    ui.ctx(),
+                    ui.painter(),
+                    LUCIDE_X,
+                    xr.center(),
+                    13.0,
+                    TEXT_SECONDARY,
+                );
+                if xresp.clicked() {
+                    search_query.clear();
+                    action.clear_search = true;
+                    edit.request_focus();
+                }
+            }
+        });
+
+    let actions_w = if enable_miniplayer { 82.0 } else { 42.0 };
+    let actions_rect = Rect::from_min_size(
+        pos2(rect.right() - actions_w, pill_rect.top()),
+        vec2(actions_w, 36.0),
+    );
+    egui::Area::new(Id::new("motly_top_actions_float"))
+        .order(egui::Order::Middle)
+        .fixed_pos(actions_rect.min)
+        .show(ctx, |ui| {
+            ui.set_min_size(actions_rect.size());
+            ui.set_max_size(actions_rect.size());
+            let _ = ui.allocate_exact_size(actions_rect.size(), Sense::hover());
+
+            let unclipped = ui.painter().with_clip_rect(screen);
+            paint_floating_glass_panel(
+                &unclipped,
+                actions_rect,
+                18,
+                148,
+                dominant_tint,
+                true,
+                crate::ui::glass_gl::GlassVariant::ClearPill,
+                crate::ui::glass_gl::GlassPass::Middle,
+                1.0,
+            );
+
+            if enable_miniplayer {
+                let mini_center = pos2(actions_rect.left() + 21.0, actions_rect.center().y);
+                let mini_rect = Rect::from_center_size(mini_center, Vec2::splat(32.0));
+                let mini_tip = crate::i18n::keys(match lang {
+                    Language::Vietnamese => "Chế độ cửa sổ gọn / Miniplayer (Ctrl+M)",
+                    Language::German => "Kompaktmodus / Miniplayer (Ctrl+M)",
+                    Language::Russian => "Компактный режим / Мини-плеер (Ctrl+M)",
+                    Language::Spanish => "Modo compacto / Minireproductor (Ctrl+M)",
+                    Language::ChineseSimplified => "精简窗口 / 迷你播放器 (Ctrl+M)",
+                    Language::English => "Compact view / Miniplayer (Ctrl+M)",
+                });
+                let mini_resp = ui
+                    .interact(mini_rect, Id::new("motly_top_miniplayer"), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(mini_tip.as_ref());
+                let mh = anim_bool(ui.ctx(), mini_resp.id.with("h"), mini_resp.hovered(), 0.14);
+                if mh > 0.02 {
+                    ui.painter()
+                        .circle_filled(mini_center, 14.5, glass(0.12 * mh));
+                }
+                paint_lucide(
+                    ui.ctx(),
+                    ui.painter(),
+                    LUCIDE_PIP,
+                    mini_center,
+                    15.5,
+                    lerp_color(TEXT_SECONDARY, Color32::WHITE, mh),
+                );
+                if mini_resp.clicked() {
+                    action.toggle_miniplayer = true;
+                }
+            }
+
+            let av_center = pos2(actions_rect.right() - 18.5, actions_rect.center().y);
+            let av_rect = Rect::from_center_size(av_center, Vec2::splat(32.0));
+            let tip = match user {
+                Some(u) if u.is_go_plus => {
+                    format!("{} (Go+) · {}", u.username, s.account_settings_suffix)
+                }
+                Some(u) => format!("{} · {}", u.username, s.account_settings_suffix),
+                None => s.account_signin_tip.to_string(),
+            };
+            let av_resp = ui
+                .interact(av_rect, Id::new("motly_top_account"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(tip);
+            let ah = anim_bool(ui.ctx(), av_resp.id.with("h"), av_resp.hovered(), 0.14);
+
+            if let Some(u) = user {
+                ui.painter().circle_filled(
+                    av_center,
+                    14.5,
+                    lerp_color(accent, Color32::BLACK, 0.30 - 0.10 * ah),
+                );
+                if u.is_go_plus {
+                    ui.painter().circle_stroke(
+                        av_center,
+                        15.5,
+                        Stroke::new(1.5_f32, with_alpha(GREEN_GO, 0.80)),
+                    );
+                }
+                let ch = u
+                    .username
+                    .chars()
+                    .next()
+                    .unwrap_or('S')
+                    .to_uppercase()
+                    .to_string();
+                ui.painter().text(
+                    av_center,
+                    Align2::CENTER_CENTER,
+                    ch,
+                    bold(12.5),
+                    Color32::WHITE,
+                );
+            } else {
+                ui.painter()
+                    .circle_filled(av_center, 14.5, glass(0.10 + 0.08 * ah));
+                paint_lucide(
+                    ui.ctx(),
+                    ui.painter(),
+                    LUCIDE_USER,
+                    av_center,
+                    15.0,
+                    lerp_color(TEXT_SECONDARY, Color32::WHITE, ah),
+                );
+            }
+            if av_resp.clicked() {
+                action.open_account_settings = true;
+            }
+        });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -999,7 +1064,7 @@ fn render_search_tab(
                         }
                     });
                 }
-                ui.add_space(20.0);
+                ui.add_space(FLOATING_BAR_CLEARANCE);
             });
         return;
     }
@@ -1066,7 +1131,7 @@ fn render_search_tab(
                             });
                         }
                     }
-                    ui.add_space(20.0);
+                    ui.add_space(FLOATING_BAR_CLEARANCE);
                 });
         } else {
             empty_state(
@@ -1138,7 +1203,7 @@ fn render_search_tab(
                     }
                 });
             }
-            ui.add_space(20.0);
+            ui.add_space(FLOATING_BAR_CLEARANCE);
         });
 }
 
@@ -1785,7 +1850,7 @@ fn render_discover_tab(
                     action.apply_track_action(track, current_id, r, || (idx, tracks.to_vec()));
                 }
             }
-            ui.add_space(20.0);
+            ui.add_space(FLOATING_BAR_CLEARANCE);
         });
 }
 
@@ -2062,7 +2127,7 @@ fn render_playlists_tab(
                 });
                 ui.add_space(10.0);
             }
-            ui.add_space(20.0);
+            ui.add_space(FLOATING_BAR_CLEARANCE);
         });
 }
 
@@ -2142,9 +2207,10 @@ fn render_queue_tab(
         ScrollArea::vertical()
             .id_salt("motly_recent_scroll")
             .auto_shrink([false, false])
-            .show_rows(ui, row_h, recent_history.len(), |ui, row_range| {
+            .show_rows(ui, row_h, recent_history.len() + 2, |ui, row_range| {
                 for i in row_range {
                     let Some(t) = recent_history.get(i) else {
+                        let _ = ui.allocate_exact_size(vec2(1.0, row_h), Sense::hover());
                         continue;
                     };
                     let r = track_row(
@@ -2196,9 +2262,10 @@ fn render_queue_tab(
     ScrollArea::vertical()
         .id_salt("motly_queue_scroll")
         .auto_shrink([false, false])
-        .show_rows(ui, row_h, queue.len(), |ui, row_range| {
+        .show_rows(ui, row_h, queue.len() + 2, |ui, row_range| {
             for i in row_range {
                 let Some(t) = queue.get(i) else {
+                    let _ = ui.allocate_exact_size(vec2(1.0, row_h), Sense::hover());
                     continue;
                 };
                 let r = track_row(

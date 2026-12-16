@@ -579,7 +579,7 @@ pub fn render_now_playing(ui: &mut Ui, props: NowPlayingProps<'_>) -> NowPlaying
                                 }
                                 ui.add_space(10.0);
                             }
-                            ui.add_space(40.0);
+                            ui.add_space(crate::ui::player_bar::FLOATING_BAR_CLEARANCE);
                         });
                 } else if let Some(ref plain) = lyr.plain {
                     ScrollArea::vertical()
@@ -604,7 +604,7 @@ pub fn render_now_playing(ui: &mut Ui, props: NowPlayingProps<'_>) -> NowPlaying
                                 .wrap()
                                 .selectable(selectable),
                             );
-                            ui.add_space(32.0);
+                            ui.add_space(crate::ui::player_bar::FLOATING_BAR_CLEARANCE);
                         });
                 }
             } else {
@@ -672,6 +672,7 @@ pub fn render_now_playing(ui: &mut Ui, props: NowPlayingProps<'_>) -> NowPlaying
                             action.open_artist = Some(aid);
                         }
                     }
+                    ui.add_space(crate::ui::player_bar::FLOATING_BAR_CLEARANCE);
                 });
         }
     }

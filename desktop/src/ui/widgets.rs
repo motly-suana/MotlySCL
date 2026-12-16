@@ -216,88 +216,160 @@ fn push_rounded_perimeter(rect: Rect, radius: f32, out: &mut Vec<Pos2>) {
 /// - Smoked translucent glass fill letting the moving cover-color backdrop glow through
 /// - Exact-clipped top-left artwork corner refraction (`--lg-light`) + top specular sheen
 /// - Crisp `1px` diagonal lit rim + bright top highlight chord
-pub fn paint_liquid_glass_panel(
+fn effective_panel_radius(theme: crate::config::ThemePreset, effects: bool, radius: u8) -> u8 {
+    if theme == crate::config::ThemePreset::FlatMinimal || !effects {
+        radius.min(10)
+    } else if theme == crate::config::ThemePreset::DeezerDark {
+        radius.min(14)
+    } else {
+        radius
+    }
+}
+
+fn resolve_2d_panel_style(
+    theme: crate::config::ThemePreset,
+    effects: bool,
+    base_alpha: u8,
+    op: f32,
+) -> (Color32, Color32, bool) {
+    let scaled_alpha = (f32::from(base_alpha) * op).round().clamp(0.0, 255.0) as u8;
+    let min_a = |v: f32| (v * op).round().clamp(0.0, 255.0) as u8;
+    match theme {
+        crate::config::ThemePreset::OledBlack => (
+            Color32::from_rgba_unmultiplied(5, 5, 8, scaled_alpha.max(min_a(242.0))),
+            glass(0.08 * op),
+            false,
+        ),
+        crate::config::ThemePreset::DeezerDark => (
+            Color32::from_rgba_unmultiplied(23, 20, 30, scaled_alpha.max(min_a(242.0))),
+            Color32::from_rgba_unmultiplied(162, 56, 255, min_a(64.0)),
+            false,
+        ),
+        crate::config::ThemePreset::MidnightBlue => (
+            Color32::from_rgba_unmultiplied(
+                9,
+                14,
+                28,
+                scaled_alpha.max(min_a(if effects { 168.0 } else { 228.0 })),
+            ),
+            glass(0.11 * op),
+            effects,
+        ),
+        crate::config::ThemePreset::NordDark => (
+            Color32::from_rgba_unmultiplied(
+                26,
+                31,
+                42,
+                scaled_alpha.max(min_a(if effects { 188.0 } else { 232.0 })),
+            ),
+            glass(0.10 * op),
+            false,
+        ),
+        crate::config::ThemePreset::RosePine => (
+            Color32::from_rgba_unmultiplied(
+                24,
+                20,
+                36,
+                scaled_alpha.max(min_a(if effects { 176.0 } else { 230.0 })),
+            ),
+            glass(0.11 * op),
+            effects,
+        ),
+        crate::config::ThemePreset::FlatMinimal => (
+            Color32::from_rgba_unmultiplied(16, 17, 22, scaled_alpha.max(min_a(228.0))),
+            glass(0.08 * op),
+            false,
+        ),
+        crate::config::ThemePreset::LiquidGlass => (
+            Color32::from_rgba_unmultiplied(
+                14,
+                15,
+                24,
+                scaled_alpha.max(min_a(if effects { 156.0 } else { 232.0 })),
+            ),
+            glass(0.14 * op),
+            effects,
+        ),
+    }
+}
+
+/// Paints a floating Liquid Glass functional surface (`apple-design` / `liquid-glass.md`):
+/// - When the OpenGL Liquid Glass shader is active, draws a subtle ambient outer drop shadow
+///   plus the real-time optical refraction/blur/Fresnel specular callback for `(variant, pass)`.
+/// - When disabled, unsupported, or on non-glass themes (`DeezerDark`, `OledBlack`, `FlatMinimal`,
+///   `NordDark`), falls back smoothly to crisp 2D glass or opaque surfaces with zero FBO cost.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_floating_glass_panel(
     painter: &Painter,
     rect: Rect,
     radius: u8,
     base_alpha: u8,
     art_tint: Color32,
     draw_shadow: bool,
+    variant: crate::ui::glass_gl::GlassVariant,
+    pass: crate::ui::glass_gl::GlassPass,
+    opacity_mul: f32,
 ) {
     let theme = crate::ui::theme::active_theme();
     let effects = crate::ui::theme::backdrop_effects_enabled();
-    let eff_radius = if theme == crate::config::ThemePreset::FlatMinimal || !effects {
-        radius.min(10)
-    } else {
-        radius
-    };
+    let eff_radius = effective_panel_radius(theme, effects, radius);
     let cr = CornerRadius::same(eff_radius);
     let r = eff_radius as f32;
+    let op = opacity_mul.clamp(0.0, 1.0);
 
     if effects
         && draw_shadow
+        && op > 0.05
         && !matches!(
             theme,
-            crate::config::ThemePreset::OledBlack | crate::config::ThemePreset::FlatMinimal
+            crate::config::ThemePreset::OledBlack
+                | crate::config::ThemePreset::FlatMinimal
+                | crate::config::ThemePreset::DeezerDark
         )
     {
-        soft_shadow(painter, rect, r, 24.0, 0.36);
+        soft_shadow(painter, rect, r, 26.0, 0.34 * op);
         let aura = egui::epaint::Shadow {
-            offset: [0, 4],
-            blur: 32,
+            offset: [0, 6],
+            blur: 30,
             spread: 0,
-            color: with_alpha(art_tint, 0.14),
+            color: with_alpha(art_tint, 0.11 * op),
         };
         painter.add(aura.as_shape(rect, cr));
     }
 
-    let (body_fill, rim_alpha, draw_refraction) = match theme {
-        crate::config::ThemePreset::OledBlack => (
-            Color32::from_rgba_unmultiplied(4, 4, 6, base_alpha.max(242)),
-            0.07,
-            false,
-        ),
-        crate::config::ThemePreset::MidnightBlue => (
-            Color32::from_rgba_unmultiplied(9, 14, 28, base_alpha.max(if effects { 165 } else { 228 })),
-            0.10,
-            effects,
-        ),
-        crate::config::ThemePreset::NordDark => (
-            Color32::from_rgba_unmultiplied(26, 31, 42, base_alpha.max(if effects { 185 } else { 232 })),
-            0.10,
-            false,
-        ),
-        crate::config::ThemePreset::RosePine => (
-            Color32::from_rgba_unmultiplied(24, 20, 36, base_alpha.max(if effects { 175 } else { 230 })),
-            0.10,
-            effects,
-        ),
-        crate::config::ThemePreset::FlatMinimal => (
-            Color32::from_rgba_unmultiplied(16, 17, 22, base_alpha.max(225)),
-            0.08,
-            false,
-        ),
-        crate::config::ThemePreset::LiquidGlass => (
-            Color32::from_rgba_unmultiplied(
-                11,
-                12,
-                18,
-                if effects { base_alpha } else { base_alpha.max(230) },
-            ),
-            0.10,
-            effects,
-        ),
-    };
+    if crate::ui::glass_gl::should_use_shader() {
+        let pointer = painter.ctx().input(|i| i.pointer.latest_pos());
+        let hover_intensity = if pointer.is_some_and(|p| rect.expand(56.0).contains(p)) {
+            0.90
+        } else {
+            0.26
+        };
+        let spec = crate::ui::glass_gl::GlassSurfaceSpec::for_surface(
+            variant,
+            pass,
+            r,
+            op,
+            art_tint,
+            pointer,
+            hover_intensity,
+        );
+        if crate::ui::glass_gl::paint_glass_surface(painter, rect, spec) {
+            return;
+        }
+    }
+
+    let (body_fill, rim_color, draw_refraction) =
+        resolve_2d_panel_style(theme, effects, base_alpha, op);
 
     painter.rect_filled(rect, cr, body_fill);
 
-    if draw_refraction {
+    if draw_refraction && op > 0.05 {
         let mut ring = Vec::with_capacity(28);
         push_rounded_perimeter(rect.shrink(0.5), (r - 0.5).max(0.0), &mut ring);
         if ring.len() >= 3 {
             let mut mesh = Mesh::default();
             let center_pt = rect.center();
-            mesh.colored_vertex(center_pt, glass(0.015));
+            mesh.colored_vertex(center_pt, glass(0.015 * op));
 
             let w = rect.width().max(1.0);
             let h = rect.height().max(1.0);
@@ -306,14 +378,14 @@ pub fn paint_liquid_glass_panel(
                 let nx = ((pt.x - rect.left()) / w).clamp(0.0, 1.0);
                 let ny = ((pt.y - rect.top()) / h).clamp(0.0, 1.0);
                 let corner = ((1.0 - nx * 0.95) * (1.0 - ny * 1.15)).clamp(0.0, 1.0).powi(2);
-                let top_sheen = (1.0 - ny * 2.2).clamp(0.0, 1.0) * 0.035;
+                let top_sheen = (1.0 - ny * 2.2).clamp(0.0, 1.0) * 0.04;
                 let bottom_shade = ((ny - 0.55) / 0.45).clamp(0.0, 1.0) * 0.10;
 
                 let alpha_tint = corner * 0.14;
                 let rr = (tint_rgb[0] * alpha_tint + 255.0 * top_sheen).clamp(0.0, 255.0) as u8;
                 let gg = (tint_rgb[1] * alpha_tint + 255.0 * top_sheen).clamp(0.0, 255.0) as u8;
                 let bb = (tint_rgb[2] * alpha_tint + 255.0 * top_sheen).clamp(0.0, 255.0) as u8;
-                let aa = ((alpha_tint + top_sheen + bottom_shade) * 255.0).clamp(0.0, 255.0) as u8;
+                let aa = ((alpha_tint + top_sheen + bottom_shade) * 255.0 * op).clamp(0.0, 255.0) as u8;
                 mesh.colored_vertex(pt, Color32::from_rgba_unmultiplied(rr, gg, bb, aa));
             }
             let n = ring.len() as u32;
@@ -328,7 +400,165 @@ pub fn paint_liquid_glass_panel(
     painter.rect_stroke(
         rect,
         cr,
-        Stroke::new(1.0_f32, glass(rim_alpha)),
+        Stroke::new(1.0_f32, rim_color),
+        StrokeKind::Inside,
+    );
+}
+
+/// Convenience wrapper for floating Regular-variant Liquid Glass panels on the Middle layer.
+pub fn paint_liquid_glass_panel(
+    painter: &Painter,
+    rect: Rect,
+    radius: u8,
+    base_alpha: u8,
+    art_tint: Color32,
+    draw_shadow: bool,
+) {
+    paint_floating_glass_panel(
+        painter,
+        rect,
+        radius,
+        base_alpha,
+        art_tint,
+        draw_shadow,
+        crate::ui::glass_gl::GlassVariant::RegularPanel,
+        crate::ui::glass_gl::GlassPass::Middle,
+        1.0,
+    );
+}
+
+/// Deferred two-slot foreground glass painter for auto-sized `Order::Foreground` popovers:
+/// caller reserves `(shadow_slot, glass_slot)` via `painter.add(Shape::Noop)` BEFORE rendering
+/// popover contents, then fills them once `panel_rect` is known — keeping the `Shape::Callback`
+/// strictly outside `Shape::Vec` and strictly behind popover controls / above `Order::Middle`.
+pub fn fill_foreground_glass_slots(
+    painter: &Painter,
+    shadow_slot: egui::layers::ShapeIdx,
+    glass_slot: egui::layers::ShapeIdx,
+    rect: Rect,
+    radius: u8,
+    base_alpha: u8,
+    art_tint: Color32,
+) {
+    let theme = crate::ui::theme::active_theme();
+    let effects = crate::ui::theme::backdrop_effects_enabled();
+    let eff_radius = effective_panel_radius(theme, effects, radius);
+    let cr = CornerRadius::same(eff_radius);
+    let r = eff_radius as f32;
+
+    if effects
+        && !matches!(
+            theme,
+            crate::config::ThemePreset::OledBlack
+                | crate::config::ThemePreset::FlatMinimal
+                | crate::config::ThemePreset::DeezerDark
+        )
+    {
+        let drop = egui::epaint::Shadow {
+            offset: [0, 8],
+            blur: 28,
+            spread: 0,
+            color: shade(0.42),
+        };
+        painter.set(shadow_slot, Shape::from(drop.as_shape(rect, cr)));
+    }
+
+    if crate::ui::glass_gl::should_use_shader() {
+        let pointer = painter.ctx().input(|i| i.pointer.latest_pos());
+        let hover_intensity = if pointer.is_some_and(|p| rect.expand(48.0).contains(p)) {
+            0.85
+        } else {
+            0.25
+        };
+        let spec = crate::ui::glass_gl::GlassSurfaceSpec::for_surface(
+            crate::ui::glass_gl::GlassVariant::RegularPanel,
+            crate::ui::glass_gl::GlassPass::Foreground,
+            r,
+            1.0,
+            art_tint,
+            pointer,
+            hover_intensity,
+        );
+        if let Some(cb_shape) = crate::ui::glass_gl::glass_surface_shape(rect, spec) {
+            painter.set(glass_slot, cb_shape);
+            return;
+        }
+    }
+
+    let (fill, rim, _) = resolve_2d_panel_style(theme, effects, base_alpha.max(220), 1.0);
+    painter.set(
+        glass_slot,
+        Shape::Vec(vec![
+            egui::epaint::RectShape::filled(rect, cr, fill).into(),
+            egui::epaint::RectShape::stroke(rect, cr, Stroke::new(1.0_f32, rim), StrokeKind::Inside)
+                .into(),
+        ]),
+    );
+}
+
+/// Paints a soft Apple HIG scroll-edge feather (`scroll-views.md › Scroll edge effects`)
+/// in the content layer right before floating bars capture the framebuffer.
+pub fn paint_scroll_edge_fade(
+    painter: &Painter,
+    rect: Rect,
+    top_to_bottom: bool,
+    max_alpha: f32,
+) {
+    if !rect.is_positive() || max_alpha <= 0.005 {
+        return;
+    }
+    let opaque = Color32::from_rgba_unmultiplied(8, 8, 14, (max_alpha.clamp(0.0, 1.0) * 255.0) as u8);
+    let clear = Color32::TRANSPARENT;
+    let (top_c, bot_c) = if top_to_bottom {
+        (opaque, clear)
+    } else {
+        (clear, opaque)
+    };
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(rect.left_top(), top_c);
+    mesh.colored_vertex(rect.right_top(), top_c);
+    mesh.colored_vertex(rect.right_bottom(), bot_c);
+    mesh.colored_vertex(rect.left_bottom(), bot_c);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(Shape::mesh(mesh));
+}
+
+/// Paints a luminous frosted selection pill (sidebar nav indicator / segmented control)
+/// without nesting a second GLSL capture callback inside an existing glass panel (Apple HIG).
+pub fn paint_luminous_tab_pill(
+    painter: &Painter,
+    rect: Rect,
+    radius: u8,
+    accent: Color32,
+    opacity: f32,
+    tinted_fill: bool,
+) {
+    let op = opacity.clamp(0.0, 1.0);
+    if op <= 0.01 || !rect.is_positive() {
+        return;
+    }
+    let cr = CornerRadius::same(radius);
+    let fill = if tinted_fill {
+        with_alpha(accent, 0.28 * op)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, (34.0 * op) as u8)
+    };
+    painter.rect_filled(rect, cr, fill);
+    if rect.width() > f32::from(radius) * 2.2 {
+        let inset = f32::from(radius).max(6.0);
+        painter.line_segment(
+            [
+                pos2(rect.left() + inset, rect.top() + 0.8),
+                pos2(rect.right() - inset, rect.top() + 0.8),
+            ],
+            Stroke::new(1.0_f32, with_alpha(Color32::WHITE, 0.24 * op)),
+        );
+    }
+    painter.rect_stroke(
+        rect,
+        cr,
+        Stroke::new(1.0_f32, glass(0.20 * op)),
         StrokeKind::Inside,
     );
 }
@@ -345,6 +575,8 @@ pub fn liquid_glass_card_shapes(
     let effects = crate::ui::theme::backdrop_effects_enabled();
     let eff_radius = if theme == crate::config::ThemePreset::FlatMinimal || !effects {
         radius.min(10)
+    } else if theme == crate::config::ThemePreset::DeezerDark {
+        radius.min(12)
     } else {
         radius
     };
@@ -355,7 +587,9 @@ pub fn liquid_glass_card_shapes(
         && hover_t > 0.02
         && !matches!(
             theme,
-            crate::config::ThemePreset::OledBlack | crate::config::ThemePreset::FlatMinimal
+            crate::config::ThemePreset::OledBlack
+                | crate::config::ThemePreset::FlatMinimal
+                | crate::config::ThemePreset::DeezerDark
         )
     {
         let shadow = egui::epaint::Shadow {
@@ -371,6 +605,12 @@ pub fn liquid_glass_card_shapes(
         crate::config::ThemePreset::OledBlack => {
             Color32::from_rgba_unmultiplied(10, 10, 14, (232.0 + 14.0 * hover_t) as u8)
         }
+        crate::config::ThemePreset::DeezerDark => Color32::from_rgba_unmultiplied(
+            (30.0 + 9.0 * hover_t) as u8,
+            (26.0 + 8.0 * hover_t) as u8,
+            (40.0 + 12.0 * hover_t) as u8,
+            244,
+        ),
         crate::config::ThemePreset::MidnightBlue => {
             Color32::from_rgba_unmultiplied(15, 22, 42, (164.0 + 22.0 * hover_t) as u8)
         }
@@ -403,7 +643,9 @@ pub fn liquid_glass_card_shapes(
     if effects
         && !matches!(
             theme,
-            crate::config::ThemePreset::OledBlack | crate::config::ThemePreset::FlatMinimal
+            crate::config::ThemePreset::OledBlack
+                | crate::config::ThemePreset::FlatMinimal
+                | crate::config::ThemePreset::DeezerDark
         )
         && rect.width() > f32::from(eff_radius) * 2.5
     {
@@ -419,6 +661,9 @@ pub fn liquid_glass_card_shapes(
 
     let rim = match accent {
         Some(acc) => with_alpha(acc, 0.38 + 0.22 * hover_t),
+        None if theme == crate::config::ThemePreset::DeezerDark => {
+            Color32::from_rgba_unmultiplied(162, 56, 255, (42.0 + 48.0 * hover_t) as u8)
+        }
         None => glass(if effects { 0.11 + 0.06 * hover_t } else { 0.09 + 0.05 * hover_t }),
     };
     shapes.push(
@@ -1578,6 +1823,28 @@ pub fn layout_mode_toggle(
         ),
     ];
 
+    let target_dx = match *layout {
+        TrackLayout::List => 2.0_f32,
+        TrackLayout::Grid => 32.0_f32,
+        TrackLayout::Wave => 62.0_f32,
+    };
+    let (pill_dx, pill_vel) = crate::ui::spring::spring_f32(
+        ui.ctx(),
+        ui.id().with("motly_layout_spring_x"),
+        target_dx,
+        420.0,
+        28.0,
+        0.15,
+    );
+    let stretch = (pill_vel.abs() * 0.004).min(5.0);
+    let inner_bounds = pill_r.shrink(2.0);
+    let active_pill = Rect::from_min_size(
+        pos2(pill_r.left() + pill_dx - stretch * 0.5, pill_r.top() + 2.0),
+        vec2(28.0 + stretch, 24.0),
+    )
+    .intersect(inner_bounds);
+    paint_luminous_tab_pill(ui.painter(), active_pill, 12, accent, 1.0, true);
+
     for (mode, id_key, icon_path, tip, dx) in segments {
         let seg_r = Rect::from_min_size(pos2(pill_r.left() + dx, pill_r.top() + 2.0), vec2(28.0, 24.0));
         let resp = ui
@@ -1585,10 +1852,7 @@ pub fn layout_mode_toggle(
             .on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text(tip);
         let active = *layout == mode;
-        if active {
-            ui.painter()
-                .rect_filled(seg_r, CornerRadius::same(12), with_alpha(accent, 0.28));
-        } else if resp.hovered() {
+        if !active && resp.hovered() {
             ui.painter()
                 .rect_filled(seg_r, CornerRadius::same(12), glass(0.10));
         }
@@ -1915,7 +2179,9 @@ where
 {
     let (cols, card_w, gap, card_h) = track_grid_metrics(ui.available_width());
     let grid_rows = count.div_ceil(cols);
-    let total_rows = grid_rows + usize::from(load_more_label.is_some());
+    let load_more_row = usize::from(load_more_label.is_some());
+    // Extra trailing row gives clean bottom scroll clearance above the floating Player Bar capsule.
+    let total_rows = grid_rows + load_more_row + 1;
     let mut hit: Option<(usize, TrackRowAction)> = None;
     let mut load_more_clicked = false;
     let mut near_bottom = false;
@@ -1927,7 +2193,7 @@ where
             .auto_shrink([false, false])
             .show_rows(ui, card_h, total_rows, |ui, row_range| {
                 for row_idx in row_range {
-                    if row_idx == grid_rows {
+                    if row_idx == grid_rows && load_more_label.is_some() {
                         if let Some(label) = load_more_label {
                             ui.allocate_ui(vec2(ui.available_width(), card_h), |ui| {
                                 ui.add_space(12.0);
@@ -1940,6 +2206,10 @@ where
                                 });
                             });
                         }
+                        continue;
+                    }
+                    if row_idx >= grid_rows + load_more_row {
+                        let _ = ui.allocate_exact_size(vec2(1.0, card_h), Sense::hover());
                         continue;
                     }
                     let start = row_idx * cols;
@@ -2005,7 +2275,9 @@ where
     F: FnMut(usize) -> Option<(&'a Track, Option<&'a str>, Option<&'a str>)>,
 {
     let row_h = if compact { 48.0 } else { 58.0 };
-    let total_rows = count + usize::from(load_more_label.is_some());
+    let load_more_row = usize::from(load_more_label.is_some());
+    let clearance_rows = 2usize;
+    let total_rows = count + load_more_row + clearance_rows;
     let mut hit: Option<(usize, TrackRowAction)> = None;
     let mut load_more_clicked = false;
 
@@ -2014,7 +2286,7 @@ where
         .auto_shrink([false, false])
         .show_rows(ui, row_h, total_rows, |ui, row_range| {
             for row_idx in row_range {
-                if row_idx == count {
+                if row_idx == count && load_more_label.is_some() {
                     if let Some(label) = load_more_label {
                         ui.allocate_ui(vec2(ui.available_width(), row_h), |ui| {
                             ui.add_space(8.0);
@@ -2027,6 +2299,10 @@ where
                             });
                         });
                     }
+                    continue;
+                }
+                if row_idx >= count + load_more_row {
+                    let _ = ui.allocate_exact_size(vec2(1.0, row_h), Sense::hover());
                     continue;
                 }
                 if let Some((t, repost_badge, repost_by)) = get_item(row_idx) {
@@ -2400,7 +2676,7 @@ pub fn render_playlist_detail(
                     paint_spinner(ui.painter(), r.center(), 9.0, time, accent);
                 });
             }
-            ui.add_space(20.0);
+            ui.add_space(crate::ui::player_bar::FLOATING_BAR_CLEARANCE);
         });
 
     act

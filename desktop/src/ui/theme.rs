@@ -75,7 +75,13 @@ pub fn with_alpha(c: Color32, alpha: f32) -> Color32 {
 pub fn resolve_accent(mode: AccentMode, extracted: Option<Color32>) -> Color32 {
     match mode.fixed_rgb() {
         Some([r, g, b]) => Color32::from_rgb(r, g, b),
-        None => extracted.unwrap_or(ACCENT),
+        None => extracted.unwrap_or_else(|| {
+            if active_theme() == ThemePreset::DeezerDark {
+                Color32::from_rgb(162, 56, 255)
+            } else {
+                ACCENT
+            }
+        }),
     }
 }
 
@@ -116,11 +122,10 @@ pub fn anim_bool(ctx: &egui::Context, id: egui::Id, on: bool, secs: f32) -> f32 
     ctx.animate_bool_with_time(id, on, secs)
 }
 
-/// Interactive spring scale factor (gentle lift on hover, tactile squeeze on press).
+/// Interactive spring scale factor (gentle lift on hover, tactile squeeze on press)
+/// backed by damped harmonic spring physics (`spring::spring_button_scale`).
 pub fn spring_scale(ctx: &egui::Context, id: egui::Id, hovered: bool, pressed: bool) -> f32 {
-    let h = ease_out_cubic(anim_bool(ctx, id.with("sp_h"), hovered, 0.14));
-    let p = ease_out_cubic(anim_bool(ctx, id.with("sp_p"), pressed, 0.08));
-    1.0 + 0.06 * h - 0.11 * p
+    crate::ui::spring::spring_button_scale(ctx, id, hovered, pressed)
 }
 
 pub fn regular(size: f32) -> FontId {

@@ -681,7 +681,7 @@ pub fn render_profile_view(ui: &mut Ui, props: ProfileViewProps<'_>) -> ProfileV
                         });
                         ui.add_space(10.0);
                     }
-                    ui.add_space(20.0);
+                    ui.add_space(crate::ui::player_bar::FLOATING_BAR_CLEARANCE);
                 });
         }
     } else {
@@ -879,7 +879,7 @@ fn render_profile_track_list(
                     }
                 });
             }
-            ui.add_space(20.0);
+            ui.add_space(crate::ui::player_bar::FLOATING_BAR_CLEARANCE);
         });
 
     want_more
