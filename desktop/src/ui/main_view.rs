@@ -8,8 +8,8 @@
 //!   and Settings pages — and hides the search bar completely when Now Playing is open.
 
 use egui::{
-    pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, Id, Rect, ScrollArea, Sense, Stroke,
-    StrokeKind, Ui, Vec2,
+    pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, Id, Margin, Rect, ScrollArea, Sense,
+    Stroke, StrokeKind, Ui, Vec2,
 };
 
 use crate::api::lyrics::TrackLyrics;
