@@ -12,6 +12,8 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::mem::MaybeUninit;
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -87,6 +89,53 @@ struct ITaskbarList3Raw {
 }
 
 #[derive(Clone, Copy)]
+struct TaskbarCom(NonNull<ITaskbarList3Raw>);
+
+impl TaskbarCom {
+    unsafe fn vtbl(&self) -> Option<&ITaskbarList3Vtbl> {
+        let ptr = (*self.0.as_ptr()).vtbl;
+        ptr.as_ref()
+    }
+
+    unsafe fn hr_init(&self) -> HRESULT {
+        match self.vtbl() {
+            Some(v) => (v.hr_init)(self.0.as_ptr().cast::<c_void>()),
+            None => -1,
+        }
+    }
+
+    unsafe fn thumb_bar_add_buttons(&self, hwnd: HWND, buttons: &[THUMBBUTTON]) -> HRESULT {
+        match self.vtbl() {
+            Some(v) => (v.thumb_bar_add_buttons)(
+                self.0.as_ptr().cast::<c_void>(),
+                hwnd,
+                buttons.len() as u32,
+                buttons.as_ptr(),
+            ),
+            None => -1,
+        }
+    }
+
+    unsafe fn thumb_bar_update_buttons(&self, hwnd: HWND, buttons: &[THUMBBUTTON]) -> HRESULT {
+        match self.vtbl() {
+            Some(v) => (v.thumb_bar_update_buttons)(
+                self.0.as_ptr().cast::<c_void>(),
+                hwnd,
+                buttons.len() as u32,
+                buttons.as_ptr(),
+            ),
+            None => -1,
+        }
+    }
+
+    unsafe fn release(self) {
+        if let Some(v) = self.vtbl() {
+            (v.release)(self.0.as_ptr().cast::<c_void>());
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 struct TaskbarIcons {
     prev: HICON,
     play: HICON,
@@ -131,7 +180,7 @@ impl TaskbarIcons {
 
 struct HwndTaskbarState {
     hwnd: HWND,
-    taskbar_ptr: *mut ITaskbarList3Raw,
+    taskbar_com: Option<TaskbarCom>,
     com_initialized: bool,
     icons: Option<TaskbarIcons>,
     buttons_added: bool,
@@ -148,12 +197,9 @@ impl HwndTaskbarState {
         if let Some(icons) = self.icons.take() {
             icons.destroy();
         }
-        if !self.taskbar_ptr.is_null() {
-            let raw = self.taskbar_ptr;
-            self.taskbar_ptr = std::ptr::null_mut();
+        if let Some(com) = self.taskbar_com.take() {
             unsafe {
-                let vtbl = (*raw).vtbl;
-                ((*vtbl).release)(raw.cast::<c_void>());
+                com.release();
             }
         }
         if self.com_initialized {
@@ -212,7 +258,7 @@ impl TaskbarControls {
                 key,
                 HwndTaskbarState {
                     hwnd: hw,
-                    taskbar_ptr: std::ptr::null_mut(),
+                    taskbar_com: None,
                     com_initialized: false,
                     icons: None,
                     buttons_added: false,
@@ -296,59 +342,66 @@ impl Drop for TaskbarControls {
     }
 }
 
-fn ensure_com_and_icons(key: isize) -> Option<(*mut ITaskbarList3Raw, HWND, [THUMBBUTTON; 3])> {
+fn ensure_com_and_icons(key: isize) -> Option<(TaskbarCom, HWND, [THUMBBUTTON; 3])> {
     // Check whether COM / icons already exist without holding RefCell across CoCreateInstance.
-    let (existing_ptr, existing_icons) = TASKBAR_STATES.with(|cell| {
+    let (existing_com, existing_icons) = TASKBAR_STATES.with(|cell| {
         let map = cell.borrow();
         let st = map.get(&key)?;
-        Some((st.taskbar_ptr, st.icons))
+        Some((st.taskbar_com, st.icons))
     })?;
 
-    let mut taskbar_ptr = existing_ptr;
     let mut newly_init_com = false;
-    if taskbar_ptr.is_null() {
-        let hr_com = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
-        newly_init_com = hr_com >= 0;
-        let mut raw: *mut c_void = std::ptr::null_mut();
-        let hr_create = unsafe {
-            CoCreateInstance(
-                &CLSID_TASKBAR_LIST,
-                std::ptr::null_mut(),
-                CLSCTX_INPROC_SERVER,
-                &IID_ITASKBAR_LIST3,
-                &mut raw,
-            )
-        };
-        if hr_create < 0 || raw.is_null() {
-            if newly_init_com {
-                unsafe {
-                    CoUninitialize();
-                }
-            }
-            return None;
-        }
-        let com_obj = raw.cast::<ITaskbarList3Raw>();
-        let hr_init = unsafe { ((*(*com_obj).vtbl).hr_init)(raw) };
-        if hr_init < 0 {
-            unsafe {
-                ((*(*com_obj).vtbl).release)(raw);
+    let taskbar_com = match existing_com {
+        Some(com) => com,
+        None => {
+            let hr_com =
+                unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+            newly_init_com = hr_com >= 0;
+            let mut raw_slot = MaybeUninit::<*mut c_void>::zeroed();
+            let hr_create = unsafe {
+                CoCreateInstance(
+                    &CLSID_TASKBAR_LIST,
+                    std::ptr::null_mut(),
+                    CLSCTX_INPROC_SERVER,
+                    &IID_ITASKBAR_LIST3,
+                    raw_slot.as_mut_ptr(),
+                )
+            };
+            let created = if hr_create >= 0 {
+                NonNull::new(unsafe { raw_slot.assume_init() }.cast::<ITaskbarList3Raw>())
+                    .map(TaskbarCom)
+            } else {
+                None
+            };
+            let Some(com) = created else {
                 if newly_init_com {
-                    CoUninitialize();
+                    unsafe {
+                        CoUninitialize();
+                    }
                 }
+                return None;
+            };
+            if unsafe { com.hr_init() } < 0 {
+                unsafe {
+                    com.release();
+                    if newly_init_com {
+                        CoUninitialize();
+                    }
+                }
+                return None;
             }
-            return None;
+            com
         }
-        taskbar_ptr = com_obj;
-    }
+    };
 
     let icons = match existing_icons {
         Some(ic) => ic,
         None => match TaskbarIcons::create() {
             Some(ic) => ic,
             None => {
-                if existing_ptr.is_null() {
+                if existing_com.is_none() {
                     unsafe {
-                        ((*(*taskbar_ptr).vtbl).release)(taskbar_ptr.cast::<c_void>());
+                        taskbar_com.release();
                         if newly_init_com {
                             CoUninitialize();
                         }
@@ -366,10 +419,10 @@ fn ensure_com_and_icons(key: isize) -> Option<(*mut ITaskbarList3Raw, HWND, [THU
     let committed = TASKBAR_STATES.with(|cell| {
         let mut map = cell.borrow_mut();
         let st = map.get_mut(&key)?;
-        if st.taskbar_ptr.is_null() {
-            st.taskbar_ptr = taskbar_ptr;
+        if st.taskbar_com.is_none() {
+            st.taskbar_com = Some(taskbar_com);
             st.com_initialized = newly_init_com;
-        } else if existing_ptr.is_null() {
+        } else if existing_com.is_none() {
             leak_com = true;
         }
         if st.icons.is_none() {
@@ -377,10 +430,10 @@ fn ensure_com_and_icons(key: isize) -> Option<(*mut ITaskbarList3Raw, HWND, [THU
         } else if existing_icons.is_none() {
             leak_icons = true;
         }
-        Some((st.taskbar_ptr, st.icons?, st.hwnd, st.is_playing, st.language))
+        Some((st.taskbar_com?, st.icons?, st.hwnd, st.is_playing, st.language))
     });
     if committed.is_none() {
-        leak_com = existing_ptr.is_null();
+        leak_com = existing_com.is_none();
         leak_icons = existing_icons.is_none();
     }
     if leak_icons {
@@ -388,15 +441,15 @@ fn ensure_com_and_icons(key: isize) -> Option<(*mut ITaskbarList3Raw, HWND, [THU
     }
     if leak_com {
         unsafe {
-            ((*(*taskbar_ptr).vtbl).release)(taskbar_ptr.cast::<c_void>());
+            taskbar_com.release();
             if newly_init_com {
                 CoUninitialize();
             }
         }
     }
-    let (active_ptr, active_icons, active_hwnd, active_playing, active_lang) = committed?;
+    let (active_com, active_icons, active_hwnd, active_playing, active_lang) = committed?;
     let buttons = build_thumb_buttons(active_icons, active_playing, active_lang);
-    Some((active_ptr, active_hwnd, buttons))
+    Some((active_com, active_hwnd, buttons))
 }
 
 fn init_and_add_buttons(hwnd: HWND) {
@@ -406,17 +459,10 @@ fn init_and_add_buttons(hwnd: HWND) {
             st.buttons_added = false;
         }
     });
-    let Some((taskbar_ptr, hw, buttons)) = ensure_com_and_icons(key) else {
+    let Some((taskbar_com, hw, buttons)) = ensure_com_and_icons(key) else {
         return;
     };
-    let hr = unsafe {
-        ((*(*taskbar_ptr).vtbl).thumb_bar_add_buttons)(
-            taskbar_ptr.cast::<c_void>(),
-            hw,
-            buttons.len() as u32,
-            buttons.as_ptr(),
-        )
-    };
+    let hr = unsafe { taskbar_com.thumb_bar_add_buttons(hw, &buttons) };
     if hr >= 0 {
         TASKBAR_STATES.with(|cell| {
             if let Some(st) = cell.borrow_mut().get_mut(&key) {
@@ -430,24 +476,20 @@ fn update_buttons_for_key(key: isize) {
     let payload = TASKBAR_STATES.with(|cell| {
         let map = cell.borrow();
         let st = map.get(&key)?;
-        if !st.buttons_added || st.taskbar_ptr.is_null() {
+        if !st.buttons_added {
             return None;
         }
+        let com = st.taskbar_com?;
         let icons = st.icons?;
         Some((
-            st.taskbar_ptr,
+            com,
             st.hwnd,
             build_thumb_buttons(icons, st.is_playing, st.language),
         ))
     });
-    if let Some((taskbar_ptr, hw, buttons)) = payload {
+    if let Some((taskbar_com, hw, buttons)) = payload {
         unsafe {
-            let _ = ((*(*taskbar_ptr).vtbl).thumb_bar_update_buttons)(
-                taskbar_ptr.cast::<c_void>(),
-                hw,
-                buttons.len() as u32,
-                buttons.as_ptr(),
-            );
+            let _ = taskbar_com.thumb_bar_update_buttons(hw, &buttons);
         }
     }
 }
@@ -678,28 +720,33 @@ fn create_hicon_from_bgra(bgra: &[u8]) -> HICON {
         ..Default::default()
     };
 
-    let mut bits_ptr: *mut c_void = std::ptr::null_mut();
+    let mut bits_slot = MaybeUninit::<*mut c_void>::zeroed();
     let hbm_color: HBITMAP = unsafe {
         CreateDIBSection(
             std::ptr::null_mut(),
             &bmi,
             DIB_RGB_COLORS,
-            &mut bits_ptr,
+            bits_slot.as_mut_ptr(),
             std::ptr::null_mut(),
             0,
         )
     };
-    if hbm_color.is_null() || bits_ptr.is_null() {
+    let bits_ptr = if !hbm_color.is_null() {
+        NonNull::new(unsafe { bits_slot.assume_init() })
+    } else {
+        None
+    };
+    let Some(bits_non_null) = bits_ptr else {
         if !hbm_color.is_null() {
             unsafe {
                 let _ = DeleteObject(hbm_color);
             }
         }
         return std::ptr::null_mut();
-    }
+    };
 
     unsafe {
-        std::ptr::copy_nonoverlapping(bgra.as_ptr(), bits_ptr.cast::<u8>(), expected);
+        std::ptr::copy_nonoverlapping(bgra.as_ptr(), bits_non_null.as_ptr().cast::<u8>(), expected);
     }
 
     // 1-bit monochrome AND mask (all zeros — alpha channel drives transparency).
