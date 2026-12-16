@@ -25,16 +25,6 @@ pub struct WorkAreaPx {
     pub bottom: i32,
 }
 
-impl WorkAreaPx {
-    pub fn width(self) -> i32 {
-        (self.right - self.left).max(0)
-    }
-
-    pub fn height(self) -> i32 {
-        (self.bottom - self.top).max(0)
-    }
-}
-
 /// Validates and clamps a full-window logical size. Returns `None` if non-finite or smaller
 /// than the minimum full-window dimensions (so Miniplayer sizes are never persisted as main size).
 pub fn sanitize_window_size(size: [f32; 2]) -> Option<[f32; 2]> {
@@ -116,7 +106,7 @@ pub fn current_work_area_px(window: &Window) -> Option<WorkAreaPx> {
                             right: mi.rcWork.right,
                             bottom: mi.rcWork.bottom,
                         };
-                        if work.width() > 0 && work.height() > 0 {
+                        if work.right > work.left && work.bottom > work.top {
                             return Some(work);
                         }
                     }
