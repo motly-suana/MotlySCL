@@ -4,6 +4,7 @@
 //! Window backdrop painting and transient foreground toast rendering for [`MotlyApp`].
 
 use super::*;
+use crate::config::{AccentMode, ThemePreset};
 
 const TOAST_LIFETIME_SECS: f64 = 4.0;
 
