@@ -633,6 +633,7 @@ pub fn build_demo(ctx: &egui::Context, artwork: &mut ArtworkCache) -> Option<Dem
     });
 
     let theme_preset = match std::env::var("MOTLY_DEMO_THEME").ok().as_deref() {
+        Some("deezer") => ThemePreset::DeezerDark,
         Some("oled") => ThemePreset::OledBlack,
         Some("midnight") => ThemePreset::MidnightBlue,
         Some("nord") => ThemePreset::NordDark,
@@ -642,6 +643,8 @@ pub fn build_demo(ctx: &egui::Context, artwork: &mut ArtworkCache) -> Option<Dem
     };
     let backdrop_style = if theme_preset == ThemePreset::OledBlack {
         BackdropStyle::Oled
+    } else if theme_preset == ThemePreset::DeezerDark {
+        BackdropStyle::SolidDark
     } else {
         BackdropStyle::Kawarp
     };

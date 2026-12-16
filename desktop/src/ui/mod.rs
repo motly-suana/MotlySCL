@@ -10,6 +10,7 @@ pub mod discover_shelf;
 mod display_text;
 mod events;
 pub mod feed_view;
+pub mod glass_gl;
 pub mod icons;
 mod library_actions;
 pub mod login_view;
@@ -23,6 +24,7 @@ pub mod player_bar;
 pub mod profile_view;
 pub mod settings_view;
 pub mod sidebar;
+pub mod spring;
 pub mod theme;
 pub mod titlebar;
 pub mod wave_card;
@@ -550,9 +552,10 @@ impl MotlyApp {
             .is_some_and(|s| !s.trim().is_empty());
         let has_saved_token = config.oauth_token.is_some() || has_session_auth;
         let frameless = cfg!(target_os = "windows") && config.frameless_titlebar;
-        let initial_accent = resolve_accent(config.accent_mode, None);
         set_active_theme(config.theme_preset);
+        let initial_accent = resolve_accent(config.accent_mode, None);
         set_backdrop_effects_enabled(config.enable_backdrop_effects);
+        glass_gl::set_shader_enabled(config.enable_liquid_glass_shader);
         let imported_playlists = load_imported_playlists(&cfg_path);
         let cached_library = if has_saved_token {
             load_library_cache(&cfg_path)
@@ -1305,6 +1308,7 @@ impl MotlyApp {
         trim_os_memory: bool,
     ) {
         set_backdrop_effects_enabled(self.config.enable_backdrop_effects);
+        glass_gl::set_shader_enabled(self.config.enable_liquid_glass_shader);
         if !self.config.enable_backdrop_effects {
             self.backdrop.release_texture();
         }
@@ -1829,6 +1833,7 @@ impl NativeApp for MotlyApp {
         // byte-for-byte identical while making every shortcut a ⌘-shortcut on macOS.
         set_active_theme(self.config.theme_preset);
         set_backdrop_effects_enabled(self.config.enable_backdrop_effects);
+        glass_gl::set_shader_enabled(self.config.enable_liquid_glass_shader);
         // `⌘M` belongs to the standard Window ▸ Minimize item on macOS, so the
         // floating miniplayer uses `⇧⌘M` there to avoid an AppKit key-equivalent clash.
         let miniplayer_chord = |m: &egui::Modifiers| {

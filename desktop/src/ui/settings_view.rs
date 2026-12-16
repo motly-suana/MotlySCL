@@ -280,6 +280,20 @@ pub fn section_card(ui: &mut Ui, title: &str, subtitle: &str, add_contents: impl
     ui.add_space(14.0);
 }
 
+pub fn render_gpu_fallback_hint(ui: &mut Ui, text: &str) {
+    if !crate::ui::glass_gl::gpu_supported() {
+        ui.add_space(4.0);
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(text)
+                    .font(regular(11.5))
+                    .color(crate::ui::theme::AMBER_PREVIEW),
+            )
+            .wrap(),
+        );
+    }
+}
+
 pub fn setting_toggle_row(
     ui: &mut Ui,
     id_salt: &str,
@@ -1014,11 +1028,31 @@ fn render_appearance_tab(
                     config.theme_preset = preset;
                     if preset == ThemePreset::OledBlack {
                         config.backdrop_style = BackdropStyle::Oled;
+                    } else if preset == ThemePreset::DeezerDark
+                        && config.backdrop_style == BackdropStyle::Oled
+                    {
+                        config.backdrop_style = BackdropStyle::SolidDark;
                     }
                     action.config_changed = true;
                 }
             }
         });
+
+        card_divider(ui);
+
+        if setting_toggle_row(
+            ui,
+            "appearance_liquid_glass_shader",
+            s.perf_liquid_glass_title,
+            s.perf_liquid_glass_sub,
+            &mut config.enable_liquid_glass_shader,
+            accent,
+        ) {
+            action.features_changed = true;
+            action.trim_ram_now = !config.enable_liquid_glass_shader;
+            action.config_changed = true;
+        }
+        render_gpu_fallback_hint(ui, s.perf_liquid_glass_unsupported);
     });
 
     section_card(ui, s.backdrop_title, s.backdrop_sub, |ui| {

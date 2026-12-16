@@ -24,6 +24,8 @@ impl MotlyApp {
             let bg_painter = ctx.layer_painter(egui::LayerId::background());
             let bg_col = if self.config.backdrop_style == BackdropStyle::Oled {
                 egui::Color32::BLACK
+            } else if self.config.theme_preset == ThemePreset::DeezerDark {
+                egui::Color32::from_rgb(15, 13, 19)
             } else {
                 BG_BASE
             };
@@ -66,12 +68,24 @@ impl MotlyApp {
             }
             BackdropStyle::AmbientGlow => {
                 self.backdrop.release_texture();
-                ambient_backdrop(&bg_painter, screen, self.accent_color, brightness);
+                let glow_accent = if self.config.theme_preset == ThemePreset::DeezerDark
+                    && self.config.accent_mode == AccentMode::Dynamic
+                {
+                    egui::Color32::from_rgb(162, 56, 255)
+                } else {
+                    self.accent_color
+                };
+                ambient_backdrop(&bg_painter, screen, glow_accent, brightness);
                 false
             }
             BackdropStyle::SolidDark => {
                 self.backdrop.release_texture();
-                bg_painter.rect_filled(screen, 0.0, BG_BASE);
+                let base = if self.config.theme_preset == ThemePreset::DeezerDark {
+                    egui::Color32::from_rgb(15, 13, 19)
+                } else {
+                    BG_BASE
+                };
+                bg_painter.rect_filled(screen, 0.0, base);
                 false
             }
             BackdropStyle::Oled => {

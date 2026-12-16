@@ -154,11 +154,13 @@ pub enum ThemePreset {
     NordDark,
     RosePine,
     FlatMinimal,
+    DeezerDark,
 }
 
 impl ThemePreset {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::LiquidGlass,
+        Self::DeezerDark,
         Self::OledBlack,
         Self::MidnightBlue,
         Self::NordDark,
@@ -174,6 +176,7 @@ impl ThemePreset {
             Self::NordDark => 3,
             Self::RosePine => 4,
             Self::FlatMinimal => 5,
+            Self::DeezerDark => 6,
         }
     }
 
@@ -184,6 +187,7 @@ impl ThemePreset {
             3 => Self::NordDark,
             4 => Self::RosePine,
             5 => Self::FlatMinimal,
+            6 => Self::DeezerDark,
             _ => Self::LiquidGlass,
         }
     }
@@ -191,6 +195,7 @@ impl ThemePreset {
     pub fn label(self, lang: Language) -> &'static str {
         match (lang, self) {
             (Language::Vietnamese, Self::LiquidGlass) => "Kính mờ (Mặc định)",
+            (Language::Vietnamese, Self::DeezerDark) => "Deezer Đậm sắc nét",
             (Language::Vietnamese, Self::OledBlack) => "OLED Đen sâu",
             (Language::Vietnamese, Self::MidnightBlue) => "Xanh đêm Midnight",
             (Language::Vietnamese, Self::NordDark) => "Xám lạnh Nord",
@@ -203,12 +208,14 @@ impl ThemePreset {
             (Language::Spanish, Self::OledBlack) => "OLED Negro puro",
             (Language::Spanish, Self::FlatMinimal) => "Plano minimalista",
             (Language::ChineseSimplified, Self::LiquidGlass) => "液态玻璃",
+            (Language::ChineseSimplified, Self::DeezerDark) => "Deezer 深邃暗黑",
             (Language::ChineseSimplified, Self::OledBlack) => "OLED 纯黑",
             (Language::ChineseSimplified, Self::MidnightBlue) => "午夜深蓝",
             (Language::ChineseSimplified, Self::NordDark) => "北欧极寒 Nord",
             (Language::ChineseSimplified, Self::RosePine) => "玫瑰松 Rosé Pine",
             (Language::ChineseSimplified, Self::FlatMinimal) => "极简扁平",
             (_, Self::LiquidGlass) => "Liquid Glass",
+            (_, Self::DeezerDark) => "Deezer Dark",
             (_, Self::OledBlack) => "OLED Pitch Black",
             (_, Self::MidnightBlue) => "Midnight Navy",
             (_, Self::NordDark) => "Nord Arctic",
@@ -442,6 +449,9 @@ pub struct AppConfig {
     // Modular Performance & Feature Toggles (all default ON; disabled features stay OFF across restarts)
     #[serde(default = "default_true")]
     pub enable_backdrop_effects: bool,
+    /// Real OpenGL Liquid Glass backdrop blur & rim refraction shader (<= 2.8 MB VRAM; freed on Tray/OFF).
+    #[serde(default = "default_true")]
+    pub enable_liquid_glass_shader: bool,
     #[serde(default)]
     pub artwork_mode: ArtworkMode,
     #[serde(default = "default_true")]
@@ -482,7 +492,7 @@ pub struct AppConfig {
     pub discord_client_id: Option<String>,
 }
 
-pub const PERF_FEATURE_COUNT: usize = 17;
+pub const PERF_FEATURE_COUNT: usize = 18;
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
@@ -502,6 +512,7 @@ struct LegacyFeatureFlags {
 impl AppConfig {
     pub fn apply_ultra_lite(&mut self) {
         self.enable_backdrop_effects = false;
+        self.enable_liquid_glass_shader = false;
         self.artwork_mode = ArtworkMode::NowPlayingOnly;
         self.enable_cjk_fonts = false;
         self.enable_eq = false;
@@ -522,6 +533,7 @@ impl AppConfig {
 
     pub fn restore_all_features(&mut self) {
         self.enable_backdrop_effects = true;
+        self.enable_liquid_glass_shader = true;
         self.artwork_mode = ArtworkMode::Full;
         self.enable_cjk_fonts = true;
         self.enable_eq = true;
@@ -543,6 +555,7 @@ impl AppConfig {
     pub fn disabled_feature_count(&self) -> usize {
         [
             !self.enable_backdrop_effects,
+            !self.enable_liquid_glass_shader,
             self.artwork_mode != ArtworkMode::Full,
             !self.enable_cjk_fonts,
             !self.enable_eq,
@@ -608,6 +621,7 @@ impl Default for AppConfig {
             check_updates_on_startup: true,
             dismissed_update_tag: None,
             enable_backdrop_effects: true,
+            enable_liquid_glass_shader: true,
             artwork_mode: ArtworkMode::Full,
             enable_cjk_fonts: true,
             enable_eq: true,
@@ -1785,6 +1799,7 @@ mod tests {
         assert_eq!(recovered.oauth_session_id, None);
         // Existing legacy configs default to all features enabled
         assert!(recovered.enable_backdrop_effects);
+        assert!(recovered.enable_liquid_glass_shader);
         assert_eq!(recovered.artwork_mode, ArtworkMode::Full);
         assert!(recovered.enable_cjk_fonts);
         assert!(recovered.enable_eq);
@@ -1822,6 +1837,7 @@ mod tests {
 
         let reloaded = AppConfig::load_from(&path);
         assert!(!reloaded.enable_backdrop_effects);
+        assert!(!reloaded.enable_liquid_glass_shader);
         assert_eq!(reloaded.artwork_mode, ArtworkMode::Off);
         assert!(!reloaded.enable_cjk_fonts);
         assert!(!reloaded.enable_eq);

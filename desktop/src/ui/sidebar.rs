@@ -22,7 +22,9 @@ use crate::ui::theme::{
     anim_bool, bold, ease_in_out, ease_out_cubic, glass, lerp_color, regular, semibold, with_alpha,
     TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
-use crate::ui::widgets::{paint_artwork, paint_liquid_glass_panel, text_elided};
+use crate::ui::widgets::{
+    paint_artwork, paint_glass_tab_pill, paint_liquid_glass_panel, text_elided,
+};
 
 pub const SIDEBAR_FULL_W: f32 = 248.0;
 pub const SIDEBAR_RAIL_W: f32 = 82.0;
@@ -213,25 +215,26 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
             if !props.now_playing_open {
                 if let Some(idx) = active_top_idx {
                     let target_y = nav_start_y + idx as f32 * row_stride;
-                    let pill_y = ctx.animate_value_with_time(
-                        Id::new("motly_sidebar_nav_slide_y"),
+                    let (pill_y, pill_vel) = crate::ui::spring::spring_f32(
+                        ctx,
+                        Id::new("motly_sidebar_nav_spring_y"),
                         target_y,
-                        0.22,
+                        380.0,
+                        28.0,
+                        0.15,
                     );
+                    let stretch = (pill_vel.abs() * 0.0045).min(4.0);
                     let pill_rect = Rect::from_min_size(
-                        pos2(body.min_rect().left(), pill_y),
-                        vec2(body.available_width(), row_h),
+                        pos2(body.min_rect().left(), pill_y - stretch * 0.5),
+                        vec2(body.available_width(), row_h + stretch),
                     );
-                    body.painter().rect_filled(
+                    paint_glass_tab_pill(
+                        body.painter(),
                         pill_rect,
-                        CornerRadius::same(12),
+                        12,
+                        props.accent,
+                        panel_alpha,
                         with_alpha(Color32::WHITE, 0.11 * panel_alpha),
-                    );
-                    body.painter().rect_stroke(
-                        pill_rect,
-                        CornerRadius::same(12),
-                        Stroke::new(1.0_f32, glass(0.16 * panel_alpha)),
-                        StrokeKind::Inside,
                     );
                     let bar = Rect::from_center_size(
                         pos2(pill_rect.left() + 3.0, pill_rect.center().y),

@@ -228,6 +228,8 @@ pub fn paint_liquid_glass_panel(
     let effects = crate::ui::theme::backdrop_effects_enabled();
     let eff_radius = if theme == crate::config::ThemePreset::FlatMinimal || !effects {
         radius.min(10)
+    } else if theme == crate::config::ThemePreset::DeezerDark {
+        radius.min(14)
     } else {
         radius
     };
@@ -238,7 +240,9 @@ pub fn paint_liquid_glass_panel(
         && draw_shadow
         && !matches!(
             theme,
-            crate::config::ThemePreset::OledBlack | crate::config::ThemePreset::FlatMinimal
+            crate::config::ThemePreset::OledBlack
+                | crate::config::ThemePreset::FlatMinimal
+                | crate::config::ThemePreset::DeezerDark
         )
     {
         soft_shadow(painter, rect, r, 24.0, 0.36);
@@ -251,30 +255,54 @@ pub fn paint_liquid_glass_panel(
         painter.add(aura.as_shape(rect, cr));
     }
 
-    let (body_fill, rim_alpha, draw_refraction) = match theme {
+    if crate::ui::glass_gl::should_use_shader() {
+        let pointer = painter.ctx().input(|i| i.pointer.latest_pos());
+        let hover_intensity = if pointer.is_some_and(|p| rect.expand(48.0).contains(p)) {
+            0.85
+        } else {
+            0.30
+        };
+        let spec = crate::ui::glass_gl::GlassSurfaceSpec::for_panel(
+            r,
+            base_alpha,
+            art_tint,
+            pointer,
+            hover_intensity,
+        );
+        if crate::ui::glass_gl::paint_glass_surface(painter, rect, spec) {
+            return;
+        }
+    }
+
+    let (body_fill, rim_color, draw_refraction) = match theme {
         crate::config::ThemePreset::OledBlack => (
             Color32::from_rgba_unmultiplied(4, 4, 6, base_alpha.max(242)),
-            0.07,
+            glass(0.07),
+            false,
+        ),
+        crate::config::ThemePreset::DeezerDark => (
+            Color32::from_rgba_unmultiplied(23, 20, 30, base_alpha.max(242)),
+            Color32::from_rgba_unmultiplied(162, 56, 255, 56),
             false,
         ),
         crate::config::ThemePreset::MidnightBlue => (
             Color32::from_rgba_unmultiplied(9, 14, 28, base_alpha.max(if effects { 165 } else { 228 })),
-            0.10,
+            glass(0.10),
             effects,
         ),
         crate::config::ThemePreset::NordDark => (
             Color32::from_rgba_unmultiplied(26, 31, 42, base_alpha.max(if effects { 185 } else { 232 })),
-            0.10,
+            glass(0.10),
             false,
         ),
         crate::config::ThemePreset::RosePine => (
             Color32::from_rgba_unmultiplied(24, 20, 36, base_alpha.max(if effects { 175 } else { 230 })),
-            0.10,
+            glass(0.10),
             effects,
         ),
         crate::config::ThemePreset::FlatMinimal => (
             Color32::from_rgba_unmultiplied(16, 17, 22, base_alpha.max(225)),
-            0.08,
+            glass(0.08),
             false,
         ),
         crate::config::ThemePreset::LiquidGlass => (
@@ -284,7 +312,7 @@ pub fn paint_liquid_glass_panel(
                 18,
                 if effects { base_alpha } else { base_alpha.max(230) },
             ),
-            0.10,
+            glass(0.10),
             effects,
         ),
     };
@@ -328,7 +356,37 @@ pub fn paint_liquid_glass_panel(
     painter.rect_stroke(
         rect,
         cr,
-        Stroke::new(1.0_f32, glass(rim_alpha)),
+        Stroke::new(1.0_f32, rim_color),
+        StrokeKind::Inside,
+    );
+}
+
+/// Paints an active Liquid Glass tab pill (real GLSL refraction when enabled, 2D glass fallback otherwise).
+pub fn paint_glass_tab_pill(
+    painter: &Painter,
+    rect: Rect,
+    radius: u8,
+    accent: Color32,
+    opacity: f32,
+    fallback_fill: Color32,
+) {
+    if crate::ui::glass_gl::should_use_shader() {
+        let pointer = painter.ctx().input(|i| i.pointer.latest_pos());
+        let spec = crate::ui::glass_gl::GlassSurfaceSpec::for_tab_pill(
+            f32::from(radius),
+            accent,
+            opacity,
+            pointer,
+        );
+        if crate::ui::glass_gl::paint_glass_surface(painter, rect, spec) {
+            return;
+        }
+    }
+    painter.rect_filled(rect, CornerRadius::same(radius), fallback_fill);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(radius),
+        Stroke::new(1.0_f32, glass(0.16 * opacity)),
         StrokeKind::Inside,
     );
 }
@@ -345,6 +403,8 @@ pub fn liquid_glass_card_shapes(
     let effects = crate::ui::theme::backdrop_effects_enabled();
     let eff_radius = if theme == crate::config::ThemePreset::FlatMinimal || !effects {
         radius.min(10)
+    } else if theme == crate::config::ThemePreset::DeezerDark {
+        radius.min(12)
     } else {
         radius
     };
@@ -355,7 +415,9 @@ pub fn liquid_glass_card_shapes(
         && hover_t > 0.02
         && !matches!(
             theme,
-            crate::config::ThemePreset::OledBlack | crate::config::ThemePreset::FlatMinimal
+            crate::config::ThemePreset::OledBlack
+                | crate::config::ThemePreset::FlatMinimal
+                | crate::config::ThemePreset::DeezerDark
         )
     {
         let shadow = egui::epaint::Shadow {
@@ -371,6 +433,12 @@ pub fn liquid_glass_card_shapes(
         crate::config::ThemePreset::OledBlack => {
             Color32::from_rgba_unmultiplied(10, 10, 14, (232.0 + 14.0 * hover_t) as u8)
         }
+        crate::config::ThemePreset::DeezerDark => Color32::from_rgba_unmultiplied(
+            (30.0 + 9.0 * hover_t) as u8,
+            (26.0 + 8.0 * hover_t) as u8,
+            (40.0 + 12.0 * hover_t) as u8,
+            244,
+        ),
         crate::config::ThemePreset::MidnightBlue => {
             Color32::from_rgba_unmultiplied(15, 22, 42, (164.0 + 22.0 * hover_t) as u8)
         }
@@ -403,7 +471,9 @@ pub fn liquid_glass_card_shapes(
     if effects
         && !matches!(
             theme,
-            crate::config::ThemePreset::OledBlack | crate::config::ThemePreset::FlatMinimal
+            crate::config::ThemePreset::OledBlack
+                | crate::config::ThemePreset::FlatMinimal
+                | crate::config::ThemePreset::DeezerDark
         )
         && rect.width() > f32::from(eff_radius) * 2.5
     {
@@ -419,6 +489,9 @@ pub fn liquid_glass_card_shapes(
 
     let rim = match accent {
         Some(acc) => with_alpha(acc, 0.38 + 0.22 * hover_t),
+        None if theme == crate::config::ThemePreset::DeezerDark => {
+            Color32::from_rgba_unmultiplied(162, 56, 255, (42.0 + 48.0 * hover_t) as u8)
+        }
         None => glass(if effects { 0.11 + 0.06 * hover_t } else { 0.09 + 0.05 * hover_t }),
     };
     shapes.push(
@@ -1578,6 +1651,35 @@ pub fn layout_mode_toggle(
         ),
     ];
 
+    let target_dx = match *layout {
+        TrackLayout::List => 2.0_f32,
+        TrackLayout::Grid => 32.0_f32,
+        TrackLayout::Wave => 62.0_f32,
+    };
+    let (pill_dx, pill_vel) = crate::ui::spring::spring_f32(
+        ui.ctx(),
+        ui.id().with("motly_layout_spring_x"),
+        target_dx,
+        420.0,
+        28.0,
+        0.15,
+    );
+    let stretch = (pill_vel.abs() * 0.004).min(5.0);
+    let inner_bounds = pill_r.shrink(2.0);
+    let active_pill = Rect::from_min_size(
+        pos2(pill_r.left() + pill_dx - stretch * 0.5, pill_r.top() + 2.0),
+        vec2(28.0 + stretch, 24.0),
+    )
+    .intersect(inner_bounds);
+    paint_glass_tab_pill(
+        ui.painter(),
+        active_pill,
+        12,
+        accent,
+        1.0,
+        with_alpha(accent, 0.28),
+    );
+
     for (mode, id_key, icon_path, tip, dx) in segments {
         let seg_r = Rect::from_min_size(pos2(pill_r.left() + dx, pill_r.top() + 2.0), vec2(28.0, 24.0));
         let resp = ui
@@ -1585,10 +1687,7 @@ pub fn layout_mode_toggle(
             .on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text(tip);
         let active = *layout == mode;
-        if active {
-            ui.painter()
-                .rect_filled(seg_r, CornerRadius::same(12), with_alpha(accent, 0.28));
-        } else if resp.hovered() {
+        if !active && resp.hovered() {
             ui.painter()
                 .rect_filled(seg_r, CornerRadius::same(12), glass(0.10));
         }
