@@ -365,9 +365,7 @@ fn ensure_com_and_icons(key: isize) -> Option<(*mut ITaskbarList3Raw, HWND, [THU
     let mut leak_icons = false;
     let committed = TASKBAR_STATES.with(|cell| {
         let mut map = cell.borrow_mut();
-        let Some(st) = map.get_mut(&key) else {
-            return None;
-        };
+        let st = map.get_mut(&key)?;
         if st.taskbar_ptr.is_null() {
             st.taskbar_ptr = taskbar_ptr;
             st.com_initialized = newly_init_com;
@@ -662,20 +660,22 @@ fn create_hicon_from_bgra(bgra: &[u8]) -> HICON {
     if bgra.len() != expected {
         return std::ptr::null_mut();
     }
-    let mut bmi = BITMAPINFO::default();
-    bmi.bmiHeader = BITMAPINFOHEADER {
-        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: ICON_SIDE as i32,
-        // Negative height creates a top-down DIB matching our row-major pixel buffer.
-        biHeight: -(ICON_SIDE as i32),
-        biPlanes: 1,
-        biBitCount: 32,
-        biCompression: BI_RGB,
-        biSizeImage: 0,
-        biXPelsPerMeter: 0,
-        biYPelsPerMeter: 0,
-        biClrUsed: 0,
-        biClrImportant: 0,
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: ICON_SIDE as i32,
+            // Negative height creates a top-down DIB matching our row-major pixel buffer.
+            biHeight: -(ICON_SIDE as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            biSizeImage: 0,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        },
+        ..Default::default()
     };
 
     let mut bits_ptr: *mut c_void = std::ptr::null_mut();
@@ -786,10 +786,12 @@ mod tests {
         ] {
             let buf = render_glyph_bgra(glyph);
             assert_eq!(buf.len(), ICON_SIDE * ICON_SIDE * 4);
-            let lit = buf.chunks_exact(4).filter(|px| px[3] > 0).count();
+            let (pixels, rem) = buf.as_chunks::<4>();
+            assert!(rem.is_empty());
+            let lit = pixels.iter().filter(|px| px[3] > 0).count();
             assert!(lit > 40, "glyph should have visible pixels");
-            assert!(buf
-                .chunks_exact(4)
+            assert!(pixels
+                .iter()
                 .all(|px| px[0] == px[3] && px[1] == px[3] && px[2] == px[3]));
         }
     }
