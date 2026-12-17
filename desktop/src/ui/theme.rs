@@ -15,6 +15,7 @@ use crate::config::{AccentMode, ThemePreset};
 
 static ACTIVE_THEME: AtomicU8 = AtomicU8::new(0);
 static BACKDROP_EFFECTS_ENABLED: AtomicBool = AtomicBool::new(true);
+static FORCE_DARK_SURFACE: AtomicBool = AtomicBool::new(false);
 
 pub fn set_active_theme(preset: ThemePreset) {
     ACTIVE_THEME.store(preset.as_u8(), Ordering::Relaxed);
@@ -22,6 +23,75 @@ pub fn set_active_theme(preset: ThemePreset) {
 
 pub fn active_theme() -> ThemePreset {
     ThemePreset::from_u8(ACTIVE_THEME.load(Ordering::Relaxed))
+}
+
+/// Runs `f` with dark-cinema surface tokens forced (`is_light_theme() == false`),
+/// used by immersive dark overlays (Now Playing, Miniplayer) when the library uses Pearl Light.
+pub fn with_dark_surface<R>(f: impl FnOnce() -> R) -> R {
+    struct ResetGuard(bool);
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            FORCE_DARK_SURFACE.store(self.0, Ordering::Relaxed);
+        }
+    }
+    let prev = FORCE_DARK_SURFACE.swap(true, Ordering::Relaxed);
+    let _guard = ResetGuard(prev);
+    f()
+}
+
+/// Returns `true` when the active preset uses the luminous Apple Pearl Light palette
+/// and we are not inside a forced dark-cinema surface.
+pub fn is_light_theme() -> bool {
+    !FORCE_DARK_SURFACE.load(Ordering::Relaxed) && active_theme() == ThemePreset::ApplePearlLight
+}
+
+/// Adaptive primary foreground text color (>= 14:1 contrast in both Dark and Pearl Light).
+pub fn ui_text_primary() -> Color32 {
+    if is_light_theme() {
+        Color32::from_rgb(20, 21, 26)
+    } else {
+        TEXT_PRIMARY
+    }
+}
+
+/// Adaptive secondary text color (>= 6.5:1 contrast in Apple Pearl Light per Apple HIG).
+pub fn ui_text_secondary() -> Color32 {
+    if is_light_theme() {
+        Color32::from_rgb(78, 82, 96)
+    } else {
+        TEXT_SECONDARY
+    }
+}
+
+/// Adaptive tertiary / muted metadata color (>= 4.6:1 contrast in Apple Pearl Light).
+pub fn ui_text_muted() -> Color32 {
+    if is_light_theme() {
+        Color32::from_rgb(106, 111, 126)
+    } else {
+        TEXT_MUTED
+    }
+}
+
+/// Adaptive base window canvas color (used for SolidDark/fallback backdrops).
+pub fn ui_bg_base() -> Color32 {
+    match active_theme() {
+        ThemePreset::ApplePearlLight => Color32::from_rgb(234, 236, 242),
+        ThemePreset::AppleMusicDark => Color32::from_rgb(16, 16, 20),
+        ThemePreset::DeezerDark => Color32::from_rgb(15, 13, 19),
+        _ => BG_BASE,
+    }
+}
+
+/// Synchronizes egui's active Light/Dark `Style` with `ThemePreset` without allocating.
+pub fn sync_egui_theme(ctx: &egui::Context, preset: ThemePreset) {
+    let target = if preset == ThemePreset::ApplePearlLight {
+        egui::Theme::Light
+    } else {
+        egui::Theme::Dark
+    };
+    if ctx.theme() != target {
+        ctx.set_theme(target);
+    }
 }
 
 pub fn set_backdrop_effects_enabled(enabled: bool) {
@@ -60,7 +130,12 @@ pub const RADIUS_CARD: CornerRadius = CornerRadius::same(14);
 pub const RADIUS_ROW: CornerRadius = CornerRadius::same(11);
 
 pub fn glass(alpha: f32) -> Color32 {
-    Color32::from_white_alpha((alpha.clamp(0.0, 1.0) * 255.0).round() as u8)
+    let a = alpha.clamp(0.0, 1.0);
+    if is_light_theme() {
+        Color32::from_rgba_unmultiplied(20, 24, 36, (a * 0.62 * 255.0).round() as u8)
+    } else {
+        Color32::from_white_alpha((a * 255.0).round() as u8)
+    }
 }
 
 pub fn shade(alpha: f32) -> Color32 {
@@ -75,12 +150,12 @@ pub fn with_alpha(c: Color32, alpha: f32) -> Color32 {
 pub fn resolve_accent(mode: AccentMode, extracted: Option<Color32>) -> Color32 {
     match mode.fixed_rgb() {
         Some([r, g, b]) => Color32::from_rgb(r, g, b),
-        None => extracted.unwrap_or_else(|| {
-            if active_theme() == ThemePreset::DeezerDark {
-                Color32::from_rgb(162, 56, 255)
-            } else {
-                ACCENT
+        None => extracted.unwrap_or_else(|| match active_theme() {
+            ThemePreset::ApplePearlLight | ThemePreset::AppleMusicDark => {
+                Color32::from_rgb(250, 45, 72)
             }
+            ThemePreset::DeezerDark => Color32::from_rgb(162, 56, 255),
+            _ => ACCENT,
         }),
     }
 }
@@ -250,10 +325,62 @@ pub fn apply_theme(ctx: &egui::Context) {
     style.spacing.scroll.floating = true;
     style.spacing.scroll.floating_allocated_width = 0.0;
 
-    let style = Arc::new(style);
-    ctx.set_theme(egui::Theme::Dark);
-    ctx.set_style_of(egui::Theme::Dark, Arc::clone(&style));
-    ctx.set_style_of(egui::Theme::Light, style);
+    let dark_style = Arc::new(style.clone());
+
+    let mut light_style = style;
+    let mut light_vis = Visuals::light();
+    let light_accent = Color32::from_rgb(250, 45, 72);
+    let light_primary = Color32::from_rgb(20, 21, 26);
+    let light_secondary = Color32::from_rgb(78, 82, 96);
+    light_vis.dark_mode = false;
+    light_vis.override_text_color = Some(light_primary);
+    light_vis.weak_text_color = Some(light_secondary);
+    light_vis.panel_fill = Color32::TRANSPARENT;
+    light_vis.window_fill = Color32::from_rgba_unmultiplied(248, 249, 252, 246);
+    light_vis.faint_bg_color = Color32::from_rgba_unmultiplied(20, 24, 36, 10);
+    light_vis.extreme_bg_color = Color32::from_rgba_unmultiplied(255, 255, 255, 210);
+    light_vis.text_edit_bg_color = Some(Color32::TRANSPARENT);
+    light_vis.code_bg_color = Color32::from_rgba_unmultiplied(20, 24, 36, 14);
+    light_vis.window_corner_radius = RADIUS_PANEL;
+    light_vis.menu_corner_radius = RADIUS_CARD;
+    light_vis.window_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(20, 24, 36, 26));
+    light_vis.interact_cursor = Some(CursorIcon::PointingHand);
+    light_vis.selection.bg_fill = with_alpha(light_accent, 0.20);
+    light_vis.selection.stroke = Stroke::new(1.0_f32, light_accent);
+    light_vis.hyperlink_color = light_accent;
+    light_vis.widgets.noninteractive.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 196);
+    light_vis.widgets.noninteractive.weak_bg_fill =
+        Color32::from_rgba_unmultiplied(255, 255, 255, 160);
+    light_vis.widgets.noninteractive.bg_stroke =
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(20, 24, 36, 20));
+    light_vis.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, light_primary);
+    light_vis.widgets.noninteractive.corner_radius = RADIUS_ROW;
+    light_vis.widgets.inactive.bg_fill = Color32::from_rgba_unmultiplied(20, 24, 36, 14);
+    light_vis.widgets.inactive.weak_bg_fill = Color32::from_rgba_unmultiplied(20, 24, 36, 10);
+    light_vis.widgets.inactive.bg_stroke = Stroke::NONE;
+    light_vis.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, light_primary);
+    light_vis.widgets.inactive.corner_radius = RADIUS_ROW;
+    light_vis.widgets.hovered.bg_fill = Color32::from_rgba_unmultiplied(20, 24, 36, 24);
+    light_vis.widgets.hovered.weak_bg_fill = Color32::from_rgba_unmultiplied(20, 24, 36, 20);
+    light_vis.widgets.hovered.bg_stroke =
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(20, 24, 36, 36));
+    light_vis.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, light_primary);
+    light_vis.widgets.hovered.corner_radius = RADIUS_ROW;
+    light_vis.widgets.hovered.expansion = 0.0;
+    light_vis.widgets.active.bg_fill = light_accent;
+    light_vis.widgets.active.weak_bg_fill = light_accent;
+    light_vis.widgets.active.bg_stroke = Stroke::NONE;
+    light_vis.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    light_vis.widgets.active.corner_radius = RADIUS_ROW;
+    light_vis.widgets.active.expansion = 0.0;
+    light_vis.widgets.open.bg_fill = Color32::from_rgba_unmultiplied(20, 24, 36, 22);
+    light_vis.widgets.open.weak_bg_fill = Color32::from_rgba_unmultiplied(20, 24, 36, 22);
+    light_vis.widgets.open.corner_radius = RADIUS_ROW;
+    light_style.visuals = light_vis;
+
+    ctx.set_style_of(egui::Theme::Dark, dark_style);
+    ctx.set_style_of(egui::Theme::Light, Arc::new(light_style));
+    sync_egui_theme(ctx, active_theme());
 }
 
 fn insert_deduped_font(

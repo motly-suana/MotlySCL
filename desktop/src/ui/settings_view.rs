@@ -28,7 +28,7 @@ use crate::ui::icons::{paint_brand_mark, paint_lucide, LUCIDE_REFRESH, LUCIDE_SP
 use crate::ui::login_view::{render_account_login_card, LoginViewProps};
 use crate::ui::performance_view::render_performance_tab;
 use crate::ui::theme::{
-    bold, glass, regular, semibold, with_alpha, ACCENT, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    bold, glass, regular, semibold, with_alpha, ACCENT, ui_text_muted, ui_text_primary, ui_text_secondary,
 };
 use crate::ui::widgets::{
     card_divider, chip_toggle, liquid_glass_card_frame, pill_button, toggle_switch,
@@ -114,14 +114,14 @@ pub fn render_settings_view(ui: &mut Ui, props: SettingsViewProps<'_>) -> Settin
         ui.label(
             egui::RichText::new(s.settings_title)
                 .font(bold(24.0))
-                .color(TEXT_PRIMARY),
+                .color(ui_text_primary()),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             egui::ComboBox::from_id_salt("settings_lang_quick")
                 .selected_text(
                     egui::RichText::new(props.config.language.native_name())
                         .font(semibold(12.5))
-                        .color(TEXT_PRIMARY),
+                        .color(ui_text_primary()),
                 )
                 .width(126.0)
                 .show_ui(ui, |ui| {
@@ -260,7 +260,7 @@ pub fn section_card(ui: &mut Ui, title: &str, subtitle: &str, add_contents: impl
             ui.label(
                 egui::RichText::new(title)
                     .font(semibold(15.5))
-                    .color(TEXT_PRIMARY),
+                    .color(ui_text_primary()),
             );
             if !subtitle.is_empty() {
                 ui.add_space(2.0);
@@ -268,7 +268,7 @@ pub fn section_card(ui: &mut Ui, title: &str, subtitle: &str, add_contents: impl
                     egui::Label::new(
                         egui::RichText::new(subtitle)
                             .font(regular(12.5))
-                            .color(TEXT_SECONDARY),
+                            .color(ui_text_secondary()),
                     )
                     .wrap(),
                 );
@@ -312,7 +312,7 @@ pub fn setting_toggle_row(
                 egui::Label::new(
                     egui::RichText::new(title)
                         .font(semibold(13.5))
-                        .color(TEXT_PRIMARY),
+                        .color(ui_text_primary()),
                 )
                 .wrap(),
             );
@@ -322,7 +322,7 @@ pub fn setting_toggle_row(
                     egui::Label::new(
                         egui::RichText::new(subtitle)
                             .font(regular(12.0))
-                            .color(TEXT_SECONDARY),
+                            .color(ui_text_secondary()),
                     )
                     .wrap(),
                 );
@@ -387,7 +387,7 @@ fn render_audio_tab(
                 LUCIDE_REFRESH,
                 r.center(),
                 15.0,
-                TEXT_PRIMARY,
+                ui_text_primary(),
             );
             if resp.clicked() {
                 action.refresh_devices = true;
@@ -404,12 +404,12 @@ fn render_audio_tab(
                     LUCIDE_SPEAKER,
                     ir.center(),
                     14.0,
-                    TEXT_MUTED,
+                    ui_text_muted(),
                 );
                 ui.label(
                     egui::RichText::new(s.default_endpoint_note)
                         .font(regular(12.0))
-                        .color(TEXT_MUTED),
+                        .color(ui_text_muted()),
                 );
             });
         }
@@ -449,7 +449,7 @@ fn render_audio_tab(
                 ui.label(
                     egui::RichText::new(playback_speed_label(lang, config.playback_speed))
                         .font(semibold(13.5))
-                        .color(TEXT_PRIMARY),
+                        .color(ui_text_primary()),
                 );
                 for &preset in &[0.75f32, 1.0, 1.25, 1.5, 2.0] {
                     let active = (config.playback_speed - preset).abs() < 0.01;
@@ -502,7 +502,7 @@ fn render_audio_tab(
                 ui.label(
                     egui::RichText::new(pitch_title)
                         .font(semibold(13.5))
-                        .color(TEXT_PRIMARY),
+                        .color(ui_text_primary()),
                 );
                 for &semi in &[-4.0f32, -2.0, 0.0, 2.0, 4.0] {
                     let active = (config.playback_pitch - semi).abs() < 0.05;
@@ -582,7 +582,7 @@ fn render_audio_tab(
                 egui::Label::new(
                     egui::RichText::new(mode_desc)
                         .font(regular(12.0))
-                        .color(TEXT_SECONDARY),
+                        .color(ui_text_secondary()),
                 )
                 .wrap(),
             );
@@ -597,7 +597,7 @@ fn render_audio_tab(
                             config.transition_secs,
                         ))
                         .font(semibold(13.5))
-                        .color(TEXT_PRIMARY),
+                        .color(ui_text_primary()),
                     );
                     for &preset in &[3.0f32, 5.0, 8.0] {
                         let active = (config.transition_secs - preset).abs() < 0.05;
@@ -645,7 +645,7 @@ fn render_equalizer_tab(
             ui.label(
                 egui::RichText::new(s.eq_enable)
                     .font(semibold(13.5))
-                    .color(TEXT_PRIMARY),
+                    .color(ui_text_primary()),
             );
             if toggle_switch(ui, "eq_enabled", &mut config.eq_enabled, accent) {
                 action.eq_changed = true;
@@ -655,7 +655,7 @@ fn render_equalizer_tab(
             ui.label(
                 egui::RichText::new(s.eq_anti_clip)
                     .font(regular(13.0))
-                    .color(TEXT_SECONDARY),
+                    .color(ui_text_secondary()),
             );
             if toggle_switch(ui, "eq_noclip", &mut config.eq_no_clip, accent) {
                 action.eq_changed = true;
@@ -687,13 +687,13 @@ fn render_equalizer_tab(
             ui.label(
                 egui::RichText::new(s.eq_custom_presets)
                     .font(semibold(12.5))
-                    .color(TEXT_SECONDARY),
+                    .color(ui_text_secondary()),
             );
             if config.custom_eq_presets.is_empty() {
                 ui.label(
                     egui::RichText::new(s.eq_preset_name_ph)
                         .font(regular(12.0))
-                        .color(TEXT_MUTED),
+                        .color(ui_text_muted()),
                 );
             }
         });
@@ -704,7 +704,7 @@ fn render_equalizer_tab(
             ui.add(
                 egui::TextEdit::singleline(eq_preset_name)
                     .hint_text(s.eq_preset_name_ph)
-                    .text_color(TEXT_PRIMARY)
+                    .text_color(ui_text_primary())
                     .desired_width(160.0)
                     .margin(egui::Margin::symmetric(10, 5))
                     .font(egui::TextStyle::Small),
@@ -757,7 +757,7 @@ fn render_equalizer_tab(
                             egui::Button::new(
                                 egui::RichText::new("×")
                                     .font(regular(12.0))
-                                    .color(TEXT_MUTED),
+                                    .color(ui_text_muted()),
                             )
                             .small(),
                         )
@@ -817,7 +817,7 @@ fn render_equalizer_tab(
         let curve_col = if config.eq_enabled {
             accent
         } else {
-            TEXT_MUTED
+            ui_text_muted()
         };
         let steps = 72;
         let mut pts = Vec::with_capacity(steps + 1);
@@ -905,7 +905,7 @@ fn render_equalizer_tab(
                 let active_fill = if config.eq_enabled {
                     accent
                 } else {
-                    TEXT_MUTED
+                    ui_text_muted()
                 };
                 let fill_rect = Rect::from_min_max(
                     pos2(rail.left(), knob_y.min(mid_y)),
@@ -913,19 +913,27 @@ fn render_equalizer_tab(
                 );
                 ui.painter()
                     .rect_filled(fill_rect, CornerRadius::same(2), active_fill);
+                let knob_r = if resp.hovered() || resp.dragged() {
+                    7.0
+                } else {
+                    5.5
+                };
                 ui.painter().circle_filled(
                     pos2(col_x, knob_y),
-                    if resp.hovered() || resp.dragged() {
-                        7.0
-                    } else {
-                        5.5
-                    },
+                    knob_r,
                     if config.eq_enabled {
                         Color32::WHITE
                     } else {
-                        TEXT_SECONDARY
+                        ui_text_secondary()
                     },
                 );
+                if config.eq_enabled && crate::ui::theme::is_light_theme() {
+                    ui.painter().circle_stroke(
+                        pos2(col_x, knob_y),
+                        knob_r,
+                        Stroke::new(1.25_f32, with_alpha(accent, 0.85)),
+                    );
+                }
 
                 // dB readout top, frequency bottom
                 ui.painter().text(
@@ -938,9 +946,9 @@ fn render_equalizer_tab(
                     },
                     regular(10.5),
                     if gain.abs() > 0.05 && config.eq_enabled {
-                        TEXT_PRIMARY
+                        ui_text_primary()
                     } else {
-                        TEXT_MUTED
+                        ui_text_muted()
                     },
                 );
                 ui.painter().text(
@@ -948,7 +956,7 @@ fn render_equalizer_tab(
                     Align2::CENTER_CENTER,
                     BAND_LABELS[i],
                     semibold(11.0),
-                    TEXT_SECONDARY,
+                    ui_text_secondary(),
                 );
             }
         };
@@ -1112,7 +1120,7 @@ fn render_appearance_tab(
                 (config.bg_brightness * 100.0).round() as i32,
             ))
             .font(semibold(13.0))
-            .color(TEXT_PRIMARY),
+            .color(ui_text_primary()),
         );
         ui.add_space(4.0);
         ui.style_mut().spacing.slider_width = (ui.available_width() - 8.0).max(160.0);
@@ -1190,12 +1198,12 @@ fn render_storage_tab(
                 ui.label(
                     egui::RichText::new(cache_used_label(lang, mb, cache_tracks))
                         .font(semibold(15.0))
-                        .color(TEXT_PRIMARY),
+                        .color(ui_text_primary()),
                 );
                 ui.label(
                     egui::RichText::new(cache_folder_label(lang, cache_path))
                         .font(regular(12.0))
-                        .color(TEXT_MUTED),
+                        .color(ui_text_muted()),
                 );
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1209,7 +1217,7 @@ fn render_storage_tab(
         ui.label(
             egui::RichText::new(s.cache_limit_title)
                 .font(semibold(13.0))
-                .color(TEXT_PRIMARY),
+                .color(ui_text_primary()),
         );
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
@@ -1269,11 +1277,11 @@ fn framed_text_input(
             .id(tid)
             .frame(false)
             .font(regular(13.0))
-            .text_color(TEXT_PRIMARY)
+            .text_color(ui_text_primary())
             .hint_text(
                 egui::RichText::new(hint)
                     .font(regular(13.0))
-                    .color(TEXT_SECONDARY),
+                    .color(ui_text_secondary()),
             ),
     );
     if click.clicked() {
@@ -1307,7 +1315,7 @@ fn render_discord_card(
         ui.label(
             egui::RichText::new(s.discord_appid_label)
                 .font(regular(12.0))
-                .color(TEXT_MUTED),
+                .color(ui_text_muted()),
         );
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
@@ -1423,12 +1431,12 @@ fn render_about_tab(
                 ui.label(
                     egui::RichText::new(format!("MotlySCL v{}", env!("CARGO_PKG_VERSION")))
                         .font(bold(18.0))
-                        .color(TEXT_PRIMARY),
+                        .color(ui_text_primary()),
                 );
                 ui.label(
                     egui::RichText::new(s.about_desc)
                         .font(regular(13.0))
-                        .color(TEXT_SECONDARY),
+                        .color(ui_text_secondary()),
                 );
             });
         });
@@ -1436,29 +1444,29 @@ fn render_about_tab(
         ui.label(
             egui::RichText::new(s.about_engine)
                 .font(regular(12.5))
-                .color(TEXT_SECONDARY),
+                .color(ui_text_secondary()),
         );
         ui.add_space(8.0);
         ui.label(
             egui::RichText::new(format!("{} {cfg_path}", s.about_config_prefix))
                 .font(regular(12.0))
-                .color(TEXT_MUTED),
+                .color(ui_text_muted()),
         );
         ui.label(
             egui::RichText::new(format!("{} {cache_path}", s.about_cache_prefix))
                 .font(regular(12.0))
-                .color(TEXT_MUTED),
+                .color(ui_text_muted()),
         );
         ui.label(
             egui::RichText::new(format!("{}   {crash_log_path}", s.about_crash_prefix))
                 .font(regular(12.0))
-                .color(TEXT_MUTED),
+                .color(ui_text_muted()),
         );
         ui.add_space(10.0);
         ui.label(
             egui::RichText::new(s.about_license)
                 .font(regular(12.0))
-                .color(TEXT_MUTED),
+                .color(ui_text_muted()),
         );
         ui.add_space(12.0);
         ui.horizontal_wrapped(|ui| {
@@ -1516,7 +1524,7 @@ fn render_about_tab(
                 ui.label(
                     egui::RichText::new(msg)
                         .font(regular(12.5))
-                        .color(TEXT_SECONDARY),
+                        .color(ui_text_secondary()),
                 );
             }
         });
@@ -1524,7 +1532,7 @@ fn render_about_tab(
         ui.label(
             egui::RichText::new(update_channel_hint(lang, install_channel))
                 .font(regular(11.5))
-                .color(TEXT_MUTED),
+                .color(ui_text_muted()),
         );
     });
 }

@@ -27,8 +27,8 @@ use crate::ui::icons::{
 use crate::ui::player_bar::PLAYER_BAR_HEIGHT;
 use crate::ui::settings_view::setting_toggle_row;
 use crate::ui::theme::{
-    bold, format_duration_secs, glass, regular, semibold, with_alpha, GREEN_GO, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY,
+    bold, format_duration_secs, glass, regular, semibold, with_alpha, GREEN_GO, ui_text_muted,
+    ui_text_primary, ui_text_secondary,
 };
 use crate::ui::titlebar::TITLEBAR_HEIGHT;
 use crate::ui::widgets::{
@@ -93,7 +93,7 @@ pub fn render_quick_audio_popover(
                     ui.label(
                         egui::RichText::new(s.quick_audio_title)
                             .font(bold(15.0))
-                            .color(TEXT_PRIMARY),
+                            .color(ui_text_primary()),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let (xr, xresp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
@@ -107,7 +107,7 @@ pub fn render_quick_audio_popover(
                             LUCIDE_X,
                             xr.center(),
                             14.0,
-                            TEXT_SECONDARY,
+                            ui_text_secondary(),
                         );
                         if xresp.clicked() {
                             act.close = true;
@@ -126,7 +126,7 @@ pub fn render_quick_audio_popover(
                             ui.label(
                                 egui::RichText::new(s.transition_card_title)
                                     .font(semibold(12.5))
-                                    .color(TEXT_SECONDARY),
+                                    .color(ui_text_secondary()),
                             );
                             ui.add_space(4.0);
                             ui.horizontal_wrapped(|ui| {
@@ -270,7 +270,7 @@ pub fn render_quick_audio_popover(
                             ui.label(
                                 egui::RichText::new(s.sleep_timer_title)
                                     .font(semibold(12.5))
-                                    .color(TEXT_SECONDARY),
+                                    .color(ui_text_secondary()),
                             );
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -346,7 +346,7 @@ pub fn render_quick_audio_popover(
                                 ui.label(
                                     egui::RichText::new(s.ab_loop_title)
                                         .font(semibold(12.5))
-                                        .color(TEXT_SECONDARY),
+                                        .color(ui_text_secondary()),
                                 );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -539,7 +539,7 @@ pub fn render_queue_drawer(ctx: &egui::Context, props: QueueDrawerProps<'_>) -> 
                         LUCIDE_X,
                         xr.center(),
                         14.0,
-                        TEXT_SECONDARY,
+                        ui_text_secondary(),
                     );
                     if xresp.clicked() {
                         act.close = true;
@@ -561,7 +561,7 @@ pub fn render_queue_drawer(ctx: &egui::Context, props: QueueDrawerProps<'_>) -> 
                                 LUCIDE_TRASH,
                                 cr.center(),
                                 13.5,
-                                TEXT_SECONDARY,
+                                ui_text_secondary(),
                             );
                             if cresp.clicked() {
                                 act.clear_recent_history = true;
@@ -582,7 +582,7 @@ pub fn render_queue_drawer(ctx: &egui::Context, props: QueueDrawerProps<'_>) -> 
                             LUCIDE_TRASH,
                             cr.center(),
                             13.5,
-                            TEXT_SECONDARY,
+                            ui_text_secondary(),
                         );
                         if cresp.clicked() {
                             act.clear_queue = true;
@@ -602,7 +602,7 @@ pub fn render_queue_drawer(ctx: &egui::Context, props: QueueDrawerProps<'_>) -> 
                             LUCIDE_SHUFFLE,
                             sr.center(),
                             13.5,
-                            TEXT_SECONDARY,
+                            ui_text_secondary(),
                         );
                         if sresp.clicked() {
                             act.shuffle_queue = true;
@@ -775,7 +775,7 @@ pub fn render_shortcuts_modal(
                 ui.label(
                     egui::RichText::new(s.shortcuts_title)
                         .font(bold(17.0))
-                        .color(TEXT_PRIMARY),
+                        .color(ui_text_primary()),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let (xr, xresp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
@@ -789,7 +789,7 @@ pub fn render_shortcuts_modal(
                         LUCIDE_X,
                         xr.center(),
                         14.0,
-                        TEXT_SECONDARY,
+                        ui_text_secondary(),
                     );
                     if xresp.clicked() {
                         close = true;
@@ -891,7 +891,7 @@ pub fn render_shortcuts_modal(
                     ui.label(
                         egui::RichText::new(*desc)
                             .font(regular(12.5))
-                            .color(TEXT_PRIMARY),
+                            .color(ui_text_primary()),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let key_box = ui.painter().layout_no_wrap(
@@ -977,7 +977,7 @@ pub fn render_cast_popover(
                     ui.label(
                         egui::RichText::new(s.cast_popover_title)
                             .font(bold(15.0))
-                            .color(TEXT_PRIMARY),
+                            .color(ui_text_primary()),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let (xr, xresp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
@@ -991,7 +991,7 @@ pub fn render_cast_popover(
                             LUCIDE_X,
                             xr.center(),
                             14.0,
-                            TEXT_SECONDARY,
+                            ui_text_secondary(),
                         );
                         if xresp.clicked() {
                             act.close = true;
@@ -1013,7 +1013,7 @@ pub fn render_cast_popover(
                                 LUCIDE_REFRESH,
                                 rr.center(),
                                 13.5,
-                                TEXT_SECONDARY,
+                                ui_text_secondary(),
                             );
                         }
                         if rresp.clicked() && !props.scanning {
@@ -1045,7 +1045,7 @@ pub fn render_cast_popover(
                         StrokeKind::Inside,
                     );
                 }
-                let icon_col = if local_active { GREEN_GO } else { TEXT_PRIMARY };
+                let icon_col = if local_active { GREEN_GO } else { ui_text_primary() };
                 paint_lucide(
                     ui.ctx(),
                     ui.painter(),
@@ -1057,22 +1057,22 @@ pub fn render_cast_popover(
                 let title_g = ui.painter().layout_no_wrap(
                     s.cast_this_computer.to_string(),
                     semibold(13.0),
-                    if local_active { GREEN_GO } else { TEXT_PRIMARY },
+                    if local_active { GREEN_GO } else { ui_text_primary() },
                 );
                 ui.painter().galley(
                     pos2(local_rect.left() + 38.0, local_rect.top() + 8.0),
                     title_g,
-                    if local_active { GREEN_GO } else { TEXT_PRIMARY },
+                    if local_active { GREEN_GO } else { ui_text_primary() },
                 );
                 let sub_g = ui.painter().layout_no_wrap(
                     s.cast_this_computer_sub.to_string(),
                     regular(11.0),
-                    TEXT_MUTED,
+                    ui_text_muted(),
                 );
                 ui.painter().galley(
                     pos2(local_rect.left() + 38.0, local_rect.top() + 25.0),
                     sub_g,
-                    TEXT_MUTED,
+                    ui_text_muted(),
                 );
                 if local_active {
                     paint_lucide(
@@ -1093,7 +1093,7 @@ pub fn render_cast_popover(
                     ui.label(
                         egui::RichText::new(s.cast_speakers_heading)
                             .font(semibold(12.0))
-                            .color(TEXT_SECONDARY),
+                            .color(ui_text_secondary()),
                     );
                     if props.scanning {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1121,7 +1121,7 @@ pub fn render_cast_popover(
                                         s.cast_empty_label
                                     })
                                     .font(regular(12.0))
-                                    .color(TEXT_MUTED),
+                                    .color(ui_text_muted()),
                                 )
                                 .wrap(),
                             );
@@ -1165,7 +1165,7 @@ pub fn render_cast_popover(
                                 }
 
                                 let badge_w = 42.0;
-                                let name_col = if is_conn { GREEN_GO } else { TEXT_PRIMARY };
+                                let name_col = if is_conn { GREEN_GO } else { ui_text_primary() };
                                 let max_name_w = (dr.width() - badge_w - 48.0).max(80.0);
                                 text_elided(
                                     ui,
@@ -1190,7 +1190,7 @@ pub fn render_cast_popover(
                                     pos2(dr.left() + 12.0, dr.top() + 27.0),
                                     &sub_str,
                                     regular(11.0),
-                                    TEXT_MUTED,
+                                    ui_text_muted(),
                                     max_name_w,
                                 );
 
@@ -1232,7 +1232,7 @@ pub fn render_cast_popover(
                                 egui::Label::new(
                                     egui::RichText::new(s.cast_local_suspended_note)
                                         .font(regular(11.0))
-                                        .color(TEXT_MUTED),
+                                        .color(ui_text_muted()),
                                 )
                                 .wrap(),
                             );
@@ -1376,7 +1376,7 @@ fn paint_row_circle_icon(
     } else if hovered {
         ui.painter().circle_filled(center, 10.0, glass(0.14));
     }
-    let fg = active_accent.unwrap_or(if hovered { hover_color } else { TEXT_MUTED });
+    let fg = active_accent.unwrap_or(if hovered { hover_color } else { ui_text_muted() });
     paint_lucide(ui.ctx(), ui.painter(), icon, center, 12.5, fg);
 }
 
@@ -1428,7 +1428,7 @@ pub fn render_bookmarks_popover(
                 ui.label(
                     egui::RichText::new(s.bookmarks_title)
                         .font(bold(15.0))
-                        .color(TEXT_PRIMARY),
+                        .color(ui_text_primary()),
                 );
                 if !props.bookmarks.is_empty() {
                     ui.label(
@@ -1443,7 +1443,7 @@ pub fn render_bookmarks_popover(
                         26.0,
                         LUCIDE_X,
                         14.0,
-                        TEXT_SECONDARY,
+                        ui_text_secondary(),
                         0.14,
                         None,
                     ) {
@@ -1459,7 +1459,7 @@ pub fn render_bookmarks_popover(
                 title_r.min,
                 props.track_title,
                 regular(11.5),
-                TEXT_MUTED,
+                ui_text_muted(),
                 inner_w,
             );
             ui.add_space(6.0);
@@ -1543,7 +1543,7 @@ pub fn render_bookmarks_popover(
                             24.0,
                             LUCIDE_TRASH,
                             13.0,
-                            TEXT_SECONDARY,
+                            ui_text_secondary(),
                             0.12,
                             Some(s.bookmarks_clear_btn),
                         ) {
@@ -1586,7 +1586,7 @@ pub fn render_bookmarks_popover(
                                 24.0,
                                 LUCIDE_COPY,
                                 13.0,
-                                TEXT_SECONDARY,
+                                ui_text_secondary(),
                                 0.12,
                                 Some(s.bookmarks_copy_btn),
                             ) {
@@ -1616,7 +1616,7 @@ pub fn render_bookmarks_popover(
                             egui::Label::new(
                                 egui::RichText::new(s.bookmarks_empty)
                                     .font(regular(12.0))
-                                    .color(TEXT_MUTED),
+                                    .color(ui_text_muted()),
                             )
                             .wrap(),
                         );
@@ -1668,7 +1668,7 @@ pub fn render_bookmarks_popover(
                                     24.0,
                                     LUCIDE_X,
                                     12.5,
-                                    TEXT_SECONDARY,
+                                    ui_text_secondary(),
                                     0.14,
                                     None,
                                 );
@@ -1778,9 +1778,9 @@ pub fn render_bookmarks_popover(
                                 regular(12.5)
                             },
                             if is_active || seek_resp.hovered() {
-                                TEXT_PRIMARY
+                                ui_text_primary()
                             } else {
-                                TEXT_SECONDARY
+                                ui_text_secondary()
                             },
                             lbl_w,
                         );
@@ -1810,7 +1810,7 @@ pub fn render_bookmarks_popover(
                                 LUCIDE_REPEAT,
                                 loop_resp.hovered(),
                                 is_looping.then_some(props.accent),
-                                TEXT_PRIMARY,
+                                ui_text_primary(),
                             );
                             if loop_resp.clicked() {
                                 act.toggle_loop_range = Some((start_s, end_s));
@@ -1824,7 +1824,7 @@ pub fn render_bookmarks_popover(
                             LUCIDE_EDIT,
                             edit_resp.hovered(),
                             None,
-                            TEXT_PRIMARY,
+                            ui_text_primary(),
                         );
                         paint_row_circle_icon(
                             ui,

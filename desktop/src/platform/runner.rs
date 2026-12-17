@@ -93,6 +93,7 @@ pub type AppFactory = Box<
 struct GlState {
     gl_context: Option<PossiblyCurrentContext>,
     gl_surface: Surface<WindowSurface>,
+    surface_size: (u32, u32),
     gl: Arc<glow::Context>,
     window: Window,
 }
@@ -218,12 +219,13 @@ impl GlState {
         Ok(Self {
             gl_context: Some(gl_context),
             gl_surface,
+            surface_size: (w_px.max(1), h_px.max(1)),
             gl,
             window,
         })
     }
 
-    fn resize(&self, physical_size: winit::dpi::PhysicalSize<u32>) {
+    fn resize(&mut self, physical_size: winit::dpi::PhysicalSize<u32>) {
         if physical_size.width == 0 || physical_size.height == 0 {
             return;
         }
@@ -231,6 +233,42 @@ impl GlState {
             let w = NonZeroU32::new(physical_size.width).unwrap();
             let h = NonZeroU32::new(physical_size.height).unwrap();
             self.gl_surface.resize(ctx, w, h);
+            self.surface_size = (physical_size.width, physical_size.height);
+        }
+    }
+
+    fn ensure_surface_size(&mut self, physical_size: winit::dpi::PhysicalSize<u32>) {
+        if physical_size.width == 0 || physical_size.height == 0 {
+            return;
+        }
+        if self.surface_size != (physical_size.width, physical_size.height) {
+            self.resize(physical_size);
+        }
+    }
+
+    /// Shrinks the OpenGL swapchain backbuffer to 1×1, unbinds all GPU state, and waits for
+    /// `gl.finish()` so WDDM / Intel / NVIDIA / AMD / Mesa drivers immediately release
+    /// full-screen backbuffers & deleted texture/FBO/shader allocations when hidden in Tray.
+    fn shrink_surface_for_sleep(&mut self) {
+        if let Some(ref ctx) = self.gl_context {
+            if self.surface_size != (1, 1) {
+                let one = NonZeroU32::MIN;
+                self.gl_surface.resize(ctx, one, one);
+                self.surface_size = (1, 1);
+            }
+            unsafe {
+                self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+                self.gl.viewport(0, 0, 1, 1);
+                self.gl.active_texture(glow::TEXTURE1);
+                self.gl.bind_texture(glow::TEXTURE_2D, None);
+                self.gl.active_texture(glow::TEXTURE0);
+                self.gl.bind_texture(glow::TEXTURE_2D, None);
+                self.gl.bind_vertex_array(None);
+                self.gl.bind_buffer(glow::ARRAY_BUFFER, None);
+                self.gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None);
+                self.gl.use_program(None);
+                self.gl.finish();
+            }
         }
     }
 
@@ -344,9 +382,8 @@ impl MotlyRunner {
         for id in delta.free {
             st.painter.free_texture(id);
         }
-        unsafe {
-            st.gl_state.gl.flush();
-        }
+        let _ = crate::ui::glass_gl::release_gpu_resources(&st.gl_state.gl);
+        st.gl_state.shrink_surface_for_sleep();
         crate::platform::trim_process_memory();
     }
 
@@ -376,9 +413,13 @@ impl MotlyRunner {
         #[cfg(not(target_os = "windows"))]
         st.gl_state.window.set_visible(false);
         st.app.on_hide_to_tray(&st.egui_ctx, &st.gl_state.window);
-        crate::ui::glass_gl::release_fbo_resources(&st.gl_state.gl);
         Self::flush_and_trim_working_set(st);
-        let settle_at = Instant::now() + IDLE_SETTLE_TRIM_DELAY;
+        let settle_delay = if st.app.is_background_playback_active() {
+            Duration::from_secs(5)
+        } else {
+            IDLE_SETTLE_TRIM_DELAY
+        };
+        let settle_at = Instant::now() + settle_delay;
         st.idle_settle_trim_at = Some(settle_at);
         event_loop.set_control_flow(ControlFlow::WaitUntil(settle_at));
     }
@@ -401,9 +442,13 @@ impl MotlyRunner {
         // Release GPU textures, heavy CJK fonts, and trim working set while keeping
         // the Taskbar button intact and routing track changes via HeadlessController.
         st.app.on_minimize_to_taskbar(&st.egui_ctx);
-        crate::ui::glass_gl::release_fbo_resources(&st.gl_state.gl);
         Self::flush_and_trim_working_set(st);
-        let settle_at = Instant::now() + IDLE_SETTLE_TRIM_DELAY;
+        let settle_delay = if st.app.is_background_playback_active() {
+            Duration::from_secs(5)
+        } else {
+            IDLE_SETTLE_TRIM_DELAY
+        };
+        let settle_at = Instant::now() + settle_delay;
         st.idle_settle_trim_at = Some(settle_at);
         event_loop.set_control_flow(ControlFlow::WaitUntil(settle_at));
     }
@@ -433,6 +478,7 @@ impl MotlyRunner {
         st.idle_settle_trim_at = None;
         hidden.store(false, Ordering::Release);
         st.app.on_restore_from_minimize();
+        st.gl_state.ensure_surface_size(st.gl_state.window.inner_size());
         Self::raise_window_to_front(&st.gl_state.window);
         let now = Instant::now();
         st.next_repaint = Some(now);
@@ -470,6 +516,7 @@ impl MotlyRunner {
             Self::raise_window_to_front(&st.gl_state.window);
         }
         st.app.on_restore_from_tray();
+        st.gl_state.ensure_surface_size(st.gl_state.window.inner_size());
         let now = Instant::now();
         st.next_repaint = Some(now);
         st.redraw_queued_at = Some(now);
@@ -719,10 +766,11 @@ impl MotlyRunner {
 
         let dims: [u32; 2] = win.inner_size().into();
         if !st.occluded && dims[0] > 0 && dims[1] > 0 && win.is_minimized() != Some(true) {
+            st.gl_state.ensure_surface_size(win.inner_size());
             if crate::ui::glass_gl::should_use_shader() {
                 let _ = crate::ui::glass_gl::begin_frame();
-            } else {
-                crate::ui::glass_gl::release_fbo_resources_if_allocated(&st.gl_state.gl);
+            } else if crate::ui::glass_gl::release_gpu_resources_if_allocated(&st.gl_state.gl) {
+                crate::platform::trim_process_memory();
             }
             let clipped = st.egui_ctx.tessellate(shapes, pixels_per_point);
             st.painter.clear(dims, [0.03, 0.03, 0.05, 1.0]);
@@ -1120,9 +1168,10 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
                 let now = Instant::now();
                 if now >= trim_at {
                     st.idle_settle_trim_at = None;
-                    if !st.app.is_background_playback_active() {
-                        crate::platform::trim_process_memory();
+                    unsafe {
+                        st.gl_state.gl.finish();
                     }
+                    crate::platform::trim_process_memory();
                     event_loop.set_control_flow(ControlFlow::Wait);
                 } else {
                     event_loop.set_control_flow(ControlFlow::WaitUntil(trim_at));

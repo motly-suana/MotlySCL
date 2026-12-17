@@ -8,18 +8,19 @@
 //!   and Settings pages — and hides the search bar completely when Now Playing is open.
 
 use egui::{
-    pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, Id, Margin, Rect, ScrollArea, Sense,
-    Stroke, StrokeKind, Ui, Vec2,
+    pos2, vec2, Color32, CornerRadius, CursorIcon, Id, Margin, Rect, ScrollArea, Sense, Stroke,
+    StrokeKind, Ui, Vec2,
 };
 
 use crate::api::lyrics::TrackLyrics;
 use crate::api::made_for_you::{build_discover_shelves, DiscoverShelf, MadeForYouMix};
 use crate::artwork::ArtworkCache;
+use crate::audio::PlaybackSnapshot;
 use crate::config::{AppConfig, TrackLayout};
 use crate::i18n::{import_matching_label, tr, tracks_count, wrapped_export_btn_label, Language};
 use crate::models::{
-    FeedFilter, FeedItem, LoginBrowserTab, NavTab, Playlist, ProfileTab, SearchMode, SettingsTab,
-    StreamQuality, Track, User, UserProfile,
+    FeedFilter, FeedItem, LoginBrowserTab, NavTab, Playlist, ProfileTab, RepeatMode, SearchMode,
+    SettingsTab, StreamQuality, Track, User, UserProfile,
 };
 
 /// Memoized likes filter cache: `(raw_filter, likes_rev, filtered_indices)`.
@@ -32,11 +33,11 @@ pub type LikesFilterCache = Option<(String, u64, Vec<usize>)>;
 /// instead of cloning shelves and tracks every rendered frame.
 pub type DiscoverShelvesCacheKey = (Language, u64, u64, u64, u64);
 pub type DiscoverShelvesCache = Option<(DiscoverShelvesCacheKey, Vec<DiscoverShelf>)>;
-use crate::ui::discover_shelf::{render_horizontal_shelf, web_shelf_card, SHELF_CARD_W};
-use crate::ui::feed_view::render_following_view;
-use crate::ui::icons::{
-    paint_lucide, LUCIDE_PIP, LUCIDE_REFRESH, LUCIDE_SEARCH, LUCIDE_USER, LUCIDE_X,
+use crate::ui::discover_shelf::{
+    render_daily_mix_hero, render_horizontal_shelf, web_shelf_card, SHELF_CARD_W,
 };
+use crate::ui::feed_view::render_following_view;
+use crate::ui::icons::{paint_lucide, LUCIDE_REFRESH, LUCIDE_SEARCH};
 use crate::ui::now_playing::{render_now_playing, NowPlayingAction, NowPlayingProps};
 use crate::ui::player_bar::FLOATING_BAR_CLEARANCE;
 use crate::ui::profile_view::{
@@ -44,15 +45,15 @@ use crate::ui::profile_view::{
 };
 use crate::ui::settings_view::{render_settings_view, SettingsAction, SettingsViewProps};
 use crate::ui::theme::{
-    anim_bool, bold, ease_out_cubic, glass, lerp_color, regular, with_alpha, ERROR_RED, GREEN_GO,
-    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    bold, ease_out_cubic, glass, regular, with_alpha, ERROR_RED, ui_text_muted, ui_text_primary,
+    ui_text_secondary,
 };
 use crate::ui::titlebar::{drag_area, right_controls_width, TITLEBAR_HEIGHT};
 use crate::ui::widgets::{
-    chip_toggle, effective_track_like, empty_state, layout_mode_toggle, paint_floating_glass_panel,
-    paint_scroll_edge_fade, paint_spinner, pill_button, playlist_card, render_playlist_detail,
-    render_track_context_menu, render_tracks_in_layout, render_tracks_virtualized, track_row,
-    RemoveTrackTarget, TrackListActions, TrackRowAction,
+    chip_toggle, effective_track_like, empty_state, layout_mode_toggle, paint_scroll_edge_fade,
+    paint_spinner, pill_button, playlist_card, render_playlist_detail, render_track_context_menu,
+    render_tracks_in_layout, render_tracks_virtualized, track_row, RemoveTrackTarget,
+    TrackListActions, TrackRowAction,
 };
 use crate::updater::{InstallChannel, UpdateInfo};
 use crate::waveform::WaveformCache;
@@ -86,8 +87,13 @@ pub struct MainViewProps<'a> {
     pub crash_log_path: &'a str,
     pub current_track: Option<&'a Track>,
     pub current_quality: Option<StreamQuality>,
-    pub is_playing: bool,
-    pub position_secs: f64,
+    pub snap: &'a PlaybackSnapshot,
+    pub buffering: bool,
+    pub repeat: RepeatMode,
+    pub drag_seek: &'a mut Option<f64>,
+    pub volume: &'a mut f32,
+    pub muted_restore: &'a mut Option<f32>,
+    pub show_remaining_time: &'a mut bool,
     pub show_lyrics: &'a mut bool,
     pub lyrics: Option<&'a TrackLyrics>,
     pub lyrics_busy: bool,
@@ -115,7 +121,6 @@ pub struct MainViewProps<'a> {
     pub import_busy: bool,
     pub import_progress: Option<(usize, usize)>,
     pub import_error: Option<&'a str>,
-    pub search_query: &'a mut String,
     pub search_mode: &'a mut SearchMode,
     pub search_results: &'a [Track],
     pub search_has_more: bool,
@@ -165,7 +170,6 @@ pub struct MainViewProps<'a> {
     pub update_check_busy: bool,
     pub update_status_msg: Option<&'a str>,
     pub accent: Color32,
-    pub dominant_tint: Color32,
     pub now_playing_t: f32,
     pub content_left_x: f32,
     pub time: f64,
@@ -174,8 +178,6 @@ pub struct MainViewProps<'a> {
 
 #[derive(Default)]
 pub struct MainViewAction {
-    pub submit_search: Option<String>,
-    pub clear_search: bool,
     pub search_mode_changed: bool,
     pub load_more_search: bool,
     pub refresh_discover: bool,
@@ -213,7 +215,6 @@ pub struct MainViewAction {
     pub close_playlist: bool,
     pub refresh_playlists: bool,
     pub open_account_settings: bool,
-    pub toggle_miniplayer: bool,
     pub start_browser_oauth: bool,
     pub open_artist: Option<u64>,
     pub copy_track_link: Option<String>,
@@ -311,7 +312,6 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
     // Zero Liquid Glass here — sharp colorful artwork & lists scroll directly beneath the floating
     // Order::Middle Liquid Glass Player Bar Capsule & Sidebar Island.
     let frame = egui::Frame::NONE.fill(Color32::TRANSPARENT);
-    let mut top_bar_rect_opt: Option<Rect> = None;
 
     egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
         let stage = Rect::from_min_max(pos2(content_left, screen.top()), screen.max);
@@ -330,8 +330,13 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                     artwork: props.artwork,
                     current_track: props.current_track,
                     current_quality: props.current_quality,
-                    is_playing: props.is_playing,
-                    position_secs: props.position_secs,
+                    snap: props.snap,
+                    buffering: props.buffering,
+                    repeat: props.repeat,
+                    drag_seek: props.drag_seek,
+                    volume: props.volume,
+                    muted_restore: props.muted_restore,
+                    show_remaining_time: props.show_remaining_time,
                     queue: props.queue,
                     queue_index: props.queue_index,
                     show_lyrics: props.show_lyrics,
@@ -347,12 +352,6 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                     frameless: props.frameless,
                     lang: props.config.language,
                 },
-            );
-            paint_scroll_edge_fade(
-                ui.painter(),
-                Rect::from_min_max(pos2(stage.left(), stage.bottom() - 36.0), stage.max),
-                false,
-                0.22,
             );
             return;
         }
@@ -371,12 +370,6 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
             "main_top",
             props.frameless,
         );
-
-        let top_rect = Rect::from_min_size(
-            pos2(stage.left() + 20.0, stage.top() + 12.0),
-            vec2((stage.width() - 40.0 - right_win_w).max(200.0), 38.0),
-        );
-        top_bar_rect_opt = Some(top_rect);
 
         // ── Smooth Page-Enter Slide Transition on Tab / Playlist / Profile Change
         let page_key = (
@@ -424,12 +417,24 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
         };
 
         // ── Main Scrollable Page Body (extends full-bleed down to screen.bottom() behind Player Capsule)
+        let is_discover_home = !props.profile_view_open
+            && props.active_tab == NavTab::Discover
+            && props.selected_discover_playlist.is_none();
+        let top_inset = if is_discover_home {
+            16.0
+        } else if props.frameless {
+            54.0
+        } else {
+            18.0
+        };
         let body_rect = Rect::from_min_max(
-            pos2(stage.left() + 20.0, top_rect.bottom() + 10.0 + slide_y),
+            pos2(stage.left() + 22.0, stage.top() + top_inset + slide_y),
             pos2(stage.right() - 18.0, stage.bottom()),
         );
         let mut body = ui.new_child(egui::UiBuilder::new().max_rect(body_rect));
         let current_id = props.current_track.map(|t| t.id);
+        let is_playing = props.snap.is_playing;
+        let position_secs = props.snap.position_secs;
         let compact = props.config.compact_rows;
         let lang = props.config.language;
 
@@ -460,8 +465,8 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                     current_user_id: props.user.map(|u| u.id),
                     follow_busy: props.profile_follow_busy,
                     current_track_id: current_id,
-                    is_playing: props.is_playing,
-                    active_pos_secs: props.position_secs,
+                    is_playing,
+                    active_pos_secs: position_secs,
                     compact_rows: compact,
                     track_layout: &mut props.config.track_layout,
                     artwork: props.artwork,
@@ -478,6 +483,8 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
             match props.active_tab {
                 NavTab::Discover => render_discover_tab(
                     &mut body,
+                    props.user,
+                    right_win_w,
                     props.discover_kind,
                     props.discover_genre,
                     props.discover_tracks,
@@ -498,8 +505,8 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                     props.discover_busy,
                     props.discover_error,
                     current_id,
-                    props.is_playing,
-                    props.position_secs,
+                    is_playing,
+                    position_secs,
                     compact,
                     &mut props.config.track_layout,
                     props.artwork,
@@ -519,8 +526,8 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                         props.feed_busy,
                         props.feed_error,
                         current_id,
-                        props.is_playing,
-                        props.position_secs,
+                        is_playing,
+                        position_secs,
                         compact,
                         &mut props.config.track_layout,
                         props.artwork,
@@ -557,8 +564,8 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                     props.search_busy,
                     props.search_error,
                     current_id,
-                    props.is_playing,
-                    props.position_secs,
+                    is_playing,
+                    position_secs,
                     compact,
                     &mut props.config.track_layout,
                     props.artwork,
@@ -579,8 +586,8 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                     props.likes_busy,
                     props.likes_error,
                     current_id,
-                    props.is_playing,
-                    props.position_secs,
+                    is_playing,
+                    position_secs,
                     compact,
                     &mut props.config.track_layout,
                     props.artwork,
@@ -606,8 +613,8 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                     props.import_progress,
                     props.import_error,
                     current_id,
-                    props.is_playing,
-                    props.position_secs,
+                    is_playing,
+                    position_secs,
                     compact,
                     &mut props.config.track_layout,
                     props.artwork,
@@ -623,7 +630,7 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                     props.queue_index,
                     props.recent_history,
                     props.queue_page_recent,
-                    props.is_playing,
+                    is_playing,
                     compact,
                     props.artwork,
                     props.accent,
@@ -679,279 +686,7 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
         );
     });
 
-    // Floating Liquid Glass Top Search Capsule & Action Cluster on Order::Middle
-    // (leaves the open strip between them clear so frameless window dragging still works).
-    if let Some(top_rect) = top_bar_rect_opt {
-        render_floating_top_bar(
-            ctx,
-            top_rect,
-            props.search_query,
-            props.search_busy,
-            props.user,
-            props.config.enable_miniplayer,
-            props.accent,
-            props.dominant_tint,
-            props.time,
-            props.config.language,
-            &mut action,
-        );
-    }
-
     action
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_floating_top_bar(
-    ctx: &egui::Context,
-    rect: Rect,
-    search_query: &mut String,
-    search_busy: bool,
-    user: Option<&User>,
-    enable_miniplayer: bool,
-    accent: Color32,
-    dominant_tint: Color32,
-    time: f64,
-    lang: Language,
-    action: &mut MainViewAction,
-) {
-    let s = tr(lang);
-    let screen = ctx.content_rect();
-    let right_btns_w = if enable_miniplayer { 94.0 } else { 56.0 };
-    let pill_w = (rect.width() - right_btns_w).clamp(110.0, 480.0);
-    let pill_rect = Rect::from_min_size(rect.min, vec2(pill_w, 36.0));
-    let pill_r = 18u8;
-
-    egui::Area::new(Id::new("motly_top_search_float"))
-        .order(egui::Order::Middle)
-        .fixed_pos(pill_rect.min)
-        .show(ctx, |ui| {
-            ui.set_min_size(pill_rect.size());
-            ui.set_max_size(pill_rect.size());
-            let _ = ui.allocate_exact_size(pill_rect.size(), Sense::hover());
-
-            let edit_id = Id::new("motly_search_input");
-            let focused = ui.ctx().memory(|m| m.has_focus(edit_id));
-            let fh = anim_bool(ui.ctx(), Id::new("motly_search_focus"), focused, 0.16);
-
-            let unclipped = ui.painter().with_clip_rect(screen);
-            paint_floating_glass_panel(
-                &unclipped,
-                pill_rect,
-                pill_r,
-                148,
-                dominant_tint,
-                true,
-                crate::ui::glass_gl::GlassVariant::ClearPill,
-                crate::ui::glass_gl::GlassPass::Middle,
-                1.0,
-            );
-            if fh > 0.02 {
-                ui.painter().rect_stroke(
-                    pill_rect,
-                    CornerRadius::same(pill_r),
-                    Stroke::new(1.25_f32, with_alpha(accent, 0.72 * fh)),
-                    StrokeKind::Inside,
-                );
-            }
-
-            let field_resp = ui
-                .interact(pill_rect, Id::new("motly_search_pill"), Sense::click())
-                .on_hover_cursor(CursorIcon::Text);
-
-            paint_lucide(
-                ui.ctx(),
-                ui.painter(),
-                LUCIDE_SEARCH,
-                pos2(pill_rect.left() + 18.0, pill_rect.center().y),
-                15.5,
-                lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, fh),
-            );
-
-            let clearable = !search_query.is_empty();
-            let right_pad = if clearable || search_busy { 34.0 } else { 14.0 };
-            let text_rect = Rect::from_min_max(
-                pos2(pill_rect.left() + 36.0, pill_rect.top() + 5.0),
-                pos2(pill_rect.right() - right_pad, pill_rect.bottom() - 5.0),
-            );
-            let edit = ui.put(
-                text_rect,
-                egui::TextEdit::singleline(search_query)
-                    .id(edit_id)
-                    .frame(false)
-                    .font(regular(13.5))
-                    .text_color(TEXT_PRIMARY)
-                    .hint_text(
-                        egui::RichText::new(s.search_placeholder)
-                            .font(regular(13.5))
-                            .color(TEXT_SECONDARY),
-                    ),
-            );
-
-            if field_resp.clicked()
-                || ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F))
-            {
-                edit.request_focus();
-            }
-            if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                let q = search_query.trim().to_string();
-                if !q.is_empty() {
-                    action.submit_search = Some(q);
-                }
-            }
-
-            if search_busy {
-                paint_spinner(
-                    ui.painter(),
-                    pos2(pill_rect.right() - 18.0, pill_rect.center().y),
-                    6.5,
-                    time,
-                    accent,
-                );
-            } else if clearable {
-                let xr = Rect::from_center_size(
-                    pos2(pill_rect.right() - 18.0, pill_rect.center().y),
-                    Vec2::splat(24.0),
-                );
-                let xresp = ui
-                    .interact(xr, Id::new("motly_search_clear"), Sense::click())
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .on_hover_text(s.search_clear);
-                if xresp.hovered() {
-                    ui.painter().circle_filled(xr.center(), 11.0, glass(0.12));
-                }
-                paint_lucide(
-                    ui.ctx(),
-                    ui.painter(),
-                    LUCIDE_X,
-                    xr.center(),
-                    13.0,
-                    TEXT_SECONDARY,
-                );
-                if xresp.clicked() {
-                    search_query.clear();
-                    action.clear_search = true;
-                    edit.request_focus();
-                }
-            }
-        });
-
-    let actions_w = if enable_miniplayer { 82.0 } else { 42.0 };
-    let actions_rect = Rect::from_min_size(
-        pos2(rect.right() - actions_w, pill_rect.top()),
-        vec2(actions_w, 36.0),
-    );
-    egui::Area::new(Id::new("motly_top_actions_float"))
-        .order(egui::Order::Middle)
-        .fixed_pos(actions_rect.min)
-        .show(ctx, |ui| {
-            ui.set_min_size(actions_rect.size());
-            ui.set_max_size(actions_rect.size());
-            let _ = ui.allocate_exact_size(actions_rect.size(), Sense::hover());
-
-            let unclipped = ui.painter().with_clip_rect(screen);
-            paint_floating_glass_panel(
-                &unclipped,
-                actions_rect,
-                18,
-                148,
-                dominant_tint,
-                true,
-                crate::ui::glass_gl::GlassVariant::ClearPill,
-                crate::ui::glass_gl::GlassPass::Middle,
-                1.0,
-            );
-
-            if enable_miniplayer {
-                let mini_center = pos2(actions_rect.left() + 21.0, actions_rect.center().y);
-                let mini_rect = Rect::from_center_size(mini_center, Vec2::splat(32.0));
-                let mini_tip = crate::i18n::keys(match lang {
-                    Language::Vietnamese => "Chế độ cửa sổ gọn / Miniplayer (Ctrl+M)",
-                    Language::German => "Kompaktmodus / Miniplayer (Ctrl+M)",
-                    Language::Russian => "Компактный режим / Мини-плеер (Ctrl+M)",
-                    Language::Spanish => "Modo compacto / Minireproductor (Ctrl+M)",
-                    Language::ChineseSimplified => "精简窗口 / 迷你播放器 (Ctrl+M)",
-                    Language::English => "Compact view / Miniplayer (Ctrl+M)",
-                });
-                let mini_resp = ui
-                    .interact(mini_rect, Id::new("motly_top_miniplayer"), Sense::click())
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .on_hover_text(mini_tip.as_ref());
-                let mh = anim_bool(ui.ctx(), mini_resp.id.with("h"), mini_resp.hovered(), 0.14);
-                if mh > 0.02 {
-                    ui.painter()
-                        .circle_filled(mini_center, 14.5, glass(0.12 * mh));
-                }
-                paint_lucide(
-                    ui.ctx(),
-                    ui.painter(),
-                    LUCIDE_PIP,
-                    mini_center,
-                    15.5,
-                    lerp_color(TEXT_SECONDARY, Color32::WHITE, mh),
-                );
-                if mini_resp.clicked() {
-                    action.toggle_miniplayer = true;
-                }
-            }
-
-            let av_center = pos2(actions_rect.right() - 18.5, actions_rect.center().y);
-            let av_rect = Rect::from_center_size(av_center, Vec2::splat(32.0));
-            let tip = match user {
-                Some(u) if u.is_go_plus => {
-                    format!("{} (Go+) · {}", u.username, s.account_settings_suffix)
-                }
-                Some(u) => format!("{} · {}", u.username, s.account_settings_suffix),
-                None => s.account_signin_tip.to_string(),
-            };
-            let av_resp = ui
-                .interact(av_rect, Id::new("motly_top_account"), Sense::click())
-                .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text(tip);
-            let ah = anim_bool(ui.ctx(), av_resp.id.with("h"), av_resp.hovered(), 0.14);
-
-            if let Some(u) = user {
-                ui.painter().circle_filled(
-                    av_center,
-                    14.5,
-                    lerp_color(accent, Color32::BLACK, 0.30 - 0.10 * ah),
-                );
-                if u.is_go_plus {
-                    ui.painter().circle_stroke(
-                        av_center,
-                        15.5,
-                        Stroke::new(1.5_f32, with_alpha(GREEN_GO, 0.80)),
-                    );
-                }
-                let ch = u
-                    .username
-                    .chars()
-                    .next()
-                    .unwrap_or('S')
-                    .to_uppercase()
-                    .to_string();
-                ui.painter().text(
-                    av_center,
-                    Align2::CENTER_CENTER,
-                    ch,
-                    bold(12.5),
-                    Color32::WHITE,
-                );
-            } else {
-                ui.painter()
-                    .circle_filled(av_center, 14.5, glass(0.10 + 0.08 * ah));
-                paint_lucide(
-                    ui.ctx(),
-                    ui.painter(),
-                    LUCIDE_USER,
-                    av_center,
-                    15.0,
-                    lerp_color(TEXT_SECONDARY, Color32::WHITE, ah),
-                );
-            }
-            if av_resp.clicked() {
-                action.open_account_settings = true;
-            }
-        });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1024,7 +759,7 @@ fn render_search_tab(
                 user_results.len()
             ))
             .font(bold(20.0))
-            .color(TEXT_PRIMARY),
+            .color(ui_text_primary()),
         );
         ui.add_space(10.0);
 
@@ -1085,7 +820,7 @@ fn render_search_tab(
                         recent_history.len()
                     ))
                     .font(bold(20.0))
-                    .color(TEXT_PRIMARY),
+                    .color(ui_text_primary()),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if layout_mode_toggle(ui, track_layout, accent, lang) {
@@ -1147,7 +882,7 @@ fn render_search_tab(
         ui.label(
             egui::RichText::new(format!("{}  ·  {}", s.search_results_label, results.len()))
                 .font(bold(20.0))
-                .color(TEXT_PRIMARY),
+                .color(ui_text_primary()),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if layout_mode_toggle(ui, track_layout, accent, lang) {
@@ -1251,13 +986,13 @@ fn render_likes_tab(
         ui.label(
             egui::RichText::new(s.likes_title)
                 .font(bold(22.0))
-                .color(TEXT_PRIMARY),
+                .color(ui_text_primary()),
         );
         ui.add_space(8.0);
         ui.label(
             egui::RichText::new(tracks_count(lang, tracks.len()))
                 .font(regular(13.0))
-                .color(TEXT_MUTED),
+                .color(ui_text_muted()),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if layout_mode_toggle(ui, track_layout, accent, lang) {
@@ -1279,7 +1014,7 @@ fn render_likes_tab(
                 LUCIDE_REFRESH,
                 rr.center(),
                 15.0,
-                TEXT_PRIMARY,
+                ui_text_primary(),
             );
             if rresp.clicked() && !busy {
                 action.refresh_likes = true;
@@ -1330,9 +1065,9 @@ fn render_likes_tab(
         pos2(fr.left() + 16.0, fr.center().y),
         14.0,
         if f_focused {
-            TEXT_PRIMARY
+            ui_text_primary()
         } else {
-            TEXT_SECONDARY
+            ui_text_secondary()
         },
     );
     let f_inner = Rect::from_min_max(
@@ -1345,11 +1080,11 @@ fn render_likes_tab(
             .id(fid)
             .frame(false)
             .font(regular(13.0))
-            .text_color(TEXT_PRIMARY)
+            .text_color(ui_text_primary())
             .hint_text(
                 egui::RichText::new(s.likes_filter_hint)
                     .font(regular(13.0))
-                    .color(TEXT_SECONDARY),
+                    .color(ui_text_secondary()),
             ),
     );
     if fclick.clicked() {
@@ -1495,6 +1230,8 @@ fn render_discover_mix_shelf(
 #[allow(clippy::too_many_arguments)]
 fn render_discover_tab(
     ui: &mut Ui,
+    user: Option<&User>,
+    right_win_w: f32,
     kind: &mut String,
     genre: &mut String,
     tracks: &[Track],
@@ -1558,19 +1295,45 @@ fn render_discover_tab(
         return;
     }
 
-    // Compact top Discover header: title + refresh + List/Grid toggle
+    let (month, day) = crate::time_fmt::today_month_day();
+    let date_watermark = format!("{month:02}/{day:02}");
+    let date_eyebrow = match lang {
+        Language::Vietnamese => format!("{day:02}/{month:02} · GỢI Ý HÔM NAY"),
+        Language::German => format!("{day:02}.{month:02} · FÜR DICH"),
+        Language::Russian => format!("{day:02}.{month:02} · ПОДБОРКА ДНЯ"),
+        Language::Spanish => format!("{day:02}/{month:02} · PARA TI"),
+        Language::ChineseSimplified => format!("{month}月{day}日 · 每日推荐"),
+        Language::English => format!("{month:02}/{day:02} · MADE FOR YOU"),
+    };
+    let greeting = match (user, lang) {
+        (Some(u), Language::Vietnamese) => format!("Chào mừng trở lại, {}", u.username),
+        (Some(u), Language::German) => format!("Willkommen zurück, {}", u.username),
+        (Some(u), Language::Russian) => format!("С возвращением, {}", u.username),
+        (Some(u), Language::Spanish) => format!("Hola de nuevo, {}", u.username),
+        (Some(u), Language::ChineseSimplified) => format!("欢迎回来，{}", u.username),
+        (Some(u), Language::English) => format!("Welcome back, {}", u.username),
+        (None, _) => title.to_string(),
+    };
+
+    // PureTune airy greeting header (leaves top-right clear for floating window controls pill)
+    ui.label(
+        egui::RichText::new(&date_eyebrow)
+            .font(crate::ui::theme::semibold(11.0))
+            .color(ui_text_muted()),
+    );
+    ui.add_space(2.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing = vec2(10.0, 6.0);
         ui.label(
-            egui::RichText::new(title)
-                .font(bold(22.0))
-                .color(TEXT_PRIMARY),
+            egui::RichText::new(&greeting)
+                .font(bold(26.0))
+                .color(ui_text_primary()),
         );
-        let (rr, rresp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+        let (rr, rresp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
         let rresp = rresp.on_hover_cursor(CursorIcon::PointingHand);
         ui.painter().circle_filled(
             rr.center(),
-            15.0,
+            14.0,
             glass(if rresp.hovered() { 0.14 } else { 0.06 }),
         );
         paint_lucide(
@@ -1578,13 +1341,16 @@ fn render_discover_tab(
             ui.painter(),
             LUCIDE_REFRESH,
             rr.center(),
-            15.0,
-            TEXT_PRIMARY,
+            14.5,
+            ui_text_primary(),
         );
         if rresp.clicked() && !busy {
             action.refresh_discover = true;
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if right_win_w > 0.0 {
+                ui.add_space(right_win_w);
+            }
             if layout_mode_toggle(ui, track_layout, accent, lang) {
                 action.track_layout_changed = true;
             }
@@ -1599,7 +1365,7 @@ fn render_discover_tab(
                 .color(ERROR_RED),
         );
     }
-    ui.add_space(10.0);
+    ui.add_space(12.0);
 
     let cache_hit = discover_shelves_cache
         .as_ref()
@@ -1650,6 +1416,38 @@ fn render_discover_tab(
         .id_salt(("motly_discover_scroll", kind.as_str(), genre.as_str()))
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            // 0. Signature PureTune "Daily Mix / Made For You" Hero Card (0 extra requests)
+            let hero_tracks: &[Track] = if !tracks.is_empty() {
+                tracks
+            } else if !likes_tracks.is_empty() {
+                likes_tracks
+            } else {
+                recent_slice
+            };
+            if !hero_tracks.is_empty() {
+                let hero_title = match lang {
+                    Language::Vietnamese => "Gợi ý hôm nay",
+                    Language::German => "Täglicher Mix",
+                    Language::Russian => "Подборка дня",
+                    Language::Spanish => "Mix diario",
+                    Language::ChineseSimplified => "每日推荐",
+                    Language::English => "Daily Mix",
+                };
+                if let Some(idx) = render_daily_mix_hero(
+                    ui,
+                    &date_eyebrow,
+                    hero_title,
+                    &date_watermark,
+                    s.play_btn,
+                    hero_tracks,
+                    artwork,
+                    accent,
+                    lang,
+                ) {
+                    action.play_track_in_list = Some((idx, hero_tracks.to_vec()));
+                }
+            }
+
             // 1. Primary personalized shelf first ("More of what you like" / first SoundCloud Web shelf)
             if let Some(first_shelf) = discover_shelves.first() {
                 render_discover_mix_shelf(ui, 0, first_shelf, artwork, accent, action);
@@ -1756,7 +1554,7 @@ fn render_discover_tab(
                         Language::English => "Charts & Trending",
                     })
                     .font(bold(18.5))
-                    .color(TEXT_PRIMARY),
+                    .color(ui_text_primary()),
                 );
                 ui.add_space(4.0);
                 let (trend_lbl, top_lbl) = match lang {
@@ -1928,7 +1726,7 @@ fn render_playlists_tab(
         ui.label(
             egui::RichText::new(s.playlists_title)
                 .font(bold(22.0))
-                .color(TEXT_PRIMARY),
+                .color(ui_text_primary()),
         );
         if import_enabled {
             let import_lbl = match lang {
@@ -1958,7 +1756,7 @@ fn render_playlists_tab(
             LUCIDE_REFRESH,
             rr.center(),
             15.0,
-            TEXT_PRIMARY,
+            ui_text_primary(),
         );
         if rresp.clicked() && !busy {
             action.refresh_playlists = true;
@@ -1983,7 +1781,7 @@ fn render_playlists_tab(
                         Language::English => "Import Playlist from YouTube, Spotify, Apple Music, Deezer, Tidal, Amazon Music, Resso",
                     })
                     .font(crate::ui::theme::semibold(14.0))
-                    .color(TEXT_PRIMARY),
+                    .color(ui_text_primary()),
                 );
                 ui.add_space(4.0);
                 ui.label(
@@ -1996,7 +1794,7 @@ fn render_playlists_tab(
                         Language::English => "Paste a public playlist URL OR a track list (one per line: Artist - Title or CSV):",
                     })
                     .font(regular(12.0))
-                    .color(TEXT_SECONDARY),
+                    .color(ui_text_secondary()),
                 );
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
@@ -2011,11 +1809,11 @@ fn render_playlists_tab(
                             Language::English => "Playlist name (optional):",
                         })
                         .font(regular(12.5))
-                        .color(TEXT_SECONDARY),
+                        .color(ui_text_secondary()),
                     );
                     ui.add(
                         egui::TextEdit::singleline(import_name)
-                            .text_color(TEXT_PRIMARY)
+                            .text_color(ui_text_primary())
                             .desired_width(ui.available_width().clamp(140.0, 240.0))
                             .hint_text(s.import_name_hint),
                     );
@@ -2023,7 +1821,7 @@ fn render_playlists_tab(
                 ui.add_space(6.0);
                 ui.add(
                     egui::TextEdit::multiline(import_input)
-                        .text_color(TEXT_PRIMARY)
+                        .text_color(ui_text_primary())
                         .desired_rows(3)
                         .desired_width(ui.available_width())
                         .hint_text(s.import_hint_text),
@@ -2152,7 +1950,7 @@ fn render_queue_tab(
         ui.label(
             egui::RichText::new(s.queue_title)
                 .font(bold(22.0))
-                .color(TEXT_PRIMARY),
+                .color(ui_text_primary()),
         );
         if chip_toggle(
             ui,

@@ -633,6 +633,8 @@ pub fn build_demo(ctx: &egui::Context, artwork: &mut ArtworkCache) -> Option<Dem
     });
 
     let theme_preset = match std::env::var("MOTLY_DEMO_THEME").ok().as_deref() {
+        Some("pearl") | Some("light") => ThemePreset::ApplePearlLight,
+        Some("apple") => ThemePreset::AppleMusicDark,
         Some("deezer") => ThemePreset::DeezerDark,
         Some("oled") => ThemePreset::OledBlack,
         Some("midnight") => ThemePreset::MidnightBlue,

@@ -102,8 +102,8 @@ use crate::ui::sidebar::{render_sidebar, SidebarProps};
 use crate::ui::theme::{
     anim_bool, apply_theme, detect_script_mask, ease_out_cubic, ensure_script_fonts, lerp_color,
     reset_heavy_script_fonts, resolve_accent, restore_ui_fonts, semibold, set_active_theme,
-    set_backdrop_effects_enabled, sync_script_fonts, with_alpha, BG_BASE, ERROR_RED, GLASS_MODAL,
-    GREEN_GO, TEXT_PRIMARY,
+    set_backdrop_effects_enabled, sync_egui_theme, sync_script_fonts, with_alpha, BG_BASE,
+    ERROR_RED, GLASS_MODAL, GREEN_GO, TEXT_PRIMARY,
 };
 use crate::ui::titlebar::{handle_resize_edges, render_window_controls};
 use crate::ui::widgets::{
@@ -553,6 +553,7 @@ impl MotlyApp {
         let has_saved_token = config.oauth_token.is_some() || has_session_auth;
         let frameless = cfg!(target_os = "windows") && config.frameless_titlebar;
         set_active_theme(config.theme_preset);
+        sync_egui_theme(egui_ctx, config.theme_preset);
         let initial_accent = resolve_accent(config.accent_mode, None);
         set_backdrop_effects_enabled(config.enable_backdrop_effects);
         glass_gl::set_shader_enabled(config.enable_liquid_glass_shader);
@@ -869,6 +870,7 @@ impl MotlyApp {
             app.accent_color =
                 resolve_accent(app.config.accent_mode, app.artwork.accent_for(cur_art_url));
             set_active_theme(app.config.theme_preset);
+            sync_egui_theme(egui_ctx, app.config.theme_preset);
         }
 
         if app.config.check_updates_on_startup && !is_demo {
@@ -1832,6 +1834,14 @@ impl NativeApp for MotlyApp {
         // Windows/Linux, Command on macOS. Using it keeps the Windows/Linux bindings
         // byte-for-byte identical while making every shortcut a ⌘-shortcut on macOS.
         set_active_theme(self.config.theme_preset);
+        sync_egui_theme(
+            ctx,
+            if self.now_playing_open || self.miniplayer_mode {
+                crate::config::ThemePreset::AppleMusicDark
+            } else {
+                self.config.theme_preset
+            },
+        );
         set_backdrop_effects_enabled(self.config.enable_backdrop_effects);
         glass_gl::set_shader_enabled(self.config.enable_liquid_glass_shader);
         // `⌘M` belongs to the standard Window ▸ Minimize item on macOS, so the
@@ -2077,6 +2087,7 @@ impl NativeApp for MotlyApp {
                 repeat: self.repeat,
                 eq_or_speed_active: eq_or_speed,
                 now_playing_open: self.now_playing_open,
+                now_playing_t,
                 lyrics_open: self.now_playing_open && self.show_lyrics,
                 queue_open: !self.now_playing_open && self.active_tab == NavTab::Queue,
                 quick_audio_open: self.quick_audio_open,
@@ -2227,6 +2238,9 @@ impl NativeApp for MotlyApp {
                     now_playing_open: self.now_playing_open,
                     collapsed: &mut self.config.sidebar_collapsed,
                     artwork: &mut self.artwork,
+                    user: self.user.as_ref(),
+                    search_query: &mut self.search_query,
+                    search_busy: self.search_busy,
                     playlists: &self.playlists,
                     selected_playlist_id: self.selected_playlist_id,
                     likes_count: sidebar_likes_count,
@@ -2238,6 +2252,7 @@ impl NativeApp for MotlyApp {
                     enable_discover: self.config.enable_discover,
                     enable_following_feed: self.config.enable_following_feed,
                     available_update: sidebar_update,
+                    time: now,
                     lang: self.config.language,
                 },
             );
@@ -2307,6 +2322,15 @@ impl NativeApp for MotlyApp {
             if side_action.collapsed_changed {
                 self.save_config();
             }
+            if let Some(q) = side_action.submit_search {
+                self.trigger_search(q, false);
+            }
+            if side_action.clear_search {
+                self.clear_search_state();
+            }
+            if side_action.open_account_settings {
+                self.toggle_settings(SettingsTab::Account);
+            }
             if let Some(url) = side_action.open_update_url {
                 let _ = crate::api::open_safe_https_url(&url);
             }
@@ -2355,8 +2379,13 @@ impl NativeApp for MotlyApp {
                 crash_log_path: &self.crash_log_path_str,
                 current_track: current_track_cloned.as_ref(),
                 current_quality: self.current_quality,
-                is_playing: snap.is_playing,
-                position_secs: snap.position_secs,
+                snap: &snap,
+                buffering: self.is_buffering,
+                repeat: self.repeat,
+                drag_seek: &mut self.drag_seek_secs,
+                volume: &mut self.config.volume,
+                muted_restore: &mut self.muted_restore,
+                show_remaining_time: &mut self.config.show_remaining_time,
                 show_lyrics: &mut self.show_lyrics,
                 lyrics: self.lyrics.as_ref(),
                 lyrics_busy: self.lyrics_busy,
@@ -2385,7 +2414,6 @@ impl NativeApp for MotlyApp {
                 import_busy: self.import_busy,
                 import_progress: self.import_progress,
                 import_error: self.import_error.as_deref(),
-                search_query: &mut self.search_query,
                 search_mode: &mut self.search_mode,
                 search_results: &self.search_results,
                 search_has_more: self.search_has_more,
@@ -2435,7 +2463,6 @@ impl NativeApp for MotlyApp {
                 update_check_busy: self.update_check_busy,
                 update_status_msg: self.update_status_msg.as_deref(),
                 accent: self.accent_color,
-                dominant_tint: self.dominant_tint,
                 now_playing_t,
                 content_left_x,
                 time: now,
@@ -2494,12 +2521,6 @@ impl NativeApp for MotlyApp {
         }
         if let Some((raw_input, custom_name)) = main_action.start_import_playlist {
             self.trigger_import_playlist(raw_input, custom_name);
-        }
-        if let Some(q) = main_action.submit_search {
-            self.trigger_search(q, false);
-        }
-        if main_action.clear_search {
-            self.clear_search_state();
         }
         if main_action.search_mode_changed {
             let typed = self.search_query.trim().to_string();
@@ -2680,9 +2701,6 @@ impl NativeApp for MotlyApp {
         if main_action.open_account_settings {
             self.toggle_settings(SettingsTab::Account);
         }
-        if main_action.toggle_miniplayer {
-            self.toggle_miniplayer(ctx, window);
-        }
         if main_action.start_browser_oauth && !self.auth_busy {
             self.enter_settings(SettingsTab::Account);
             self.login_browser_tab = LoginBrowserTab::ChromiumAndAll;
@@ -2753,6 +2771,29 @@ impl NativeApp for MotlyApp {
             if self.config.artwork_mode == ArtworkMode::Full {
                 self.artwork.release_hero();
             }
+        }
+        if main_action.now_playing.toggle_play {
+            self.toggle_play_or_start();
+        }
+        if main_action.now_playing.next {
+            self.play_next(false);
+        }
+        if main_action.now_playing.prev {
+            self.play_prev();
+        }
+        if main_action.now_playing.cycle_repeat {
+            self.repeat = self.repeat.next();
+            self.sync_headless();
+            let lbl = self.repeat.label(self.config.language);
+            self.show_toast(ctx, ToastKind::Info, lbl);
+        }
+        if let Some(vol) = main_action.now_playing.volume_changed {
+            self.audio.set_volume(vol);
+        }
+        if main_action.now_playing.volume_committed.is_some()
+            || main_action.now_playing.time_mode_toggled
+        {
+            self.save_config();
         }
         if let Some(secs) = main_action.now_playing.seek_secs {
             self.seek_to(secs, snap.is_playing);
@@ -3275,7 +3316,15 @@ impl NativeApp for MotlyApp {
         }
 
         // ── 5. Frameless Window Controls + Toast Overlay ─────────────────────
-        render_window_controls(ctx, self.frameless, self.config.language);
+        if render_window_controls(
+            ctx,
+            self.frameless,
+            self.now_playing_open,
+            self.config.enable_miniplayer,
+            self.config.language,
+        ) {
+            self.toggle_miniplayer(ctx, window);
+        }
         let toast_active = self.render_toast(ctx, now);
         if !self.now_playing_open
             && now_playing_t <= 0.01

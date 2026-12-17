@@ -18,17 +18,24 @@ impl MotlyApp {
         current_art_url: Option<&str>,
         now_playing_t: f32,
     ) -> bool {
+        // Now Playing (Images 1 & 3) and Miniplayer always use deep velvety dark cinema even in Apple Pearl Light.
+        let light_blend =
+            if self.config.theme_preset == ThemePreset::ApplePearlLight && !self.miniplayer_mode {
+                (1.0 - now_playing_t).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
         if !self.config.enable_backdrop_effects {
             self.backdrop.release_texture();
             self.last_frame_time = now;
             let screen = ctx.content_rect();
             let bg_painter = ctx.layer_painter(egui::LayerId::background());
-            let bg_col = if self.config.backdrop_style == BackdropStyle::Oled {
-                egui::Color32::BLACK
-            } else if self.config.theme_preset == ThemePreset::DeezerDark {
-                egui::Color32::from_rgb(15, 13, 19)
-            } else {
+            let bg_col = if now_playing_t > 0.5 || self.miniplayer_mode {
                 BG_BASE
+            } else if self.config.backdrop_style == BackdropStyle::Oled {
+                egui::Color32::BLACK
+            } else {
+                crate::ui::theme::ui_bg_base()
             };
             bg_painter.rect_filled(screen, 0.0, bg_col);
             return false;
@@ -65,29 +72,57 @@ impl MotlyApp {
                     is_anim,
                     brightness,
                     now_playing_t,
+                    light_blend,
                 )
             }
             BackdropStyle::AmbientGlow => {
-                self.backdrop.release_texture();
-                let glow_accent = if self.config.theme_preset == ThemePreset::DeezerDark
-                    && self.config.accent_mode == AccentMode::Dynamic
-                {
-                    egui::Color32::from_rgb(162, 56, 255)
+                if now_playing_t > 0.35 {
+                    self.backdrop.paint(
+                        ctx,
+                        &bg_painter,
+                        screen,
+                        palette,
+                        self.bg_time,
+                        dt,
+                        now,
+                        false,
+                        brightness,
+                        now_playing_t,
+                        0.0,
+                    )
                 } else {
-                    self.accent_color
-                };
-                ambient_backdrop(&bg_painter, screen, glow_accent, brightness);
-                false
+                    self.backdrop.release_texture();
+                    let glow_accent = if self.config.theme_preset == ThemePreset::DeezerDark
+                        && self.config.accent_mode == AccentMode::Dynamic
+                    {
+                        egui::Color32::from_rgb(162, 56, 255)
+                    } else {
+                        self.accent_color
+                    };
+                    ambient_backdrop(&bg_painter, screen, glow_accent, brightness);
+                    false
+                }
             }
             BackdropStyle::SolidDark => {
-                self.backdrop.release_texture();
-                let base = if self.config.theme_preset == ThemePreset::DeezerDark {
-                    egui::Color32::from_rgb(15, 13, 19)
+                if now_playing_t > 0.35 {
+                    self.backdrop.paint(
+                        ctx,
+                        &bg_painter,
+                        screen,
+                        palette,
+                        self.bg_time,
+                        dt,
+                        now,
+                        false,
+                        brightness,
+                        now_playing_t,
+                        0.0,
+                    )
                 } else {
-                    BG_BASE
-                };
-                bg_painter.rect_filled(screen, 0.0, base);
-                false
+                    self.backdrop.release_texture();
+                    bg_painter.rect_filled(screen, 0.0, crate::ui::theme::ui_bg_base());
+                    false
+                }
             }
             BackdropStyle::Oled => {
                 self.backdrop.release_texture();

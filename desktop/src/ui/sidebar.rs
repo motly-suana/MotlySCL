@@ -11,20 +11,20 @@ use egui::{
 
 use crate::artwork::ArtworkCache;
 use crate::i18n::{tr, tracks_count, update_available_label, Language};
-use crate::models::{NavTab, Playlist};
+use crate::models::{NavTab, Playlist, User};
 use crate::ui::display_text::display_tooltip;
 use crate::ui::icons::{
     paint_brand_mark, paint_heart, paint_lucide, LUCIDE_COMPASS, LUCIDE_MENU, LUCIDE_PLAYLISTS,
-    LUCIDE_QUEUE, LUCIDE_RSS, LUCIDE_SEARCH, LUCIDE_SETTINGS, LUCIDE_X,
+    LUCIDE_QUEUE, LUCIDE_RSS, LUCIDE_SEARCH, LUCIDE_SETTINGS, LUCIDE_USER, LUCIDE_X,
 };
-use crate::updater::UpdateInfo;
 use crate::ui::theme::{
-    anim_bool, bold, ease_in_out, ease_out_cubic, glass, lerp_color, regular, semibold, with_alpha,
-    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    anim_bool, bold, ease_in_out, ease_out_cubic, glass, is_light_theme, lerp_color, regular,
+    semibold, ui_text_muted, ui_text_primary, ui_text_secondary, with_alpha, GREEN_GO,
 };
 use crate::ui::widgets::{
-    paint_artwork, paint_floating_glass_panel, paint_luminous_tab_pill, text_elided,
+    paint_artwork, paint_floating_glass_panel, paint_luminous_tab_pill, paint_spinner, text_elided,
 };
+use crate::updater::UpdateInfo;
 
 pub const SIDEBAR_FULL_W: f32 = 244.0;
 pub const SIDEBAR_RAIL_W: f32 = 76.0;
@@ -46,6 +46,9 @@ pub struct SidebarProps<'a> {
     pub now_playing_open: bool,
     pub collapsed: &'a mut bool,
     pub artwork: &'a mut ArtworkCache,
+    pub user: Option<&'a User>,
+    pub search_query: &'a mut String,
+    pub search_busy: bool,
     pub playlists: &'a [Playlist],
     pub selected_playlist_id: Option<u64>,
     pub likes_count: usize,
@@ -57,6 +60,7 @@ pub struct SidebarProps<'a> {
     pub enable_discover: bool,
     pub enable_following_feed: bool,
     pub available_update: Option<&'a UpdateInfo>,
+    pub time: f64,
     pub lang: Language,
 }
 
@@ -65,6 +69,9 @@ pub struct SidebarAction {
     pub tab_clicked: Option<NavTab>,
     pub open_playlist: Option<u64>,
     pub collapsed_changed: bool,
+    pub submit_search: Option<String>,
+    pub clear_search: bool,
+    pub open_account_settings: bool,
     pub open_update_url: Option<String>,
     pub dismiss_update_tag: Option<String>,
 }
@@ -134,12 +141,40 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
                 props.frameless,
             );
 
-            // ── Header: Collapse Button + MotlySCL Brand ─────────────────────
+            // ── Header: MotlySCL Brand + Collapse Button (PureTune layout) ───
             let head_h = 34.0;
             let (head_rect, _) =
                 body.allocate_exact_size(vec2(body.available_width(), head_h), Sense::hover());
-            let menu_center = pos2(head_rect.left() + 24.0, head_rect.center().y);
-            let menu_rect = Rect::from_center_size(menu_center, vec2(36.0, 32.0));
+
+            if label_alpha > 0.02 {
+                let logo_c = pos2(head_rect.left() + 18.0, head_rect.center().y);
+                let badge_r = Rect::from_center_size(logo_c, Vec2::splat(26.0));
+                body.painter().rect_filled(
+                    badge_r,
+                    CornerRadius::same(8),
+                    with_alpha(props.accent, label_alpha),
+                );
+                paint_brand_mark(
+                    body.painter(),
+                    logo_c,
+                    8.5,
+                    with_alpha(Color32::WHITE, label_alpha),
+                );
+                body.painter().text(
+                    pos2(badge_r.right() + 9.0, head_rect.center().y),
+                    Align2::LEFT_CENTER,
+                    "MotlySCL",
+                    bold(15.5),
+                    with_alpha(ui_text_primary(), label_alpha),
+                );
+            }
+
+            let menu_center = if is_rail {
+                pos2(head_rect.center().x, head_rect.center().y)
+            } else {
+                pos2(head_rect.right() - 16.0, head_rect.center().y)
+            };
+            let menu_rect = Rect::from_center_size(menu_center, vec2(32.0, 30.0));
             let menu_resp = body
                 .interact(menu_rect, body.id().with("menu_toggle"), Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand)
@@ -156,39 +191,141 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
             ));
             if mh > 0.01 {
                 body.painter()
-                    .circle_filled(menu_center, 16.0, glass(0.10 * mh * panel_alpha));
+                    .circle_filled(menu_center, 15.0, glass(0.10 * mh * panel_alpha));
             }
             paint_lucide(
                 ctx,
                 body.painter(),
                 LUCIDE_MENU,
                 menu_center,
-                18.0,
-                with_alpha(lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, mh), panel_alpha),
+                16.5,
+                with_alpha(
+                    lerp_color(ui_text_secondary(), ui_text_primary(), mh),
+                    panel_alpha,
+                ),
             );
             if menu_resp.clicked() {
                 *props.collapsed = !*props.collapsed;
                 action.collapsed_changed = true;
             }
 
-            if label_alpha > 0.02 {
-                let logo_c = pos2(head_rect.left() + 58.0, head_rect.center().y);
-                paint_brand_mark(
-                    body.painter(),
-                    logo_c,
-                    11.0,
-                    with_alpha(props.accent, label_alpha),
-                );
-                body.painter().text(
-                    pos2(logo_c.x + 19.0, head_rect.center().y),
-                    Align2::LEFT_CENTER,
-                    "MotlySCL",
-                    bold(16.5),
-                    with_alpha(TEXT_PRIMARY, label_alpha),
-                );
+            // ── Integrated PureTune Search Pill inside Sidebar ───────────────
+            let shortcut_focus = !props.now_playing_open
+                && body.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F));
+            if shortcut_focus && is_rail {
+                *props.collapsed = false;
+                action.collapsed_changed = true;
+                ctx.memory_mut(|m| m.request_focus(Id::new("motly_search_input")));
             }
+            if !is_rail && label_alpha > 0.15 {
+                body.add_space(10.0);
+                let (pill_rect, _) =
+                    body.allocate_exact_size(vec2(body.available_width(), 34.0), Sense::hover());
+                let edit_id = Id::new("motly_search_input");
+                let focused = ctx.memory(|m| m.has_focus(edit_id));
+                let fh = anim_bool(ctx, Id::new("motly_search_focus"), focused, 0.16);
+                let light = is_light_theme();
+                let pill_fill = if light {
+                    Color32::from_rgba_unmultiplied(
+                        255,
+                        255,
+                        255,
+                        ((190.0 + 45.0 * fh) * label_alpha) as u8,
+                    )
+                } else {
+                    glass((0.08 + 0.05 * fh) * label_alpha)
+                };
+                let pill_border = if fh > 0.05 {
+                    with_alpha(props.accent, 0.72 * fh * label_alpha)
+                } else if light {
+                    Color32::from_rgba_unmultiplied(18, 22, 34, (22.0 * label_alpha) as u8)
+                } else {
+                    glass(0.14 * label_alpha)
+                };
+                body.painter()
+                    .rect_filled(pill_rect, CornerRadius::same(17), pill_fill);
+                body.painter().rect_stroke(
+                    pill_rect,
+                    CornerRadius::same(17),
+                    Stroke::new(1.0_f32, pill_border),
+                    StrokeKind::Inside,
+                );
 
-            body.add_space(14.0);
+                let field_resp = body
+                    .interact(pill_rect, Id::new("motly_search_pill"), Sense::click())
+                    .on_hover_cursor(CursorIcon::Text);
+
+                let clearable = !props.search_query.is_empty();
+                let text_rect = Rect::from_min_max(
+                    pos2(pill_rect.left() + 13.0, pill_rect.top() + 5.0),
+                    pos2(pill_rect.right() - 32.0, pill_rect.bottom() - 5.0),
+                );
+                let edit = body.put(
+                    text_rect,
+                    egui::TextEdit::singleline(props.search_query)
+                        .id(edit_id)
+                        .frame(false)
+                        .font(regular(13.0))
+                        .text_color(with_alpha(ui_text_primary(), label_alpha))
+                        .hint_text(
+                            egui::RichText::new(s.search_placeholder)
+                                .font(regular(12.5))
+                                .color(with_alpha(ui_text_muted(), label_alpha)),
+                        ),
+                );
+                if field_resp.clicked() || shortcut_focus {
+                    edit.request_focus();
+                }
+                if edit.lost_focus() && body.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    let q = props.search_query.trim().to_string();
+                    if !q.is_empty() {
+                        action.submit_search = Some(q);
+                    }
+                }
+
+                let right_icon_c = pos2(pill_rect.right() - 16.0, pill_rect.center().y);
+                if props.search_busy {
+                    paint_spinner(body.painter(), right_icon_c, 6.0, props.time, props.accent);
+                } else if clearable {
+                    let xr = Rect::from_center_size(right_icon_c, Vec2::splat(22.0));
+                    let xresp = body
+                        .interact(xr, Id::new("motly_search_clear"), Sense::click())
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text(s.search_clear);
+                    if xresp.hovered() {
+                        body.painter()
+                            .circle_filled(right_icon_c, 10.0, glass(0.12 * label_alpha));
+                    }
+                    paint_lucide(
+                        ctx,
+                        body.painter(),
+                        LUCIDE_X,
+                        right_icon_c,
+                        12.0,
+                        with_alpha(ui_text_secondary(), label_alpha),
+                    );
+                    if xresp.clicked() {
+                        props.search_query.clear();
+                        action.clear_search = true;
+                        edit.request_focus();
+                    }
+                } else {
+                    paint_lucide(
+                        ctx,
+                        body.painter(),
+                        LUCIDE_SEARCH,
+                        right_icon_c,
+                        13.5,
+                        with_alpha(
+                            lerp_color(ui_text_muted(), ui_text_primary(), fh),
+                            label_alpha,
+                        ),
+                    );
+                }
+                body.add_space(10.0);
+            } else {
+                body.add_space(12.0);
+            }
 
             // ── Animated Sliding Active Indicator & Primary Navigation ───────
             let discover_label = match props.lang {
@@ -297,7 +434,7 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
                 .rect_filled(div.shrink2(vec2(6.0, 0.0)), 0.0, glass(0.08 * panel_alpha));
             body.add_space(8.0);
 
-            let bottom_reserve = 56.0
+            let bottom_reserve = if is_rail { 94.0 } else { 58.0 }
                 + if props.available_update.is_some() {
                     if is_rail {
                         44.0
@@ -316,7 +453,7 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
                         ui.label(
                             egui::RichText::new(s.sidebar_playlists_header)
                                 .font(semibold(10.5))
-                                .color(with_alpha(TEXT_MUTED, label_alpha)),
+                                .color(with_alpha(ui_text_muted(), label_alpha)),
                         );
                     });
                     ui.add_space(4.0);
@@ -391,7 +528,7 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
                                     &pl.title,
                                     semibold(12.5),
                                     with_alpha(
-                                        if selected { props.accent } else { TEXT_PRIMARY },
+                                        if selected { props.accent } else { ui_text_primary() },
                                         label_alpha,
                                     ),
                                     tw,
@@ -401,7 +538,7 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
                                     pos2(tx, rect.center().y + 2.0),
                                     &tracks_count(props.lang, pl.track_count),
                                     regular(11.0),
-                                    with_alpha(TEXT_MUTED, label_alpha),
+                                    with_alpha(ui_text_muted(), label_alpha),
                                     tw,
                                 );
                             }
@@ -499,7 +636,7 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
                             pos2(ur.left() + 23.0, ur.top() + 8.0),
                             &title_txt,
                             semibold(11.5),
-                            with_alpha(TEXT_PRIMARY, text_a),
+                            with_alpha(ui_text_primary(), text_a),
                             (ur.width() - 50.0).max(20.0),
                         );
                         text_elided(
@@ -524,7 +661,7 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
                             LUCIDE_X,
                             close_rect.center(),
                             11.0,
-                            with_alpha(TEXT_SECONDARY, xh * text_a),
+                            with_alpha(ui_text_secondary(), xh * text_a),
                         );
                     }
                     if xresp.clicked() {
@@ -545,26 +682,231 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
             );
             body.add_space(6.0);
 
+            // ── PureTune Pinned Account Profile & Settings Footer ────────────
             let settings_selected =
                 !props.now_playing_open && *props.active_tab == NavTab::Settings;
-            if render_nav_row(
-                &mut body,
-                NavTab::Settings,
-                s.nav_settings,
-                None,
-                settings_selected,
-                true,
-                is_rail,
-                label_alpha,
-                panel_alpha,
-                props.accent,
-            ) {
-                *props.active_tab = NavTab::Settings;
-                action.tab_clicked = Some(NavTab::Settings);
+            if is_rail {
+                // Rail mode: stacked Avatar button + Settings button
+                let (av_row, _) =
+                    body.allocate_exact_size(vec2(body.available_width(), 38.0), Sense::hover());
+                let av_c = av_row.center();
+                let tip = match props.user {
+                    Some(u) if u.is_go_plus => {
+                        format!("{} (Go+) · {}", u.username, s.account_settings_suffix)
+                    }
+                    Some(u) => format!("{} · {}", u.username, s.account_settings_suffix),
+                    None => s.account_signin_tip.to_string(),
+                };
+                let av_resp = body
+                    .interact(
+                        Rect::from_center_size(av_c, Vec2::splat(34.0)),
+                        Id::new("motly_sb_account_rail"),
+                        Sense::click(),
+                    )
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(tip);
+                let ah = anim_bool(ctx, av_resp.id.with("h"), av_resp.hovered(), 0.14);
+                paint_account_avatar(&body, av_c, 14.5, props.user, props.accent, ah, panel_alpha);
+                if av_resp.clicked() {
+                    action.open_account_settings = true;
+                }
+                body.add_space(2.0);
+                if render_nav_row(
+                    &mut body,
+                    NavTab::Settings,
+                    s.nav_settings,
+                    None,
+                    settings_selected,
+                    true,
+                    true,
+                    label_alpha,
+                    panel_alpha,
+                    props.accent,
+                ) {
+                    *props.active_tab = NavTab::Settings;
+                    action.tab_clicked = Some(NavTab::Settings);
+                }
+            } else {
+                let (foot_r, _) =
+                    body.allocate_exact_size(vec2(body.available_width(), 44.0), Sense::hover());
+                let gear_c = pos2(foot_r.right() - 18.0, foot_r.center().y);
+                let gear_rect = Rect::from_center_size(gear_c, Vec2::splat(32.0));
+                let acc_rect = Rect::from_min_max(
+                    foot_r.min,
+                    pos2((gear_rect.left() - 6.0).max(foot_r.left() + 36.0), foot_r.bottom()),
+                );
+
+                let tip = match props.user {
+                    Some(u) if u.is_go_plus => {
+                        format!("{} (Go+) · {}", u.username, s.account_settings_suffix)
+                    }
+                    Some(u) => format!("{} · {}", u.username, s.account_settings_suffix),
+                    None => s.account_signin_tip.to_string(),
+                };
+                let acc_resp = body
+                    .interact(acc_rect, Id::new("motly_sb_account"), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(tip);
+                let ah = ease_out_cubic(anim_bool(
+                    ctx,
+                    acc_resp.id.with("h"),
+                    acc_resp.hovered(),
+                    0.14,
+                ));
+                if ah > 0.01 {
+                    body.painter().rect_filled(
+                        acc_rect,
+                        CornerRadius::same(12),
+                        glass(0.08 * ah * panel_alpha),
+                    );
+                }
+                let av_c = pos2(acc_rect.left() + 20.0, acc_rect.center().y);
+                paint_account_avatar(&body, av_c, 15.0, props.user, props.accent, ah, panel_alpha);
+
+                if label_alpha > 0.02 {
+                    let tx = av_c.x + 22.0;
+                    let tw = (acc_rect.right() - tx - 4.0).max(16.0);
+                    let (name, sub) = match props.user {
+                        Some(u) => (
+                            u.username.as_str(),
+                            if u.is_go_plus {
+                                "SoundCloud Go+"
+                            } else {
+                                "SoundCloud"
+                            },
+                        ),
+                        None => (s.account_signin_tip, s.nav_settings),
+                    };
+                    text_elided(
+                        &body,
+                        pos2(tx, acc_rect.center().y - 14.5),
+                        name,
+                        semibold(12.5),
+                        with_alpha(ui_text_primary(), label_alpha),
+                        tw,
+                    );
+                    text_elided(
+                        &body,
+                        pos2(tx, acc_rect.center().y + 1.5),
+                        sub,
+                        regular(10.5),
+                        with_alpha(
+                            if props.user.is_some_and(|u| u.is_go_plus) {
+                                GREEN_GO
+                            } else {
+                                ui_text_muted()
+                            },
+                            label_alpha,
+                        ),
+                        tw,
+                    );
+                }
+                if acc_resp.clicked() {
+                    action.open_account_settings = true;
+                }
+
+                // Pinned Settings gear button on right of footer
+                let gear_resp = body
+                    .interact(gear_rect, Id::new("motly_sb_settings_gear"), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(s.nav_settings);
+                let gh = ease_out_cubic(anim_bool(
+                    ctx,
+                    gear_resp.id.with("h"),
+                    gear_resp.hovered(),
+                    0.14,
+                ));
+                if settings_selected {
+                    body.painter().circle_filled(
+                        gear_c,
+                        15.5,
+                        with_alpha(props.accent, 0.18 * panel_alpha),
+                    );
+                    body.painter().circle_stroke(
+                        gear_c,
+                        15.5,
+                        Stroke::new(1.0_f32, with_alpha(props.accent, 0.42 * panel_alpha)),
+                    );
+                } else if gh > 0.01 {
+                    body.painter()
+                        .circle_filled(gear_c, 15.5, glass(0.10 * gh * panel_alpha));
+                }
+                paint_lucide(
+                    ctx,
+                    body.painter(),
+                    LUCIDE_SETTINGS,
+                    gear_c,
+                    16.5,
+                    with_alpha(
+                        if settings_selected {
+                            props.accent
+                        } else {
+                            lerp_color(ui_text_secondary(), ui_text_primary(), gh)
+                        },
+                        panel_alpha,
+                    ),
+                );
+                if gear_resp.clicked() {
+                    *props.active_tab = NavTab::Settings;
+                    action.tab_clicked = Some(NavTab::Settings);
+                }
             }
         });
 
     action
+}
+
+fn paint_account_avatar(
+    ui: &Ui,
+    center: egui::Pos2,
+    radius: f32,
+    user: Option<&User>,
+    accent: Color32,
+    hover: f32,
+    alpha: f32,
+) {
+    if let Some(u) = user {
+        ui.painter().circle_filled(
+            center,
+            radius,
+            with_alpha(lerp_color(accent, Color32::BLACK, 0.25 - 0.10 * hover), alpha),
+        );
+        if u.is_go_plus {
+            ui.painter().circle_stroke(
+                center,
+                radius + 1.2,
+                Stroke::new(1.5_f32, with_alpha(GREEN_GO, 0.85 * alpha)),
+            );
+        }
+        let ch = u
+            .username
+            .chars()
+            .next()
+            .unwrap_or('S')
+            .to_uppercase()
+            .to_string();
+        ui.painter().text(
+            center,
+            Align2::CENTER_CENTER,
+            ch,
+            bold(12.5),
+            with_alpha(Color32::WHITE, alpha),
+        );
+    } else {
+        ui.painter()
+            .circle_filled(center, radius, glass((0.10 + 0.08 * hover) * alpha));
+        paint_lucide(
+            ui.ctx(),
+            ui.painter(),
+            LUCIDE_USER,
+            center,
+            15.0,
+            with_alpha(
+                lerp_color(ui_text_secondary(), ui_text_primary(), hover),
+                alpha,
+            ),
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -617,7 +959,7 @@ fn render_nav_row(
 
     let icon_center = pos2(rect.left() + 24.0, rect.center().y);
     let icon_col = with_alpha(
-        lerp_color(lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, h), accent, s),
+        lerp_color(lerp_color(ui_text_secondary(), ui_text_primary(), h), accent, s),
         panel_alpha,
     );
 
@@ -681,7 +1023,7 @@ fn render_nav_row(
     }
 
     if label_alpha > 0.02 {
-        let fg = lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, (h + s).min(1.0));
+        let fg = lerp_color(ui_text_secondary(), ui_text_primary(), (h + s).min(1.0));
         ui.painter().text(
             pos2(rect.left() + 48.0, rect.center().y),
             Align2::LEFT_CENTER,
@@ -700,7 +1042,7 @@ fn render_nav_row(
                 Align2::RIGHT_CENTER,
                 count.to_string(),
                 regular(11.5),
-                with_alpha(TEXT_MUTED, label_alpha),
+                with_alpha(ui_text_muted(), label_alpha),
             );
         }
     }

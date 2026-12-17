@@ -30,7 +30,7 @@
 //!    edge dispersion, Apple HIG saturation boost (1.26–1.34×) + S-curve contrast lift,
 //!    adaptive luminance dimming over bright album art, and asymmetric dual-lobe specular
 //!    rim + interactive pointer hover caustic.
-//! 7. `release_fbo_resources()` frees all FBOs/textures + `gl.finish()` on Tray hide,
+//! 7. `release_gpu_resources()` frees all FBOs/textures/programs/VAO + `gl.finish()` on Tray hide,
 //!    Minimize sleep, non-glass theme, or Settings toggle OFF; `destroy_all()` cleans up
 //!    programs & VAO on shutdown; unsupported GPUs log once and fall back to 2D glass.
 
@@ -77,6 +77,8 @@ pub fn theme_supports_glass(preset: crate::config::ThemePreset) -> bool {
     matches!(
         preset,
         crate::config::ThemePreset::LiquidGlass
+            | crate::config::ThemePreset::ApplePearlLight
+            | crate::config::ThemePreset::AppleMusicDark
             | crate::config::ThemePreset::MidnightBlue
             | crate::config::ThemePreset::RosePine
     )
@@ -88,33 +90,41 @@ pub fn begin_frame() -> u64 {
     CURRENT_FRAME_ID.fetch_add(1, Ordering::AcqRel) + 1
 }
 
-/// Probes GPU GLSL version and compiles shaders at startup (zero FBO allocation yet)
-/// so unsupported drivers fall back cleanly to 2D glass before frame 0 is drawn.
+/// Probes GPU GLSL version up front WITHOUT compiling shaders or allocating GLSL compiler
+/// heaps until a Liquid Glass surface is actually drawn (keeps non-glass & off-mode RAM minimal).
 pub fn probe_gpu_support(gl: &glow::Context) -> bool {
-    let mut guard = engine().lock().unwrap_or_else(|e| e.into_inner());
-    guard.ensure_programs(gl)
+    let supported = resolve_glsl_header(gl).is_some();
+    GPU_SUPPORTED.store(supported, Ordering::Release);
+    if !supported {
+        let mut guard = engine().lock().unwrap_or_else(|e| e.into_inner());
+        guard.mark_unsupported("requires OpenGL 3.2+ or GLES 3.0+");
+    }
+    supported
 }
 
-/// Releases all offscreen FBOs and textures immediately (followed by `gl.finish()`)
-/// so hiding to System Tray, minimizing, or toggling the shader OFF returns VRAM cleanly.
-pub fn release_fbo_resources(gl: &glow::Context) {
+/// Releases ALL offscreen FBOs, textures, compiled GLSL programs, and VAO immediately
+/// (followed by unbinding GL state and `gl.finish()`) so hiding to System Tray, minimizing,
+/// toggling the shader OFF, or switching to a non-glass theme returns 100% of graphics driver RAM.
+pub fn release_gpu_resources(gl: &glow::Context) -> bool {
     let mut guard = engine().lock().unwrap_or_else(|e| e.into_inner());
-    guard.release_fbos(gl);
+    guard.release_all_gpu(gl)
 }
 
-/// Releases FBOs only if any are currently allocated (used when the user toggles the shader off
-/// or switches to a non-glass theme while the window stays open).
-pub fn release_fbo_resources_if_allocated(gl: &glow::Context) {
+/// Releases all Liquid Glass GPU objects only when currently allocated.
+/// Returns `true` if GPU objects were actually freed (caller may trim process working set).
+pub fn release_gpu_resources_if_allocated(gl: &glow::Context) -> bool {
     let mut guard = engine().lock().unwrap_or_else(|e| e.into_inner());
-    if guard.fbos.is_some() {
-        guard.release_fbos(gl);
+    if guard.fbos.is_some() || guard.programs.is_some() {
+        guard.release_all_gpu(gl)
+    } else {
+        false
     }
 }
 
 /// Destroys every OpenGL object owned by the glass renderer during application shutdown.
 pub fn destroy_all(gl: &glow::Context) {
     let mut guard = engine().lock().unwrap_or_else(|e| e.into_inner());
-    guard.destroy(gl);
+    let _ = guard.release_all_gpu(gl);
 }
 
 /// Render layer pass used to schedule backdrop capture in the exact right order:
@@ -214,6 +224,7 @@ pub struct GlassSurfaceSpec {
     pub magnify: f32,
     pub dispersion_pts: f32,
     pub rim_strength: f32,
+    pub light_mode: bool,
     pub pointer_pts: Option<Pos2>,
     pub hover_intensity: f32,
 }
@@ -228,22 +239,39 @@ impl GlassSurfaceSpec {
         pointer_pts: Option<Pos2>,
         hover_intensity: f32,
     ) -> Self {
-        // Cool violet-slate crystal base tint (avoids muddy gray plastic on dark UI).
-        let base_rgb = match crate::ui::theme::active_theme() {
-            crate::config::ThemePreset::MidnightBlue => [12.0 / 255.0, 20.0 / 255.0, 42.0 / 255.0],
-            crate::config::ThemePreset::RosePine => [30.0 / 255.0, 24.0 / 255.0, 46.0 / 255.0],
-            _ => [18.0 / 255.0, 17.0 / 255.0, 29.0 / 255.0],
-        };
+        let theme = crate::ui::theme::active_theme();
+        let light_mode = crate::ui::theme::is_light_theme();
         let art = [
             f32::from(art_tint.r()) / 255.0,
             f32::from(art_tint.g()) / 255.0,
             f32::from(art_tint.b()) / 255.0,
         ];
-        let tint_rgb = [
-            base_rgb[0] * 0.82 + art[0] * 0.18,
-            base_rgb[1] * 0.82 + art[1] * 0.18,
-            base_rgb[2] * 0.82 + art[2] * 0.18,
-        ];
+
+        let tint_rgb = if light_mode {
+            // Luminous pearlescent studio white with a whisper of warm cover ambiance (PureTune Light).
+            [
+                0.965 * 0.94 + art[0] * 0.06,
+                0.970 * 0.94 + art[1] * 0.06,
+                0.985 * 0.94 + art[2] * 0.06,
+            ]
+        } else {
+            // Cool violet-slate crystal base tint (avoids muddy gray plastic on dark UI).
+            let base_rgb = match theme {
+                crate::config::ThemePreset::MidnightBlue => {
+                    [12.0 / 255.0, 20.0 / 255.0, 42.0 / 255.0]
+                }
+                crate::config::ThemePreset::RosePine => [30.0 / 255.0, 24.0 / 255.0, 46.0 / 255.0],
+                crate::config::ThemePreset::AppleMusicDark => {
+                    [20.0 / 255.0, 18.0 / 255.0, 24.0 / 255.0]
+                }
+                _ => [18.0 / 255.0, 17.0 / 255.0, 29.0 / 255.0],
+            };
+            [
+                base_rgb[0] * 0.82 + art[0] * 0.18,
+                base_rgb[1] * 0.82 + art[1] * 0.18,
+                base_rgb[2] * 0.82 + art[2] * 0.18,
+            ]
+        };
 
         let (
             refraction_pts,
@@ -254,19 +282,36 @@ impl GlassSurfaceSpec {
             magnify,
             dispersion_pts,
             rim_strength,
-        ) = match variant {
-            // High-clarity convex glass lens floating over scrolling album covers & tracks.
-            GlassVariant::ClearCapsule => (24.0, 0.28, 0.14, 1.28, 0.25, 0.018, 2.5, 1.18),
-            // Compact crystal pill for floating search bar & top action cluster.
-            GlassVariant::ClearPill => (18.0, 0.34, 0.17, 1.26, 0.22, 0.014, 2.0, 1.12),
-            // Balanced regular Liquid Glass for text-heavy Sidebar, Popovers, and Drawers.
-            GlassVariant::RegularPanel => {
-                let base_tint = if pass == GlassPass::Foreground {
-                    0.32
-                } else {
-                    0.23
-                };
-                (17.0, 0.62, base_tint, 1.34, 0.24, 0.008, 1.7, 1.04)
+        ) = if light_mode {
+            match variant {
+                // Crystal-clear luminous pill floating over colorful album art (Image 2 bottom bar).
+                GlassVariant::ClearCapsule => (24.0, 0.34, 0.30, 1.32, 0.0, 0.018, 2.3, 1.15),
+                GlassVariant::ClearPill => (18.0, 0.38, 0.36, 1.28, 0.0, 0.014, 1.9, 1.10),
+                // Soft pearlescent frosted sidebar & popovers letting warm art glow underneath.
+                GlassVariant::RegularPanel => {
+                    let base_tint = if pass == GlassPass::Foreground {
+                        0.66
+                    } else {
+                        0.50
+                    };
+                    (17.0, 0.68, base_tint, 1.30, 0.0, 0.008, 1.6, 1.05)
+                }
+            }
+        } else {
+            match variant {
+                // High-clarity convex glass lens floating over scrolling album covers & tracks.
+                GlassVariant::ClearCapsule => (24.0, 0.28, 0.14, 1.28, 0.25, 0.018, 2.5, 1.18),
+                // Compact crystal pill for floating search bar & top action cluster.
+                GlassVariant::ClearPill => (18.0, 0.34, 0.17, 1.26, 0.22, 0.014, 2.0, 1.12),
+                // Balanced regular Liquid Glass for text-heavy Sidebar, Popovers, and Drawers.
+                GlassVariant::RegularPanel => {
+                    let base_tint = if pass == GlassPass::Foreground {
+                        0.32
+                    } else {
+                        0.23
+                    };
+                    (17.0, 0.62, base_tint, 1.34, 0.24, 0.008, 1.7, 1.04)
+                }
             }
         };
 
@@ -283,6 +328,7 @@ impl GlassSurfaceSpec {
             magnify,
             dispersion_pts,
             rim_strength,
+            light_mode,
             pointer_pts,
             hover_intensity: hover_intensity.clamp(0.0, 1.0),
         }
@@ -514,17 +560,8 @@ impl GlassEngine {
         self.captured_fg_frame = 0;
     }
 
-    fn release_fbos(&mut self, gl: &glow::Context) {
-        if self.fbos.is_some() {
-            self.release_fbos_no_finish(gl);
-            unsafe {
-                gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-                gl.finish();
-            }
-        }
-    }
-
-    fn destroy(&mut self, gl: &glow::Context) {
+    fn release_all_gpu(&mut self, gl: &glow::Context) -> bool {
+        let had_any = self.fbos.is_some() || self.programs.is_some();
         self.release_fbos_no_finish(gl);
         if let Some(progs) = self.programs.take() {
             unsafe {
@@ -534,10 +571,19 @@ impl GlassEngine {
                 gl.delete_vertex_array(progs.vao);
             }
         }
-        unsafe {
-            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-            gl.finish();
+        if had_any {
+            unsafe {
+                gl.active_texture(glow::TEXTURE1);
+                gl.bind_texture(glow::TEXTURE_2D, None);
+                gl.active_texture(glow::TEXTURE0);
+                gl.bind_texture(glow::TEXTURE_2D, None);
+                gl.bind_vertex_array(None);
+                gl.use_program(None);
+                gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+                gl.finish();
+            }
         }
+        had_any
     }
 }
 
@@ -708,7 +754,12 @@ fn render_glass_callback(
             spec.magnify,
             spec.dispersion_pts * ppp,
         );
-        gl.uniform_2_f32(progs.glass.u_misc.as_ref(), ppp, spec.rim_strength);
+        gl.uniform_3_f32(
+            progs.glass.u_misc.as_ref(),
+            ppp,
+            spec.rim_strength,
+            if spec.light_mode { 1.0 } else { 0.0 },
+        );
 
         let (ptr_x, ptr_y, ptr_intensity) = match spec.pointer_pts {
             Some(p) if spec.hover_intensity > 0.01 => (
@@ -1007,7 +1058,7 @@ uniform vec4 u_rect_px;    // left_px, from_bottom_px, width_px, height_px
 uniform vec4 u_params;     // radius_px, refraction_px, frost, opacity
 uniform vec4 u_tint;       // tint_r, tint_g, tint_b, tint_strength
 uniform vec4 u_optics;     // saturation, adaptive_dim, magnify, dispersion_px
-uniform vec2 u_misc;       // pixels_per_point, rim_strength
+uniform vec3 u_misc;       // pixels_per_point, rim_strength, light_mode
 uniform vec3 u_pointer_px; // ptr_x_px, ptr_from_bottom_px, hover_intensity
 
 float safe_pow(float base, float exp_v) {
@@ -1110,15 +1161,17 @@ void main() {
     glass_rgb = mix(glass_rgb, scurve, 0.16);
     glass_rgb = mix(glass_rgb, vec3(1.0), 0.025);
 
-    // Adaptive luminance protection: stays crystal clear over dark media, gently dims over very bright art.
+    // Adaptive luminance protection: dark glass gently dims over very bright art;
+    // light pearl glass stays bright & crisp while keeping colorful covers visible underneath.
+    float is_light = u_misc.z;
     float bg_luma = dot(blur_rgb, vec3(0.2126, 0.7152, 0.0722));
     float adaptive_dim = smoothstep(0.48, 0.92, bg_luma) * u_optics.y;
-    float eff_tint = clamp(u_tint.a + adaptive_dim, 0.06, 0.56);
+    float eff_tint = clamp(u_tint.a + adaptive_dim, 0.06, 0.76);
     vec3 tinted = mix(glass_rgb, u_tint.rgb, eff_tint);
 
     // Subtle vertical dome lighting gradient (OpenGL Y is UP: ny = 1 at top, 0 at bottom).
     float ny = clamp((p.y + half_size.y) / max(u_rect_px.w, 1.0), 0.0, 1.0);
-    tinted *= 0.94 + 0.09 * ny;
+    tinted *= mix(0.94 + 0.09 * ny, 0.97 + 0.04 * ny, is_light);
 
     // Signature Apple asymmetric dual-lobe studio specular + grazing Fresnel edge reflection.
     vec3 L_key = normalize(vec3(-0.68, 0.72, 0.50));
@@ -1150,6 +1203,11 @@ void main() {
     }
 
     vec3 out_rgb = clamp(tinted + vec3(0.95, 0.97, 1.0) * spec_total, 0.0, 1.0);
+    if (is_light > 0.5) {
+        // Subtle crisp outer contour hairline so pearlescent glass edges read clearly on light canvas.
+        float hairline = smoothstep(1.2 * ppp, 0.0, edge_dist);
+        out_rgb = mix(out_rgb, out_rgb * 0.84, hairline * 0.55);
+    }
     // Premultiplied sRGB RGBA8 matching egui_glow 0.33.3 blend state.
     frag_color = vec4(out_rgb * alpha, alpha);
 }
@@ -1228,6 +1286,8 @@ mod tests {
     fn theme_glass_eligibility_excludes_non_glass_themes() {
         use crate::config::ThemePreset;
         assert!(theme_supports_glass(ThemePreset::LiquidGlass));
+        assert!(theme_supports_glass(ThemePreset::ApplePearlLight));
+        assert!(theme_supports_glass(ThemePreset::AppleMusicDark));
         assert!(theme_supports_glass(ThemePreset::MidnightBlue));
         assert!(theme_supports_glass(ThemePreset::RosePine));
         assert!(!theme_supports_glass(ThemePreset::DeezerDark));

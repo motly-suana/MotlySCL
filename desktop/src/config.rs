@@ -155,11 +155,15 @@ pub enum ThemePreset {
     RosePine,
     FlatMinimal,
     DeezerDark,
+    ApplePearlLight,
+    AppleMusicDark,
 }
 
 impl ThemePreset {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::LiquidGlass,
+        Self::ApplePearlLight,
+        Self::AppleMusicDark,
         Self::DeezerDark,
         Self::OledBlack,
         Self::MidnightBlue,
@@ -177,6 +181,8 @@ impl ThemePreset {
             Self::RosePine => 4,
             Self::FlatMinimal => 5,
             Self::DeezerDark => 6,
+            Self::ApplePearlLight => 7,
+            Self::AppleMusicDark => 8,
         }
     }
 
@@ -188,33 +194,44 @@ impl ThemePreset {
             4 => Self::RosePine,
             5 => Self::FlatMinimal,
             6 => Self::DeezerDark,
+            7 => Self::ApplePearlLight,
+            8 => Self::AppleMusicDark,
             _ => Self::LiquidGlass,
         }
     }
 
     pub fn label(self, lang: Language) -> &'static str {
         match (lang, self) {
-            (Language::Vietnamese, Self::LiquidGlass) => "Kính lỏng (Mặc định)",
+            (Language::Vietnamese, Self::LiquidGlass) => "Kính lỏng Tối (Mặc định)",
+            (Language::Vietnamese, Self::ApplePearlLight) => "Apple Pearl Sáng (PureTune)",
+            (Language::Vietnamese, Self::AppleMusicDark) => "Apple Music Nhung tối",
             (Language::Vietnamese, Self::DeezerDark) => "Deezer Đậm sắc nét",
             (Language::Vietnamese, Self::OledBlack) => "OLED Đen sâu",
             (Language::Vietnamese, Self::MidnightBlue) => "Xanh đêm Midnight",
             (Language::Vietnamese, Self::NordDark) => "Xám lạnh Nord",
             (Language::Vietnamese, Self::RosePine) => "Tím trầm Rosé Pine",
             (Language::Vietnamese, Self::FlatMinimal) => "Phẳng tối giản",
+            (Language::German, Self::ApplePearlLight) => "Apple Pearl Hell",
             (Language::German, Self::OledBlack) => "OLED Tiefschwarz",
             (Language::German, Self::FlatMinimal) => "Flach Minimal",
+            (Language::Russian, Self::ApplePearlLight) => "Apple Pearl Светлая",
             (Language::Russian, Self::OledBlack) => "OLED Чёрный",
             (Language::Russian, Self::FlatMinimal) => "Плоский минимализм",
+            (Language::Spanish, Self::ApplePearlLight) => "Apple Pearl Claro",
             (Language::Spanish, Self::OledBlack) => "OLED Negro puro",
             (Language::Spanish, Self::FlatMinimal) => "Plano minimalista",
-            (Language::ChineseSimplified, Self::LiquidGlass) => "液态玻璃",
+            (Language::ChineseSimplified, Self::LiquidGlass) => "液态玻璃 · 暗色",
+            (Language::ChineseSimplified, Self::ApplePearlLight) => "液态玻璃 · 浅色 (PureTune)",
+            (Language::ChineseSimplified, Self::AppleMusicDark) => "Apple Music 深绒",
             (Language::ChineseSimplified, Self::DeezerDark) => "Deezer 深邃暗黑",
             (Language::ChineseSimplified, Self::OledBlack) => "OLED 纯黑",
             (Language::ChineseSimplified, Self::MidnightBlue) => "午夜深蓝",
             (Language::ChineseSimplified, Self::NordDark) => "北欧极寒 Nord",
             (Language::ChineseSimplified, Self::RosePine) => "玫瑰松 Rosé Pine",
             (Language::ChineseSimplified, Self::FlatMinimal) => "极简扁平",
-            (_, Self::LiquidGlass) => "Liquid Glass",
+            (_, Self::LiquidGlass) => "Liquid Glass Dark",
+            (_, Self::ApplePearlLight) => "Apple Pearl Light",
+            (_, Self::AppleMusicDark) => "Apple Music Velvet",
             (_, Self::DeezerDark) => "Deezer Dark",
             (_, Self::OledBlack) => "OLED Pitch Black",
             (_, Self::MidnightBlue) => "Midnight Navy",

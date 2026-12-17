@@ -15,7 +15,7 @@ use crate::i18n::{perf_custom_status_label, tr};
 use crate::ui::settings_view::{
     render_gpu_fallback_hint, section_card, setting_toggle_row, SettingsAction,
 };
-use crate::ui::theme::{regular, semibold, with_alpha, GREEN_GO, TEXT_PRIMARY, TEXT_SECONDARY};
+use crate::ui::theme::{regular, semibold, with_alpha, GREEN_GO, ui_text_primary, ui_text_secondary};
 use crate::ui::widgets::{card_divider, chip_toggle, pill_button};
 
 fn feature_switch_row(
@@ -123,14 +123,14 @@ pub fn render_performance_tab(
         ui.label(
             egui::RichText::new(s.perf_artwork_title)
                 .font(semibold(13.5))
-                .color(TEXT_PRIMARY),
+                .color(ui_text_primary()),
         );
         ui.add_space(2.0);
         ui.add(
             egui::Label::new(
                 egui::RichText::new(s.perf_artwork_sub)
                     .font(regular(12.0))
-                    .color(TEXT_SECONDARY),
+                    .color(ui_text_secondary()),
             )
             .wrap(),
         );
