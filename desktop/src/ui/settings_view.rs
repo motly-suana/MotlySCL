@@ -25,20 +25,16 @@ use crate::i18n::{
 use crate::models::{LoginBrowserTab, SettingsTab, User};
 use crate::presence::discord::DEFAULT_DISCORD_APP_ID;
 use crate::ui::icons::{
-    paint_brand_mark, paint_lucide, LUCIDE_AUDIO_LINES, LUCIDE_CHECK, LUCIDE_COMPASS,
-    LUCIDE_LAYOUT_GRID, LUCIDE_PLAYLISTS, LUCIDE_REFRESH, LUCIDE_SLIDERS, LUCIDE_SPEAKER,
-    LUCIDE_USER,
+    paint_brand_mark, paint_lucide, LUCIDE_AUDIO_LINES, LUCIDE_COMPASS, LUCIDE_LAYOUT_GRID,
+    LUCIDE_PLAYLISTS, LUCIDE_REFRESH, LUCIDE_SLIDERS, LUCIDE_SPEAKER, LUCIDE_USER,
 };
 use crate::ui::login_view::{render_account_login_card, LoginViewProps};
 use crate::ui::performance_view::render_performance_tab;
 use crate::ui::theme::{
     anim_bool, bold, ease_out_cubic, glass, is_light_theme, lerp_color, regular, semibold,
-    ui_text_muted, ui_text_primary, ui_text_secondary, with_alpha, ACCENT,
+    ui_text_muted, ui_text_primary, ui_text_secondary, with_alpha, ACCENT, GREEN_GO,
 };
-use crate::ui::widgets::{
-    card_divider, chip_toggle, liquid_glass_card_frame, paint_luminous_tab_pill, pill_button,
-    toggle_switch,
-};
+use crate::ui::widgets::{card_divider, chip_toggle, pill_button, toggle_switch};
 use crate::updater::{InstallChannel, UpdateInfo};
 
 pub struct SettingsViewProps<'a> {
@@ -110,7 +106,7 @@ pub struct SettingsAction {
     pub reset_discord_id: bool,
 }
 
-pub fn render_settings_view(ui: &mut Ui, props: SettingsViewProps<'_>) -> SettingsAction {
+pub fn render_settings_view(ui: &mut Ui, mut props: SettingsViewProps<'_>) -> SettingsAction {
     let mut action = SettingsAction::default();
     let lang = props.config.language;
     let s = tr(lang);
@@ -119,191 +115,513 @@ pub fn render_settings_view(ui: &mut Ui, props: SettingsViewProps<'_>) -> Settin
         *props.active_tab = SettingsTab::Audio;
     }
 
-    let avail_w = ui.available_width().max(320.0);
-    let col_w = avail_w.min(860.0);
-    let side_pad = ((avail_w - col_w) * 0.5).max(0.0);
+    // Apple macOS System Settings categories with semantic squircle badge colors.
+    let mut categories: Vec<(SettingsTab, &str, &'static str, Color32)> = Vec::with_capacity(7);
+    categories.push((
+        SettingsTab::Audio,
+        s.tab_audio,
+        LUCIDE_SPEAKER,
+        Color32::from_rgb(255, 55, 95),
+    ));
+    if props.config.enable_eq {
+        categories.push((
+            SettingsTab::Equalizer,
+            s.tab_equalizer,
+            LUCIDE_AUDIO_LINES,
+            Color32::from_rgb(175, 82, 222),
+        ));
+    }
+    categories.push((
+        SettingsTab::Appearance,
+        s.tab_appearance,
+        LUCIDE_LAYOUT_GRID,
+        Color32::from_rgb(10, 132, 255),
+    ));
+    categories.push((
+        SettingsTab::Performance,
+        s.tab_performance,
+        LUCIDE_SLIDERS,
+        Color32::from_rgb(48, 209, 88),
+    ));
+    categories.push((
+        SettingsTab::Storage,
+        s.tab_storage,
+        LUCIDE_PLAYLISTS,
+        Color32::from_rgb(99, 102, 241),
+    ));
+    categories.push((
+        SettingsTab::Account,
+        s.tab_account,
+        LUCIDE_USER,
+        Color32::from_rgb(50, 173, 230),
+    ));
+    categories.push((
+        SettingsTab::About,
+        s.tab_about,
+        LUCIDE_COMPASS,
+        Color32::from_rgb(142, 142, 147),
+    ));
 
-    // ── Centered Apple System Settings Header + Segmented Icon Tab Bar ───────
-    ui.horizontal(|ui| {
-        if side_pad > 0.5 {
-            ui.add_space(side_pad);
+    let avail_w = ui.available_width().max(320.0);
+    let avail_h = ui.available_height().max(260.0);
+    let split_mode = avail_w >= 700.0;
+    let shell_w = avail_w.min(960.0);
+    let side_pad = ((avail_w - shell_w) * 0.5).max(0.0);
+
+    let select_tab = |target: SettingsTab, active_tab: &mut SettingsTab, act: &mut SettingsAction| {
+        *active_tab = target;
+        if target == SettingsTab::Audio {
+            act.refresh_devices = true;
+        } else if target == SettingsTab::Storage {
+            act.refresh_cache_stats = true;
         }
-        ui.vertical(|ui| {
-            ui.set_width(col_w);
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(s.settings_title)
-                        .font(bold(28.0))
-                        .color(ui_text_primary()),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    egui::ComboBox::from_id_salt("settings_lang_quick")
-                        .selected_text(
-                            egui::RichText::new(props.config.language.native_name())
-                                .font(semibold(12.5))
+    };
+
+    if split_mode {
+        // ── macOS System Settings 2-Pane Split View (settings.md + split-views.md) ──
+        let nav_w = 216.0_f32;
+        let gutter = 20.0_f32;
+        let detail_w = (shell_w - nav_w - gutter).clamp(360.0, 720.0);
+        let nav_h = (avail_h - crate::ui::player_bar::FLOATING_BAR_CLEARANCE - 6.0).max(240.0);
+
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            if side_pad > 0.5 {
+                ui.add_space(side_pad);
+            }
+
+            // Left Pane: Calm translucent macOS Settings Sidebar with Account row + Category list
+            let light = is_light_theme();
+            let nav_bg = if light {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 168)
+            } else {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 11)
+            };
+            let nav_border = if light {
+                Color32::from_rgba_unmultiplied(18, 22, 34, 22)
+            } else {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 22)
+            };
+            ui.allocate_ui_with_layout(
+                vec2(nav_w, nav_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    egui::Frame::NONE
+                        .fill(nav_bg)
+                        .stroke(Stroke::new(1.0_f32, nav_border))
+                        .corner_radius(CornerRadius::same(16))
+                        .inner_margin(egui::Margin::symmetric(10, 12))
+                        .show(ui, |ui| {
+                            ui.set_width(nav_w - 20.0);
+                            ui.set_min_height((nav_h - 24.0).max(200.0));
+
+                            // Compact Settings label
+                            ui.horizontal(|ui| {
+                                ui.add_space(6.0);
+                                ui.label(
+                                    egui::RichText::new(s.settings_title)
+                                        .font(semibold(11.5))
+                                        .color(ui_text_muted()),
+                                );
+                            });
+                            ui.add_space(8.0);
+
+                            // macOS Apple Account Header Row
+                            if settings_account_header_row(
+                                ui,
+                                props.user,
+                                *props.active_tab == SettingsTab::Account,
+                                props.accent,
+                                s.account_signin_tip,
+                            ) {
+                                select_tab(SettingsTab::Account, props.active_tab, &mut action);
+                            }
+
+                            card_divider(ui);
+
+                            // Vertical Category List with colorful 22x22 Apple squircle badges
+                            ScrollArea::vertical()
+                                .id_salt("motly_settings_nav_scroll")
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    for &(tab, label, icon_path, badge_col) in &categories {
+                                        let active = *props.active_tab == tab;
+                                        if settings_sidebar_row(
+                                            ui,
+                                            label,
+                                            icon_path,
+                                            badge_col,
+                                            active,
+                                            props.accent,
+                                        ) {
+                                            select_tab(tab, props.active_tab, &mut action);
+                                        }
+                                        ui.add_space(2.0);
+                                    }
+
+                                    ui.add_space(10.0);
+                                    card_divider(ui);
+                                    ui.add_space(2.0);
+
+                                    // Compact Language Switcher tucked neatly at the foot of the sidebar
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(4.0);
+                                        egui::ComboBox::from_id_salt("settings_lang_sidebar")
+                                            .selected_text(
+                                                egui::RichText::new(
+                                                    props.config.language.native_name(),
+                                                )
+                                                .font(regular(12.0))
+                                                .color(ui_text_primary()),
+                                            )
+                                            .width(nav_w - 30.0)
+                                            .show_ui(ui, |ui| {
+                                                for option in Language::ALL {
+                                                    if ui
+                                                        .selectable_label(
+                                                            props.config.language == option,
+                                                            option.native_name(),
+                                                        )
+                                                        .clicked()
+                                                        && props.config.language != option
+                                                    {
+                                                        props.config.language = option;
+                                                        action.config_changed = true;
+                                                        action.language_changed = true;
+                                                    }
+                                                }
+                                            });
+                                    });
+                                });
+                        });
+                },
+            );
+
+            ui.add_space(gutter);
+
+            // Right Pane: Active Pane Title (Title 1: 22pt Bold) + Scrollable Apple Inset Groups
+            let active_pane_title = categories
+                .iter()
+                .find(|(t, _, _, _)| *t == *props.active_tab)
+                .map(|(_, lbl, _, _)| *lbl)
+                .unwrap_or(s.settings_title);
+            ui.allocate_ui_with_layout(
+                vec2(detail_w, avail_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(detail_w);
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(active_pane_title)
+                                .font(bold(22.0))
                                 .color(ui_text_primary()),
-                        )
-                        .width(130.0)
-                        .show_ui(ui, |ui| {
-                            for option in Language::ALL {
-                                if ui
-                                    .selectable_label(
-                                        props.config.language == option,
-                                        option.native_name(),
-                                    )
-                                    .clicked()
-                                    && props.config.language != option
-                                {
-                                    props.config.language = option;
-                                    action.config_changed = true;
-                                    action.language_changed = true;
+                        );
+                    });
+                    ui.add_space(12.0);
+                    render_settings_detail_scroll(ui, &mut props, &mut action, detail_w);
+                },
+            );
+        });
+    } else {
+        // ── Compact Window Fallback (< 700px): Single-row horizontal scroll strip (never wraps!) ──
+        ui.horizontal(|ui| {
+            if side_pad > 0.5 {
+                ui.add_space(side_pad);
+            }
+            ui.vertical(|ui| {
+                ui.set_width(shell_w);
+                ScrollArea::horizontal()
+                    .id_salt("motly_settings_compact_tabs")
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            for &(tab, label, icon_path, badge_col) in &categories {
+                                let active = *props.active_tab == tab;
+                                if settings_compact_tab(
+                                    ui,
+                                    label,
+                                    icon_path,
+                                    badge_col,
+                                    active,
+                                    props.accent,
+                                ) {
+                                    select_tab(tab, props.active_tab, &mut action);
                                 }
                             }
                         });
-                });
-            });
-            ui.add_space(12.0);
-
-            // Apple-style Segmented Glass Tab Strip with Lucide icons
-            let mut tabs: Vec<(SettingsTab, &str, &'static str)> = Vec::with_capacity(7);
-            tabs.push((SettingsTab::Audio, s.tab_audio, LUCIDE_SPEAKER));
-            if props.config.enable_eq {
-                tabs.push((SettingsTab::Equalizer, s.tab_equalizer, LUCIDE_AUDIO_LINES));
-            }
-            tabs.push((SettingsTab::Appearance, s.tab_appearance, LUCIDE_LAYOUT_GRID));
-            tabs.push((SettingsTab::Performance, s.tab_performance, LUCIDE_SLIDERS));
-            tabs.push((SettingsTab::Storage, s.tab_storage, LUCIDE_PLAYLISTS));
-            tabs.push((SettingsTab::Account, s.tab_account, LUCIDE_USER));
-            tabs.push((SettingsTab::About, s.tab_about, LUCIDE_COMPASS));
-
-            let strip_bg = if is_light_theme() {
-                Color32::from_rgba_unmultiplied(255, 255, 255, 172)
-            } else {
-                glass(0.065)
-            };
-            let strip_border = if is_light_theme() {
-                Color32::from_rgba_unmultiplied(18, 22, 34, 22)
-            } else {
-                glass(0.13)
-            };
-            egui::Frame::NONE
-                .fill(strip_bg)
-                .stroke(Stroke::new(1.0_f32, strip_border))
-                .corner_radius(CornerRadius::same(16))
-                .inner_margin(egui::Margin::symmetric(6, 5))
-                .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-                        for (tab, label, icon_path) in tabs {
-                            let active = *props.active_tab == tab;
-                            if settings_nav_tab(ui, label, icon_path, active, props.accent) {
-                                *props.active_tab = tab;
-                                if tab == SettingsTab::Audio {
-                                    action.refresh_devices = true;
-                                } else if tab == SettingsTab::Storage {
-                                    action.refresh_cache_stats = true;
-                                }
-                            }
-                        }
                     });
-                });
-        });
-    });
-
-    ui.add_space(16.0);
-
-    ScrollArea::vertical()
-        .id_salt(("motly_settings_scroll", *props.active_tab as u8))
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if side_pad > 0.5 {
-                    ui.add_space(side_pad);
-                }
-                ui.vertical(|ui| {
-                    ui.set_width(col_w);
-
-                    match *props.active_tab {
-                        SettingsTab::Audio => render_audio_tab(
-                            ui,
-                            &mut action,
-                            props.config,
-                            props.output_devices,
-                            props.accent,
-                        ),
-                        SettingsTab::Equalizer => {
-                            if props.config.enable_eq {
-                                render_equalizer_tab(
-                                    ui,
-                                    &mut action,
-                                    props.config,
-                                    props.eq_preset_name,
-                                    props.accent,
-                                )
-                            }
-                        }
-                        SettingsTab::Appearance => {
-                            render_appearance_tab(ui, &mut action, props.config, props.accent)
-                        }
-                        SettingsTab::Performance => {
-                            render_performance_tab(ui, &mut action, props.config, props.accent)
-                        }
-                        SettingsTab::Storage => render_storage_tab(
-                            ui,
-                            &mut action,
-                            props.config,
-                            props.cache_bytes,
-                            props.cache_tracks,
-                            props.cache_path,
-                            props.accent,
-                        ),
-                        SettingsTab::Account => render_account_tab(
-                            ui,
-                            &mut action,
-                            props.config,
-                            props.browser_tab,
-                            props.show_token,
-                            props.user,
-                            props.token_input,
-                            props.auth_busy,
-                            props.auth_error,
-                            props.oauth_waiting_url,
-                            props.oauth_waiting_host,
-                            props.has_session_auth,
-                            props.web_boost_input,
-                            props.web_boost_busy,
-                            props.web_boost_error,
-                            props.discord_id_input,
-                            props.accent,
-                            props.time,
-                        ),
-                        SettingsTab::About => render_about_tab(
-                            ui,
-                            &mut action,
-                            props.config,
-                            props.cfg_path,
-                            props.cache_path,
-                            props.crash_log_path,
-                            props.available_update,
-                            props.install_channel,
-                            props.update_check_busy,
-                            props.update_status_msg,
-                            props.accent,
-                        ),
-                    }
-                    ui.add_space(crate::ui::player_bar::FLOATING_BAR_CLEARANCE);
-                });
+                ui.add_space(10.0);
+                let active_pane_title = categories
+                    .iter()
+                    .find(|(t, _, _, _)| *t == *props.active_tab)
+                    .map(|(_, lbl, _, _)| *lbl)
+                    .unwrap_or(s.settings_title);
+                ui.label(
+                    egui::RichText::new(active_pane_title)
+                        .font(bold(22.0))
+                        .color(ui_text_primary()),
+                );
+                ui.add_space(10.0);
+                render_settings_detail_scroll(ui, &mut props, &mut action, shell_w);
             });
         });
+    }
 
     action
 }
 
-fn settings_nav_tab(
+fn render_settings_detail_scroll(
+    ui: &mut Ui,
+    props: &mut SettingsViewProps<'_>,
+    action: &mut SettingsAction,
+    col_w: f32,
+) {
+    ScrollArea::vertical()
+        .id_salt(("motly_settings_scroll", *props.active_tab as u8))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.set_width((col_w - 6.0).max(260.0));
+            match *props.active_tab {
+                SettingsTab::Audio => render_audio_tab(
+                    ui,
+                    action,
+                    props.config,
+                    props.output_devices,
+                    props.accent,
+                ),
+                SettingsTab::Equalizer => {
+                    if props.config.enable_eq {
+                        render_equalizer_tab(
+                            ui,
+                            action,
+                            props.config,
+                            props.eq_preset_name,
+                            props.accent,
+                        )
+                    }
+                }
+                SettingsTab::Appearance => {
+                    render_appearance_tab(ui, action, props.config, props.accent)
+                }
+                SettingsTab::Performance => {
+                    render_performance_tab(ui, action, props.config, props.accent)
+                }
+                SettingsTab::Storage => render_storage_tab(
+                    ui,
+                    action,
+                    props.config,
+                    props.cache_bytes,
+                    props.cache_tracks,
+                    props.cache_path,
+                    props.accent,
+                ),
+                SettingsTab::Account => render_account_tab(
+                    ui,
+                    action,
+                    props.config,
+                    props.browser_tab,
+                    props.show_token,
+                    props.user,
+                    props.token_input,
+                    props.auth_busy,
+                    props.auth_error,
+                    props.oauth_waiting_url,
+                    props.oauth_waiting_host,
+                    props.has_session_auth,
+                    props.web_boost_input,
+                    props.web_boost_busy,
+                    props.web_boost_error,
+                    props.discord_id_input,
+                    props.accent,
+                    props.time,
+                ),
+                SettingsTab::About => render_about_tab(
+                    ui,
+                    action,
+                    props.config,
+                    props.cfg_path,
+                    props.cache_path,
+                    props.crash_log_path,
+                    props.available_update,
+                    props.install_channel,
+                    props.update_check_busy,
+                    props.update_status_msg,
+                    props.accent,
+                ),
+            }
+            ui.add_space(crate::ui::player_bar::FLOATING_BAR_CLEARANCE);
+        });
+}
+
+fn settings_account_header_row(
+    ui: &mut Ui,
+    user: Option<&User>,
+    active: bool,
+    accent: Color32,
+    signin_label: &str,
+) -> bool {
+    let w = ui.available_width().max(120.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 48.0), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    let h = ease_out_cubic(anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12));
+
+    let light = is_light_theme();
+    if active {
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(10),
+            with_alpha(accent, if light { 0.14 } else { 0.20 }),
+        );
+    } else if h > 0.01 {
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(10),
+            if light {
+                Color32::from_rgba_unmultiplied(18, 22, 34, (14.0 * h) as u8)
+            } else {
+                glass(0.06 * h)
+            },
+        );
+    }
+
+    let av_c = pos2(rect.left() + 24.0, rect.center().y);
+    ui.painter().circle_filled(
+        av_c,
+        16.0,
+        if user.is_some() {
+            with_alpha(accent, 0.85)
+        } else {
+            glass(0.14)
+        },
+    );
+    if let Some(u) = user {
+        let initial = u
+            .username
+            .chars()
+            .next()
+            .map(|c| c.to_uppercase().to_string())
+            .unwrap_or_else(|| "S".into());
+        ui.painter().text(
+            av_c,
+            Align2::CENTER_CENTER,
+            initial,
+            bold(13.0),
+            Color32::WHITE,
+        );
+    } else {
+        paint_lucide(
+            ui.ctx(),
+            ui.painter(),
+            LUCIDE_USER,
+            av_c,
+            15.0,
+            ui_text_secondary(),
+        );
+    }
+
+    let tx = av_c.x + 24.0;
+    let tw = (rect.right() - tx - 8.0).max(40.0);
+    let (name, sub, sub_col) = match user {
+        Some(u) if u.is_go_plus => (u.username.as_str(), "SoundCloud Go+", GREEN_GO),
+        Some(u) => (u.username.as_str(), "SoundCloud", ui_text_muted()),
+        None => (signin_label, "SoundCloud", ui_text_muted()),
+    };
+    crate::ui::widgets::text_elided(
+        ui,
+        pos2(tx, rect.center().y - 15.0),
+        name,
+        semibold(13.0),
+        ui_text_primary(),
+        tw,
+    );
+    crate::ui::widgets::text_elided(
+        ui,
+        pos2(tx, rect.center().y + 2.0),
+        sub,
+        regular(11.0),
+        sub_col,
+        tw,
+    );
+    resp.clicked()
+}
+
+fn settings_sidebar_row(
     ui: &mut Ui,
     label: &str,
     icon_path: &'static str,
+    badge_col: Color32,
+    active: bool,
+    accent: Color32,
+) -> bool {
+    let w = ui.available_width().max(120.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 34.0), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    let h = ease_out_cubic(anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12));
+
+    let light = is_light_theme();
+    if active {
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(9),
+            with_alpha(accent, if light { 0.14 } else { 0.22 }),
+        );
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(9),
+            Stroke::new(1.0_f32, with_alpha(accent, if light { 0.28 } else { 0.36 })),
+            StrokeKind::Inside,
+        );
+    } else if h > 0.01 {
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(9),
+            if light {
+                Color32::from_rgba_unmultiplied(18, 22, 34, (12.0 * h) as u8)
+            } else {
+                glass(0.065 * h)
+            },
+        );
+    }
+
+    // Apple macOS System Settings 22x22 rounded-6 squircle icon badge
+    let badge_r = Rect::from_center_size(pos2(rect.left() + 18.0, rect.center().y), vec2(22.0, 22.0));
+    ui.painter()
+        .rect_filled(badge_r, CornerRadius::same(6), badge_col);
+    paint_lucide(
+        ui.ctx(),
+        ui.painter(),
+        icon_path,
+        badge_r.center(),
+        12.5,
+        Color32::WHITE,
+    );
+
+    let fg = if active {
+        ui_text_primary()
+    } else {
+        lerp_color(ui_text_secondary(), ui_text_primary(), h)
+    };
+    let tx = badge_r.right() + 10.0;
+    let tw = (rect.right() - tx - 8.0).max(40.0);
+    crate::ui::widgets::text_elided(
+        ui,
+        pos2(tx, rect.center().y - 8.5),
+        label,
+        if active { semibold(13.0) } else { regular(13.0) },
+        fg,
+        tw,
+    );
+    resp.clicked()
+}
+
+fn settings_compact_tab(
+    ui: &mut Ui,
+    label: &str,
+    icon_path: &'static str,
+    badge_col: Color32,
     active: bool,
     accent: Color32,
 ) -> bool {
@@ -316,47 +634,68 @@ fn settings_nav_tab(
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     let h = ease_out_cubic(anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12));
 
+    let light = is_light_theme();
+    let bg = if active {
+        with_alpha(accent, if light { 0.16 } else { 0.24 })
+    } else if light {
+        Color32::from_rgba_unmultiplied(255, 255, 255, (150.0 + 40.0 * h) as u8)
+    } else {
+        glass(0.06 + 0.05 * h)
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(10), bg);
     if active {
-        paint_luminous_tab_pill(ui.painter(), rect, 12, accent, 1.0, false);
-    } else if h > 0.01 {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(12), glass(0.08 * h));
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(10),
+            Stroke::new(1.0_f32, with_alpha(accent, 0.42)),
+            StrokeKind::Inside,
+        );
     }
-
-    let icon_col = if active {
-        accent
-    } else {
-        lerp_color(ui_text_secondary(), ui_text_primary(), h)
-    };
-    let text_col = if active {
-        ui_text_primary()
-    } else {
-        lerp_color(ui_text_secondary(), ui_text_primary(), h)
-    };
+    let badge_r = Rect::from_center_size(pos2(rect.left() + 16.0, rect.center().y), vec2(18.0, 18.0));
+    ui.painter()
+        .rect_filled(badge_r, CornerRadius::same(5), badge_col);
     paint_lucide(
         ui.ctx(),
         ui.painter(),
         icon_path,
-        pos2(rect.left() + 16.0, rect.center().y),
-        14.0,
-        icon_col,
+        badge_r.center(),
+        10.5,
+        Color32::WHITE,
     );
     ui.painter().galley(
-        pos2(rect.left() + 29.0, rect.center().y - galley.size().y * 0.5),
+        pos2(badge_r.right() + 7.0, rect.center().y - galley.size().y * 0.5),
         galley,
-        text_col,
+        if active {
+            ui_text_primary()
+        } else {
+            ui_text_secondary()
+        },
     );
     resp.clicked()
 }
 
+/// Apple macOS System Settings Inset Grouped Section (`materials.md › Standard materials`).
+/// Uses a calm translucent elevated container with a crisp 1px border and zero heavy drop shadows
+/// so form controls stay cleanly scannable without glass-on-glass clutter (`liquid-glass.md`).
 pub fn section_card(ui: &mut Ui, title: &str, subtitle: &str, add_contents: impl FnOnce(&mut Ui)) {
+    section_card_with_footer(ui, title, subtitle, "", add_contents);
+}
+
+/// Apple Inset Grouped Section with an optional quiet explanatory footer note below the box.
+pub fn section_card_with_footer(
+    ui: &mut Ui,
+    title: &str,
+    subtitle: &str,
+    footer: &str,
+    add_contents: impl FnOnce(&mut Ui),
+) {
     if !title.is_empty() {
         ui.horizontal(|ui| {
-            ui.add_space(6.0);
+            ui.add_space(4.0);
             ui.vertical(|ui| {
                 ui.label(
                     egui::RichText::new(title)
-                        .font(semibold(14.5))
+                        .font(semibold(13.0))
                         .color(ui_text_primary()),
                 );
                 if !subtitle.is_empty() {
@@ -364,7 +703,7 @@ pub fn section_card(ui: &mut Ui, title: &str, subtitle: &str, add_contents: impl
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(subtitle)
-                                .font(regular(12.0))
+                                .font(regular(11.5))
                                 .color(ui_text_muted()),
                         )
                         .wrap(),
@@ -372,12 +711,44 @@ pub fn section_card(ui: &mut Ui, title: &str, subtitle: &str, add_contents: impl
                 }
             });
         });
-        ui.add_space(7.0);
+        ui.add_space(6.0);
     }
-    liquid_glass_card_frame(ui, 18, 0.14, None, 18, |ui| {
-        ui.set_width(ui.available_width());
-        add_contents(ui);
-    });
+
+    let light = is_light_theme();
+    let fill = if light {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 214)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 14)
+    };
+    let border = if light {
+        Color32::from_rgba_unmultiplied(18, 22, 34, 22)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 22)
+    };
+    egui::Frame::NONE
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(egui::Margin::symmetric(16, 12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add_contents(ui);
+        });
+
+    if !footer.is_empty() {
+        ui.add_space(5.0);
+        ui.horizontal(|ui| {
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(footer)
+                        .font(regular(11.5))
+                        .color(ui_text_muted()),
+                )
+                .wrap(),
+            );
+        });
+    }
     ui.add_space(16.0);
 }
 
@@ -406,56 +777,37 @@ pub fn setting_toggle_row(
     setting_toggle_row_badged(ui, id_salt, title, subtitle, None, value, accent)
 }
 
+/// Clean Apple System Settings two-column toggle row:
+/// - Left: Title (`13pt` Semibold) + optional wrapped description (`11.5pt` secondary).
+/// - Right: Optional right-aligned concise impact/status readout + native-feel Apple toggle switch.
 #[allow(clippy::too_many_arguments)]
 pub fn setting_toggle_row_badged(
     ui: &mut Ui,
     id_salt: &str,
     title: &str,
     subtitle: &str,
-    impact_badge: Option<(&str, Color32)>,
+    impact_note: Option<(&str, Color32)>,
     value: &mut bool,
     accent: Color32,
 ) -> bool {
     let mut changed = false;
+    let note_reserve = impact_note.map_or(0.0, |(txt, _)| (txt.len() as f32 * 6.4).clamp(72.0, 180.0));
     ui.horizontal(|ui| {
-        let text_w = (ui.available_width() - 62.0).max(120.0);
+        let text_w = (ui.available_width() - 56.0 - note_reserve).max(130.0);
         ui.vertical(|ui| {
             ui.set_max_width(text_w);
             ui.set_min_width(text_w.min(ui.available_width()));
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
-                ui.label(
-                    egui::RichText::new(title)
-                        .font(semibold(13.5))
-                        .color(ui_text_primary()),
-                );
-                if let Some((badge_txt, badge_col)) = impact_badge {
-                    let g = ui
-                        .painter()
-                        .layout_no_wrap(badge_txt.to_string(), semibold(10.5), badge_col);
-                    let (br, _) =
-                        ui.allocate_exact_size(vec2(g.size().x + 14.0, 19.0), Sense::hover());
-                    ui.painter().rect_filled(
-                        br,
-                        CornerRadius::same(10),
-                        with_alpha(badge_col, 0.14),
-                    );
-                    ui.painter().rect_stroke(
-                        br,
-                        CornerRadius::same(10),
-                        Stroke::new(1.0_f32, with_alpha(badge_col, 0.30)),
-                        StrokeKind::Inside,
-                    );
-                    ui.painter()
-                        .galley(br.center() - g.size() * 0.5, g, badge_col);
-                }
-            });
+            ui.label(
+                egui::RichText::new(title)
+                    .font(semibold(13.0))
+                    .color(ui_text_primary()),
+            );
             if !subtitle.is_empty() {
-                ui.add_space(3.0);
+                ui.add_space(2.0);
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(subtitle)
-                            .font(regular(12.0))
+                            .font(regular(11.5))
                             .color(ui_text_secondary()),
                     )
                     .wrap(),
@@ -465,6 +817,14 @@ pub fn setting_toggle_row_badged(
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if toggle_switch(ui, id_salt, value, accent) {
                 changed = true;
+            }
+            if let Some((note_txt, note_col)) = impact_note {
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(note_txt)
+                        .font(semibold(11.0))
+                        .color(note_col),
+                );
             }
         });
     });
@@ -1114,58 +1474,44 @@ fn render_appearance_tab(
     let lang = config.language;
     let s = tr(lang);
 
-    section_card(ui, s.lang_card_title, s.lang_card_sub, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-            for option in Language::ALL {
-                if chip_toggle(ui, option.native_name(), config.language == option, accent)
-                    .clicked()
-                    && config.language != option
-                {
-                    config.language = option;
-                    action.config_changed = true;
-                    action.language_changed = true;
-                }
-            }
-        });
-    });
-
+    // ── 1. Theme Gallery (macOS System Settings › Appearance / Wallpaper style) ──
     let (theme_title, theme_sub) = match lang {
         Language::Vietnamese => (
-            "Giao diện & Chủ đề (Theme)",
-            "Chọn phong cách màu sắc & bố cục (bao gồm chế độ OLED Đen tuyệt đối)",
+            "Chủ đề giao diện",
+            "Chọn phong cách Liquid Glass, OLED thuần đen hoặc 2D siêu nhẹ",
         ),
         Language::German => (
-            "Design & Farbschema",
-            "Wähle Oberflächenstil und Farbschema einschließlich OLED Tiefschwarz",
+            "Erscheinungsbild & Thema",
+            "Wähle Liquid Glass, OLED Tiefschwarz oder leichtes 2D-Design",
         ),
         Language::Russian => (
-            "Тема и оформление",
-            "Выберите стиль панелей и цветовую тему, включая OLED Чёрный",
+            "Оформление и тема",
+            "Выберите Liquid Glass, OLED Чёрный или лёгкий 2D-стиль",
         ),
         Language::Spanish => (
-            "Tema y estilo de diseño",
-            "Elige el estilo de paneles y colores, incluido OLED Negro puro",
+            "Tema y apariencia",
+            "Elige Liquid Glass, OLED Negro puro o estilo 2D ultraligero",
         ),
-        Language::ChineseSimplified => {
-            ("主题与界面风格", "选择面板材质与配色主题（包含 OLED 纯黑）")
-        }
+        Language::ChineseSimplified => (
+            "外观主题",
+            "选择 Liquid Glass 液态玻璃、OLED 纯黑或超轻量 2D 主题",
+        ),
         Language::English => (
-            "Theme & Layout Style",
-            "Choose panel surface style and color theme including OLED Pitch Black",
+            "Appearance & Theme",
+            "Choose Liquid Glass, OLED Pitch Black, or ultra-light 2D styling",
         ),
     };
     section_card(ui, theme_title, theme_sub, |ui| {
-        let gap = 10.0;
+        let gap = 12.0;
         let avail = ui.available_width().max(240.0);
-        let cols: usize = if avail >= 640.0 {
+        let cols: usize = if avail >= 520.0 {
             3
-        } else if avail >= 400.0 {
+        } else if avail >= 320.0 {
             2
         } else {
             1
         };
-        let card_w = ((avail - gap * (cols.saturating_sub(1)) as f32) / cols as f32).max(180.0);
+        let card_w = ((avail - gap * (cols.saturating_sub(1)) as f32) / cols as f32).max(132.0);
         for chunk in ThemePreset::ALL.chunks(cols) {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
@@ -1190,7 +1536,7 @@ fn render_appearance_tab(
                     }
                 }
             });
-            ui.add_space(gap);
+            ui.add_space(10.0);
         }
 
         card_divider(ui);
@@ -1210,9 +1556,59 @@ fn render_appearance_tab(
         render_gpu_fallback_hint(ui, s.perf_liquid_glass_unsupported);
     });
 
-    section_card(ui, s.backdrop_title, s.backdrop_sub, |ui| {
+    // ── 2. Accent Color (macOS Circular Swatch Dots) & Backdrop Surface ─────
+    section_card(ui, s.accent_title, s.accent_sub, |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+            ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
+            for mode in AccentMode::ALL {
+                let selected = config.accent_mode == mode;
+                if let Some([r, g, b]) = mode.fixed_rgb() {
+                    let dot_col = Color32::from_rgb(r, g, b);
+                    let (rect, resp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
+                    let resp = resp
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text(mode.label(lang));
+                    let h = ease_out_cubic(anim_bool(
+                        ui.ctx(),
+                        resp.id.with("h"),
+                        resp.hovered(),
+                        0.12,
+                    ));
+                    let c = rect.center();
+                    if selected {
+                        ui.painter().circle_stroke(
+                            c,
+                            12.0,
+                            Stroke::new(2.0_f32, dot_col),
+                        );
+                    }
+                    ui.painter().circle_filled(c, 8.5 + 1.0 * h, dot_col);
+                    if selected {
+                        ui.painter().circle_filled(c, 3.0, Color32::WHITE);
+                    }
+                    if resp.clicked() {
+                        config.accent_mode = mode;
+                        action.config_changed = true;
+                    }
+                } else if chip_toggle(ui, mode.label(lang), selected, accent).clicked() {
+                    config.accent_mode = mode;
+                    action.config_changed = true;
+                }
+            }
+        });
+
+        card_divider(ui);
+
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(s.backdrop_title)
+                    .font(semibold(13.0))
+                    .color(ui_text_primary()),
+            );
+        });
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
             for style in BackdropStyle::ALL {
                 if chip_toggle(
                     ui,
@@ -1229,7 +1625,7 @@ fn render_appearance_tab(
         });
 
         if !config.enable_backdrop_effects {
-            ui.add_space(10.0);
+            ui.add_space(8.0);
             let hint = match lang {
                 Language::Vietnamese => {
                     "Hiệu ứng nền động & Liquid Glass đang TẮT trong tab Hiệu năng — app dùng nền tĩnh siêu nhẹ."
@@ -1253,22 +1649,23 @@ fn render_appearance_tab(
             ui.add(
                 egui::Label::new(
                     egui::RichText::new(hint)
-                        .font(regular(12.0))
+                        .font(regular(11.5))
                         .color(with_alpha(accent, 0.92)),
                 )
                 .wrap(),
             );
         }
 
-        ui.add_space(14.0);
-        ui.label(
-            egui::RichText::new(brightness_label(
-                lang,
-                (config.bg_brightness * 100.0).round() as i32,
-            ))
-            .font(semibold(13.0))
-            .color(ui_text_primary()),
-        );
+        card_divider(ui);
+
+        let pct = (config.bg_brightness * 100.0).round() as i32;
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(brightness_label(lang, pct))
+                    .font(semibold(13.0))
+                    .color(ui_text_primary()),
+            );
+        });
         ui.add_space(4.0);
         ui.style_mut().spacing.slider_width = (ui.available_width() - 8.0).max(160.0);
         let slider = ui.add(
@@ -1281,25 +1678,43 @@ fn render_appearance_tab(
         }
     });
 
-    section_card(ui, s.accent_title, s.accent_sub, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-            for mode in AccentMode::ALL {
-                let swatch_col = mode
-                    .fixed_rgb()
-                    .map(|[r, g, b]| Color32::from_rgb(r, g, b))
-                    .unwrap_or(accent);
-                if chip_toggle(ui, mode.label(lang), config.accent_mode == mode, swatch_col)
-                    .clicked()
-                {
-                    config.accent_mode = mode;
-                    action.config_changed = true;
-                }
-            }
+    // ── 3. Layout Density, Window Chrome & Language ──────────────────────────
+    section_card(ui, s.density_title, "", |ui| {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    egui::RichText::new(s.lang_card_title)
+                        .font(semibold(13.0))
+                        .color(ui_text_primary()),
+                );
+                ui.label(
+                    egui::RichText::new(s.lang_card_sub)
+                        .font(regular(11.5))
+                        .color(ui_text_secondary()),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                egui::ComboBox::from_id_salt("appearance_lang_combo")
+                    .selected_text(config.language.native_name())
+                    .width(142.0)
+                    .show_ui(ui, |ui| {
+                        for option in Language::ALL {
+                            if ui
+                                .selectable_label(config.language == option, option.native_name())
+                                .clicked()
+                                && config.language != option
+                            {
+                                config.language = option;
+                                action.config_changed = true;
+                                action.language_changed = true;
+                            }
+                        }
+                    });
+            });
         });
-    });
 
-    section_card(ui, s.density_title, s.density_sub, |ui| {
+        card_divider(ui);
+
         if setting_toggle_row(
             ui,
             "compact_rows",
@@ -1339,36 +1754,63 @@ fn render_storage_tab(
     let lang = config.language;
     let s = tr(lang);
     let mb = cache_bytes as f64 / (1024.0 * 1024.0);
+    let limit_mb = f64::from(config.audio_cache_limit_mb.max(1));
+    let frac = (mb / limit_mb).clamp(0.0, 1.0) as f32;
+
+    // ── macOS System Settings Storage Meter Card ─────────────────────────────
     section_card(ui, s.cache_title, s.cache_sub, |ui| {
         ui.horizontal(|ui| {
-            ui.vertical(|ui| {
+            ui.label(
+                egui::RichText::new(cache_used_label(lang, mb, cache_tracks))
+                    .font(semibold(14.0))
+                    .color(ui_text_primary()),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let lim_lbl = if config.audio_cache_limit_mb >= 1024
+                    && config.audio_cache_limit_mb % 1024 == 0
+                {
+                    format!("/ {} GB", config.audio_cache_limit_mb / 1024)
+                } else {
+                    format!("/ {} MB", config.audio_cache_limit_mb)
+                };
                 ui.label(
-                    egui::RichText::new(cache_used_label(lang, mb, cache_tracks))
-                        .font(semibold(15.0))
-                        .color(ui_text_primary()),
-                );
-                ui.label(
-                    egui::RichText::new(cache_folder_label(lang, cache_path))
+                    egui::RichText::new(lim_lbl)
                         .font(regular(12.0))
                         .color(ui_text_muted()),
                 );
             });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if pill_button(ui, s.clear_cache_btn, false, accent).clicked() {
-                    action.clear_cache = true;
-                }
-            });
         });
+        ui.add_space(8.0);
 
-        ui.add_space(14.0);
-        ui.label(
-            egui::RichText::new(s.cache_limit_title)
-                .font(semibold(13.0))
-                .color(ui_text_primary()),
-        );
+        // Rounded macOS Storage Bar
+        let (bar_rect, _) =
+            ui.allocate_exact_size(vec2(ui.available_width(), 10.0), Sense::hover());
+        let track_bg = if is_light_theme() {
+            Color32::from_rgba_unmultiplied(18, 22, 34, 18)
+        } else {
+            glass(0.09)
+        };
+        ui.painter()
+            .rect_filled(bar_rect, CornerRadius::same(5), track_bg);
+        let fill_w = (bar_rect.width() * frac).max(if mb > 0.01 { 8.0 } else { 0.0 });
+        if fill_w > 0.5 {
+            let fill_rect = Rect::from_min_size(bar_rect.min, vec2(fill_w, bar_rect.height()));
+            ui.painter()
+                .rect_filled(fill_rect, CornerRadius::same(5), accent);
+        }
+
+        card_divider(ui);
+
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(s.cache_limit_title)
+                    .font(semibold(13.0))
+                    .color(ui_text_primary()),
+            );
+        });
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
             for &limit in CACHE_LIMIT_PRESETS_MB {
                 let lbl = if limit >= 1024 && limit % 1024 == 0 {
                     format!("{} GB", limit / 1024)
@@ -1383,6 +1825,28 @@ fn render_storage_tab(
                     action.cache_limit_changed = true;
                 }
             }
+        });
+
+        card_divider(ui);
+
+        ui.horizontal(|ui| {
+            let text_w = (ui.available_width() - 140.0).max(120.0);
+            ui.vertical(|ui| {
+                ui.set_max_width(text_w);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(cache_folder_label(lang, cache_path))
+                            .font(regular(11.5))
+                            .color(ui_text_muted()),
+                    )
+                    .wrap(),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if pill_button(ui, s.clear_cache_btn, false, accent).clicked() {
+                    action.clear_cache = true;
+                }
+            });
         });
     });
 }
@@ -1551,6 +2015,41 @@ fn render_account_tab(
     });
 }
 
+fn about_kv_row(ui: &mut Ui, label: &str, value: &str, copyable: bool) -> bool {
+    let mut clicked = false;
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new(label)
+                .font(semibold(12.5))
+                .color(ui_text_primary()),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let mut resp = ui.add(
+                egui::Label::new(
+                    egui::RichText::new(value)
+                        .font(regular(12.0))
+                        .color(ui_text_muted()),
+                )
+                .truncate()
+                .sense(if copyable {
+                    Sense::click()
+                } else {
+                    Sense::hover()
+                }),
+            );
+            if copyable {
+                resp = resp
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(value);
+                if resp.clicked() {
+                    clicked = true;
+                }
+            }
+        });
+    });
+    clicked
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_about_tab(
     ui: &mut Ui,
@@ -1569,54 +2068,54 @@ fn render_about_tab(
     let s = tr(lang);
     section_card(ui, "", "", |ui| {
         ui.horizontal(|ui| {
-            let (mr, _) = ui.allocate_exact_size(vec2(48.0, 48.0), Sense::hover());
+            let (mr, _) = ui.allocate_exact_size(vec2(52.0, 52.0), Sense::hover());
             ui.painter()
-                .rect_filled(mr, CornerRadius::same(12), with_alpha(ACCENT, 0.14));
-            paint_brand_mark(ui.painter(), mr.center(), 15.0, accent);
-            ui.add_space(10.0);
+                .rect_filled(mr, CornerRadius::same(13), with_alpha(ACCENT, 0.16));
+            paint_brand_mark(ui.painter(), mr.center(), 16.0, accent);
+            ui.add_space(12.0);
             ui.vertical(|ui| {
                 ui.label(
                     egui::RichText::new(format!("MotlySCL v{}", env!("CARGO_PKG_VERSION")))
-                        .font(bold(18.0))
+                        .font(bold(17.5))
                         .color(ui_text_primary()),
                 );
-                ui.label(
-                    egui::RichText::new(s.about_desc)
-                        .font(regular(13.0))
-                        .color(ui_text_secondary()),
+                ui.add_space(2.0);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(s.about_desc)
+                            .font(regular(12.5))
+                            .color(ui_text_secondary()),
+                    )
+                    .wrap(),
                 );
             });
         });
-        ui.add_space(12.0);
-        ui.label(
-            egui::RichText::new(s.about_engine)
-                .font(regular(12.5))
-                .color(ui_text_secondary()),
-        );
-        ui.add_space(8.0);
-        ui.label(
-            egui::RichText::new(format!("{} {cfg_path}", s.about_config_prefix))
-                .font(regular(12.0))
-                .color(ui_text_muted()),
-        );
-        ui.label(
-            egui::RichText::new(format!("{} {cache_path}", s.about_cache_prefix))
-                .font(regular(12.0))
-                .color(ui_text_muted()),
-        );
-        ui.label(
-            egui::RichText::new(format!("{}   {crash_log_path}", s.about_crash_prefix))
-                .font(regular(12.0))
-                .color(ui_text_muted()),
-        );
-        ui.add_space(10.0);
-        ui.label(
-            egui::RichText::new(s.about_license)
-                .font(regular(12.0))
-                .color(ui_text_muted()),
-        );
-        ui.add_space(12.0);
+
+        card_divider(ui);
+        about_kv_row(ui, "Engine", s.about_engine, false);
+        card_divider(ui);
+        if about_kv_row(ui, s.about_config_prefix.trim_end_matches(':'), cfg_path, true) {
+            action.copy_text = Some(cfg_path.to_string());
+        }
+        card_divider(ui);
+        if about_kv_row(ui, s.about_cache_prefix.trim_end_matches(':'), cache_path, true) {
+            action.copy_text = Some(cache_path.to_string());
+        }
+        card_divider(ui);
+        if about_kv_row(
+            ui,
+            s.about_crash_prefix.trim_end_matches(':'),
+            crash_log_path,
+            true,
+        ) {
+            action.copy_text = Some(crash_log_path.to_string());
+        }
+        card_divider(ui);
+        about_kv_row(ui, "License", s.about_license, false);
+
+        card_divider(ui);
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
             if pill_button(ui, &format!("{} (?)", s.shortcuts_title), false, accent).clicked() {
                 action.open_shortcuts = true;
             }
@@ -1626,64 +2125,67 @@ fn render_about_tab(
         });
     });
 
-    section_card(ui, s.update_card_title, "", |ui| {
-        if setting_toggle_row(
-            ui,
-            "check_updates_on_startup",
-            s.update_startup_title,
-            s.update_startup_sub,
-            &mut config.check_updates_on_startup,
-            accent,
-        ) {
-            action.config_changed = true;
-        }
-        ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
-            let btn_lbl = if update_check_busy {
-                s.update_checking_btn
-            } else {
-                s.update_check_btn
-            };
-            if pill_button(ui, btn_lbl, false, accent).clicked() && !update_check_busy {
-                action.check_for_updates = true;
+    section_card_with_footer(
+        ui,
+        s.update_card_title,
+        "",
+        &update_channel_hint(lang, install_channel),
+        |ui| {
+            if setting_toggle_row(
+                ui,
+                "check_updates_on_startup",
+                s.update_startup_title,
+                s.update_startup_sub,
+                &mut config.check_updates_on_startup,
+                accent,
+            ) {
+                action.config_changed = true;
             }
-            if let Some(upd) = available_update {
-                if pill_button(
-                    ui,
-                    &format!("{} ({})", s.update_now_btn, upd.tag),
-                    true,
-                    accent,
-                )
-                .clicked()
-                {
-                    action.open_external_url = Some(upd.release_url.clone());
+            card_divider(ui);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                let btn_lbl = if update_check_busy {
+                    s.update_checking_btn
+                } else {
+                    s.update_check_btn
+                };
+                if pill_button(ui, btn_lbl, false, accent).clicked() && !update_check_busy {
+                    action.check_for_updates = true;
                 }
-                if pill_button(ui, "SHA256SUMS.txt", false, accent).clicked() {
-                    action.open_external_url = Some(upd.sha256_sums_url.clone());
-                }
-                if let Some(cmd) = install_channel.package_manager_command() {
-                    if pill_button(ui, cmd, false, accent).clicked() {
-                        action.copy_text = Some(cmd.to_string());
+                if let Some(upd) = available_update {
+                    if pill_button(
+                        ui,
+                        &format!("{} ({})", s.update_now_btn, upd.tag),
+                        true,
+                        accent,
+                    )
+                    .clicked()
+                    {
+                        action.open_external_url = Some(upd.release_url.clone());
                     }
+                    if pill_button(ui, "SHA256SUMS.txt", false, accent).clicked() {
+                        action.open_external_url = Some(upd.sha256_sums_url.clone());
+                    }
+                    if let Some(cmd) = install_channel.package_manager_command() {
+                        if pill_button(ui, cmd, false, accent).clicked() {
+                            action.copy_text = Some(cmd.to_string());
+                        }
+                    }
+                } else if let Some(msg) = update_status_msg {
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(msg)
+                            .font(regular(12.0))
+                            .color(ui_text_secondary()),
+                    );
                 }
-            } else if let Some(msg) = update_status_msg {
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new(msg)
-                        .font(regular(12.5))
-                        .color(ui_text_secondary()),
-                );
-            }
-        });
-        ui.add_space(6.0);
-        ui.label(
-            egui::RichText::new(update_channel_hint(lang, install_channel))
-                .font(regular(11.5))
-                .color(ui_text_muted()),
-        );
-    });
+            });
+        },
+    );
 }
 
+/// Vertical macOS System Settings desktop-preview theme card (mini window mockup on top with
+/// crisp 2px accent ring on selection + centered label cleanly underneath).
 fn theme_swatch_card(
     ui: &mut Ui,
     preset: ThemePreset,
@@ -1692,155 +2194,195 @@ fn theme_swatch_card(
     accent: Color32,
     lang: Language,
 ) -> bool {
-    let card_h = 68.0;
+    let preview_h = 74.0;
+    let card_h = preview_h + 28.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(width, card_h), Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     let h = ease_out_cubic(anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12));
 
-    let light_ui = is_light_theme();
-    let fill = if selected {
-        with_alpha(accent, if light_ui { 0.12 } else { 0.18 })
-    } else if light_ui {
-        Color32::from_rgba_unmultiplied(255, 255, 255, (150.0 + 55.0 * h) as u8)
-    } else {
-        glass(0.05 + 0.05 * h)
-    };
-    let border = if selected {
-        with_alpha(accent, 0.80)
-    } else if light_ui {
-        Color32::from_rgba_unmultiplied(18, 22, 34, (22.0 + 22.0 * h) as u8)
-    } else {
-        glass(0.11 + 0.08 * h)
-    };
-    ui.painter().rect_filled(rect, CornerRadius::same(14), fill);
-    ui.painter().rect_stroke(
-        rect,
-        CornerRadius::same(14),
-        Stroke::new(if selected { 1.5_f32 } else { 1.0_f32 }, border),
-        StrokeKind::Inside,
-    );
-
-    // Mini window preview swatch (canvas + floating sidebar + accent pill)
-    let (bg_c, sb_c, dot_c, is_glass) = match preset {
+    let (bg_c, sb_c, card_c, dot_c, tag_lbl, is_glass) = match preset {
         ThemePreset::ApplePearlLight => (
-            Color32::from_rgb(234, 236, 242),
-            Color32::from_rgba_unmultiplied(255, 255, 255, 225),
+            Color32::from_rgb(230, 233, 240),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 232),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 210),
             Color32::from_rgb(250, 45, 72),
+            "GLSL",
             true,
         ),
         ThemePreset::AppleMusicDark => (
-            Color32::from_rgb(18, 16, 24),
-            Color32::from_rgba_unmultiplied(46, 40, 56, 210),
+            Color32::from_rgb(18, 15, 24),
+            Color32::from_rgba_unmultiplied(52, 42, 66, 210),
+            Color32::from_rgba_unmultiplied(40, 34, 52, 200),
             Color32::from_rgb(250, 45, 72),
+            "GLSL",
             true,
         ),
         ThemePreset::LiquidGlass => (
-            Color32::from_rgb(14, 17, 30),
-            Color32::from_rgba_unmultiplied(42, 48, 76, 195),
+            Color32::from_rgb(13, 17, 32),
+            Color32::from_rgba_unmultiplied(46, 56, 92, 205),
+            Color32::from_rgba_unmultiplied(30, 38, 66, 195),
             ACCENT,
+            "GLSL",
             true,
         ),
         ThemePreset::MidnightBlue => (
-            Color32::from_rgb(10, 18, 38),
-            Color32::from_rgba_unmultiplied(28, 44, 82, 200),
+            Color32::from_rgb(9, 17, 38),
+            Color32::from_rgba_unmultiplied(28, 48, 90, 205),
+            Color32::from_rgba_unmultiplied(20, 36, 70, 200),
             Color32::from_rgb(56, 189, 248),
+            "GLSL",
             true,
         ),
         ThemePreset::RosePine => (
             Color32::from_rgb(25, 23, 36),
-            Color32::from_rgba_unmultiplied(48, 42, 68, 205),
+            Color32::from_rgba_unmultiplied(54, 46, 76, 210),
+            Color32::from_rgba_unmultiplied(38, 34, 56, 200),
             Color32::from_rgb(235, 111, 146),
+            "GLSL",
             true,
         ),
         ThemePreset::DeezerDark => (
-            Color32::from_rgb(15, 12, 20),
-            Color32::from_rgb(32, 26, 44),
+            Color32::from_rgb(14, 11, 20),
+            Color32::from_rgb(30, 24, 42),
+            Color32::from_rgb(24, 19, 34),
             Color32::from_rgb(162, 56, 255),
+            "2D",
             false,
         ),
         ThemePreset::OledBlack => (
             Color32::BLACK,
-            Color32::from_rgb(16, 16, 20),
+            Color32::from_rgb(18, 18, 22),
+            Color32::from_rgb(12, 12, 16),
             ACCENT,
+            "OLED",
             false,
         ),
         ThemePreset::NordDark => (
             Color32::from_rgb(36, 41, 51),
             Color32::from_rgb(52, 60, 74),
+            Color32::from_rgb(44, 51, 64),
             Color32::from_rgb(136, 192, 208),
+            "2D",
             false,
         ),
         ThemePreset::FlatMinimal => (
             Color32::from_rgb(22, 24, 31),
-            Color32::from_rgb(32, 35, 44),
+            Color32::from_rgb(34, 38, 48),
+            Color32::from_rgb(29, 32, 41),
             ACCENT,
+            "2D",
             false,
         ),
     };
 
-    let sw = Rect::from_min_size(pos2(rect.left() + 11.0, rect.center().y - 21.0), vec2(46.0, 42.0));
-    ui.painter().rect_filled(sw, CornerRadius::same(9), bg_c);
-    // Mini floating sidebar inside preview swatch
-    let mini_sb = Rect::from_min_size(pos2(sw.left() + 4.0, sw.top() + 4.0), vec2(13.0, 34.0));
+    let thumb = Rect::from_min_size(rect.min, vec2(width, preview_h));
+    ui.painter().rect_filled(thumb, CornerRadius::same(11), bg_c);
+
+    // Subtle ambient color glow inside the mini preview canvas
+    let glow_c = pos2(thumb.right() - 26.0, thumb.top() + 20.0);
     ui.painter()
-        .rect_filled(mini_sb, CornerRadius::same(4), sb_c);
-    // Mini accent card + floating player pill inside preview swatch
+        .circle_filled(glow_c, 22.0, with_alpha(dot_c, if is_glass { 0.24 } else { 0.14 }));
+
+    // Mini floating sidebar on the left
+    let sb_w = (width * 0.22).clamp(22.0, 34.0);
+    let mini_sb = Rect::from_min_size(
+        pos2(thumb.left() + 6.0, thumb.top() + 6.0),
+        vec2(sb_w, preview_h - 12.0),
+    );
+    ui.painter()
+        .rect_filled(mini_sb, CornerRadius::same(5), sb_c);
+
+    // Mini hero banner + 2 cover tiles + bottom floating player capsule
+    let content_x = mini_sb.right() + 6.0;
+    let content_w = (thumb.right() - content_x - 7.0).max(28.0);
     ui.painter().rect_filled(
-        Rect::from_min_size(pos2(sw.left() + 20.0, sw.top() + 6.0), vec2(21.0, 14.0)),
-        CornerRadius::same(4),
-        with_alpha(dot_c, 0.85),
+        Rect::from_min_size(pos2(content_x, thumb.top() + 8.0), vec2(content_w, 18.0)),
+        CornerRadius::same(5),
+        card_c,
     );
     ui.painter().rect_filled(
-        Rect::from_min_size(pos2(sw.left() + 20.0, sw.bottom() - 10.0), vec2(21.0, 6.0)),
+        Rect::from_min_size(pos2(content_x + 4.0, thumb.top() + 14.0), vec2(14.0, 6.0)),
         CornerRadius::same(3),
+        dot_c,
+    );
+    let tile_w = ((content_w - 6.0) * 0.5).max(10.0);
+    ui.painter().rect_filled(
+        Rect::from_min_size(pos2(content_x, thumb.top() + 30.0), vec2(tile_w, 20.0)),
+        CornerRadius::same(4),
+        with_alpha(dot_c, 0.78),
+    );
+    ui.painter().rect_filled(
+        Rect::from_min_size(
+            pos2(content_x + tile_w + 6.0, thumb.top() + 30.0),
+            vec2(tile_w, 20.0),
+        ),
+        CornerRadius::same(4),
+        card_c,
+    );
+    // Mini floating player pill at bottom
+    ui.painter().rect_filled(
+        Rect::from_min_size(
+            pos2(content_x + 6.0, thumb.bottom() - 15.0),
+            vec2((content_w - 12.0).max(18.0), 9.0),
+        ),
+        CornerRadius::same(4),
         sb_c,
     );
+
+    // Tiny corner badge (`GLSL` / `OLED` / `2D`)
+    let badge_fg = if preset == ThemePreset::ApplePearlLight {
+        Color32::from_rgb(24, 28, 38)
+    } else {
+        Color32::from_rgba_unmultiplied(245, 247, 255, 225)
+    };
+    let badge_bg = if preset == ThemePreset::ApplePearlLight {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 210)
+    } else {
+        Color32::from_rgba_unmultiplied(0, 0, 0, 120)
+    };
+    let tg = ui
+        .painter()
+        .layout_no_wrap(tag_lbl.to_string(), semibold(9.5), badge_fg);
+    let tag_r = Rect::from_min_size(
+        pos2(thumb.right() - tg.size().x - 14.0, thumb.top() + 6.0),
+        vec2(tg.size().x + 8.0, 14.0),
+    );
+    ui.painter().rect_filled(tag_r, CornerRadius::same(5), badge_bg);
+    ui.painter()
+        .galley(tag_r.center() - tg.size() * 0.5, tg, badge_fg);
+
+    // Apple macOS selection ring (2px accent outline when selected, 1px hairline otherwise)
+    let border = if selected {
+        accent
+    } else if is_light_theme() {
+        Color32::from_rgba_unmultiplied(18, 22, 34, (32.0 + 34.0 * h) as u8)
+    } else {
+        glass(0.14 + 0.14 * h)
+    };
     ui.painter().rect_stroke(
-        sw,
-        CornerRadius::same(9),
-        Stroke::new(1.0_f32, glass(0.22)),
+        thumb,
+        CornerRadius::same(11),
+        Stroke::new(if selected { 2.2_f32 } else { 1.0_f32 }, border),
         StrokeKind::Inside,
     );
 
-    let tx = sw.right() + 10.0;
-    let tw = (rect.right() - tx - 28.0).max(40.0);
-    crate::ui::widgets::text_elided(
-        ui,
-        pos2(tx, rect.center().y - 16.0),
-        preset.label(lang),
-        semibold(13.0),
-        ui_text_primary(),
-        tw,
-    );
-
-    let kind_lbl = if is_glass {
-        "Liquid Glass · GLSL"
-    } else if preset == ThemePreset::OledBlack {
-        "OLED · 0 GPU Glass"
+    // Centered Theme name below the thumbnail
+    let label_fg = if selected {
+        ui_text_primary()
     } else {
-        "2D Crisp · Ultra-Light"
+        lerp_color(ui_text_secondary(), ui_text_primary(), h)
     };
-    crate::ui::widgets::text_elided(
-        ui,
-        pos2(tx, rect.center().y + 3.0),
-        kind_lbl,
-        regular(11.0),
-        if is_glass { accent } else { ui_text_muted() },
-        tw,
+    let lg = ui.painter().layout_no_wrap(
+        preset.label(lang).to_string(),
+        if selected {
+            semibold(12.0)
+        } else {
+            regular(12.0)
+        },
+        label_fg,
     );
-
-    if selected {
-        let chk_c = pos2(rect.right() - 16.0, rect.center().y);
-        ui.painter().circle_filled(chk_c, 9.0, accent);
-        paint_lucide(
-            ui.ctx(),
-            ui.painter(),
-            LUCIDE_CHECK,
-            chk_c,
-            10.5,
-            Color32::WHITE,
-        );
-    }
+    let lx = (rect.center().x - lg.size().x * 0.5).max(rect.left() + 2.0);
+    ui.painter().galley(pos2(lx, thumb.bottom() + 7.0), lg, label_fg);
 
     resp.clicked()
 }

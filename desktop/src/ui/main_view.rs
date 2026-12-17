@@ -169,7 +169,6 @@ pub struct MainViewProps<'a> {
     pub update_status_msg: Option<&'a str>,
     pub accent: Color32,
     pub now_playing_t: f32,
-    pub sidebar_clear_x: f32,
     pub rail_clear_x: f32,
     pub time: f64,
     pub frameless: bool,
@@ -413,25 +412,26 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
         };
 
         // ── Main Scrollable Page Body ────────────────────────────────────────
-        // - Discover Home spans full-bleed from `screen.left()` so horizontal cover shelves extend
-        //   directly behind the floating Liquid Glass Sidebar (Apple HIG `sidebars.md` + PureTune).
-        // - Track/list tabs sit beside the compact icon rail (`rail_clear_x`) so expanding the
-        //   Sidebar glides directly OVER the tracks & Wave cards with Real Liquid Glass blur.
+        // - ALL pages (Discover Home, Track lists, Settings, Profile) are permanently anchored to
+        //   the fixed compact rail margin (`rail_clear_x`) so expanding/collapsing the Liquid Glass
+        //   Sidebar NEVER shifts Home or any list underneath.
+        // - Discover Home still spans full-bleed horizontally so shelf cards scroll directly behind
+        //   both the rail and the expanded Liquid Glass Sidebar.
         let is_discover_home = !props.profile_view_open
             && props.active_tab == NavTab::Discover
             && props.selected_discover_playlist.is_none();
         let top_inset = if is_discover_home {
             16.0
         } else if props.frameless {
-            54.0
+            46.0
         } else {
             18.0
         };
-        let discover_left_inset = (props.sidebar_clear_x - stage.left())
-            .clamp(22.0, (stage.width() - 320.0).max(22.0));
         let rail_left = props
             .rail_clear_x
             .clamp(stage.left() + 18.0, (stage.right() - 280.0).max(stage.left() + 18.0));
+        let discover_left_inset = (rail_left - stage.left())
+            .clamp(22.0, (stage.width() - 320.0).max(22.0));
         let body_rect = if is_discover_home {
             Rect::from_min_max(
                 pos2(stage.left(), stage.top() + top_inset + slide_y),

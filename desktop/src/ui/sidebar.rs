@@ -30,17 +30,6 @@ pub const SIDEBAR_FULL_W: f32 = 256.0;
 pub const SIDEBAR_RAIL_W: f32 = 74.0;
 pub const SIDEBAR_OUTER_INSET: f32 = 12.0;
 
-/// Returns the current animated width of the floating sidebar island.
-pub fn sidebar_width(ctx: &egui::Context, collapsed: bool) -> f32 {
-    let t = ease_in_out(anim_bool(
-        ctx,
-        Id::new("motly_sidebar_collapse"),
-        collapsed,
-        0.24,
-    ));
-    egui::lerp(SIDEBAR_FULL_W..=SIDEBAR_RAIL_W, t)
-}
-
 pub struct SidebarProps<'a> {
     pub active_tab: &'a mut NavTab,
     pub now_playing_open: bool,
@@ -56,7 +45,6 @@ pub struct SidebarProps<'a> {
     pub accent: Color32,
     pub dominant_tint: Color32,
     pub opacity_mul: f32,
-    pub overlay_tracks: bool,
     pub frameless: bool,
     pub enable_discover: bool,
     pub enable_following_feed: bool,
@@ -103,10 +91,25 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
         ),
     );
 
-    // Floating Apple HIG macOS Tahoe Sidebar Island on Order::Middle (paints AFTER full-bleed content
-    // so horizontal Discover covers & track rows visibly blur and refract directly beneath the glass).
+    // Floating Apple HIG Liquid Glass Sidebar:
+    // - Collapsed icon rail (`t >= 0.96`) sits on Order::Middle + GlassPass::Middle (shares the
+    //   single per-frame capture pass with Player Capsule — 0 extra GPU work).
+    // - Expanded overlay (`t < 0.96`) glides onto Order::Foreground + GlassPass::Foreground right
+    //   OVER Home, Discover shelves, Tracks, Settings, and even the Player Bar without shifting
+    //   any underlying content.
+    let is_overlay_expanded = t < 0.96;
+    let sidebar_order = if is_overlay_expanded {
+        egui::Order::Foreground
+    } else {
+        egui::Order::Middle
+    };
+    let glass_pass = if is_overlay_expanded {
+        crate::ui::glass_gl::GlassPass::Foreground
+    } else {
+        crate::ui::glass_gl::GlassPass::Middle
+    };
     egui::Area::new(Id::new("motly_sidebar"))
-        .order(egui::Order::Middle)
+        .order(sidebar_order)
         .fixed_pos(glass_rect.min)
         .interactable(panel_alpha > 0.05)
         .show(ctx, |ui| {
@@ -119,12 +122,12 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
             paint_floating_glass_panel(
                 &unclipped,
                 glass_rect,
-                24,
+                26,
                 base_a,
                 props.dominant_tint,
                 panel_alpha > 0.25,
                 crate::ui::glass_gl::GlassVariant::RegularPanel,
-                crate::ui::glass_gl::GlassPass::Middle,
+                glass_pass,
                 panel_alpha,
             );
 
@@ -855,21 +858,23 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
             }
         });
 
-    // In track-list overlay mode, clicking outside the expanded glass sidebar folds it smoothly back to the icon rail.
-    if props.overlay_tracks
-        && !*props.collapsed
+    // Clicking outside the expanded overlay Liquid Glass sidebar (or pressing Esc) folds it
+    // smoothly back to the compact icon rail without shifting any page underneath.
+    if !*props.collapsed
         && !action.collapsed_changed
         && panel_alpha > 0.5
         && !egui::Popup::is_any_open(ctx)
     {
         let dock_top = screen.bottom() - crate::ui::player_bar::PLAYER_BAR_HEIGHT - 12.0;
-        let clicked_outside = ctx.input(|i| {
-            i.pointer.primary_pressed()
+        let dismissed = ctx.input(|i| {
+            let esc = i.key_pressed(egui::Key::Escape) && !ctx.wants_keyboard_input();
+            let clicked_outside = i.pointer.primary_pressed()
                 && i.pointer
                     .interact_pos()
-                    .is_some_and(|p| !glass_rect.contains(p) && p.y < dock_top)
+                    .is_some_and(|p| !glass_rect.contains(p) && p.y < dock_top);
+            esc || clicked_outside
         });
-        if clicked_outside {
+        if dismissed {
             *props.collapsed = true;
             action.collapsed_changed = true;
         }

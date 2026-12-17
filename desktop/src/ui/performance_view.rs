@@ -7,13 +7,14 @@
 //!   which switches genuinely reduce memory (-10~40 MB) vs. CPU-only DSP vs. minimal (<0.5 MB).
 //! - Every toggle takes effect immediately, releases buffers, and persists cleanly.
 
-use egui::{pos2, vec2, Color32, CornerRadius, CursorIcon, Sense, Stroke, StrokeKind, Ui};
+use egui::{vec2, Color32, CornerRadius, CursorIcon, Sense, Stroke, StrokeKind, Ui};
 
 use crate::config::{AppConfig, ArtworkMode};
 use crate::i18n::{perf_custom_status_label, tr, Language};
 use crate::ui::icons::{paint_lucide, LUCIDE_CHECK};
 use crate::ui::settings_view::{
-    render_gpu_fallback_hint, section_card, setting_toggle_row_badged, SettingsAction,
+    render_gpu_fallback_hint, section_card, section_card_with_footer, setting_toggle_row_badged,
+    SettingsAction,
 };
 use crate::ui::theme::{
     anim_bool, bold, ease_out_cubic, glass, is_light_theme, regular, semibold, ui_text_muted,
@@ -103,94 +104,62 @@ pub fn render_performance_tab(
     let lang = config.language;
     let s = tr(lang);
 
-    // ── Card 1: 3 Quick Profiles + Honest RAM Overview ───────────────────────
-    section_card(ui, s.perf_mode_title, s.perf_mode_sub, |ui| {
-        let disabled_cnt = config.disabled_feature_count();
-        let (status_text, status_col) = if config.is_ultra_lite() {
-            (s.perf_status_lite.to_string(), GREEN_GO)
-        } else if is_balanced_profile(config) {
-            (
-                match lang {
-                    Language::Vietnamese => "Cân bằng (~25–38 MB RAM)",
-                    Language::German => "Ausgewogen (~25–38 MB RAM)",
-                    Language::Russian => "Сбалансированный (~25–38 МБ ОЗУ)",
-                    Language::Spanish => "Equilibrado (~25–38 MB RAM)",
-                    Language::ChineseSimplified => "均衡模式（约 25–38 MB 内存）",
-                    Language::English => "Balanced (~25–38 MB RAM)",
-                }
-                .to_string(),
-                SKY_CPU,
-            )
-        } else if disabled_cnt == 0 {
-            (s.perf_status_full.to_string(), accent)
-        } else {
-            (perf_custom_status_label(lang, disabled_cnt), accent)
-        };
+    // ── Card 1: 3 Quick Profiles + Quiet Honest Tray Footer ──────────────────
+    let disabled_cnt = config.disabled_feature_count();
+    let status_summary = if config.is_ultra_lite() {
+        s.perf_status_lite.to_string()
+    } else if is_balanced_profile(config) {
+        match lang {
+            Language::Vietnamese => "Đang dùng: Cân bằng (~25–38 MB RAM)",
+            Language::German => "Aktiv: Ausgewogen (~25–38 MB RAM)",
+            Language::Russian => "Активно: Сбалансированный (~25–38 МБ ОЗУ)",
+            Language::Spanish => "Activo: Equilibrado (~25–38 MB RAM)",
+            Language::ChineseSimplified => "当前：均衡模式（约 25–38 MB 内存）",
+            Language::English => "Active: Balanced (~25–38 MB RAM)",
+        }
+        .to_string()
+    } else if disabled_cnt == 0 {
+        s.perf_status_full.to_string()
+    } else {
+        perf_custom_status_label(lang, disabled_cnt)
+    };
+    let tray_note = match lang {
+        Language::Vietnamese => {
+            "Thu nhỏ xuống khay hệ thống (Tray) luôn tự xả tài nguyên đồ họa về ~2–8 MB RAM ở mọi chế độ."
+        }
+        Language::German => {
+            "Im System-Tray werden Grafikressourcen in jedem Modus automatisch auf ~2–8 MB RAM freigegeben."
+        }
+        Language::Russian => {
+            "При сворачивании в трей графические ресурсы автоматически освобождаются до ~2–8 МБ ОЗУ в любом режиме."
+        }
+        Language::Spanish => {
+            "En la bandeja del sistema los recursos gráficos se liberan automáticamente a ~2–8 MB RAM en cualquier modo."
+        }
+        Language::ChineseSimplified => {
+            "无论哪种模式，最小化到托盘都会自动释放图形资源至约 2–8 MB 内存。"
+        }
+        Language::English => {
+            "Minimizing to System Tray automatically frees graphics resources down to ~2–8 MB RAM in every mode."
+        }
+    };
+    let profile_footer = format!("{status_summary} · {tray_note}");
 
-        let tray_note = match lang {
-            Language::Vietnamese => {
-                "Thu nhỏ xuống khay hệ thống (Tray) luôn tự xả tài nguyên đồ họa về ~2–8 MB RAM ở mọi chế độ."
-            }
-            Language::German => {
-                "Im System-Tray werden Grafikressourcen in jedem Modus automatisch auf ~2–8 MB RAM freigegeben."
-            }
-            Language::Russian => {
-                "При сворачивании в трей графические ресурсы автоматически освобождаются до ~2–8 МБ ОЗУ в любом режиме."
-            }
-            Language::Spanish => {
-                "En la bandeja del sistema los recursos gráficos se liberan automáticamente a ~2–8 MB RAM en cualquier modo."
-            }
-            Language::ChineseSimplified => {
-                "无论哪种模式，最小化到托盘都会自动释放图形资源至约 2–8 MB 内存。"
-            }
-            Language::English => {
-                "Minimizing to System Tray automatically frees graphics resources down to ~2–8 MB RAM in every mode."
-            }
-        };
-
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(10.0, 6.0);
-            let g = ui
-                .painter()
-                .layout_no_wrap(status_text, semibold(11.5), status_col);
-            let (badge_rect, _) =
-                ui.allocate_exact_size(vec2(g.size().x + 20.0, 24.0), Sense::hover());
-            ui.painter().rect_filled(
-                badge_rect,
-                CornerRadius::same(12),
-                with_alpha(status_col, 0.16),
-            );
-            ui.painter().galley(
-                pos2(badge_rect.left() + 10.0, badge_rect.center().y - g.size().y * 0.5),
-                g,
-                status_col,
-            );
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(tray_note)
-                        .font(regular(11.5))
-                        .color(ui_text_muted()),
-                )
-                .wrap(),
-            );
-        });
-
-        ui.add_space(12.0);
-
+    section_card_with_footer(ui, s.perf_mode_title, s.perf_mode_sub, &profile_footer, |ui| {
         let gap = 10.0;
         let avail = ui.available_width().max(260.0);
-        let cols: usize = if avail >= 580.0 { 3 } else { 1 };
-        let card_w = ((avail - gap * (cols.saturating_sub(1)) as f32) / cols as f32).max(170.0);
+        let cols: usize = if avail >= 520.0 { 3 } else { 1 };
+        let card_w = ((avail - gap * (cols.saturating_sub(1)) as f32) / cols as f32).max(160.0);
 
         let profiles = [
             (
                 "prof_lite",
                 match lang {
-                    Language::Vietnamese => "Siêu nhẹ (Ultra-Lite)",
+                    Language::Vietnamese => "Siêu nhẹ",
                     Language::ChineseSimplified => "超轻量模式",
                     _ => "Ultra-Lite",
                 },
-                "~15–25 MB RAM",
+                "~15–25 MB",
                 match lang {
                     Language::Vietnamese => "Tắt ảnh bìa, kính lỏng, nền động & module phụ.",
                     Language::ChineseSimplified => "关闭封面、液态玻璃、动态背景与附加模块。",
@@ -204,14 +173,14 @@ pub fn render_performance_tab(
             (
                 "prof_balanced",
                 match lang {
-                    Language::Vietnamese => "Cân bằng (Khuyên dùng)",
+                    Language::Vietnamese => "Cân bằng",
                     Language::German => "Ausgewogen",
                     Language::Russian => "Сбалансированный",
                     Language::Spanish => "Equilibrado",
                     Language::ChineseSimplified => "均衡模式",
                     Language::English => "Balanced",
                 },
-                "~25–38 MB RAM",
+                "~25–38 MB",
                 match lang {
                     Language::Vietnamese => "Giữ ảnh bìa bài đang phát, EQ, Lyrics; tắt GPU nặng.",
                     Language::ChineseSimplified => "保留当前封面、EQ 和歌词，关闭高开销特效。",
@@ -225,13 +194,13 @@ pub fn render_performance_tab(
             (
                 "prof_full",
                 match lang {
-                    Language::Vietnamese => "Đầy đủ Liquid Glass",
-                    Language::ChineseSimplified => "完整 Liquid Glass",
+                    Language::Vietnamese => "Liquid Glass",
+                    Language::ChineseSimplified => "完整液态玻璃",
                     _ => "Full Liquid Glass",
                 },
-                "~45–65 MB RAM",
+                "~45–65 MB",
                 match lang {
-                    Language::Vietnamese => "Bật toàn bộ kính lỏng GLSL, nền động & đủ 18 tính năng.",
+                    Language::Vietnamese => "Bật toàn bộ kính lỏng GLSL, nền động & 18 tính năng.",
                     Language::ChineseSimplified => "启用完整 GLSL 液态玻璃、动态背景与全部功能。",
                     _ => "All 18 features, full artwork & Real Liquid Glass GLSL.",
                 },
@@ -284,89 +253,45 @@ pub fn render_performance_tab(
                 }
             }
         }
-
-        ui.add_space(10.0);
-        // Compact color-coded legend explaining impact tiers honestly
-        let legend = match lang {
-            Language::Vietnamese => [
-                ("● Giảm RAM mạnh (-10~40 MB)", GREEN_GO),
-                ("● Giảm vừa RAM / GPU", AMBER_PREVIEW),
-                ("● Chỉ CPU DSP (~0 MB RAM)", SKY_CPU),
-                ("● Ít tác dụng RAM (<0.5 MB · chủ yếu gọn UI)", ui_text_muted()),
-            ],
-            Language::ChineseSimplified => [
-                ("● 显著省内存 (-10~40 MB)", GREEN_GO),
-                ("● 中等 RAM/GPU 优化", AMBER_PREVIEW),
-                ("● 仅音频 CPU (~0 MB 内存)", SKY_CPU),
-                ("● 几乎不省内存 (<0.5 MB · 主要精简界面)", ui_text_muted()),
-            ],
-            _ => [
-                ("● High RAM savings (-10~40 MB)", GREEN_GO),
-                ("● Medium RAM / GPU", AMBER_PREVIEW),
-                ("● Audio CPU only (~0 MB RAM)", SKY_CPU),
-                ("● Minimal RAM effect (<0.5 MB · mostly UI cleanup)", ui_text_muted()),
-            ],
-        };
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(12.0, 4.0);
-            for (txt, col) in legend {
-                ui.label(egui::RichText::new(txt).font(semibold(11.0)).color(col));
-            }
-        });
     });
 
     // ── Card 2: Graphics, Artwork & Fonts (Highest Real RAM/VRAM Impact) ─────
     section_card(ui, s.perf_visual_card_title, s.perf_visual_card_sub, |ui| {
-        let art_badge = match lang {
-            Language::Vietnamese => "Giảm RAM mạnh: -8 ~ -35 MB",
-            Language::ChineseSimplified => "显著省内存：-8 ~ -35 MB",
-            _ => "High RAM impact: -8 ~ -35 MB",
-        };
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+        ui.horizontal(|ui| {
             ui.label(
                 egui::RichText::new(s.perf_artwork_title)
-                    .font(semibold(13.5))
+                    .font(semibold(13.0))
                     .color(ui_text_primary()),
             );
-            let g = ui
-                .painter()
-                .layout_no_wrap(art_badge.to_string(), semibold(10.5), GREEN_GO);
-            let (br, _) = ui.allocate_exact_size(vec2(g.size().x + 14.0, 19.0), Sense::hover());
-            ui.painter()
-                .rect_filled(br, CornerRadius::same(10), with_alpha(GREEN_GO, 0.14));
-            ui.painter().rect_stroke(
-                br,
-                CornerRadius::same(10),
-                Stroke::new(1.0_f32, with_alpha(GREEN_GO, 0.30)),
-                StrokeKind::Inside,
-            );
-            ui.painter().galley(br.center() - g.size() * 0.5, g, GREEN_GO);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    egui::RichText::new("-8~35 MB RAM")
+                        .font(semibold(11.0))
+                        .color(GREEN_GO),
+                );
+            });
         });
         ui.add_space(2.0);
         let art_extra = match lang {
             Language::Vietnamese => {
-                "Chỉ bài đang phát giảm ~8–25 MB RAM/VRAM; Tắt hẳn ảnh bìa giảm ~15–35 MB (hiệu quả nhất)."
+                "Chỉ bài đang phát giảm ~8–25 MB; Tắt hẳn ảnh bìa giảm ~15–35 MB (hiệu quả nhất)."
             }
             Language::ChineseSimplified => {
                 "仅保留当前封面约省 8–25 MB；完全关闭约省 15–35 MB（最明显）。"
             }
-            _ => {
-                "Now Playing Only saves ~8–25 MB RAM/VRAM; Off saves ~15–35 MB (biggest impact)."
-            }
+            _ => "Now Playing Only saves ~8–25 MB; Off saves ~15–35 MB (biggest RAM impact).",
         };
-        let art_detail = format!("{} {}", s.perf_artwork_sub, art_extra);
         ui.add(
             egui::Label::new(
-                egui::RichText::new(art_detail)
-                    .font(regular(12.0))
+                egui::RichText::new(format!("{} {art_extra}", s.perf_artwork_sub))
+                    .font(regular(11.5))
                     .color(ui_text_secondary()),
             )
             .wrap(),
         );
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
             for mode in ArtworkMode::ALL {
                 if chip_toggle(ui, mode.label(lang), config.artwork_mode == mode, accent).clicked()
                     && config.artwork_mode != mode
@@ -387,11 +312,7 @@ pub fn render_performance_tab(
             "perf_cjk_fonts",
             s.perf_cjk_title,
             s.perf_cjk_sub,
-            match lang {
-                Language::Vietnamese => "Giảm mạnh: -15 ~ -40 MB khi có CJK",
-                Language::ChineseSimplified => "显著省内存：加载 CJK 时省 15–40 MB",
-                _ => "High: -15 ~ -40 MB when CJK loaded",
-            },
+            "-15~40 MB RAM",
             ImpactTier::HighRam,
             &mut config.enable_cjk_fonts,
             accent,
@@ -405,11 +326,7 @@ pub fn render_performance_tab(
             "perf_liquid_glass_shader",
             s.perf_liquid_glass_title,
             s.perf_liquid_glass_sub,
-            match lang {
-                Language::Vietnamese => "Giảm vừa: ~2.6 MB VRAM + nhẹ GPU",
-                Language::ChineseSimplified => "中等：约省 2.6 MB 显存 + 降 GPU 负载",
-                _ => "Medium: ~2.6 MB VRAM + lighter GPU",
-            },
+            "-2.6 MB VRAM",
             ImpactTier::MediumGpuRam,
             &mut config.enable_liquid_glass_shader,
             accent,
@@ -424,11 +341,7 @@ pub fn render_performance_tab(
             "perf_backdrop_effects",
             s.perf_backdrop_title,
             s.perf_backdrop_sub,
-            match lang {
-                Language::Vietnamese => "Giảm vừa: ~1–3 MB + giảm CPU nền động",
-                Language::ChineseSimplified => "中等：约省 1–3 MB + 降动态背景 CPU",
-                _ => "Medium: ~1–3 MB + lower redraw CPU",
-            },
+            "-1~3 MB + GPU",
             ImpactTier::MediumGpuRam,
             &mut config.enable_backdrop_effects,
             accent,
@@ -436,91 +349,89 @@ pub fn render_performance_tab(
     });
 
     // ── Card 3: Audio Processing Modules (Primarily Audio CPU, ~0 MB RAM) ────
-    section_card(ui, s.perf_audio_card_title, s.perf_audio_card_sub, |ui| {
-        badged_feature_switch_row(
-            ui,
-            action,
-            "perf_transitions",
-            s.perf_transitions_title,
-            s.perf_transitions_sub,
-            match lang {
-                Language::Vietnamese => "Giảm vừa: ~2–6 MB lúc chuyển bài",
-                Language::ChineseSimplified => "中等：切歌缓冲省 2–6 MB",
-                _ => "Medium: ~2–6 MB during track transition",
-            },
-            ImpactTier::MediumGpuRam,
-            &mut config.enable_transitions,
-            accent,
-        );
+    let audio_footer = match lang {
+        Language::Vietnamese => {
+            "EQ, Tốc độ/Cao độ và Chuẩn hóa âm lượng chủ yếu giảm CPU xử lý âm thanh (~0 MB RAM)."
+        }
+        Language::ChineseSimplified => "EQ、变速/变调和音量标准化主要降低音频 CPU 占用（约 0 MB 内存）。",
+        _ => "EQ, Speed/Pitch, and Normalization primarily reduce audio DSP CPU load (~0 MB RAM).",
+    };
+    section_card_with_footer(
+        ui,
+        s.perf_audio_card_title,
+        s.perf_audio_card_sub,
+        audio_footer,
+        |ui| {
+            badged_feature_switch_row(
+                ui,
+                action,
+                "perf_transitions",
+                s.perf_transitions_title,
+                s.perf_transitions_sub,
+                "-2~6 MB",
+                ImpactTier::MediumGpuRam,
+                &mut config.enable_transitions,
+                accent,
+            );
 
-        card_divider(ui);
+            card_divider(ui);
 
-        badged_feature_switch_row(
-            ui,
-            action,
-            "perf_eq",
-            s.perf_eq_title,
-            s.perf_eq_sub,
-            match lang {
-                Language::Vietnamese => "Chỉ giảm CPU DSP · ~0 MB RAM",
-                Language::ChineseSimplified => "仅省音频 CPU · ~0 MB 内存",
-                _ => "CPU DSP only · ~0 MB RAM",
-            },
-            ImpactTier::CpuOnly,
-            &mut config.enable_eq,
-            accent,
-        );
+            badged_feature_switch_row(
+                ui,
+                action,
+                "perf_eq",
+                s.perf_eq_title,
+                s.perf_eq_sub,
+                "CPU · ~0 MB",
+                ImpactTier::CpuOnly,
+                &mut config.enable_eq,
+                accent,
+            );
 
-        card_divider(ui);
+            card_divider(ui);
 
-        badged_feature_switch_row(
-            ui,
-            action,
-            "perf_speed_pitch",
-            s.perf_speed_pitch_title,
-            s.perf_speed_pitch_sub,
-            match lang {
-                Language::Vietnamese => "Chỉ giảm CPU DSP · ~0 MB RAM",
-                Language::ChineseSimplified => "仅省音频 CPU · ~0 MB 内存",
-                _ => "CPU DSP only · ~0 MB RAM",
-            },
-            ImpactTier::CpuOnly,
-            &mut config.enable_speed_pitch,
-            accent,
-        );
+            badged_feature_switch_row(
+                ui,
+                action,
+                "perf_speed_pitch",
+                s.perf_speed_pitch_title,
+                s.perf_speed_pitch_sub,
+                "CPU · ~0 MB",
+                ImpactTier::CpuOnly,
+                &mut config.enable_speed_pitch,
+                accent,
+            );
 
-        card_divider(ui);
+            card_divider(ui);
 
-        badged_feature_switch_row(
-            ui,
-            action,
-            "perf_normalization",
-            s.perf_norm_title,
-            s.perf_norm_sub,
-            match lang {
-                Language::Vietnamese => "Ít tác dụng · ~0 MB RAM",
-                Language::ChineseSimplified => "影响极微 · ~0 MB 内存",
-                _ => "Minimal effect · ~0 MB RAM",
-            },
-            ImpactTier::Minimal,
-            &mut config.enable_normalization,
-            accent,
-        );
-    });
+            badged_feature_switch_row(
+                ui,
+                action,
+                "perf_normalization",
+                s.perf_norm_title,
+                s.perf_norm_sub,
+                "~0 MB RAM",
+                ImpactTier::Minimal,
+                &mut config.enable_normalization,
+                accent,
+            );
+        },
+    );
 
-    // ── Card 4: Optional App Modules (Honest RAM vs UI-Cleanup Breakdown) ────
-    section_card(ui, s.perf_modules_card_title, s.perf_modules_card_sub, |ui| {
+    // ── Card 4: Network & Background Modules (Light RAM Savings) ─────────────
+    let net_title = match lang {
+        Language::Vietnamese => "Tính năng mạng & nền (Giảm nhẹ 1–10 MB)",
+        Language::ChineseSimplified => "网络与后台模块（轻度省 1–10 MB）",
+        _ => "Network & Background Modules (Light 1–10 MB)",
+    };
+    section_card(ui, net_title, "", |ui| {
         badged_feature_switch_row(
             ui,
             action,
             "perf_discover",
             s.perf_discover_title,
             s.perf_discover_sub,
-            match lang {
-                Language::Vietnamese => "Giảm vừa: ~3–10 MB khi mở tab (tự xả khi rời tab)",
-                Language::ChineseSimplified => "中等：打开页面时省 3–10 MB（离开自动释放）",
-                _ => "Medium: ~3–10 MB while open (auto-freed on leave)",
-            },
+            "-3~10 MB",
             ImpactTier::MediumGpuRam,
             &mut config.enable_discover,
             accent,
@@ -534,11 +445,7 @@ pub fn render_performance_tab(
             "perf_following_feed",
             s.perf_following_title,
             s.perf_following_sub,
-            match lang {
-                Language::Vietnamese => "Giảm vừa: ~3–8 MB khi mở tab (tự xả khi rời tab)",
-                Language::ChineseSimplified => "中等：打开动态时省 3–8 MB（离开自动释放）",
-                _ => "Medium: ~3–8 MB while open (auto-freed on leave)",
-            },
+            "-3~8 MB",
             ImpactTier::MediumGpuRam,
             &mut config.enable_following_feed,
             accent,
@@ -552,11 +459,7 @@ pub fn render_performance_tab(
             "perf_wifi_cast",
             s.perf_wifi_cast_title,
             s.perf_wifi_cast_sub,
-            match lang {
-                Language::Vietnamese => "Nhẹ: ~1–2 MB + tắt quét mạng LAN",
-                Language::ChineseSimplified => "轻度：约省 1–2 MB + 停用局域网扫描",
-                _ => "Light: ~1–2 MB + no LAN sockets",
-            },
+            "-1~2 MB · LAN",
             ImpactTier::MediumGpuRam,
             &mut config.enable_wifi_cast,
             accent,
@@ -570,29 +473,43 @@ pub fn render_performance_tab(
             "perf_discord_rpc",
             s.perf_discord_title,
             s.perf_discord_sub,
-            match lang {
-                Language::Vietnamese => "Nhẹ: ~1–2 MB + tắt luồng nền IPC",
-                Language::ChineseSimplified => "轻度：约省 1–2 MB + 停用后台 IPC",
-                _ => "Light: ~1–2 MB + no background IPC",
-            },
+            "-1~2 MB · IPC",
             ImpactTier::MediumGpuRam,
             &mut config.enable_discord_rpc,
             accent,
         );
+    });
 
-        card_divider(ui);
-
+    // ── Card 5: UI Cleanup Toggles (Negligible RAM Impact) ───────────────────
+    let ui_only_title = match lang {
+        Language::Vietnamese => "Tối giản giao diện (Ít tác dụng giảm RAM)",
+        Language::ChineseSimplified => "界面精简选项（几乎不省内存）",
+        _ => "Interface Cleanup (Minimal RAM Impact)",
+    };
+    let ui_only_footer = match lang {
+        Language::Vietnamese => {
+            "Các mục trong nhóm này gần như không tốn thêm RAM (< 0.5 MB) — tắt chủ yếu để giao diện gọn hơn, không có nhiều tác dụng giảm RAM."
+        }
+        Language::ChineseSimplified => {
+            "本组选项几乎不额外占用内存（< 0.5 MB），关闭主要用于精简界面按钮。"
+        }
+        _ => {
+            "Items in this group use negligible RAM (< 0.5 MB) — turning them off mainly declutters the interface."
+        }
+    };
+    let ui_cleanup_tag = match lang {
+        Language::Vietnamese => "< 0.1 MB · gọn UI",
+        Language::ChineseSimplified => "< 0.1 MB · 精简界面",
+        _ => "< 0.1 MB · UI only",
+    };
+    section_card_with_footer(ui, ui_only_title, "", ui_only_footer, |ui| {
         badged_feature_switch_row(
             ui,
             action,
             "perf_lyrics",
             s.perf_lyrics_title,
             s.perf_lyrics_sub,
-            match lang {
-                Language::Vietnamese => "Ít tác dụng RAM (< 0.5 MB · chỉ tải chữ khi mở)",
-                Language::ChineseSimplified => "几乎不省内存（< 0.5 MB · 仅打开时加载文本）",
-                _ => "Minimal RAM (< 0.5 MB · text-only on demand)",
-            },
+            "< 0.5 MB",
             ImpactTier::Minimal,
             &mut config.enable_lyrics,
             accent,
@@ -606,11 +523,7 @@ pub fn render_performance_tab(
             "perf_radio",
             s.perf_radio_title,
             s.perf_radio_sub,
-            match lang {
-                Language::Vietnamese => "Ít tác dụng RAM (< 0.5 MB · chỉ chạy khi bấm)",
-                Language::ChineseSimplified => "几乎不省内存（< 0.5 MB · 仅点击时调用）",
-                _ => "Minimal RAM (< 0.5 MB · on demand only)",
-            },
+            "< 0.5 MB",
             ImpactTier::Minimal,
             &mut config.enable_radio,
             accent,
@@ -624,11 +537,7 @@ pub fn render_performance_tab(
             "perf_playlist_import",
             s.perf_import_title,
             s.perf_import_sub,
-            match lang {
-                Language::Vietnamese => "Không giảm RAM lúc rảnh (~0 MB · chủ yếu gọn UI)",
-                Language::ChineseSimplified => "空闲不占内存（~0 MB · 主要精简按钮）",
-                _ => "No idle RAM cost (~0 MB · UI cleanup)",
-            },
+            ui_cleanup_tag,
             ImpactTier::Minimal,
             &mut config.enable_playlist_import,
             accent,
@@ -642,11 +551,7 @@ pub fn render_performance_tab(
             "perf_playback_progress",
             s.perf_progress_title,
             s.perf_progress_sub,
-            match lang {
-                Language::Vietnamese => "Không đáng kể (< 0.2 MB · chủ yếu bỏ lưu vị trí)",
-                Language::ChineseSimplified => "影响极微（< 0.2 MB · 仅停用进度保存）",
-                _ => "Negligible (< 0.2 MB · disables resume save)",
-            },
+            "< 0.2 MB",
             ImpactTier::Minimal,
             &mut config.enable_playback_progress,
             accent,
@@ -660,11 +565,7 @@ pub fn render_performance_tab(
             "perf_bookmarks",
             s.perf_bookmarks_title,
             s.perf_bookmarks_sub,
-            match lang {
-                Language::Vietnamese => "Không đáng kể (< 0.1 MB · chỉ ẩn nút cho gọn)",
-                Language::ChineseSimplified => "影响极微（< 0.1 MB · 仅隐藏按钮）",
-                _ => "Negligible (< 0.1 MB · UI cleanup only)",
-            },
+            ui_cleanup_tag,
             ImpactTier::Minimal,
             &mut config.enable_bookmarks,
             accent,
@@ -680,11 +581,7 @@ pub fn render_performance_tab(
             "perf_miniplayer",
             &perf_mini_title,
             &perf_mini_sub,
-            match lang {
-                Language::Vietnamese => "Không đáng kể (< 0.1 MB · chỉ ẩn nút Miniplayer)",
-                Language::ChineseSimplified => "影响极微（< 0.1 MB · 仅隐藏迷你按钮）",
-                _ => "Negligible (< 0.1 MB · hides button only)",
-            },
+            ui_cleanup_tag,
             ImpactTier::Minimal,
             &mut config.enable_miniplayer,
             accent,

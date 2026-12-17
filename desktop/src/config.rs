@@ -632,7 +632,7 @@ impl Default for AppConfig {
             track_layout: TrackLayout::List,
             frameless_titlebar: default_frameless(),
             close_to_tray: default_close_to_tray(),
-            sidebar_collapsed: false,
+            sidebar_collapsed: true,
             window_size: None,
             window_maximized: false,
             check_updates_on_startup: true,

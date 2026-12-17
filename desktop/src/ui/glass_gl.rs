@@ -287,35 +287,35 @@ impl GlassSurfaceSpec {
             rim_strength,
         ) = if light_mode {
             match variant {
-                // Crystal-clear luminous pill floating over colorful album art (Image 2 bottom bar).
-                GlassVariant::ClearCapsule => (24.0, 0.34, 0.30, 1.32, 0.0, 0.018, 2.3, 1.15),
-                // Soft pearlescent frosted sidebar & popovers letting warm art glow underneath.
+                // Crystal-clear luminous pill floating over colorful album art (Player Capsule).
+                GlassVariant::ClearCapsule => (26.0, 0.32, 0.28, 1.34, 0.0, 0.019, 2.4, 1.18),
+                // Molten-crystal pearlescent Liquid Glass for floating Sidebar, Queue & Popovers.
                 GlassVariant::RegularPanel => {
                     let base_tint = if pass == GlassPass::Foreground {
-                        0.62
+                        0.36
                     } else {
-                        0.48
+                        0.32
                     };
-                    (19.0, 0.70, base_tint, 1.32, 0.0, 0.010, 1.8, 1.08)
+                    (24.0, 0.38, base_tint, 1.34, 0.0, 0.016, 2.2, 1.16)
                 }
-                // Luminous frosted studio glass for Wave track cards, Hero banner & Settings cards.
-                GlassVariant::ContentCard => (15.0, 0.74, 0.68, 1.24, 0.0, 0.007, 1.25, 0.92),
+                // Luminous optical studio glass for Wave track cards & Daily Mix Hero.
+                GlassVariant::ContentCard => (18.0, 0.62, 0.54, 1.26, 0.0, 0.009, 1.65, 1.02),
             }
         } else {
             match variant {
                 // High-clarity convex glass lens floating over scrolling album covers & tracks.
-                GlassVariant::ClearCapsule => (24.0, 0.28, 0.14, 1.28, 0.25, 0.018, 2.5, 1.18),
-                // Balanced regular Liquid Glass for text-heavy Sidebar, Popovers, and Drawers.
+                GlassVariant::ClearCapsule => (26.0, 0.26, 0.13, 1.30, 0.26, 0.019, 2.6, 1.20),
+                // True molten-crystal Liquid Glass matching Player Bar optics for Sidebar & Queue.
                 GlassVariant::RegularPanel => {
                     let base_tint = if pass == GlassPass::Foreground {
-                        0.30
+                        0.19
                     } else {
-                        0.22
+                        0.16
                     };
-                    (19.0, 0.64, base_tint, 1.36, 0.24, 0.010, 1.9, 1.08)
+                    (24.0, 0.34, base_tint, 1.34, 0.32, 0.016, 2.4, 1.20)
                 }
-                // Sleek optical glass for Wave cards, Daily Mix Hero & Settings cards over live plasma.
-                GlassVariant::ContentCard => (15.0, 0.68, 0.28, 1.32, 0.20, 0.008, 1.45, 0.96),
+                // Sleek optical glass for Wave cards & Daily Mix Hero over live plasma.
+                GlassVariant::ContentCard => (18.0, 0.56, 0.22, 1.34, 0.22, 0.009, 1.7, 1.04),
             }
         };
 
@@ -1114,7 +1114,7 @@ void main() {
     float ppp = max(u_misc.x, 0.5);
     float edge_dist = max(-sd, 0.0);
     float min_dim = min(u_rect_px.z, u_rect_px.w);
-    float bezel = clamp(min(min_dim * 0.38, max(radius * 0.96, 14.0 * ppp)), 10.0 * ppp, 28.0 * ppp);
+    float bezel = clamp(min(min_dim * 0.38, max(radius * 1.12, 16.0 * ppp)), 12.0 * ppp, 34.0 * ppp);
 
     // Circular meniscus profile: flat clear lens interior, steep curved optical bezel at rim.
     float t = clamp(1.0 - edge_dist / bezel, 0.0, 1.0);
@@ -1159,8 +1159,8 @@ void main() {
     vec2 blur_uv = clamp(mag_uv - n2 * (refract_px * 0.42) * inv_screen, vec2(0.002), vec2(0.998));
     vec3 blur_rgb = texture(u_blur_tex, blur_uv).rgb;
 
-    // Clear capsule keeps crisp warped shapes visible; curved meniscus stays optically sharper than center.
-    float frost_mix = clamp(u_params.z * (1.0 - bend * 0.62), 0.06, 0.88);
+    // Clear capsule & floating liquid panels keep crisp warped shapes on curved meniscus rim.
+    float frost_mix = clamp(u_params.z * (1.0 - bend * 0.72), 0.04, 0.85);
     vec3 glass_rgb = mix(sharp_rgb, blur_rgb, frost_mix);
 
     // Apple HIG vibrancy saturation boost + S-curve contrast restoration (eliminates muddy gray blur).
