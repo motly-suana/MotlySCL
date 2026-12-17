@@ -64,7 +64,6 @@ pub struct NowPlayingProps<'a> {
     pub accent: Color32,
     pub time: f64,
     pub slide_t: f32,
-    pub window_focused: bool,
     pub frameless: bool,
     pub lang: Language,
 }
@@ -810,7 +809,6 @@ fn render_giant_lyrics_column(
             is_playing: props.snap.is_playing,
             playback_speed: props.playback_speed,
             karaoke_enabled: *props.karaoke_lyrics,
-            window_focused: props.window_focused,
             accent: props.accent,
             time: props.time,
             lang: props.lang,

@@ -2082,10 +2082,11 @@ impl NativeApp for MotlyApp {
         ));
         let sheet_animating = now_playing_t > 0.01 && now_playing_t < 0.99;
 
-        // Keep native VSync cadence strictly while the focused Lyrics tab is playing so
-        // animations never stutter when the mouse stops moving (zero impact on other tabs/Tray).
-        self.lyrics_smooth_pacing = window_focused
-            && self.now_playing_open
+        // Keep native VSync cadence strictly while the visible Lyrics tab is playing so
+        // animations never stutter when the mouse stops or another window (e.g. Task Manager)
+        // opens/closes without returning focus. `runner.rs` automatically pauses GPU work when
+        // minimized, hidden in System Tray, or fully covered by a maximized/fullscreen window.
+        self.lyrics_smooth_pacing = self.now_playing_open
             && self.show_lyrics
             && self.config.enable_lyrics
             && snap.is_playing;
@@ -2532,7 +2533,6 @@ impl NativeApp for MotlyApp {
                 now_playing_t,
                 rail_clear_x,
                 time: now,
-                window_focused,
                 frameless: self.frameless,
             },
         );
@@ -3430,7 +3430,7 @@ impl NativeApp for MotlyApp {
         // Never uses ControlFlow::Poll; idles at 0.0% CPU when paused or in System Tray.
         let lyrics_active =
             self.now_playing_open && self.show_lyrics && self.config.enable_lyrics;
-        self.lyrics_smooth_pacing = window_focused && lyrics_active && snap.is_playing;
+        self.lyrics_smooth_pacing = lyrics_active && snap.is_playing;
         let visible_spinner = self.any_visible_spinner();
         let animating_ui = crossfading || accent_shifting || sheet_animating;
         if let Some(delay) = compute_repaint_delay(FramePacingInput {
@@ -3510,7 +3510,12 @@ struct FramePacingInput {
 }
 
 fn compute_repaint_delay(p: FramePacingInput) -> Option<Duration> {
-    if !p.window_focused {
+    if p.is_playing && p.synced_lyrics_active {
+        // Keep visible Lyrics locked to native VSync even if another small window
+        // (e.g. Task Manager) opens/closes without returning focus; `runner.rs`
+        // automatically pauses GPU work when minimized, hidden in Tray, or fully covered.
+        Some(Duration::ZERO)
+    } else if !p.window_focused {
         if p.is_playing {
             Some(Duration::from_millis(1000))
         } else if p.toast_active {
@@ -3523,9 +3528,7 @@ fn compute_repaint_delay(p: FramePacingInput) -> Option<Duration> {
     } else if p.animating_ui {
         Some(Duration::from_millis(33))
     } else if p.is_playing {
-        if p.synced_lyrics_active {
-            Some(Duration::ZERO)
-        } else if p.kawarp_backdrop {
+        if p.kawarp_backdrop {
             Some(Duration::from_millis(120))
         } else {
             Some(Duration::from_millis(500))
@@ -3604,7 +3607,9 @@ mod tests {
         });
         assert_eq!(lyrics_live, Some(Duration::ZERO));
 
-        // Unfocused or paused Lyrics still drops back to power-saving / 0% idle
+        // Visible playing Lyrics stays locked to native VSync even when unfocused
+        // (e.g. Task Manager side-by-side or closed without returning focus);
+        // runner.rs gates GPU work when minimized, hidden in Tray, or fully covered.
         let lyrics_unfocused = compute_repaint_delay(FramePacingInput {
             window_focused: false,
             is_playing: true,
@@ -3614,6 +3619,18 @@ mod tests {
             kawarp_backdrop: true,
             synced_lyrics_active: true,
         });
-        assert_eq!(lyrics_unfocused, Some(Duration::from_millis(1000)));
+        assert_eq!(lyrics_unfocused, Some(Duration::ZERO));
+
+        // Unfocused playing on non-Lyrics tabs still drops back to 1 Hz power-saving
+        let library_unfocused = compute_repaint_delay(FramePacingInput {
+            window_focused: false,
+            is_playing: true,
+            toast_active: false,
+            visible_spinner: false,
+            animating_ui: false,
+            kawarp_backdrop: true,
+            synced_lyrics_active: false,
+        });
+        assert_eq!(library_unfocused, Some(Duration::from_millis(1000)));
     }
 }

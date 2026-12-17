@@ -15,9 +15,10 @@
 //!    scale larger (`0.78× -> 1.06×`) as they approach the focal zone (`36%` viewport Y) and
 //!    shrink, dim, and dissolve seamlessly to `0.0` alpha at the top and bottom viewport edges
 //!    with ZERO per-line GPU blur shaders and ZERO extra VRAM.
-//! 4. **Monotonic phase-locked Karaoke clock**: Smoothly tracks audio snapshots without
-//!    backward ticks, paired with sub-pixel hardware-scissored Karaoke fill and a 3-band
-//!    soft leading-edge feather (Apple Music Sing feel).
+//! 4. **Monotonic live-sampled Karaoke clock**: Tracks live audio-engine position with a
+//!    slew-rate-limited deadband PLL (zero 450 ms sawtooth surge/brake) and paints Karaoke in
+//!    a single-pass sub-pixel per-vertex gradient mesh (zero moving `gl.scissor` pixel steps
+//!    and zero double-blended glyph-edge shimmer).
 //! 5. **Strict O(log N) viewport culling**: Only the ~8–12 visible rows are tessellated and
 //!    drawn per frame; offscreen lines perform zero layout, mesh, or interaction work.
 
@@ -46,7 +47,8 @@ const ROW_PAD_Y: f32 = 10.0;
 const ROW_GAP_Y: f32 = 10.0;
 const FOCAL_ANCHOR_RATIO: f32 = 0.36;
 const WRAP_BUCKET_PX: f32 = 4.0;
-const FEATHER_BAND_PX: f32 = 6.0;
+/// Full width of the smooth analog per-vertex Karaoke light wave (logical px at 1.0× scale).
+const KARAOKE_FEATHER_PX: f32 = 28.0;
 
 const PLL_CLOCK_ID: &str = "motly_lyrics_pll_clock_v2";
 const LAYOUT_CACHE_ID: &str = "motly_lyrics_layout_cache_v2";
@@ -60,7 +62,6 @@ pub struct LyricsColumnProps<'a> {
     pub is_playing: bool,
     pub playback_speed: f32,
     pub karaoke_enabled: bool,
-    pub window_focused: bool,
     pub accent: Color32,
     pub time: f64,
     pub lang: Language,
@@ -175,15 +176,19 @@ fn advance_smooth_clock(
     }
 
     let frame_dt = (now - p.last_frame_time).clamp(0.0, 0.10);
-    let extrap_dt = (now - anchor_time).clamp(0.0, 0.45);
+    let extrap_dt = (now - anchor_time).clamp(0.0, 1.5);
     let target = anchor_pos + extrap_dt * rate;
 
     let predicted = p.visual_pos + frame_dt * rate;
     let err = target - predicted;
-    let k = 1.0 - (-frame_dt * 5.5).exp();
-    let corrected = predicted + err * k;
+    // Deadband + slew-rate-limited phase lock: absorbs 10-25ms WASAPI/CPAL buffer quanta
+    // without visible sweep velocity surges or braking, while gently correcting real drift.
+    let pull_rate = if err.abs() < 0.022 { 1.2 } else { 3.2 };
+    let raw_corr = err * (1.0 - (-frame_dt * pull_rate).exp());
+    let max_corr = frame_dt * rate * 0.14;
+    let corrected = predicted + raw_corr.clamp(-max_corr, max_corr);
 
-    // Monotonic guard: never step backwards on watcher-tick jitter
+    // Monotonic guard: never step backwards on audio-buffer jitter
     let visual_pos = corrected.max(p.visual_pos);
 
     SmoothLyricsClock {
@@ -210,38 +215,96 @@ fn smooth_playback_position(
     next.visual_pos
 }
 
+/// Computes continuous word-level character progress `(filled_chars, total_chars)` when exact
+/// word timestamps exist (NetEase YRC / Enhanced LRC).
+fn karaoke_word_char_progress(line: &LyricLine, pos: f64) -> Option<(f64, usize)> {
+    if line.words.is_empty() {
+        return None;
+    }
+    let total_chars: usize = line
+        .words
+        .iter()
+        .map(|w| w.text.chars().count().max(1))
+        .sum();
+    if total_chars == 0 {
+        return Some((1.0, 1));
+    }
+    let mut filled = 0.0_f64;
+    for w in &line.words {
+        let w_chars = w.text.chars().count().max(1) as f64;
+        if pos >= w.time_secs + w.duration_secs {
+            filled += w_chars;
+        } else if pos > w.time_secs {
+            let frac = ((pos - w.time_secs) / w.duration_secs.max(0.06)).clamp(0.0, 1.0);
+            filled += w_chars * frac;
+            break;
+        } else {
+            break;
+        }
+    }
+    Some((filled.clamp(0.0, total_chars as f64), total_chars))
+}
+
 /// Computes continuous karaoke fill progress `0.0..=1.0` for an active line:
 /// uses exact word-level timestamps when available (NetEase YRC / Enhanced LRC),
 /// otherwise smoothly sweeps across the line duration.
 fn karaoke_line_progress(line: &LyricLine, next_time: Option<f64>, pos: f64) -> f32 {
-    if !line.words.is_empty() {
-        let total_chars: usize = line
-            .words
-            .iter()
-            .map(|w| w.text.chars().count().max(1))
-            .sum();
-        if total_chars == 0 {
-            return 1.0;
-        }
-        let mut filled = 0.0_f64;
-        for w in &line.words {
-            let w_chars = w.text.chars().count().max(1) as f64;
-            if pos >= w.time_secs + w.duration_secs {
-                filled += w_chars;
-            } else if pos > w.time_secs {
-                let frac = ((pos - w.time_secs) / w.duration_secs.max(0.06)).clamp(0.0, 1.0);
-                filled += w_chars * frac;
-                break;
-            } else {
-                break;
-            }
-        }
+    if let Some((filled, total_chars)) = karaoke_word_char_progress(line, pos) {
         return (filled / total_chars as f64).clamp(0.0, 1.0) as f32;
     }
     let end = next_time
         .filter(|&t| t > line.time_secs + 0.25)
         .unwrap_or(line.time_secs + 4.5);
     ((pos - line.time_secs) / (end - line.time_secs).max(0.35)).clamp(0.0, 1.0) as f32
+}
+
+/// Maps continuous Karaoke progress onto an exact proportional-font pixel offset along
+/// `galley.rows`: for word-timed lyrics (`line.words`), advances across actual glyph widths
+/// so narrow vs. wide glyphs (`i` vs `W`/CJK) sweep at true vocal timing without drift.
+fn karaoke_target_px(
+    galley: &egui::Galley,
+    line: &LyricLine,
+    next_time: Option<f64>,
+    pos: f64,
+    total_w: f32,
+) -> f32 {
+    if let Some((filled, total_chars)) = karaoke_word_char_progress(line, pos) {
+        let total_glyphs: usize = galley.rows.iter().map(|r| r.row.glyphs.len()).sum();
+        if total_glyphs > 0 && total_chars > 0 {
+            let target_glyph = (filled / total_chars as f64) * total_glyphs as f64;
+            let whole = (target_glyph.floor() as usize).min(total_glyphs);
+            let frac = (target_glyph - target_glyph.floor()).clamp(0.0, 1.0) as f32;
+            let mut seen = 0usize;
+            let mut px = 0.0_f32;
+            for placed in &galley.rows {
+                let row_w = placed.rect().width().max(1.0);
+                let row_glyphs = &placed.row.glyphs;
+                if seen + row_glyphs.len() <= whole {
+                    seen += row_glyphs.len();
+                    px += row_w;
+                    continue;
+                }
+                let local_idx = whole.saturating_sub(seen);
+                let mut local_px = 0.0_f32;
+                for g in row_glyphs.iter().take(local_idx) {
+                    local_px += g.advance_width.max(0.0);
+                }
+                if let Some(g) = row_glyphs.get(local_idx) {
+                    local_px += g.advance_width.max(0.0) * frac;
+                }
+                return (px + local_px.min(row_w)).clamp(0.0, total_w);
+            }
+            return total_w;
+        }
+    }
+    total_w * karaoke_line_progress(line, next_time, pos).clamp(0.0, 1.0)
+}
+
+/// Smooth analog highlight curve `0.0..=1.0` across `[sweep_x - feather/2, sweep_x + feather/2]`.
+#[inline]
+fn karaoke_glow_t(x: f32, sweep_x: f32, feather: f32) -> f32 {
+    let half = (feather * 0.5).max(1.0);
+    1.0 - smoothstep(sweep_x - half, sweep_x + half, x)
 }
 
 #[inline]
@@ -457,20 +520,145 @@ fn paint_scaled_galley(
     }
 }
 
-/// Paints the active Karaoke lyric line using ONE cached `Galley`:
-/// 1. Full scaled dim base layer.
-/// 2. Sub-pixel hardware-scissored bright sweep layer + 2-band soft leading-edge feather
-///    so the vocal highlight glides like Apple Music Sing with zero shader overhead.
+/// Appends a single scaled Karaoke `PlacedRow` into `out` in ONE pass using hardware
+/// per-vertex sub-pixel color interpolation. Only the 1–2 glyph quads straddling the
+/// luminous feather wave are vertically split at exact floating-point X boundaries,
+/// completely eliminating integer-pixel `gl.scissor()` stepping and double-blended edge haloing.
+#[allow(clippy::too_many_arguments)]
+fn build_scaled_karaoke_row_mesh(
+    placed_row: &egui::epaint::text::PlacedRow,
+    text_origin: Pos2,
+    pivot: Pos2,
+    scale: f32,
+    bright_rgb: Color32,
+    unsung_alpha: f32,
+    line_alpha: f32,
+    sweep_x: f32,
+    feather_px: f32,
+    viewport: Rect,
+    uv_norm: Vec2,
+    out: &mut Mesh,
+) {
+    let src_mesh = &placed_row.row.visuals.mesh;
+    if src_mesh.is_empty() || line_alpha <= 0.002 {
+        return;
+    }
+    let raw_row_origin = text_origin + placed_row.pos.to_vec2();
+    let half_f = (feather_px * 0.5).max(1.0);
+    let f_lo = sweep_x - half_f;
+    let f_hi = sweep_x + half_f;
+
+    let color_at = |x: f32, y: f32| -> Color32 {
+        let glow_t = karaoke_glow_t(x, sweep_x, feather_px);
+        let dissolve = vertical_edge_dissolve(y, viewport);
+        let rgb = lerp_color(Color32::WHITE, bright_rgb, glow_t);
+        let a = ((unsung_alpha + (line_alpha - unsung_alpha) * glow_t) * dissolve).clamp(0.0, 1.0);
+        rgb.gamma_multiply(a)
+    };
+
+    // Standard `epaint` non-italic glyph quads are emitted in 4-vertex groups `[LT, RT, LB, RB]`.
+    if src_mesh.vertices.len().is_multiple_of(4)
+        && placed_row.row.visuals.glyph_vertex_range == (0..src_mesh.vertices.len())
+    {
+        out.vertices.reserve(src_mesh.vertices.len() + 12);
+        out.indices.reserve(src_mesh.indices.len() + 18);
+
+        for quad in src_mesh.vertices.chunks_exact(4) {
+            let p_lt = pivot + (raw_row_origin + quad[0].pos.to_vec2() - pivot) * scale;
+            let p_rt = pivot + (raw_row_origin + quad[1].pos.to_vec2() - pivot) * scale;
+            let p_lb = pivot + (raw_row_origin + quad[2].pos.to_vec2() - pivot) * scale;
+            let x0 = p_lt.x;
+            let x1 = p_rt.x;
+            let y0 = p_lt.y;
+            let y1 = p_lb.y;
+            let u0 = quad[0].uv.x * uv_norm.x;
+            let u1 = quad[1].uv.x * uv_norm.x;
+            let v0 = quad[0].uv.y * uv_norm.y;
+            let v1 = quad[2].uv.y * uv_norm.y;
+            let dx = x1 - x0;
+
+            // Collect exact sub-pixel split cuts strictly inside this glyph quad (at most 3).
+            let mut xs = [x0, 0.0, 0.0, 0.0, 0.0];
+            let mut n = 1usize;
+            if dx > 0.5 && x1 > f_lo && x0 < f_hi {
+                for cut in [f_lo, sweep_x, f_hi] {
+                    if cut > xs[n - 1] + 0.25 && cut < x1 - 0.25 {
+                        xs[n] = cut;
+                        n += 1;
+                    }
+                }
+            }
+            xs[n] = x1;
+            n += 1;
+
+            let inv_dx = if dx.abs() > 1e-4 { 1.0 / dx } else { 0.0 };
+            for pair in xs[..n].windows(2) {
+                let xa = pair[0];
+                let xb = pair[1];
+                let ta = ((xa - x0) * inv_dx).clamp(0.0, 1.0);
+                let tb = ((xb - x0) * inv_dx).clamp(0.0, 1.0);
+                let ua = u0 + (u1 - u0) * ta;
+                let ub = u0 + (u1 - u0) * tb;
+
+                let idx = out.vertices.len() as u32;
+                out.indices
+                    .extend_from_slice(&[idx, idx + 1, idx + 2, idx + 2, idx + 1, idx + 3]);
+                out.vertices.extend_from_slice(&[
+                    Vertex {
+                        pos: pos2(xa, y0),
+                        uv: pos2(ua, v0),
+                        color: color_at(xa, y0),
+                    },
+                    Vertex {
+                        pos: pos2(xb, y0),
+                        uv: pos2(ub, v0),
+                        color: color_at(xb, y0),
+                    },
+                    Vertex {
+                        pos: pos2(xa, y1),
+                        uv: pos2(ua, v1),
+                        color: color_at(xa, y1),
+                    },
+                    Vertex {
+                        pos: pos2(xb, y1),
+                        uv: pos2(ub, v1),
+                        color: color_at(xb, y1),
+                    },
+                ]);
+            }
+        }
+        return;
+    }
+
+    // Fallback for any unexpected non-quad layout geometry: direct per-vertex color sweep.
+    let idx_offset = out.vertices.len() as u32;
+    out.indices
+        .extend(src_mesh.indices.iter().map(|&idx| idx + idx_offset));
+    out.vertices.reserve(src_mesh.vertices.len());
+    for v in &src_mesh.vertices {
+        let scaled_pos = pivot + (raw_row_origin + v.pos.to_vec2() - pivot) * scale;
+        out.vertices.push(Vertex {
+            pos: scaled_pos,
+            uv: pos2(v.uv.x * uv_norm.x, v.uv.y * uv_norm.y),
+            color: color_at(scaled_pos.x, scaled_pos.y),
+        });
+    }
+}
+
+/// Paints the active Karaoke lyric line in ONE single mesh draw using sub-pixel per-vertex
+/// luminous wave interpolation (zero moving `gl.scissor` pixel quantization, zero alpha-haloing).
 #[allow(clippy::too_many_arguments)]
 fn paint_scaled_karaoke_galley(
     painter: &egui::Painter,
     galley: &egui::Galley,
+    line: &LyricLine,
+    next_time: Option<f64>,
+    smooth_pos: f64,
     text_origin: Pos2,
     pivot: Pos2,
     scale: f32,
     bright_rgb: Color32,
     line_alpha: f32,
-    progress: f32,
     viewport: Rect,
     uv_norm: Vec2,
 ) {
@@ -478,112 +666,55 @@ fn paint_scaled_karaoke_galley(
         return;
     }
 
-    // Pass 1: dim unsung base text — floor smoothly near ~0.38 so transitioning from "next line"
-    // to "active karaoke line" never flickers darker on frame 0.
     let unsung_alpha = (line_alpha * 0.42).max(line_alpha.min(0.38));
-    paint_scaled_galley(
-        painter,
-        galley,
-        text_origin,
-        pivot,
-        scale,
-        Color32::WHITE,
-        unsung_alpha,
-        viewport,
-        uv_norm,
-    );
-
-    if progress <= 0.0005 {
-        return;
-    }
-
     let total_w: f32 = galley
         .rows
         .iter()
         .map(|row| row.rect().width().max(1.0))
         .sum();
-    let mut remaining_px = total_w * progress.clamp(0.0, 1.0);
-    let base_clip = painter.clip_rect();
+    if total_w <= 0.5 {
+        return;
+    }
 
+    let target_px = karaoke_target_px(galley, line, next_time, smooth_pos, total_w);
+    let frac = (target_px / total_w).clamp(0.0, 1.0);
+    // Sweep virtual distance from `-half_f` (100% unsung) to `total_w + half_f` (100% sung)
+    // so the luminous edge enters and exits cleanly with zero sudden pop on row boundaries.
+    let half_f_unscaled = KARAOKE_FEATHER_PX * 0.5;
+    let sweep_dist = -half_f_unscaled + (total_w + KARAOKE_FEATHER_PX) * frac;
+    let feather_scaled = KARAOKE_FEATHER_PX * scale;
+
+    let mut mesh = Mesh::with_texture(TextureId::default());
+    mesh.vertices.reserve(galley.num_vertices + 16);
+    mesh.indices.reserve(galley.num_indices + 24);
+
+    let mut row_start_px = 0.0_f32;
     for placed in &galley.rows {
-        if remaining_px <= 0.0 {
-            break;
-        }
         let rr = placed.rect();
         let rw = rr.width().max(1.0);
-        let fully_sung = remaining_px >= rw;
-        let fill_w = remaining_px.min(rw);
-
         let scaled_left = pivot.x + (text_origin.x + rr.left() - pivot.x) * scale;
-        let scaled_top = pivot.y + (text_origin.y + rr.top() - pivot.y) * scale;
-        let scaled_bottom = pivot.y + (text_origin.y + rr.bottom() - pivot.y) * scale;
-        let sweep_x = scaled_left + fill_w * scale;
+        let row_sweep_local = sweep_dist - row_start_px;
+        let sweep_x = scaled_left + row_sweep_local * scale;
 
-        let mut row_mesh = Mesh::with_texture(TextureId::default());
-        build_scaled_placed_row_mesh(
+        build_scaled_karaoke_row_mesh(
             placed,
             text_origin,
             pivot,
             scale,
             bright_rgb,
+            unsung_alpha,
             line_alpha,
+            sweep_x,
+            feather_scaled,
             viewport,
             uv_norm,
-            &mut row_mesh,
+            &mut mesh,
         );
-        if row_mesh.is_empty() {
-            remaining_px -= rw;
-            continue;
-        }
+        row_start_px += rw;
+    }
 
-        if fully_sung {
-            painter.add(Shape::mesh(row_mesh));
-        } else {
-            // Crisp bright filled prefix up to exact sub-pixel `sweep_x`
-            let main_clip = Rect::from_min_max(
-                pos2(scaled_left - 4.0, scaled_top - 4.0),
-                pos2(sweep_x, scaled_bottom + 4.0),
-            )
-            .intersect(base_clip);
-            if main_clip.is_positive() {
-                painter.with_clip_rect(main_clip).add(Shape::mesh(row_mesh));
-            }
-
-            // Soft 2-band leading-edge feather (`12px` total) for silky Apple Music Sing glow
-            let bands = [
-                (0.0_f32, FEATHER_BAND_PX, 0.56_f32),
-                (FEATHER_BAND_PX, FEATHER_BAND_PX * 2.0, 0.24_f32),
-            ];
-            for (x0, x1, band_mul) in bands {
-                let band_clip = Rect::from_min_max(
-                    pos2(sweep_x + x0, scaled_top - 4.0),
-                    pos2(sweep_x + x1, scaled_bottom + 4.0),
-                )
-                .intersect(base_clip);
-                if !band_clip.is_positive() {
-                    continue;
-                }
-                let mut feather_mesh = Mesh::with_texture(TextureId::default());
-                build_scaled_placed_row_mesh(
-                    placed,
-                    text_origin,
-                    pivot,
-                    scale,
-                    bright_rgb,
-                    line_alpha * band_mul,
-                    viewport,
-                    uv_norm,
-                    &mut feather_mesh,
-                );
-                if !feather_mesh.is_empty() {
-                    painter
-                        .with_clip_rect(band_clip)
-                        .add(Shape::mesh(feather_mesh));
-                }
-            }
-        }
-
-        remaining_px -= rw;
+    if !mesh.is_empty() {
+        painter.add(Shape::mesh(mesh));
     }
 }
 
@@ -880,16 +1011,17 @@ fn render_synced_depth_lyrics(
 
             if item.is_active && karaoke_on && !item.is_rtl {
                 let next_time = lyr.synced.get(item.idx + 1).map(|n| n.time_secs);
-                let progress = karaoke_line_progress(item.line, next_time, smooth_pos);
                 paint_scaled_karaoke_galley(
                     painter,
                     &item.galley,
+                    item.line,
+                    next_time,
+                    smooth_pos,
                     item.text_origin,
                     item.pivot,
                     item.style.scale,
                     bright_rgb,
                     item.style.alpha,
-                    progress,
                     viewport,
                     uv_norm,
                 );
@@ -928,9 +1060,10 @@ fn render_synced_depth_lyrics(
     meta.cur_off = out.state.offset.y;
     lyr_ui.ctx().data_mut(|d| d.insert_temp(meta_id, meta));
 
-    // Single VSync-locked 60/120Hz cadence strictly while the focused Lyrics tab is playing
-    // or actively easing scroll/rows, regardless of whether Karaoke is ON or mouse is moving.
-    if props.window_focused && (props.is_playing || scroll_animating || row_animating) {
+    // Single VSync-locked 60/120Hz cadence strictly while the visible Lyrics tab is playing
+    // or actively easing scroll/rows. `runner.rs` automatically gates GPU work when minimized,
+    // hidden in Tray, or fully covered by a maximized/fullscreen foreground window.
+    if props.is_playing || scroll_animating || row_animating {
         lyr_ui.ctx().request_repaint();
     }
 }
@@ -1111,5 +1244,13 @@ mod tests {
             words: Vec::new(),
         };
         assert!((karaoke_line_progress(&plain_line, Some(24.0), 22.0) - 0.5).abs() < 1e-4);
+
+        // Smooth analog glow curve transitions continuously across the feather width
+        let g_left = karaoke_glow_t(80.0, 100.0, KARAOKE_FEATHER_PX);
+        let g_mid = karaoke_glow_t(100.0, 100.0, KARAOKE_FEATHER_PX);
+        let g_right = karaoke_glow_t(120.0, 100.0, KARAOKE_FEATHER_PX);
+        assert!((g_left - 1.0).abs() < 1e-4);
+        assert!((g_mid - 0.5).abs() < 1e-4);
+        assert!(g_right.abs() < 1e-4);
     }
 }

@@ -43,8 +43,9 @@ impl MotlyApp {
         let dt = (now - self.last_frame_time).clamp(0.0, 0.1);
         self.last_frame_time = now;
 
-        let animated =
-            self.config.backdrop_style == BackdropStyle::Kawarp && is_playing && window_focused;
+        let animated = self.config.backdrop_style == BackdropStyle::Kawarp
+            && is_playing
+            && (window_focused || self.lyrics_smooth_pacing);
         if animated {
             self.bg_time += dt;
         }

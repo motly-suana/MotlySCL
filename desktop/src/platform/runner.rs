@@ -80,10 +80,11 @@ pub trait NativeApp {
     fn is_background_playback_active(&self) -> bool {
         false
     }
-    /// Returns `true` ONLY while the focused Lyrics view is actively playing so the
+    /// Returns `true` ONLY while the visible Lyrics view is actively playing so the
     /// runner maintains native VSync frame cadence even when the mouse is completely still
-    /// (without ever using `ControlFlow::Poll`). Always `false` in other tabs, paused,
-    /// unfocused, minimized, or hidden in System Tray.
+    /// or another small window (e.g. Task Manager) opens/closes without returning focus
+    /// (never using `ControlFlow::Poll`). Always `false` in other tabs, paused,
+    /// minimized, or hidden in System Tray.
     fn wants_smooth_lyrics_pacing(&self) -> bool {
         false
     }
@@ -298,9 +299,13 @@ const STARTUP_TRIM_DELAY: Duration = Duration::from_secs(4);
 /// while hidden/minimized and not playing audio, before parking in `ControlFlow::Wait` at 0 Hz.
 const IDLE_SETTLE_TRIM_DELAY: Duration = Duration::from_secs(22);
 /// Maximum time a queued `request_redraw()` can suppress subsequent redraw requests before
-/// expiring. Prevents a dropped/coalesced redraw during tray-restore or window-map transitions
-/// from ever permanently stalling UI repaints.
+/// expiring. Prevents a dropped/coalesced redraw during tray-restore, Task Manager close,
+/// or window-map transitions from ever permanently stalling UI repaints.
 const REDRAW_QUEUE_TIMEOUT: Duration = Duration::from_millis(120);
+/// Interval for checking whether a maximized/fullscreen foreground window still completely
+/// covers the Lyrics stage on Windows (low-power ~3 Hz check; 0% GPU while covered).
+#[cfg(target_os = "windows")]
+const COVER_RECHECK_INTERVAL: Duration = Duration::from_millis(300);
 
 fn is_redraw_pending(queued_at: Option<Instant>, now: Instant) -> bool {
     queued_at.is_some_and(|t| now.saturating_duration_since(t) < REDRAW_QUEUE_TIMEOUT)
@@ -309,14 +314,13 @@ fn is_redraw_pending(queued_at: Option<Instant>, now: Instant) -> bool {
 fn compute_wait_deadline(
     next_repaint: Option<Instant>,
     startup_trim_at: Option<Instant>,
+    redraw_watchdog_at: Option<Instant>,
     now: Instant,
 ) -> Option<Instant> {
-    let earliest = match (next_repaint, startup_trim_at) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    };
+    let earliest = [next_repaint, startup_trim_at, redraw_watchdog_at]
+        .into_iter()
+        .flatten()
+        .min();
     earliest.map(|t| t.max(now + Duration::from_millis(8)))
 }
 
@@ -339,6 +343,9 @@ struct ActiveRunner {
     is_maximized: bool,
     minimized_sleep: bool,
     occluded: bool,
+    covered_by_foreground: bool,
+    #[cfg(target_os = "windows")]
+    last_cover_check: Instant,
     shutdown_done: bool,
     suppress_repaint_cb: Arc<AtomicBool>,
     #[cfg(feature = "demo-capture")]
@@ -357,6 +364,44 @@ pub struct MotlyRunner {
 }
 
 impl MotlyRunner {
+    #[inline]
+    fn is_gpu_occluded(st: &ActiveRunner) -> bool {
+        st.occluded || st.covered_by_foreground
+    }
+
+    /// On Windows, detects when another opaque foreground window completely covers our
+    /// Lyrics stage (e.g. maximized browser or fullscreen game) so GPU rendering pauses
+    /// cleanly and resumes automatically as soon as that window closes or uncovers us.
+    #[cfg(target_os = "windows")]
+    fn refresh_windows_cover_state(st: &mut ActiveRunner, now: Instant) -> bool {
+        if now.saturating_duration_since(st.last_cover_check) < COVER_RECHECK_INTERVAL {
+            return false;
+        }
+        st.last_cover_check = now;
+        let covered = st
+            .gl_state
+            .window
+            .window_handle()
+            .ok()
+            .and_then(|wh| match wh.as_raw() {
+                raw_window_handle::RawWindowHandle::Win32(h) => Some(
+                    win_frameless::is_fully_covered_by_foreground(
+                        h.hwnd.get() as *mut std::ffi::c_void
+                    ),
+                ),
+                _ => None,
+            })
+            .unwrap_or(false);
+        let uncovered_now = st.covered_by_foreground && !covered;
+        st.covered_by_foreground = covered;
+        uncovered_now
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn refresh_windows_cover_state(_st: &mut ActiveRunner, _now: Instant) -> bool {
+        false
+    }
+
     fn shutdown_once(st: &mut ActiveRunner) {
         if st.shutdown_done {
             return;
@@ -405,6 +450,7 @@ impl MotlyRunner {
         }
         st.minimized_sleep = false;
         st.occluded = false;
+        st.covered_by_foreground = false;
         hidden.store(true, Ordering::Release);
         st.next_repaint = None;
         st.startup_trim_at = None;
@@ -441,6 +487,7 @@ impl MotlyRunner {
         }
         st.minimized_sleep = true;
         st.occluded = false;
+        st.covered_by_foreground = false;
         hidden.store(true, Ordering::Release);
         st.next_repaint = None;
         st.startup_trim_at = None;
@@ -482,6 +529,7 @@ impl MotlyRunner {
         }
         st.minimized_sleep = false;
         st.occluded = false;
+        st.covered_by_foreground = false;
         st.idle_settle_trim_at = None;
         hidden.store(false, Ordering::Release);
         st.app.on_restore_from_minimize();
@@ -496,6 +544,7 @@ impl MotlyRunner {
     fn restore_from_tray(st: &mut ActiveRunner, hidden: &Arc<AtomicBool>) {
         st.minimized_sleep = false;
         st.occluded = false;
+        st.covered_by_foreground = false;
         st.idle_settle_trim_at = None;
         st.redraw_queued_at = None;
         // Clear `hidden` BEFORE showing the native window so Win32/X11/AppKit paint & focus
@@ -538,6 +587,7 @@ impl MotlyRunner {
             Self::restore_from_tray(st, hidden);
         } else {
             st.occluded = false;
+            st.covered_by_foreground = false;
             #[cfg(target_os = "windows")]
             if let Ok(wh) = st.gl_state.window.window_handle() {
                 if let raw_window_handle::RawWindowHandle::Win32(h) = wh.as_raw() {
@@ -585,6 +635,15 @@ impl MotlyRunner {
             }
         }
         egui_winit::update_viewport_info(&mut st.viewport_info, &st.egui_ctx, win, false);
+        #[cfg(target_os = "windows")]
+        if let Ok(wh) = win.window_handle() {
+            if let raw_window_handle::RawWindowHandle::Win32(h) = wh.as_raw() {
+                if win_frameless::is_foreground_window(h.hwnd.get() as *mut std::ffi::c_void) {
+                    st.viewport_info.focused = Some(true);
+                    st.covered_by_foreground = false;
+                }
+            }
+        }
         st.viewport_info.maximized = Some(st.is_maximized);
         let mut raw_input = st.egui_winit.take_egui_input(win);
         raw_input
@@ -613,6 +672,7 @@ impl MotlyRunner {
         let mut close_cmd = false;
         let mut cancel_close = false;
         let mut actions_requested: Vec<ActionRequested> = Vec::new();
+        let gpu_occluded = Self::is_gpu_occluded(st);
         for (
             _,
             ViewportOutput {
@@ -622,7 +682,7 @@ impl MotlyRunner {
             },
         ) in viewport_output
         {
-            if !hidden.load(Ordering::Acquire) && !st.occluded && repaint_delay < Duration::MAX {
+            if !hidden.load(Ordering::Acquire) && !gpu_occluded && repaint_delay < Duration::MAX {
                 let when = Instant::now() + repaint_delay;
                 match st.next_repaint {
                     None => st.next_repaint = Some(when),
@@ -774,7 +834,7 @@ impl MotlyRunner {
         let phys_size = win.inner_size();
         let is_minimized = win.is_minimized() == Some(true);
         let dims: [u32; 2] = phys_size.into();
-        if !st.occluded && dims[0] > 0 && dims[1] > 0 && !is_minimized {
+        if !gpu_occluded && dims[0] > 0 && dims[1] > 0 && !is_minimized {
             st.gl_state.ensure_surface_size(phys_size);
             let glass_frame_id = if crate::ui::glass_gl::should_use_shader() {
                 Some(crate::ui::glass_gl::begin_frame())
@@ -794,7 +854,7 @@ impl MotlyRunner {
             st.gl_state.swap_buffers();
 
             if !hidden.load(Ordering::Acquire)
-                && !st.occluded
+                && !gpu_occluded
                 && !is_minimized
                 && st.app.wants_smooth_lyrics_pacing()
             {
@@ -963,6 +1023,9 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             is_maximized: initial_maximized,
             minimized_sleep: false,
             occluded: false,
+            covered_by_foreground: false,
+            #[cfg(target_os = "windows")]
+            last_cover_check: Instant::now(),
             shutdown_done: false,
             suppress_repaint_cb,
             #[cfg(feature = "demo-capture")]
@@ -983,18 +1046,27 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
         }
         if matches!(cause, StartCause::ResumeTimeReached { .. }) {
             let now = Instant::now();
+            if st.app.wants_smooth_lyrics_pacing()
+                && Self::refresh_windows_cover_state(st, now)
+            {
+                st.next_repaint = Some(now);
+                st.redraw_queued_at = None;
+            }
             let trim_only = st
                 .startup_trim_at
                 .is_some_and(|t| t <= now + Duration::from_millis(5))
                 && st
                     .next_repaint
-                    .is_none_or(|r| r > now + Duration::from_millis(5));
+                    .is_none_or(|r| r > now + Duration::from_millis(5))
+                && st.redraw_queued_at.is_none()
+                && !st.app.wants_smooth_lyrics_pacing();
             if !trim_only {
-                if st.occluded {
-                    // macOS ignores/defers `window.request_redraw()` while occluded;
-                    // arm an immediate non-GPU step for `about_to_wait` instead so
-                    // background track auto-advance and async events never stall.
-                    st.next_repaint = Some(now);
+                if Self::is_gpu_occluded(st) {
+                    // Occluded / fully covered windows skip GPU frames: only step non-GPU
+                    // state if a repaint was explicitly armed (e.g. audio auto-advance).
+                    if st.occluded && st.next_repaint.is_none() {
+                        st.next_repaint = Some(now);
+                    }
                 } else {
                     st.next_repaint = None;
                     if st.app.wants_smooth_lyrics_pacing()
@@ -1121,6 +1193,17 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
 
         if matches!(event, WindowEvent::Focused(true)) {
             st.gl_state.window.request_user_attention(None);
+            st.covered_by_foreground = false;
+            st.redraw_queued_at = None;
+            st.next_repaint = Some(Instant::now());
+        } else if matches!(
+            event,
+            WindowEvent::CursorMoved { .. }
+                | WindowEvent::MouseInput { .. }
+                | WindowEvent::MouseWheel { .. }
+        ) && st.covered_by_foreground
+        {
+            st.covered_by_foreground = false;
             st.redraw_queued_at = None;
             st.next_repaint = Some(Instant::now());
         }
@@ -1217,21 +1300,54 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             }
         }
 
-        if !st.occluded && st.app.wants_smooth_lyrics_pacing() {
-            st.next_repaint = None;
-            if !is_redraw_pending(st.redraw_queued_at, now) {
+        if st.app.wants_smooth_lyrics_pacing() {
+            let _ = Self::refresh_windows_cover_state(st, now);
+            if !Self::is_gpu_occluded(st) {
+                st.next_repaint = None;
+                if !is_redraw_pending(st.redraw_queued_at, now) {
+                    st.redraw_queued_at = Some(now);
+                    st.gl_state.window.request_redraw();
+                }
+                if !event_loop.exiting() {
+                    // High-resolution watchdog timer (never `ControlFlow::Poll`) strictly while
+                    // visible Lyrics playback is active so Windows DWM / RDW_INTERNALPAINT
+                    // never throttles or drops VSync frames when the mouse stops or Task Manager closes.
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(
+                        now + Duration::from_millis(8),
+                    ));
+                }
+                return;
+            }
+            // Fully covered / occluded while playing Lyrics: skip GPU work and wake lightly
+            // (~3 Hz) so closing a maximized window (e.g. Task Manager) resumes 60 fps immediately.
+            st.redraw_queued_at = None;
+            if st.next_repaint.is_some_and(|w| w <= now) {
+                st.next_repaint = None;
+                Self::paint_frame(st, &self.window_hidden, event_loop);
+            }
+            if !event_loop.exiting() {
+                #[cfg(target_os = "windows")]
+                let cover_tick = Some(now + COVER_RECHECK_INTERVAL);
+                #[cfg(not(target_os = "windows"))]
+                let cover_tick: Option<Instant> = None;
+                let target =
+                    compute_wait_deadline(st.next_repaint, st.startup_trim_at, cover_tick, now);
+                if let Some(deadline) = target {
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+                } else {
+                    event_loop.set_control_flow(ControlFlow::Wait);
+                }
+            }
+            return;
+        }
+        st.covered_by_foreground = false;
+
+        // Self-heal any dropped/coalesced `RDW_INTERNALPAINT` after DWM / elevated window teardown.
+        if let Some(queued_at) = st.redraw_queued_at {
+            if !st.occluded && !is_redraw_pending(Some(queued_at), now) {
                 st.redraw_queued_at = Some(now);
                 st.gl_state.window.request_redraw();
             }
-            if !event_loop.exiting() {
-                // Keep a high-resolution watchdog timer (never `ControlFlow::Poll`) strictly
-                // while focused Lyrics playback is active so Windows DWM / RDW_INTERNALPAINT
-                // never throttles or drops VSync frames when the mouse stops moving.
-                event_loop.set_control_flow(ControlFlow::WaitUntil(
-                    now + Duration::from_millis(8),
-                ));
-            }
-            return;
         }
 
         if let Some(when) = st.next_repaint {
@@ -1246,7 +1362,10 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
                     st.gl_state.window.request_redraw();
                 }
                 if !event_loop.exiting() {
-                    if let Some(target) = compute_wait_deadline(None, st.startup_trim_at, now) {
+                    let redraw_watchdog = st.redraw_queued_at.map(|t| t + REDRAW_QUEUE_TIMEOUT);
+                    if let Some(target) =
+                        compute_wait_deadline(None, st.startup_trim_at, redraw_watchdog, now)
+                    {
                         event_loop.set_control_flow(ControlFlow::WaitUntil(target));
                     } else {
                         event_loop.set_control_flow(ControlFlow::Wait);
@@ -1256,7 +1375,10 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             }
         }
 
-        if let Some(target) = compute_wait_deadline(st.next_repaint, st.startup_trim_at, now) {
+        let redraw_watchdog = st.redraw_queued_at.map(|t| t + REDRAW_QUEUE_TIMEOUT);
+        if let Some(target) =
+            compute_wait_deadline(st.next_repaint, st.startup_trim_at, redraw_watchdog, now)
+        {
             event_loop.set_control_flow(ControlFlow::WaitUntil(target));
         } else {
             event_loop.set_control_flow(ControlFlow::Wait);
@@ -1314,26 +1436,36 @@ mod tests {
     #[test]
     fn wait_deadline_picks_earliest_and_clamps_minimum_gap() {
         let now = Instant::now();
-        assert_eq!(compute_wait_deadline(None, None, now), None);
+        assert_eq!(compute_wait_deadline(None, None, None, now), None);
 
         let trim = now + Duration::from_secs(4);
-        assert_eq!(compute_wait_deadline(None, Some(trim), now), Some(trim));
+        assert_eq!(
+            compute_wait_deadline(None, Some(trim), None, now),
+            Some(trim)
+        );
 
         let repaint = now + Duration::from_millis(250);
         assert_eq!(
-            compute_wait_deadline(Some(repaint), Some(trim), now),
+            compute_wait_deadline(Some(repaint), Some(trim), None, now),
             Some(repaint)
         );
 
         let trim_soon = now + Duration::from_millis(20);
         assert_eq!(
-            compute_wait_deadline(Some(repaint), Some(trim_soon), now),
+            compute_wait_deadline(Some(repaint), Some(trim_soon), None, now),
             Some(trim_soon)
+        );
+
+        // Pending redraw watchdog prevents infinite Wait if a WM_PAINT is dropped
+        let watchdog = now + REDRAW_QUEUE_TIMEOUT;
+        assert_eq!(
+            compute_wait_deadline(None, Some(trim), Some(watchdog), now),
+            Some(watchdog)
         );
 
         // Tiny sub-8ms timer is clamped so the event loop never hot-spins.
         let tiny = now + Duration::from_millis(1);
-        let clamped = compute_wait_deadline(Some(tiny), None, now).unwrap();
+        let clamped = compute_wait_deadline(Some(tiny), None, None, now).unwrap();
         assert!(clamped >= now + Duration::from_millis(8));
     }
 
