@@ -693,14 +693,26 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
                 let meta_right = center_rect.right();
                 let meta_w = (meta_right - meta_left).max(40.0);
 
-                // Row 1: Title + optional quality/automix badge on the right
-                let q_reserve = match props.quality {
-                    Some(StreamQuality::Preview) => 84.0,
-                    Some(_) => 58.0,
-                    None => 0.0,
+                // Row 1: Title + optional automix or quality badge on the right
+                let automix_label = props.snap.automix_badge.map(|(bpm, beat_matched)| {
+                    match (beat_matched, bpm) {
+                        (true, Some(b)) => format!("AUTOMIX · {b} BPM"),
+                        (true, None) => "AUTOMIX".to_string(),
+                        (false, _) => "CROSSFADE".to_string(),
+                    }
+                });
+                let q_reserve = if automix_label.is_some() {
+                    98.0
+                } else {
+                    match props.quality {
+                        Some(StreamQuality::Preview) => 84.0,
+                        Some(_) => 58.0,
+                        None => 0.0,
+                    }
                 };
-                let show_quality = props.quality.is_some() && meta_w >= q_reserve + 90.0;
-                let title_max_w = if show_quality {
+                let show_badge =
+                    (automix_label.is_some() || props.quality.is_some()) && meta_w >= q_reserve + 90.0;
+                let title_max_w = if show_badge {
                     (meta_w - q_reserve).max(40.0)
                 } else {
                     meta_w
@@ -713,8 +725,34 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
                     with_alpha(ui_text_primary(), bar_alpha),
                     title_max_w,
                 );
-                if show_quality {
-                    if let Some(q) = props.quality {
+                if show_badge {
+                    if let Some(badge) = automix_label {
+                        let g = ui
+                            .painter()
+                            .layout_no_wrap(badge, bold(8.0), with_alpha(props.accent, bar_alpha));
+                        let bw = g.size().x + 12.0;
+                        let ax = (title_rect.right() + 6.0).min(meta_right - bw);
+                        let rect = Rect::from_min_size(
+                            pos2(ax, title_rect.center().y - 8.5),
+                            vec2(bw, 17.0),
+                        );
+                        ui.painter().rect_filled(
+                            rect,
+                            CornerRadius::same(5),
+                            with_alpha(props.accent, 0.18 * bar_alpha),
+                        );
+                        ui.painter().rect_stroke(
+                            rect,
+                            CornerRadius::same(5),
+                            Stroke::new(1.0_f32, with_alpha(props.accent, 0.45 * bar_alpha)),
+                            StrokeKind::Inside,
+                        );
+                        ui.painter().galley(
+                            rect.center() - g.size() * 0.5,
+                            g,
+                            with_alpha(props.accent, bar_alpha),
+                        );
+                    } else if let Some(q) = props.quality {
                         let q_x = (title_rect.right() + 6.0).min(meta_right - q_reserve + 4.0);
                         let w = quality_pill(
                             ui.painter(),

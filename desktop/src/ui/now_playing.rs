@@ -184,24 +184,22 @@ fn render_now_playing_inner(ui: &mut Ui, mut props: NowPlayingProps<'_>) -> NowP
             action.close = true;
         }
 
-        // Translucent segmented pill: Cover | Lyrics | Up Next
-        let cover_lbl = match props.lang {
-            Language::Vietnamese => "Bìa đĩa",
-            Language::German => "Cover",
-            Language::Russian => "Обложка",
-            Language::Spanish => "Portada",
-            Language::ChineseSimplified => "封面",
-            Language::English => "Cover",
-        };
+        // Translucent segmented pill: Now Playing (Cover) | Lyrics | Up Next
         let queue_lbl = format!("{} · {}", s.up_next, props.queue.len());
         let mut next_mode = mode;
 
-        if np_mode_pill(ui, cover_lbl, mode == StageMode::Cover, props.accent) {
+        if np_mode_pill(
+            ui,
+            s.now_playing_tab,
+            mode == StageMode::Cover,
+            props.accent,
+            Some(s.now_playing_upper),
+        ) {
             next_mode = StageMode::Cover;
             *props.show_lyrics = false;
         }
         if props.enable_lyrics
-            && np_mode_pill(ui, s.lyrics_tab, mode == StageMode::Lyrics, props.accent)
+            && np_mode_pill(ui, s.lyrics_tab, mode == StageMode::Lyrics, props.accent, None)
         {
             next_mode = StageMode::Lyrics;
             *props.show_lyrics = true;
@@ -209,7 +207,7 @@ fn render_now_playing_inner(ui: &mut Ui, mut props: NowPlayingProps<'_>) -> NowP
                 action.fetch_lyrics = true;
             }
         }
-        if np_mode_pill(ui, &queue_lbl, mode == StageMode::Queue, props.accent) {
+        if np_mode_pill(ui, &queue_lbl, mode == StageMode::Queue, props.accent, None) {
             next_mode = StageMode::Queue;
             *props.show_lyrics = false;
         }
@@ -280,7 +278,13 @@ fn render_now_playing_inner(ui: &mut Ui, mut props: NowPlayingProps<'_>) -> NowP
     action
 }
 
-fn np_mode_pill(ui: &mut Ui, label: &str, active: bool, accent: Color32) -> bool {
+fn np_mode_pill(
+    ui: &mut Ui,
+    label: &str,
+    active: bool,
+    accent: Color32,
+    tooltip: Option<&str>,
+) -> bool {
     let fg = if active {
         Color32::WHITE
     } else {
@@ -289,7 +293,10 @@ fn np_mode_pill(ui: &mut Ui, label: &str, active: bool, accent: Color32) -> bool
     let g = ui.painter().layout_no_wrap(label.to_string(), semibold(11.5), fg);
     let size = vec2(g.size().x + 20.0, 26.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    let mut resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    if let Some(tip) = tooltip {
+        resp = resp.on_hover_text(tip);
+    }
     let h = ease_out_cubic(anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12));
     let fill = if active {
         Color32::from_rgba_unmultiplied(255, 255, 255, 36)

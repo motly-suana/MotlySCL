@@ -138,12 +138,10 @@ pub enum GlassPass {
 
 /// Apple HIG Liquid Glass material variants (`materials.md › Liquid Glass`):
 /// - `ClearCapsule`: high-clarity optical crystal floating over rich scrolling album art (Player Bar)
-/// - `ClearPill`: compact floating chrome pill (Search capsule, top action pill)
 /// - `RegularPanel`: balanced frosted vibrancy for text-heavy floating panels (Sidebar, Popovers, Modals)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GlassVariant {
     ClearCapsule,
-    ClearPill,
     RegularPanel,
 }
 
@@ -286,7 +284,6 @@ impl GlassSurfaceSpec {
             match variant {
                 // Crystal-clear luminous pill floating over colorful album art (Image 2 bottom bar).
                 GlassVariant::ClearCapsule => (24.0, 0.34, 0.30, 1.32, 0.0, 0.018, 2.3, 1.15),
-                GlassVariant::ClearPill => (18.0, 0.38, 0.36, 1.28, 0.0, 0.014, 1.9, 1.10),
                 // Soft pearlescent frosted sidebar & popovers letting warm art glow underneath.
                 GlassVariant::RegularPanel => {
                     let base_tint = if pass == GlassPass::Foreground {
@@ -301,8 +298,6 @@ impl GlassSurfaceSpec {
             match variant {
                 // High-clarity convex glass lens floating over scrolling album covers & tracks.
                 GlassVariant::ClearCapsule => (24.0, 0.28, 0.14, 1.28, 0.25, 0.018, 2.5, 1.18),
-                // Compact crystal pill for floating search bar & top action cluster.
-                GlassVariant::ClearPill => (18.0, 0.34, 0.17, 1.26, 0.22, 0.014, 2.0, 1.12),
                 // Balanced regular Liquid Glass for text-heavy Sidebar, Popovers, and Drawers.
                 GlassVariant::RegularPanel => {
                     let base_tint = if pass == GlassPass::Foreground {
