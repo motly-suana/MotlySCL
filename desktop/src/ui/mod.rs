@@ -14,6 +14,7 @@ pub mod glass_gl;
 pub mod icons;
 mod library_actions;
 pub mod login_view;
+pub mod lyrics_view;
 pub mod main_view;
 pub mod miniplayer;
 pub mod now_playing;
@@ -1030,6 +1031,7 @@ impl MotlyApp {
         self.backdrop.release_texture();
         icons::clear_icon_cache(ctx);
         display_text::clear_wrapped_text_cache(ctx);
+        lyrics_view::clear_lyrics_cache(ctx);
         ctx.clear_animations();
         reset_heavy_script_fonts(ctx, &mut self.loaded_script_fonts);
         if !self.profile_view_open {
@@ -2470,6 +2472,7 @@ impl NativeApp for MotlyApp {
                 now_playing_t,
                 rail_clear_x,
                 time: now,
+                window_focused,
                 frameless: self.frameless,
             },
         );
@@ -3021,6 +3024,7 @@ impl NativeApp for MotlyApp {
         if !self.show_lyrics && self.lyrics.is_some() {
             self.lyrics = None;
             self.lyrics_error = None;
+            lyrics_view::clear_lyrics_cache(ctx);
         }
 
         // ── 4.5 Floating Zero-Texture Liquid Glass Overlays ──────────────────

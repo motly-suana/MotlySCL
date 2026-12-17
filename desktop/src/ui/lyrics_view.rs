@@ -1,0 +1,1104 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Apple Music-inspired Depth-Focus Synced & 60fps Karaoke Lyrics engine.
+//!
+//! Architecture & performance invariants:
+//! 1. **Zero per-frame text re-shaping**: Every lyric line is laid out once at a single
+//!    crisp base font (`bold(26.0)`, `Color32::WHITE`) inside a quantized wrap-width bucket.
+//!    Visual focus, color, hover, and edge dissolve are applied purely at mesh paint time so
+//!    `epaint`'s `GalleyCache` hits 100% in steady state and never thrashing the font atlas.
+//! 2. **Constant slot heights (0 px transition jump)**: Active, inactive, Karaoke ON, and
+//!    Karaoke OFF rows share the exact same vertical slot metric. Advancing from line `i`
+//!    to `i+1` never triggers height snaps or line-rewrap jumps.
+//! 3. **Continuous Depth-Focus scaling + per-vertex edge dissolve**: Visible rows smoothly
+//!    scale larger (`0.78× -> 1.06×`) as they approach the focal zone (`36%` viewport Y) and
+//!    shrink, dim, and dissolve seamlessly to `0.0` alpha at the top and bottom viewport edges
+//!    with ZERO per-line GPU blur shaders and ZERO extra VRAM.
+//! 4. **Monotonic phase-locked Karaoke clock**: Smoothly tracks audio snapshots without
+//!    backward ticks, paired with sub-pixel hardware-scissored Karaoke fill and a 3-band
+//!    soft leading-edge feather (Apple Music Sing feel).
+//! 5. **Strict O(log N) viewport culling**: Only the ~8–12 visible rows are tessellated and
+//!    drawn per frame; offscreen lines perform zero layout, mesh, or interaction work.
+
+use std::sync::Arc;
+
+use egui::epaint::{Mesh, Vertex};
+use egui::{
+    pos2, vec2, Color32, CornerRadius, CursorIcon, Id, Pos2, Rect, ScrollArea, Sense, Shape,
+    TextureId, Ui, Vec2,
+};
+
+use crate::api::lyrics::{LyricLine, TrackLyrics};
+use crate::i18n::{tr, Language};
+use crate::ui::display_text::{display_text, needs_arabic_layout};
+use crate::ui::theme::{
+    anim_bool, bold, ease_out_cubic, lerp_color, regular, semibold, with_alpha, TEXT_MUTED,
+    TEXT_SECONDARY,
+};
+use crate::ui::widgets::{chip_toggle, paint_spinner};
+
+const BASE_FONT_SIZE: f32 = 26.0;
+const MIN_DEPTH_SCALE: f32 = 0.78;
+const MAX_DEPTH_SCALE: f32 = 1.06;
+const ROW_PAD_X: f32 = 12.0;
+const ROW_PAD_Y: f32 = 10.0;
+const ROW_GAP_Y: f32 = 10.0;
+const FOCAL_ANCHOR_RATIO: f32 = 0.36;
+const WRAP_BUCKET_PX: f32 = 4.0;
+const FEATHER_BAND_PX: f32 = 6.0;
+
+const PLL_CLOCK_ID: &str = "motly_lyrics_pll_clock_v2";
+const LAYOUT_CACHE_ID: &str = "motly_lyrics_layout_cache_v2";
+
+pub struct LyricsColumnProps<'a> {
+    pub lyrics: Option<&'a TrackLyrics>,
+    pub lyrics_busy: bool,
+    pub lyrics_error: Option<&'a str>,
+    pub position_secs: f64,
+    pub is_playing: bool,
+    pub playback_speed: f32,
+    pub karaoke_enabled: bool,
+    pub window_focused: bool,
+    pub accent: Color32,
+    pub time: f64,
+    pub lang: Language,
+}
+
+#[derive(Default)]
+pub struct LyricsColumnAction {
+    pub seek_secs: Option<f64>,
+    pub fetch_lyrics: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SmoothLyricsClock {
+    track_id: u64,
+    visual_pos: f64,
+    last_frame_time: f64,
+    last_snap_pos: f64,
+    last_snap_time: f64,
+}
+
+#[derive(Clone)]
+struct CachedLyricRow {
+    job: Arc<egui::text::LayoutJob>,
+    slot_height: f32,
+    text_height: f32,
+    is_rtl: bool,
+}
+
+#[derive(Clone)]
+struct LyricsLayoutCache {
+    track_id: u64,
+    line_count: usize,
+    wrap_w_bucket: i32,
+    ppp_bits: u32,
+    rows: Vec<CachedLyricRow>,
+    row_tops: Vec<f32>,
+    total_rows_h: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DepthFocusStyle {
+    scale: f32,
+    alpha: f32,
+    proximity: f32,
+}
+
+/// Drops cached lyric layout jobs and smooth clock state (called when hiding to Tray
+/// or closing Lyrics so zero lyric memory lingers while inactive).
+pub fn clear_lyrics_cache(ctx: &egui::Context) {
+    ctx.data_mut(|d| {
+        d.remove_temp::<Arc<LyricsLayoutCache>>(Id::new(LAYOUT_CACHE_ID));
+        d.remove_temp::<SmoothLyricsClock>(Id::new(PLL_CLOCK_ID));
+    });
+}
+
+/// Advances a monotonic phase-locked visual playback clock between periodic audio snapshots.
+/// - Never jumps backwards on minor audio-buffer jitter during continuous playback.
+/// - Snaps immediately on track changes, pause, or explicit seeks (`> 0.45s` jump).
+fn advance_smooth_clock(
+    prev: Option<SmoothLyricsClock>,
+    track_id: u64,
+    snap_pos: f64,
+    now: f64,
+    playing: bool,
+    speed: f32,
+) -> SmoothLyricsClock {
+    let rate = f64::from(speed.clamp(0.5, 2.0));
+    let Some(p) = prev.filter(|c| c.track_id == track_id) else {
+        return SmoothLyricsClock {
+            track_id,
+            visual_pos: snap_pos,
+            last_frame_time: now,
+            last_snap_pos: snap_pos,
+            last_snap_time: now,
+        };
+    };
+
+    if !playing {
+        return SmoothLyricsClock {
+            track_id,
+            visual_pos: snap_pos,
+            last_frame_time: now,
+            last_snap_pos: snap_pos,
+            last_snap_time: now,
+        };
+    }
+
+    let snap_changed = (snap_pos - p.last_snap_pos).abs() > 0.0005;
+    let (anchor_pos, anchor_time) = if snap_changed {
+        (snap_pos, now)
+    } else {
+        (p.last_snap_pos, p.last_snap_time)
+    };
+
+    // Detect explicit user seek or A-B loop jump
+    if (snap_pos - p.visual_pos).abs() > 0.45 {
+        return SmoothLyricsClock {
+            track_id,
+            visual_pos: snap_pos,
+            last_frame_time: now,
+            last_snap_pos: snap_pos,
+            last_snap_time: now,
+        };
+    }
+
+    let frame_dt = (now - p.last_frame_time).clamp(0.0, 0.10);
+    let extrap_dt = (now - anchor_time).clamp(0.0, 0.45);
+    let target = anchor_pos + extrap_dt * rate;
+
+    let predicted = p.visual_pos + frame_dt * rate;
+    let err = target - predicted;
+    let k = 1.0 - (-frame_dt * 5.5).exp();
+    let corrected = predicted + err * k;
+
+    // Monotonic guard: never step backwards on watcher-tick jitter
+    let visual_pos = corrected.max(p.visual_pos);
+
+    SmoothLyricsClock {
+        track_id,
+        visual_pos,
+        last_frame_time: now,
+        last_snap_pos: anchor_pos,
+        last_snap_time: anchor_time,
+    }
+}
+
+fn smooth_playback_position(
+    ctx: &egui::Context,
+    track_id: u64,
+    snap_pos: f64,
+    now: f64,
+    playing: bool,
+    speed: f32,
+) -> f64 {
+    let id = Id::new(PLL_CLOCK_ID);
+    let prev = ctx.data(|d| d.get_temp::<SmoothLyricsClock>(id));
+    let next = advance_smooth_clock(prev, track_id, snap_pos, now, playing, speed);
+    ctx.data_mut(|d| d.insert_temp(id, next));
+    next.visual_pos
+}
+
+/// Computes continuous karaoke fill progress `0.0..=1.0` for an active line:
+/// uses exact word-level timestamps when available (NetEase YRC / Enhanced LRC),
+/// otherwise smoothly sweeps across the line duration.
+fn karaoke_line_progress(line: &LyricLine, next_time: Option<f64>, pos: f64) -> f32 {
+    if !line.words.is_empty() {
+        let total_chars: usize = line
+            .words
+            .iter()
+            .map(|w| w.text.chars().count().max(1))
+            .sum();
+        if total_chars == 0 {
+            return 1.0;
+        }
+        let mut filled = 0.0_f64;
+        for w in &line.words {
+            let w_chars = w.text.chars().count().max(1) as f64;
+            if pos >= w.time_secs + w.duration_secs {
+                filled += w_chars;
+            } else if pos > w.time_secs {
+                let frac = ((pos - w.time_secs) / w.duration_secs.max(0.06)).clamp(0.0, 1.0);
+                filled += w_chars * frac;
+                break;
+            } else {
+                break;
+            }
+        }
+        return (filled / total_chars as f64).clamp(0.0, 1.0) as f32;
+    }
+    let end = next_time
+        .filter(|&t| t > line.time_secs + 0.25)
+        .unwrap_or(line.time_secs + 4.5);
+    ((pos - line.time_secs) / (end - line.time_secs).max(0.35)).clamp(0.0, 1.0) as f32
+}
+
+#[inline]
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let denom = edge1 - edge0;
+    if denom.abs() < 1e-5 {
+        return if x >= edge1 { 1.0 } else { 0.0 };
+    }
+    let t = ((x - edge0) / denom).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Computes smooth vertical edge dissolve `0.0..=1.0` for any vertex screen Y inside `viewport`.
+/// Lines smoothly dissolve into the moving backdrop at both top and bottom edges without
+/// hard clip lines or opaque scrim bands.
+#[inline]
+fn vertical_edge_dissolve(y: f32, viewport: Rect) -> f32 {
+    let h = viewport.height().max(120.0);
+    let top_zone = (h * 0.22).clamp(48.0, 130.0);
+    let bot_zone = (h * 0.26).clamp(60.0, 155.0);
+    let top_fade = smoothstep(viewport.top() + 2.0, viewport.top() + top_zone, y);
+    let bot_fade = 1.0 - smoothstep(viewport.bottom() - bot_zone, viewport.bottom() - 2.0, y);
+    (top_fade * bot_fade).clamp(0.0, 1.0)
+}
+
+/// Computes continuous Apple Music depth-focus scale and base opacity from a row's vertical
+/// position relative to the focal anchor, smoothly blended with `act_t` and hover `h`.
+fn compute_depth_focus(
+    row_center_y: f32,
+    viewport: Rect,
+    act_t: f32,
+    hover_t: f32,
+) -> DepthFocusStyle {
+    let h = viewport.height().max(160.0);
+    let focal_y = viewport.top() + h * FOCAL_ANCHOR_RATIO;
+    let span = if row_center_y < focal_y {
+        (h * 0.42).max(110.0)
+    } else {
+        (h * 0.58).max(140.0)
+    };
+    let norm_dist = ((row_center_y - focal_y).abs() / span).clamp(0.0, 1.0);
+    // Raised-cosine bell: 1.0 smoothly at focal center, 0.0 smoothly at periphery
+    let proximity = 0.5 * (1.0 + (norm_dist * std::f32::consts::PI).cos());
+
+    // Blend geometric proximity with active transition so lines grow smoothly as they approach
+    // center (both during auto-scroll and manual browse) AND bloom slightly more when active.
+    let focus_weight = (proximity * 0.68 + act_t.clamp(0.0, 1.0) * 0.32).clamp(0.0, 1.0);
+    let scale = MIN_DEPTH_SCALE + (MAX_DEPTH_SCALE - MIN_DEPTH_SCALE) * focus_weight;
+
+    // Far lines fade gently down to ghostly translucency; active line reaches full crisp white.
+    let inactive_alpha = 0.14 + 0.44 * proximity.powf(1.45);
+    let active_alpha = 0.48 + 0.52 * proximity.powf(0.65);
+    let mut alpha = inactive_alpha + (active_alpha - inactive_alpha) * act_t.clamp(0.0, 1.0);
+    let hover_floor = 0.86 * hover_t.clamp(0.0, 1.0);
+    if hover_floor > alpha {
+        alpha = hover_floor;
+    }
+
+    DepthFocusStyle {
+        scale,
+        alpha: alpha.clamp(0.0, 1.0),
+        proximity,
+    }
+}
+
+fn get_or_build_layout_cache(
+    ui: &Ui,
+    lyr: &TrackLyrics,
+    text_max_w: f32,
+) -> Arc<LyricsLayoutCache> {
+    // Wrap at slightly narrower width so scaling up to MAX_DEPTH_SCALE (1.06x) never clips
+    // the right edge of the lyrics column.
+    let safe_wrap_w =
+        ((text_max_w / (MAX_DEPTH_SCALE + 0.01)).floor() / WRAP_BUCKET_PX).floor() * WRAP_BUCKET_PX;
+    let safe_wrap_w = safe_wrap_w.max(80.0);
+    let wrap_w_bucket = safe_wrap_w as i32;
+    let ppp_bits = ui.ctx().pixels_per_point().to_bits();
+    let cache_id = Id::new(LAYOUT_CACHE_ID);
+
+    if let Some(cached) = ui
+        .ctx()
+        .data(|d| d.get_temp::<Arc<LyricsLayoutCache>>(cache_id))
+    {
+        if cached.track_id == lyr.track_id
+            && cached.line_count == lyr.synced.len()
+            && cached.wrap_w_bucket == wrap_w_bucket
+            && cached.ppp_bits == ppp_bits
+        {
+            return cached;
+        }
+    }
+
+    let font = bold(BASE_FONT_SIZE);
+    let mut rows = Vec::with_capacity(lyr.synced.len());
+    let mut row_tops = Vec::with_capacity(lyr.synced.len());
+    let mut cursor_y = 0.0_f32;
+
+    for line in &lyr.synced {
+        let is_rtl = needs_arabic_layout(&line.text);
+        let visual = display_text(&line.text).into_owned();
+        let job = Arc::new(egui::text::LayoutJob::simple(
+            visual,
+            font.clone(),
+            Color32::WHITE,
+            safe_wrap_w,
+        ));
+        let galley = ui.painter().layout_job((*job).clone());
+        let text_h = galley.size().y.max(BASE_FONT_SIZE * 1.15);
+        let slot_height = text_h + ROW_PAD_Y * 2.0;
+
+        row_tops.push(cursor_y);
+        cursor_y += slot_height + ROW_GAP_Y;
+        rows.push(CachedLyricRow {
+            job,
+            slot_height,
+            text_height: text_h,
+            is_rtl,
+        });
+    }
+
+    let cache = Arc::new(LyricsLayoutCache {
+        track_id: lyr.track_id,
+        line_count: lyr.synced.len(),
+        wrap_w_bucket,
+        ppp_bits,
+        rows,
+        row_tops,
+        total_rows_h: cursor_y,
+    });
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(cache_id, Arc::clone(&cache)));
+    cache
+}
+
+/// Builds a scaled, vertically edge-dissolved `Mesh` from a single `PlacedRow` without
+/// mutating or cloning the cached `Galley`, matching `epaint::Tessellator::tessellate_text`
+/// premultiplied sRGB color semantics exactly.
+#[allow(clippy::too_many_arguments)]
+fn build_scaled_placed_row_mesh(
+    placed_row: &egui::epaint::text::PlacedRow,
+    text_origin: Pos2,
+    pivot: Pos2,
+    scale: f32,
+    tint_rgb: Color32,
+    base_alpha: f32,
+    viewport: Rect,
+    uv_norm: Vec2,
+    out: &mut Mesh,
+) {
+    let src_mesh = &placed_row.row.visuals.mesh;
+    if src_mesh.is_empty() || base_alpha <= 0.002 {
+        return;
+    }
+    let raw_row_origin = text_origin + placed_row.pos.to_vec2();
+    let idx_offset = out.vertices.len() as u32;
+    out.indices
+        .extend(src_mesh.indices.iter().map(|&idx| idx + idx_offset));
+    out.vertices.reserve(src_mesh.vertices.len());
+
+    let glyph_range = &placed_row.row.visuals.glyph_vertex_range;
+    for (vi, v) in src_mesh.vertices.iter().enumerate() {
+        let raw_pos = raw_row_origin + v.pos.to_vec2();
+        let scaled_pos = pivot + (raw_pos - pivot) * scale;
+        let dissolve = vertical_edge_dissolve(scaled_pos.y, viewport);
+        let a = (base_alpha * dissolve).clamp(0.0, 1.0);
+        let col = if glyph_range.contains(&vi) {
+            tint_rgb.gamma_multiply(a)
+        } else {
+            v.color.gamma_multiply(a)
+        };
+        out.vertices.push(Vertex {
+            pos: scaled_pos,
+            uv: pos2(v.uv.x * uv_norm.x, v.uv.y * uv_norm.y),
+            color: col,
+        });
+    }
+}
+
+/// Paints a cached `Galley` with smooth scale around `pivot` and per-vertex viewport dissolve.
+#[allow(clippy::too_many_arguments)]
+fn paint_scaled_galley(
+    painter: &egui::Painter,
+    galley: &egui::Galley,
+    text_origin: Pos2,
+    pivot: Pos2,
+    scale: f32,
+    tint_rgb: Color32,
+    alpha: f32,
+    viewport: Rect,
+    uv_norm: Vec2,
+) {
+    if alpha <= 0.003 || galley.is_empty() {
+        return;
+    }
+    let mut mesh = Mesh::with_texture(TextureId::default());
+    mesh.vertices.reserve(galley.num_vertices);
+    mesh.indices.reserve(galley.num_indices);
+    for placed in &galley.rows {
+        build_scaled_placed_row_mesh(
+            placed,
+            text_origin,
+            pivot,
+            scale,
+            tint_rgb,
+            alpha,
+            viewport,
+            uv_norm,
+            &mut mesh,
+        );
+    }
+    if !mesh.is_empty() {
+        painter.add(Shape::mesh(mesh));
+    }
+}
+
+/// Paints the active Karaoke lyric line using ONE cached `Galley`:
+/// 1. Full scaled dim base layer.
+/// 2. Sub-pixel hardware-scissored bright sweep layer + 2-band soft leading-edge feather
+///    so the vocal highlight glides like Apple Music Sing with zero shader overhead.
+#[allow(clippy::too_many_arguments)]
+fn paint_scaled_karaoke_galley(
+    painter: &egui::Painter,
+    galley: &egui::Galley,
+    text_origin: Pos2,
+    pivot: Pos2,
+    scale: f32,
+    bright_rgb: Color32,
+    line_alpha: f32,
+    progress: f32,
+    viewport: Rect,
+    uv_norm: Vec2,
+) {
+    if line_alpha <= 0.003 || galley.is_empty() {
+        return;
+    }
+
+    // Pass 1: dim unsung base text — floor smoothly near ~0.38 so transitioning from "next line"
+    // to "active karaoke line" never flickers darker on frame 0.
+    let unsung_alpha = (line_alpha * 0.42).max(line_alpha.min(0.38));
+    paint_scaled_galley(
+        painter,
+        galley,
+        text_origin,
+        pivot,
+        scale,
+        Color32::WHITE,
+        unsung_alpha,
+        viewport,
+        uv_norm,
+    );
+
+    if progress <= 0.0005 {
+        return;
+    }
+
+    let total_w: f32 = galley
+        .rows
+        .iter()
+        .map(|row| row.rect().width().max(1.0))
+        .sum();
+    let mut remaining_px = total_w * progress.clamp(0.0, 1.0);
+    let base_clip = painter.clip_rect();
+
+    for placed in &galley.rows {
+        if remaining_px <= 0.0 {
+            break;
+        }
+        let rr = placed.rect();
+        let rw = rr.width().max(1.0);
+        let fully_sung = remaining_px >= rw;
+        let fill_w = remaining_px.min(rw);
+
+        let scaled_left = pivot.x + (text_origin.x + rr.left() - pivot.x) * scale;
+        let scaled_top = pivot.y + (text_origin.y + rr.top() - pivot.y) * scale;
+        let scaled_bottom = pivot.y + (text_origin.y + rr.bottom() - pivot.y) * scale;
+        let sweep_x = scaled_left + fill_w * scale;
+
+        let mut row_mesh = Mesh::with_texture(TextureId::default());
+        build_scaled_placed_row_mesh(
+            placed,
+            text_origin,
+            pivot,
+            scale,
+            bright_rgb,
+            line_alpha,
+            viewport,
+            uv_norm,
+            &mut row_mesh,
+        );
+        if row_mesh.is_empty() {
+            remaining_px -= rw;
+            continue;
+        }
+
+        if fully_sung {
+            painter.add(Shape::mesh(row_mesh));
+        } else {
+            // Crisp bright filled prefix up to exact sub-pixel `sweep_x`
+            let main_clip = Rect::from_min_max(
+                pos2(scaled_left - 4.0, scaled_top - 4.0),
+                pos2(sweep_x, scaled_bottom + 4.0),
+            )
+            .intersect(base_clip);
+            if main_clip.is_positive() {
+                painter.with_clip_rect(main_clip).add(Shape::mesh(row_mesh));
+            }
+
+            // Soft 2-band leading-edge feather (`12px` total) for silky Apple Music Sing glow
+            let bands = [
+                (0.0_f32, FEATHER_BAND_PX, 0.56_f32),
+                (FEATHER_BAND_PX, FEATHER_BAND_PX * 2.0, 0.24_f32),
+            ];
+            for (x0, x1, band_mul) in bands {
+                let band_clip = Rect::from_min_max(
+                    pos2(sweep_x + x0, scaled_top - 4.0),
+                    pos2(sweep_x + x1, scaled_bottom + 4.0),
+                )
+                .intersect(base_clip);
+                if !band_clip.is_positive() {
+                    continue;
+                }
+                let mut feather_mesh = Mesh::with_texture(TextureId::default());
+                build_scaled_placed_row_mesh(
+                    placed,
+                    text_origin,
+                    pivot,
+                    scale,
+                    bright_rgb,
+                    line_alpha * band_mul,
+                    viewport,
+                    uv_norm,
+                    &mut feather_mesh,
+                );
+                if !feather_mesh.is_empty() {
+                    painter
+                        .with_clip_rect(band_clip)
+                        .add(Shape::mesh(feather_mesh));
+                }
+            }
+        }
+
+        remaining_px -= rw;
+    }
+}
+
+/// Renders the right-hand Apple Music Depth-Focus Synced & Karaoke Lyrics column.
+pub fn render_lyrics_column(
+    ui: &mut Ui,
+    rect: Rect,
+    props: LyricsColumnProps<'_>,
+) -> LyricsColumnAction {
+    let mut action = LyricsColumnAction::default();
+    let s = tr(props.lang);
+    let mut lyr_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+
+    if props.lyrics_busy {
+        lyr_ui.add_space(rect.height() * 0.36);
+        lyr_ui.vertical_centered(|ui| {
+            let (sr, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+            paint_spinner(ui.painter(), sr.center(), 11.0, props.time, props.accent);
+            ui.add_space(10.0);
+            ui.label(
+                egui::RichText::new(s.lyrics_searching)
+                    .font(regular(14.0))
+                    .color(TEXT_SECONDARY),
+            );
+        });
+        return action;
+    }
+
+    let Some(lyr) = props.lyrics else {
+        lyr_ui.add_space(rect.height() * 0.36);
+        lyr_ui.vertical_centered(|ui| {
+            let msg = match props.lyrics_error {
+                Some("No lyrics found for this track") | None => s.lyrics_not_found,
+                Some(other) => other,
+            };
+            ui.label(
+                egui::RichText::new(msg)
+                    .font(semibold(16.0))
+                    .color(TEXT_MUTED),
+            );
+            ui.add_space(12.0);
+            if chip_toggle(ui, s.lyrics_retry, false, props.accent).clicked() {
+                action.fetch_lyrics = true;
+            }
+        });
+        return action;
+    };
+
+    if lyr.instrumental {
+        lyr_ui.add_space(rect.height() * 0.38);
+        lyr_ui.vertical_centered(|ui| {
+            ui.label(
+                egui::RichText::new(s.lyrics_instrumental)
+                    .font(bold(22.0))
+                    .color(TEXT_SECONDARY),
+            );
+        });
+        return action;
+    }
+
+    if !lyr.synced.is_empty() {
+        render_synced_depth_lyrics(&mut lyr_ui, rect, lyr, &props, &mut action);
+    } else if let Some(ref plain) = lyr.plain {
+        render_plain_lyrics(&mut lyr_ui, rect, lyr, plain);
+    }
+
+    action
+}
+
+fn render_synced_depth_lyrics(
+    lyr_ui: &mut Ui,
+    rect: Rect,
+    lyr: &TrackLyrics,
+    props: &LyricsColumnProps<'_>,
+    action: &mut LyricsColumnAction,
+) {
+    let s = tr(props.lang);
+    let smooth_pos = smooth_playback_position(
+        lyr_ui.ctx(),
+        lyr.track_id,
+        props.position_secs,
+        props.time,
+        props.is_playing,
+        props.playback_speed,
+    );
+    let active_idx = lyr
+        .synced
+        .iter()
+        .rposition(|l| l.time_secs <= smooth_pos + 0.14);
+
+    let avail_w = (rect.width() - 12.0).max(120.0);
+    let text_max_w = (avail_w - ROW_PAD_X * 2.0).max(80.0);
+    let cache = get_or_build_layout_cache(lyr_ui, lyr, text_max_w);
+
+    let viewport_h = rect.height().max(200.0);
+    let top_pad = viewport_h * FOCAL_ANCHOR_RATIO;
+    let bottom_pad = viewport_h * 0.56;
+    let footer_h = if lyr.source.is_some() { 42.0 } else { 0.0 };
+    let total_content_h = top_pad + cache.total_rows_h + footer_h + bottom_pad;
+    let max_off = (total_content_h - viewport_h).max(0.0);
+
+    // Exact auto-scroll target is known BEFORE ScrollArea::show (zero 1-frame lag!)
+    let desired_tgt = active_idx.and_then(|idx| {
+        let top = *cache.row_tops.get(idx)?;
+        let slot_h = cache.rows.get(idx)?.slot_height;
+        let center_rel = top_pad + top + slot_h * 0.5;
+        Some((center_rel - viewport_h * FOCAL_ANCHOR_RATIO).clamp(0.0, max_off))
+    });
+
+    let scroll_id = Id::new(("motly_np_giant_lyrics", lyr.track_id));
+    let manual_until_id = scroll_id.with("manual_until");
+    let cur_offset_id = scroll_id.with("cur_off");
+    let prev_active_id = scroll_id.with("prev_active");
+
+    let prev_active = lyr_ui
+        .ctx()
+        .data(|d| d.get_temp::<Option<usize>>(prev_active_id).flatten());
+    if prev_active != active_idx {
+        lyr_ui
+            .ctx()
+            .data_mut(|d| d.insert_temp(prev_active_id, active_idx));
+    }
+
+    let pointer_inside = lyr_ui.rect_contains_pointer(rect);
+    let user_scrolled = pointer_inside
+        && lyr_ui
+            .ctx()
+            .input(|i| i.raw_scroll_delta.y.abs() > 0.1 || i.pointer.primary_down());
+    if user_scrolled {
+        lyr_ui
+            .ctx()
+            .data_mut(|d| d.insert_temp(manual_until_id, props.time + 4.5));
+    }
+    let manual_until = lyr_ui
+        .ctx()
+        .data(|d| d.get_temp::<f64>(manual_until_id).unwrap_or(0.0));
+    let auto_scroll_allowed = props.time >= manual_until && desired_tgt.is_some();
+
+    let prev_off = lyr_ui
+        .ctx()
+        .data(|d| d.get_temp::<f32>(cur_offset_id).unwrap_or(0.0));
+
+    let mut sa = ScrollArea::vertical()
+        .id_salt(scroll_id)
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .auto_shrink([false, false]);
+
+    let mut scroll_animating = false;
+    if auto_scroll_allowed {
+        if let Some(tgt) = desired_tgt {
+            let diff = tgt - prev_off;
+            if diff.abs() > 0.35 {
+                let dt = lyr_ui.ctx().input(|i| i.stable_dt).clamp(0.001, 0.033);
+                // Smooth Apple Music exponential ease (7.8 rad/s -> ~450ms silky settle)
+                let k = 1.0 - (-dt * 7.8).exp();
+                let next_off = (prev_off + diff * k).max(0.0);
+                sa = sa.vertical_scroll_offset(next_off);
+                scroll_animating = true;
+            } else if diff.abs() > 0.01 {
+                sa = sa.vertical_scroll_offset(tgt.max(0.0));
+            }
+        }
+    }
+
+    let karaoke_on = props.karaoke_enabled;
+    let bright_rgb = lerp_color(Color32::WHITE, props.accent, 0.10);
+    let mut row_animating = false;
+
+    let out = sa.show(lyr_ui, |ui| {
+        ui.add_space(top_pad);
+        let (rows_rect, _) =
+            ui.allocate_exact_size(vec2(avail_w, cache.total_rows_h), Sense::hover());
+        let rows_origin_y = rows_rect.top();
+        let viewport = rect;
+
+        // O(log N) viewport culling: find strictly visible lyric rows with generous 72px margin
+        let vis_top_rel = (viewport.top() - 72.0 - rows_origin_y).max(0.0);
+        let vis_bot_rel = (viewport.bottom() + 72.0 - rows_origin_y).max(0.0);
+        let first_vis = cache
+            .row_tops
+            .partition_point(|&top| top < vis_top_rel)
+            .saturating_sub(1);
+        let last_vis = cache
+            .row_tops
+            .partition_point(|&top| top <= vis_bot_rel)
+            .min(cache.rows.len());
+
+        // Step A: fetch all visible galleys FIRST (100% GalleyCache hit in steady state)
+        // so `font_image_size()` below reflects any first-frame atlas growth!
+        struct VisibleDraw<'a> {
+            idx: usize,
+            line: &'a LyricLine,
+            row_rect: Rect,
+            text_origin: Pos2,
+            pivot: Pos2,
+            galley: Arc<egui::Galley>,
+            style: DepthFocusStyle,
+            act_t: f32,
+            is_active: bool,
+            is_rtl: bool,
+            hover_t: f32,
+        }
+
+        let mut visible_draws = Vec::with_capacity(last_vis.saturating_sub(first_vis));
+
+        for i in first_vis..last_vis {
+            let cached_row = &cache.rows[i];
+            let line = &lyr.synced[i];
+            let top_y = rows_origin_y + cache.row_tops[i];
+            let row_rect = Rect::from_min_size(
+                pos2(rows_rect.left(), top_y),
+                vec2(avail_w, cached_row.slot_height),
+            );
+            if row_rect.bottom() < viewport.top() - 48.0
+                || row_rect.top() > viewport.bottom() + 48.0
+            {
+                continue;
+            }
+
+            let is_active = active_idx == Some(i);
+            let row_id = Id::new(("motly_lyr_row_v2", lyr.track_id, i));
+            let row_resp = ui
+                .interact(row_rect, row_id, Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            let hovered = row_resp.hovered();
+
+            let act_raw = anim_bool(ui.ctx(), row_id.with("act"), is_active, 0.42);
+            let hover_raw = anim_bool(ui.ctx(), row_id.with("hov"), hovered, 0.16);
+            if (act_raw > 0.005 && act_raw < 0.995) || (hover_raw > 0.005 && hover_raw < 0.995) {
+                row_animating = true;
+            }
+            let act_t = ease_out_cubic(act_raw);
+            let hover_t = ease_out_cubic(hover_raw);
+
+            if row_resp.clicked() {
+                action.seek_secs = Some(line.time_secs);
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(manual_until_id, 0.0_f64);
+                    d.remove_temp::<SmoothLyricsClock>(Id::new(PLL_CLOCK_ID));
+                });
+            }
+            if cached_row.is_rtl {
+                row_resp.context_menu(|ui| {
+                    if ui.button(s.lyrics_copy_line).clicked() {
+                        ui.ctx().copy_text(line.text.clone());
+                        ui.close();
+                    }
+                });
+            }
+
+            let style = compute_depth_focus(row_rect.center().y, viewport, act_t, hover_t);
+            let galley = ui.painter().layout_job((*cached_row.job).clone());
+            let text_top = row_rect.top() + (cached_row.slot_height - cached_row.text_height) * 0.5;
+            let text_origin = pos2(row_rect.left() + ROW_PAD_X, text_top);
+            // Left-center pivot keeps left margin razor-aligned while scaling smoothly!
+            let pivot = pos2(text_origin.x, row_rect.center().y);
+
+            visible_draws.push(VisibleDraw {
+                idx: i,
+                line,
+                row_rect,
+                text_origin,
+                pivot,
+                galley,
+                style,
+                act_t,
+                is_active,
+                is_rtl: cached_row.is_rtl,
+                hover_t,
+            });
+        }
+
+        // Step B: read authoritative font atlas size AFTER all layout_job calls
+        let font_tex_size = ui.ctx().fonts(|f| f.font_image_size());
+        let uv_norm = vec2(
+            1.0 / font_tex_size[0].max(1) as f32,
+            1.0 / font_tex_size[1].max(1) as f32,
+        );
+
+        // Draw farther rows first so the scaled focal/active row sits cleanly on top
+        visible_draws.sort_by(|a, b| {
+            a.style
+                .proximity
+                .partial_cmp(&b.style.proximity)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        let painter = ui.painter();
+        for item in &visible_draws {
+            if item.hover_t > 0.01 && !item.is_active {
+                let edge_fade = vertical_edge_dissolve(item.row_rect.center().y, viewport);
+                let pill_a = (20.0 * item.hover_t * edge_fade).round() as u8;
+                if pill_a > 0 {
+                    painter.rect_filled(
+                        item.row_rect,
+                        CornerRadius::same(10),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, pill_a),
+                    );
+                }
+            }
+
+            if item.is_active && karaoke_on && !item.is_rtl {
+                let next_time = lyr.synced.get(item.idx + 1).map(|n| n.time_secs);
+                let progress = karaoke_line_progress(item.line, next_time, smooth_pos);
+                paint_scaled_karaoke_galley(
+                    painter,
+                    &item.galley,
+                    item.text_origin,
+                    item.pivot,
+                    item.style.scale,
+                    bright_rgb,
+                    item.style.alpha,
+                    progress,
+                    viewport,
+                    uv_norm,
+                );
+            } else {
+                let tint = lerp_color(Color32::WHITE, bright_rgb, item.act_t);
+                paint_scaled_galley(
+                    painter,
+                    &item.galley,
+                    item.text_origin,
+                    item.pivot,
+                    item.style.scale,
+                    tint,
+                    item.style.alpha,
+                    viewport,
+                    uv_norm,
+                );
+            }
+        }
+
+        if let Some(ref src) = lyr.source {
+            ui.add_space(18.0);
+            ui.horizontal(|ui| {
+                ui.add_space(ROW_PAD_X);
+                let mode_tag = if karaoke_on { "Karaoke" } else { "Synced" };
+                ui.label(
+                    egui::RichText::new(format!("{mode_tag} · {src}"))
+                        .font(regular(11.5))
+                        .color(with_alpha(Color32::WHITE, 0.34)),
+                );
+            });
+        }
+
+        ui.add_space(bottom_pad);
+    });
+
+    lyr_ui
+        .ctx()
+        .data_mut(|d| d.insert_temp(cur_offset_id, out.state.offset.y));
+
+    // Single VSync-locked 60/120Hz cadence ONLY when window is focused AND actively animating
+    // (Karaoke sweeping during playback, smooth auto-scroll settling, or row focus easing).
+    // Never spins when unfocused or paused!
+    let karaoke_sweeping = karaoke_on && props.is_playing && active_idx.is_some();
+    if props.window_focused && (karaoke_sweeping || scroll_animating || row_animating) {
+        lyr_ui.ctx().request_repaint();
+    }
+}
+
+fn render_plain_lyrics(lyr_ui: &mut Ui, rect: Rect, lyr: &TrackLyrics, plain: &str) {
+    let viewport_h = rect.height().max(200.0);
+    ScrollArea::vertical()
+        .id_salt(("motly_np_lyrics_plain", lyr.track_id))
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .auto_shrink([false, false])
+        .show(lyr_ui, |ui| {
+            ui.add_space(viewport_h * 0.14);
+            let avail_w = (rect.width() - 24.0).max(120.0);
+            let font = semibold(20.0);
+
+            for line in plain.lines() {
+                if line.trim().is_empty() {
+                    ui.add_space(14.0);
+                    continue;
+                }
+                let visual = display_text(line).into_owned();
+                let galley = ui
+                    .painter()
+                    .layout(visual, font.clone(), Color32::WHITE, avail_w);
+                let h = galley.size().y + 10.0;
+                let (row_rect, _) = ui.allocate_exact_size(vec2(avail_w, h), Sense::hover());
+                if row_rect.bottom() >= rect.top() - 32.0 && row_rect.top() <= rect.bottom() + 32.0
+                {
+                    let font_tex_size = ui.ctx().fonts(|f| f.font_image_size());
+                    let uv_norm = vec2(
+                        1.0 / font_tex_size[0].max(1) as f32,
+                        1.0 / font_tex_size[1].max(1) as f32,
+                    );
+                    let pivot = pos2(row_rect.left() + ROW_PAD_X, row_rect.center().y);
+                    let style = compute_depth_focus(row_rect.center().y, rect, 0.35, 0.0);
+                    let text_origin = pos2(
+                        row_rect.left() + ROW_PAD_X,
+                        row_rect.top() + (h - galley.size().y) * 0.5,
+                    );
+                    paint_scaled_galley(
+                        ui.painter(),
+                        &galley,
+                        text_origin,
+                        pivot,
+                        (style.scale * 0.96).clamp(0.82, 1.04),
+                        Color32::WHITE,
+                        (style.alpha * 1.15).clamp(0.18, 0.90),
+                        rect,
+                        uv_norm,
+                    );
+                }
+            }
+
+            if let Some(ref src) = lyr.source {
+                ui.add_space(18.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(ROW_PAD_X);
+                    ui.label(
+                        egui::RichText::new(format!("Lyrics · {src}"))
+                            .font(regular(11.5))
+                            .color(with_alpha(Color32::WHITE, 0.34)),
+                    );
+                });
+            }
+            ui.add_space(viewport_h * 0.30);
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::lyrics::LyricWord;
+
+    #[test]
+    fn smooth_clock_never_steps_backwards_on_audio_jitter_but_snaps_on_seek() {
+        let track_id = 42;
+        let mut clock = advance_smooth_clock(None, track_id, 10.0, 100.0, true, 1.0);
+        assert!((clock.visual_pos - 10.0).abs() < 1e-6);
+
+        // Advance smoothly across 15 frames (240ms) without a new audio tick
+        for step in 1..=15 {
+            let now = 100.0 + f64::from(step) * 0.016;
+            let next = advance_smooth_clock(Some(clock), track_id, 10.0, now, true, 1.0);
+            assert!(
+                next.visual_pos >= clock.visual_pos,
+                "visual clock must never step backwards during extrapolation"
+            );
+            clock = next;
+        }
+        assert!(clock.visual_pos > 10.20);
+
+        // Late watcher tick arrives reporting slightly behind extrapolated visual_pos (10.17s)
+        let after_jitter = advance_smooth_clock(Some(clock), track_id, 10.17, 100.256, true, 1.0);
+        assert!(
+            after_jitter.visual_pos >= clock.visual_pos,
+            "visual clock must never jump backward on minor audio snapshot jitter"
+        );
+
+        // Explicit user seek forward (+12s) snaps immediately
+        let after_seek_fwd =
+            advance_smooth_clock(Some(after_jitter), track_id, 22.5, 100.272, true, 1.0);
+        assert!((after_seek_fwd.visual_pos - 22.5).abs() < 1e-6);
+
+        // Explicit user seek backward (-10s) snaps immediately
+        let after_seek_back =
+            advance_smooth_clock(Some(after_seek_fwd), track_id, 5.0, 100.288, true, 1.0);
+        assert!((after_seek_back.visual_pos - 5.0).abs() < 1e-6);
+
+        // Pause snaps cleanly to exact snapshot
+        let paused =
+            advance_smooth_clock(Some(after_seek_back), track_id, 5.12, 100.304, false, 1.0);
+        assert!((paused.visual_pos - 5.12).abs() < 1e-6);
+    }
+
+    #[test]
+    fn depth_focus_peaks_at_focal_center_and_dissolves_to_zero_at_edges() {
+        let viewport = Rect::from_min_max(pos2(0.0, 100.0), pos2(500.0, 700.0));
+        let focal_y = viewport.top() + viewport.height() * FOCAL_ANCHOR_RATIO;
+
+        let center_active = compute_depth_focus(focal_y, viewport, 1.0, 0.0);
+        let near_inactive = compute_depth_focus(focal_y + 90.0, viewport, 0.0, 0.0);
+        let far_inactive = compute_depth_focus(focal_y + 290.0, viewport, 0.0, 0.0);
+
+        assert!((center_active.scale - MAX_DEPTH_SCALE).abs() < 0.01);
+        assert!(center_active.scale > near_inactive.scale);
+        assert!(near_inactive.scale > far_inactive.scale);
+        assert!(far_inactive.scale >= MIN_DEPTH_SCALE - 0.001);
+
+        assert!(center_active.alpha > near_inactive.alpha);
+        assert!(near_inactive.alpha > far_inactive.alpha);
+
+        // Edge dissolve reaches 0.0 at viewport edges and 1.0 in the focal interior
+        assert!(vertical_edge_dissolve(viewport.top(), viewport) < 0.001);
+        assert!(vertical_edge_dissolve(viewport.bottom(), viewport) < 0.001);
+        assert!(vertical_edge_dissolve(focal_y, viewport) > 0.99);
+    }
+
+    #[test]
+    fn karaoke_progress_tracks_word_and_line_timings_monotonically() {
+        let word_line = LyricLine {
+            time_secs: 10.0,
+            text: "Hello world".into(),
+            words: vec![
+                LyricWord {
+                    time_secs: 10.0,
+                    duration_secs: 1.0,
+                    text: "Hello ".into(),
+                },
+                LyricWord {
+                    time_secs: 11.0,
+                    duration_secs: 1.0,
+                    text: "world".into(),
+                },
+            ],
+        };
+        let p0 = karaoke_line_progress(&word_line, Some(13.0), 10.0);
+        let p1 = karaoke_line_progress(&word_line, Some(13.0), 10.5);
+        let p2 = karaoke_line_progress(&word_line, Some(13.0), 11.5);
+        let p3 = karaoke_line_progress(&word_line, Some(13.0), 12.2);
+        assert!(p0 <= p1 && p1 < p2 && p2 < p3);
+        assert!((p3 - 1.0).abs() < 1e-4);
+
+        let plain_line = LyricLine {
+            time_secs: 20.0,
+            text: "Synced line".into(),
+            words: Vec::new(),
+        };
+        assert!((karaoke_line_progress(&plain_line, Some(24.0), 22.0) - 0.5).abs() < 1e-4);
+    }
+}

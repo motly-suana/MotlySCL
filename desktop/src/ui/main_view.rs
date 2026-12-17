@@ -171,6 +171,7 @@ pub struct MainViewProps<'a> {
     pub now_playing_t: f32,
     pub rail_clear_x: f32,
     pub time: f64,
+    pub window_focused: bool,
     pub frameless: bool,
 }
 
@@ -346,6 +347,7 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                     accent: props.accent,
                     time: props.time,
                     slide_t: props.now_playing_t,
+                    window_focused: props.window_focused,
                     frameless: props.frameless,
                     lang: props.config.language,
                 },

@@ -16,17 +16,18 @@ use egui::{
     StrokeKind, Ui, Vec2,
 };
 
-use crate::api::lyrics::{LyricLine, TrackLyrics};
+use crate::api::lyrics::TrackLyrics;
 use crate::artwork::ArtworkCache;
 use crate::audio::PlaybackSnapshot;
 use crate::i18n::{tr, view_artist_profile_tip, Language};
 use crate::models::{RepeatMode, StreamQuality, Track};
-use crate::ui::display_text::{display_rich_text, display_tooltip, needs_arabic_layout};
+use crate::ui::display_text::{display_rich_text, display_tooltip};
 use crate::ui::icons::{
     paint_heart, paint_lucide, paint_pause, paint_play, paint_repeat_one, LUCIDE_CHEVRON_DOWN,
     LUCIDE_COPY, LUCIDE_REPEAT, LUCIDE_SHUFFLE, LUCIDE_SKIP_BACK, LUCIDE_SKIP_FORWARD,
     LUCIDE_TRASH, LUCIDE_VOLUME_HIGH, LUCIDE_VOLUME_LOW, LUCIDE_VOLUME_MUTE,
 };
+use crate::ui::lyrics_view::{render_lyrics_column, LyricsColumnProps};
 use crate::ui::theme::{
     anim_bool, bold, ease_out_cubic, format_duration_secs, glass, lerp_color, regular, semibold,
     spring_scale, with_alpha, with_dark_surface, AMBER_PREVIEW, TEXT_MUTED, TEXT_PRIMARY,
@@ -63,6 +64,7 @@ pub struct NowPlayingProps<'a> {
     pub accent: Color32,
     pub time: f64,
     pub slide_t: f32,
+    pub window_focused: bool,
     pub frameless: bool,
     pub lang: Language,
 }
@@ -788,408 +790,37 @@ fn render_queue_right_panel(
         });
 }
 
-/// Computes smooth 60fps interpolated playback position between audio snapshot ticks so
-/// Karaoke line/word sweeps glide without 25fps stepping.
-fn smooth_playback_position(ctx: &egui::Context, snap_pos: f64, now: f64, playing: bool, speed: f32) -> f64 {
-    let id = Id::new("motly_np_smooth_clock");
-    let (prev_snap, prev_t) = ctx
-        .data(|d| d.get_temp::<(f64, f64)>(id))
-        .unwrap_or((snap_pos, now));
-    if (snap_pos - prev_snap).abs() > 0.001 || !playing {
-        ctx.data_mut(|d| d.insert_temp(id, (snap_pos, now)));
-        snap_pos
-    } else {
-        let dt = (now - prev_t).clamp(0.0, 0.25);
-        snap_pos + dt * f64::from(speed.clamp(0.5, 2.0))
-    }
-}
-
-/// Computes continuous karaoke fill progress `0.0..=1.0` for an active line:
-/// uses exact word-level timestamps when available (NetEase YRC / Enhanced LRC),
-/// otherwise smoothly sweeps across the line duration.
-fn karaoke_line_progress(line: &LyricLine, next_time: Option<f64>, pos: f64) -> f32 {
-    if !line.words.is_empty() {
-        let total_chars: usize = line.words.iter().map(|w| w.text.chars().count().max(1)).sum();
-        if total_chars == 0 {
-            return 1.0;
-        }
-        let mut filled = 0.0_f64;
-        for w in &line.words {
-            let w_chars = w.text.chars().count().max(1) as f64;
-            if pos >= w.time_secs + w.duration_secs {
-                filled += w_chars;
-            } else if pos > w.time_secs {
-                let frac = ((pos - w.time_secs) / w.duration_secs.max(0.06)).clamp(0.0, 1.0);
-                filled += w_chars * frac;
-                break;
-            } else {
-                break;
-            }
-        }
-        return (filled / total_chars as f64).clamp(0.0, 1.0) as f32;
-    }
-    let end = next_time
-        .filter(|&t| t > line.time_secs + 0.25)
-        .unwrap_or(line.time_secs + 4.5);
-    ((pos - line.time_secs) / (end - line.time_secs).max(0.35)).clamp(0.0, 1.0) as f32
-}
-
-/// Giant Apple Music Synced & Karaoke Lyrics — constant layout font size (zero height jump!),
-/// critically-damped exponential auto-scroll, smooth 60fps Karaoke progressive fill, ZERO GPU blur shaders!
+/// Delegates the right-hand synced & Karaoke lyrics stage to the dedicated
+/// `lyrics_view` Depth-Focus 60fps engine (constant slot height, smooth distance scale +
+/// per-vertex viewport dissolve, monotonic phase-locked Karaoke clock).
 fn render_giant_lyrics_column(
     ui: &mut Ui,
     rect: Rect,
     props: &NowPlayingProps<'_>,
     action: &mut NowPlayingAction,
 ) {
-    let s = tr(props.lang);
-    let mut lyr_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-
-    if props.lyrics_busy {
-        lyr_ui.add_space(rect.height() * 0.36);
-        lyr_ui.vertical_centered(|ui| {
-            let (sr, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
-            paint_spinner(ui.painter(), sr.center(), 11.0, props.time, props.accent);
-            ui.add_space(10.0);
-            ui.label(
-                egui::RichText::new(s.lyrics_searching)
-                    .font(regular(14.0))
-                    .color(TEXT_SECONDARY),
-            );
-        });
-        return;
+    let out = render_lyrics_column(
+        ui,
+        rect,
+        LyricsColumnProps {
+            lyrics: props.lyrics,
+            lyrics_busy: props.lyrics_busy,
+            lyrics_error: props.lyrics_error,
+            position_secs: props.snap.position_secs,
+            is_playing: props.snap.is_playing,
+            playback_speed: props.playback_speed,
+            karaoke_enabled: *props.karaoke_lyrics,
+            window_focused: props.window_focused,
+            accent: props.accent,
+            time: props.time,
+            lang: props.lang,
+        },
+    );
+    if out.seek_secs.is_some() {
+        action.seek_secs = out.seek_secs;
     }
-
-    let Some(lyr) = props.lyrics else {
-        lyr_ui.add_space(rect.height() * 0.36);
-        lyr_ui.vertical_centered(|ui| {
-            let msg = match props.lyrics_error {
-                Some("No lyrics found for this track") | None => s.lyrics_not_found,
-                Some(other) => other,
-            };
-            ui.label(
-                egui::RichText::new(msg)
-                    .font(semibold(16.0))
-                    .color(TEXT_MUTED),
-            );
-            ui.add_space(12.0);
-            if chip_toggle(ui, s.lyrics_retry, false, props.accent).clicked() {
-                action.fetch_lyrics = true;
-            }
-        });
-        return;
-    };
-
-    if lyr.instrumental {
-        lyr_ui.add_space(rect.height() * 0.38);
-        lyr_ui.vertical_centered(|ui| {
-            ui.label(
-                egui::RichText::new(s.lyrics_instrumental)
-                    .font(bold(22.0))
-                    .color(TEXT_SECONDARY),
-            );
-        });
-        return;
-    }
-
-    if !lyr.synced.is_empty() {
-        let smooth_pos = smooth_playback_position(
-            lyr_ui.ctx(),
-            props.snap.position_secs,
-            props.time,
-            props.snap.is_playing,
-            props.playback_speed,
-        );
-        let active_idx = lyr
-            .synced
-            .iter()
-            .rposition(|l| l.time_secs <= smooth_pos + 0.18);
-
-        // Smooth critically-damped Apple Music auto-scroll (zero frame-lag jump!)
-        let scroll_id = Id::new(("motly_np_giant_lyrics", lyr.track_id));
-        let manual_until_id = scroll_id.with("manual_until");
-        let cur_offset_id = scroll_id.with("cur_off");
-        let target_offset_id = scroll_id.with("tgt_off");
-        let prev_active_id = scroll_id.with("prev_active");
-
-        let prev_active = lyr_ui
-            .ctx()
-            .data(|d| d.get_temp::<Option<usize>>(prev_active_id).flatten());
-        if prev_active != active_idx {
-            lyr_ui
-                .ctx()
-                .data_mut(|d| d.insert_temp(prev_active_id, active_idx));
-            lyr_ui.ctx().request_repaint();
-        }
-
-        let pointer_inside = lyr_ui.rect_contains_pointer(rect);
-        let user_scrolled = pointer_inside
-            && lyr_ui
-                .ctx()
-                .input(|i| i.raw_scroll_delta.y.abs() > 0.1 || i.pointer.primary_down());
-        if user_scrolled {
-            lyr_ui
-                .ctx()
-                .data_mut(|d| d.insert_temp(manual_until_id, props.time + 4.5));
-        }
-        let manual_until = lyr_ui
-            .ctx()
-            .data(|d| d.get_temp::<f64>(manual_until_id).unwrap_or(0.0));
-        let auto_scroll_allowed = props.time >= manual_until && active_idx.is_some();
-
-        let prev_off = lyr_ui
-            .ctx()
-            .data(|d| d.get_temp::<f32>(cur_offset_id).unwrap_or(0.0));
-        let saved_tgt = lyr_ui
-            .ctx()
-            .data(|d| d.get_temp::<Option<f32>>(target_offset_id).flatten());
-
-        let mut sa = ScrollArea::vertical()
-            .id_salt(scroll_id)
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-            .auto_shrink([false, false]);
-
-        if auto_scroll_allowed {
-            if let Some(tgt) = saved_tgt {
-                let diff = tgt - prev_off;
-                if diff.abs() > 0.35 {
-                    let dt = lyr_ui.ctx().input(|i| i.stable_dt).clamp(0.001, 0.033);
-                    let k = 1.0 - (-dt * 9.0).exp();
-                    let next_off = (prev_off + diff * k).max(0.0);
-                    sa = sa.vertical_scroll_offset(next_off);
-                    lyr_ui.ctx().request_repaint();
-                } else if diff.abs() > 0.01 {
-                    sa = sa.vertical_scroll_offset(tgt.max(0.0));
-                }
-            }
-        }
-
-        // Request smooth 60fps repaint ONLY while Karaoke is actively sweeping during playback
-        if *props.karaoke_lyrics && props.snap.is_playing && active_idx.is_some() {
-            lyr_ui.ctx().request_repaint();
-        }
-
-        let viewport_h = rect.height().max(200.0);
-        let top_pad = viewport_h * 0.32;
-        let bottom_pad = viewport_h * 0.48;
-        let mut active_center_rel: Option<f32> = None;
-        let karaoke_on = *props.karaoke_lyrics;
-
-        let out = sa.show(&mut lyr_ui, |ui| {
-            let content_top = ui.cursor().top();
-            ui.add_space(top_pad);
-
-            for (i, line) in lyr.synced.iter().enumerate() {
-                let is_active = active_idx == Some(i);
-                let dist = active_idx.map_or(i.min(5), |a| a.abs_diff(i));
-
-                let row_id = Id::new(("motly_lyr_row", lyr.track_id, i));
-                let act_t = ease_out_cubic(anim_bool(ui.ctx(), row_id.with("act"), is_active, 0.28));
-                let prev_hover = ui
-                    .ctx()
-                    .data(|d| d.get_temp::<bool>(row_id.with("prev_h")).unwrap_or(false));
-                let h = ease_out_cubic(anim_bool(ui.ctx(), row_id.with("h"), prev_hover, 0.14));
-
-                // Constant 23pt layout font size across ALL rows => ZERO line-wrap jumps when advancing!
-                let base_alpha: f32 = match dist {
-                    0 => 0.44 + 0.56 * act_t,
-                    1 => 0.44,
-                    2 => 0.26,
-                    3 => 0.16,
-                    _ => 0.10,
-                };
-                let font = if is_active || act_t > 0.4 {
-                    bold(23.0)
-                } else {
-                    semibold(23.0)
-                };
-
-                let alpha = (base_alpha + (0.90 - base_alpha) * h).clamp(0.08, 1.0);
-                let col = with_alpha(Color32::WHITE, alpha);
-                let shaped = needs_arabic_layout(&line.text);
-
-                let avail_w = (ui.available_width() - 12.0).max(120.0);
-                let pill_pad_x = 12.0;
-                let pill_pad_y = 7.0;
-                let text_max_w = (avail_w - pill_pad_x * 2.0).max(80.0);
-                let bg_slot = ui.painter().add(egui::Shape::Noop);
-                let row_top = ui.cursor().top();
-
-                let label_resp = if is_active && karaoke_on && !shaped {
-                    // ── Smooth 60fps Karaoke Progressive Fill (zero GPU blur, pure crisp clip!) ──
-                    let next_time = lyr.synced.get(i + 1).map(|n| n.time_secs);
-                    let progress = karaoke_line_progress(line, next_time, smooth_pos);
-                    let base_galley = ui.painter().layout(
-                        line.text.clone(),
-                        bold(23.0),
-                        with_alpha(Color32::WHITE, 0.34),
-                        text_max_w,
-                    );
-                    let bright_col = lerp_color(Color32::WHITE, props.accent, 0.12);
-                    let bright_galley = ui.painter().layout(
-                        line.text.clone(),
-                        bold(23.0),
-                        bright_col,
-                        text_max_w,
-                    );
-                    let row_h = base_galley.size().y + pill_pad_y * 2.0;
-                    let (r, resp) = ui.allocate_exact_size(vec2(avail_w, row_h), Sense::click());
-                    let text_pos = pos2(r.left() + pill_pad_x, r.top() + pill_pad_y);
-
-                    // Paint dim base text
-                    ui.painter()
-                        .galley(text_pos, base_galley, with_alpha(Color32::WHITE, 0.34));
-
-                    // Paint glowing filled portion smoothly row-by-row
-                    let total_w: f32 = bright_galley
-                        .rows
-                        .iter()
-                        .map(|row| row.rect().width().max(1.0))
-                        .sum();
-                    let mut remaining_px = total_w * progress;
-                    for row in &bright_galley.rows {
-                        let rr = row.rect();
-                        let rw = rr.width().max(1.0);
-                        if remaining_px <= 0.0 {
-                            break;
-                        }
-                        let fill_w = remaining_px.min(rw);
-                        let clip = Rect::from_min_max(
-                            pos2(text_pos.x + rr.left() - 2.0, text_pos.y + rr.top() - 2.0),
-                            pos2(
-                                text_pos.x + rr.left() + fill_w + 1.0,
-                                text_pos.y + rr.bottom() + 2.0,
-                            ),
-                        );
-                        ui.painter()
-                            .with_clip_rect(clip.intersect(ui.clip_rect()))
-                            .galley(text_pos, bright_galley.clone(), bright_col);
-                        remaining_px -= rw;
-                    }
-                    resp.on_hover_cursor(CursorIcon::PointingHand)
-                } else {
-                    ui.horizontal(|ui| {
-                        ui.add_space(pill_pad_x);
-                        ui.vertical(|ui| {
-                            ui.set_max_width(text_max_w);
-                            ui.add_space(pill_pad_y);
-                            let r = ui
-                                .add(
-                                    egui::Label::new(display_rich_text(ui, &line.text, font, col))
-                                        .wrap()
-                                        .selectable(false)
-                                        .sense(Sense::click()),
-                                )
-                                .on_hover_cursor(CursorIcon::PointingHand);
-                            ui.add_space(pill_pad_y);
-                            r
-                        })
-                        .inner
-                    })
-                    .inner
-                };
-
-                let row_bottom = ui.cursor().top();
-                let row_rect = Rect::from_min_max(
-                    pos2(ui.min_rect().left(), row_top),
-                    pos2(ui.min_rect().left() + avail_w, row_bottom),
-                );
-                let row_resp = ui
-                    .interact(row_rect, row_id, Sense::click())
-                    .on_hover_cursor(CursorIcon::PointingHand);
-                let hovered = row_resp.hovered() || label_resp.hovered();
-                ui.ctx()
-                    .data_mut(|d| d.insert_temp(row_id.with("prev_h"), hovered));
-
-                if h > 0.01 && !is_active {
-                    ui.painter().set(
-                        bg_slot,
-                        egui::epaint::RectShape::filled(
-                            row_rect,
-                            CornerRadius::same(8),
-                            Color32::from_rgba_unmultiplied(255, 255, 255, (22.0 * h) as u8),
-                        ),
-                    );
-                }
-
-                if shaped {
-                    row_resp.context_menu(|ui| {
-                        if ui.button(s.lyrics_copy_line).clicked() {
-                            ui.ctx().copy_text(line.text.clone());
-                            ui.close();
-                        }
-                    });
-                }
-
-                if is_active {
-                    active_center_rel = Some(row_rect.center().y - content_top);
-                }
-
-                if row_resp.clicked() || label_resp.clicked() {
-                    action.seek_secs = Some(line.time_secs);
-                    // Resume auto-scroll right after seeking to a lyric line
-                    ui.ctx().data_mut(|d| d.insert_temp(manual_until_id, 0.0_f64));
-                }
-
-                ui.add_space(6.0);
-            }
-
-            if let Some(ref src) = lyr.source {
-                ui.add_space(18.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(12.0);
-                    let mode_tag = if karaoke_on { "Karaoke" } else { "Synced" };
-                    ui.label(
-                        egui::RichText::new(format!("{mode_tag} · {src}"))
-                            .font(regular(11.5))
-                            .color(with_alpha(Color32::WHITE, 0.34)),
-                    );
-                });
-            }
-
-            ui.add_space(bottom_pad);
-        });
-
-        let cur_off = out.state.offset.y;
-        let max_off = (out.content_size.y - out.inner_rect.height()).max(0.0);
-        let desired_tgt = active_center_rel
-            .map(|rel_y| (rel_y - out.inner_rect.height() * 0.38).clamp(0.0, max_off));
-        lyr_ui.ctx().data_mut(|d| {
-            d.insert_temp(cur_offset_id, cur_off);
-            d.insert_temp(target_offset_id, desired_tgt);
-        });
-    } else if let Some(ref plain) = lyr.plain {
-        ScrollArea::vertical()
-            .id_salt(("motly_np_lyrics_plain", lyr.track_id))
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-            .auto_shrink([false, false])
-            .show(&mut lyr_ui, |ui| {
-                ui.add_space(24.0);
-                let shaped = needs_arabic_layout(plain);
-                if shaped && ui.button(s.lyrics_copy).clicked() {
-                    ui.ctx().copy_text(plain.clone());
-                }
-                let selectable = !shaped && ui.style().interaction.selectable_labels;
-                ui.add(
-                    egui::Label::new(display_rich_text(
-                        ui,
-                        plain,
-                        semibold(19.0),
-                        with_alpha(Color32::WHITE, 0.84),
-                    ))
-                    .wrap()
-                    .selectable(selectable),
-                );
-                if let Some(ref src) = lyr.source {
-                    ui.add_space(16.0);
-                    ui.label(
-                        egui::RichText::new(format!("Lyrics · {src}"))
-                            .font(regular(11.5))
-                            .color(with_alpha(Color32::WHITE, 0.34)),
-                    );
-                }
-                ui.add_space(48.0);
-            });
+    if out.fetch_lyrics {
+        action.fetch_lyrics = true;
     }
 }
 
