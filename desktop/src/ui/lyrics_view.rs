@@ -563,7 +563,7 @@ fn build_scaled_karaoke_row_mesh(
         out.vertices.reserve(src_mesh.vertices.len() + 12);
         out.indices.reserve(src_mesh.indices.len() + 18);
 
-        for quad in src_mesh.vertices.chunks_exact(4) {
+        for quad in src_mesh.vertices.as_chunks::<4>().0 {
             let p_lt = pivot + (raw_row_origin + quad[0].pos.to_vec2() - pivot) * scale;
             let p_rt = pivot + (raw_row_origin + quad[1].pos.to_vec2() - pivot) * scale;
             let p_lb = pivot + (raw_row_origin + quad[2].pos.to_vec2() - pivot) * scale;
