@@ -34,7 +34,8 @@ pub type LikesFilterCache = Option<(String, u64, Vec<usize>)>;
 pub type DiscoverShelvesCacheKey = (Language, u64, u64, u64, u64);
 pub type DiscoverShelvesCache = Option<(DiscoverShelvesCacheKey, Vec<DiscoverShelf>)>;
 use crate::ui::discover_shelf::{
-    render_daily_mix_hero, render_horizontal_shelf, web_shelf_card, SHELF_CARD_W,
+    playlist_showcase_card, quick_pick_tile, render_daily_mix_hero, render_horizontal_shelf,
+    web_shelf_card, wide_editorial_card, SHELF_CARD_W,
 };
 use crate::ui::feed_view::render_following_view;
 use crate::ui::icons::{paint_lucide, LUCIDE_REFRESH, LUCIDE_SEARCH};
@@ -981,7 +982,7 @@ fn render_likes_tab(
     let s = tr(lang);
     if user.is_none() {
         empty_state(ui, s.likes_signin_title, s.likes_signin_sub);
-        ui.add_space(14.0);
+        ui.add_space(10.0);
         ui.vertical_centered(|ui| {
             ui.horizontal(|ui| {
                 if pill_button(ui, s.signin_with_soundcloud, true, accent).clicked() {
@@ -1202,6 +1203,7 @@ fn render_discover_mix_shelf(
     ui: &mut Ui,
     shelf_idx: usize,
     shelf: &DiscoverShelf,
+    wide_editorial: bool,
     header_left_inset: f32,
     peek_under_sidebar_px: f32,
     artwork: &mut ArtworkCache,
@@ -1224,17 +1226,31 @@ fn render_discover_mix_shelf(
                 {
                     continue;
                 }
-                let (open, play, _) = web_shelf_card(
-                    ui,
-                    ("mfy_card", shelf_idx, idx),
-                    SHELF_CARD_W,
-                    &mix.title,
-                    &mix.subtitle,
-                    mix.artwork_url.as_deref(),
-                    false,
-                    artwork,
-                    accent,
-                );
+                let (open, play) = if wide_editorial {
+                    wide_editorial_card(
+                        ui,
+                        ("mfy_wide", shelf_idx, idx),
+                        "MIX",
+                        &mix.title,
+                        &mix.subtitle,
+                        mix.artwork_url.as_deref(),
+                        artwork,
+                        accent,
+                    )
+                } else {
+                    let (o, p, _) = web_shelf_card(
+                        ui,
+                        ("mfy_card", shelf_idx, idx),
+                        SHELF_CARD_W,
+                        &mix.title,
+                        &mix.subtitle,
+                        mix.artwork_url.as_deref(),
+                        false,
+                        artwork,
+                        accent,
+                    );
+                    (o, p)
+                };
                 if play {
                     action.play_made_for_you = Some(mix.clone());
                 } else if open {
@@ -1345,15 +1361,15 @@ fn render_discover_tab(
             ui.set_width(content_w);
             ui.label(
                 egui::RichText::new(&date_eyebrow)
-                    .font(crate::ui::theme::semibold(11.5))
+                    .font(crate::ui::theme::semibold(10.5))
                     .color(ui_text_muted()),
             );
-            ui.add_space(3.0);
+            ui.add_space(2.0);
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing = vec2(10.0, 6.0);
+                ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
                 ui.label(
                     egui::RichText::new(&greeting)
-                        .font(bold(31.0))
+                        .font(bold(24.0))
                         .color(ui_text_primary()),
                 );
                 let (rr, rresp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
@@ -1394,7 +1410,7 @@ fn render_discover_tab(
             }
         });
     });
-    ui.add_space(14.0);
+    ui.add_space(10.0);
 
     let cache_hit = discover_shelves_cache
         .as_ref()
@@ -1483,12 +1499,13 @@ fn render_discover_tab(
                 });
             }
 
-            // 1. Primary personalized shelf first (extends full-bleed under Liquid Glass Sidebar!)
+            // 1. Primary personalized shelf as Apple Music Featured Editorial Wide Cards
             if let Some(first_shelf) = discover_shelves.first() {
                 render_discover_mix_shelf(
                     ui,
                     0,
                     first_shelf,
+                    true,
                     left_inset,
                     peek_px,
                     artwork,
@@ -1497,50 +1514,73 @@ fn render_discover_tab(
                 );
             }
 
-            // 2. "Recently played" horizontal shelf directly from local/synced history (0 extra requests)
+            // 2. "Recently played" compact Quick-Pick Liquid Glass Grid (2–3 cols × 2 rows, 0 extra requests)
             if !recent_slice.is_empty() {
-                render_horizontal_shelf(
-                    ui,
-                    "disc_recent_shelf",
-                    s.mfy_recent_title,
-                    None,
-                    left_inset,
-                    peek_px,
-                    accent,
-                    |ui| {
-                        for (idx, track) in recent_slice.iter().enumerate() {
-                            let cover = track
-                                .artwork_url
-                                .as_deref()
-                                .or(track.artist_avatar_url.as_deref());
-                            let (open, play, card_resp) = web_shelf_card(
-                                ui,
-                                ("disc_rec", idx, track.id),
-                                SHELF_CARD_W,
-                                &track.title,
-                                &track.artist,
-                                cover,
-                                current_id == Some(track.id),
-                                artwork,
-                                accent,
-                            );
-                            let mut r = TrackRowAction::default();
-                            render_track_context_menu(&card_resp, track, false, lang, &mut r);
-                            if open || play {
-                                r.play = true;
-                            }
-                            if r.any_triggered() {
-                                if r.remove {
-                                    action.remove_list_track =
-                                        Some(RemoveTrackTarget::RecentHistory(idx));
+                let quick_items = &recent_slice[..recent_slice.len().min(6)];
+                ui.horizontal(|ui| {
+                    ui.add_space(left_inset);
+                    ui.vertical(|ui| {
+                        ui.set_width(content_w);
+                        ui.label(
+                            egui::RichText::new(s.mfy_recent_title)
+                                .font(bold(17.5))
+                                .color(ui_text_primary()),
+                        );
+                        ui.add_space(8.0);
+                        let gap = 10.0;
+                        let cols: usize = if content_w >= 820.0 {
+                            3
+                        } else if content_w >= 500.0 {
+                            2
+                        } else {
+                            1
+                        };
+                        let tile_w = ((content_w - gap * (cols.saturating_sub(1)) as f32)
+                            / cols as f32)
+                            .max(180.0);
+                        for (row_idx, chunk) in quick_items.chunks(cols).enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                for (col_idx, track) in chunk.iter().enumerate() {
+                                    let idx = row_idx * cols + col_idx;
+                                    let cover = track
+                                        .artwork_url
+                                        .as_deref()
+                                        .or(track.artist_avatar_url.as_deref());
+                                    let (clicked, card_resp) = quick_pick_tile(
+                                        ui,
+                                        ("disc_qp", idx, track.id),
+                                        tile_w,
+                                        &track.title,
+                                        &track.artist,
+                                        cover,
+                                        current_id == Some(track.id),
+                                        artwork,
+                                        accent,
+                                    );
+                                    let mut r = TrackRowAction::default();
+                                    render_track_context_menu(
+                                        &card_resp, track, false, lang, &mut r,
+                                    );
+                                    if clicked {
+                                        r.play = true;
+                                    }
+                                    if r.any_triggered() {
+                                        if r.remove {
+                                            action.remove_list_track =
+                                                Some(RemoveTrackTarget::RecentHistory(idx));
+                                        }
+                                        action.apply_track_action(track, current_id, r, || {
+                                            (idx, recent_slice.to_vec())
+                                        });
+                                    }
                                 }
-                                action.apply_track_action(track, current_id, r, || {
-                                    (idx, recent_slice.to_vec())
-                                });
-                            }
+                            });
+                            ui.add_space(gap);
                         }
-                    },
-                );
+                        ui.add_space(10.0);
+                    });
+                });
             }
 
             // 3. Remaining personalized shelves ("Made For You", Artist Mixes, Replay / Playback...)
@@ -1549,6 +1589,7 @@ fn render_discover_tab(
                     ui,
                     offset + 1,
                     shelf,
+                    false,
                     left_inset,
                     peek_px,
                     artwork,
@@ -1557,7 +1598,7 @@ fn render_discover_tab(
                 );
             }
 
-            // 4. Recommended genre playlists horizontal shelf
+            // 4. Recommended genre playlists as Stacked-Layer Playlist Showcase Cards
             if !discover_playlists.is_empty() {
                 let pls_title = match lang {
                     Language::Vietnamese => "Playlist gợi ý cho bạn",
@@ -1577,16 +1618,17 @@ fn render_discover_tab(
                     accent,
                     |ui| {
                         for (idx, pl) in discover_playlists.iter().enumerate() {
-                            let (open, play, _) = web_shelf_card(
+                            let (open, play) = playlist_showcase_card(
                                 ui,
                                 ("disc_pl", idx, pl.id),
                                 SHELF_CARD_W,
                                 &pl.title,
                                 &pl.creator,
+                                pl.track_count,
                                 pl.artwork_url.as_deref(),
-                                false,
                                 artwork,
                                 accent,
+                                lang,
                             );
                             if play {
                                 action.play_discover_playlist = Some(pl.clone());
@@ -1614,7 +1656,7 @@ fn render_discover_tab(
                                 Language::ChineseSimplified => "榜单与热门",
                                 Language::English => "Charts & Trending",
                             })
-                            .font(bold(21.0))
+                            .font(bold(17.5))
                             .color(ui_text_primary()),
                         );
                         ui.add_space(4.0);
@@ -1934,7 +1976,7 @@ fn render_playlists_tab(
     if user.is_none() && playlists.is_empty() {
         ui.add_space(16.0);
         empty_state(ui, s.playlists_signin_title, s.playlists_signin_sub);
-        ui.add_space(14.0);
+        ui.add_space(10.0);
         ui.vertical_centered(|ui| {
             ui.horizontal(|ui| {
                 if pill_button(ui, s.signin_with_soundcloud, true, accent).clicked() {
