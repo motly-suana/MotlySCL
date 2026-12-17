@@ -162,7 +162,7 @@ pub fn is_foreground_window(hwnd: *mut c_void) -> bool {
     if hwnd.is_null() {
         return false;
     }
-    unsafe { GetForegroundWindow() == hwnd as HWND }
+    unsafe { std::ptr::eq(GetForegroundWindow(), hwnd) }
 }
 
 unsafe fn visible_frame_rect(hw: HWND) -> Option<RECT> {
@@ -202,7 +202,11 @@ pub fn is_fully_covered_by_foreground(hwnd: *mut c_void) -> bool {
             return true;
         }
         let fg = GetForegroundWindow();
-        if fg.is_null() || fg == hw || fg == GetShellWindow() || fg == GetDesktopWindow() {
+        if fg.is_null()
+            || std::ptr::eq(fg, hw)
+            || std::ptr::eq(fg, GetShellWindow())
+            || std::ptr::eq(fg, GetDesktopWindow())
+        {
             return false;
         }
         if IsWindowVisible(fg) == 0 || IsIconic(fg) != 0 {
@@ -230,7 +234,7 @@ pub fn is_fully_covered_by_foreground(hwnd: *mut c_void) -> bool {
             if cur.is_null() {
                 break;
             }
-            if cur == fg {
+            if std::ptr::eq(cur, fg) {
                 fg_above = true;
                 break;
             }
