@@ -71,7 +71,7 @@ pub struct LyricsColumnAction {
     pub fetch_lyrics: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct SmoothLyricsClock {
     track_id: u64,
     visual_pos: f64,
@@ -88,7 +88,7 @@ struct CachedLyricRow {
     is_rtl: bool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct LyricsLayoutCache {
     track_id: u64,
     line_count: usize,
