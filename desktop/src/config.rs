@@ -137,9 +137,9 @@ impl ArtworkMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum TrackLayout {
-    #[default]
     List,
     Grid,
+    #[default]
     Wave,
 }
 
@@ -434,6 +434,8 @@ pub struct AppConfig {
     pub normalize_volume: bool,
     #[serde(default)]
     pub show_remaining_time: bool,
+    #[serde(default = "default_true")]
+    pub karaoke_lyrics: bool,
 
     // Appearance & Language
     #[serde(default)]
@@ -623,13 +625,14 @@ impl Default for AppConfig {
             transition_secs: 5.0,
             normalize_volume: false,
             show_remaining_time: false,
+            karaoke_lyrics: true,
             language: Language::default(),
             theme_preset: ThemePreset::LiquidGlass,
             backdrop_style: BackdropStyle::Kawarp,
             bg_brightness: 1.0,
             accent_mode: AccentMode::Dynamic,
             compact_rows: false,
-            track_layout: TrackLayout::List,
+            track_layout: TrackLayout::Wave,
             frameless_titlebar: default_frameless(),
             close_to_tray: default_close_to_tray(),
             sidebar_collapsed: true,
@@ -1987,10 +1990,10 @@ mod tests {
     }
 
     #[test]
-    fn track_layout_defaults_to_list_and_round_trips_grid_and_wave() {
+    fn track_layout_defaults_to_wave_and_round_trips_list_and_grid() {
         let mut cfg = AppConfig::default();
-        assert_eq!(cfg.track_layout, TrackLayout::List);
-        for layout in [TrackLayout::Grid, TrackLayout::Wave] {
+        assert_eq!(cfg.track_layout, TrackLayout::Wave);
+        for layout in [TrackLayout::List, TrackLayout::Grid] {
             cfg.track_layout = layout;
             let json = serde_json::to_string(&cfg).unwrap();
             let parsed = AppConfig::parse_from_str(&json).unwrap();

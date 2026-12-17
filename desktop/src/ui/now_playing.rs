@@ -16,7 +16,7 @@ use egui::{
     StrokeKind, Ui, Vec2,
 };
 
-use crate::api::lyrics::TrackLyrics;
+use crate::api::lyrics::{LyricLine, TrackLyrics};
 use crate::artwork::ArtworkCache;
 use crate::audio::PlaybackSnapshot;
 use crate::i18n::{tr, view_artist_profile_tip, Language};
@@ -52,6 +52,8 @@ pub struct NowPlayingProps<'a> {
     pub queue: &'a [Track],
     pub queue_index: Option<usize>,
     pub show_lyrics: &'a mut bool,
+    pub karaoke_lyrics: &'a mut bool,
+    pub playback_speed: f32,
     pub enable_lyrics: bool,
     pub enable_radio: bool,
     pub lyrics: Option<&'a TrackLyrics>,
@@ -76,6 +78,7 @@ pub struct NowPlayingAction {
     pub volume_changed: Option<f32>,
     pub volume_committed: Option<f32>,
     pub time_mode_toggled: bool,
+    pub karaoke_toggled: bool,
     pub toggle_like: Option<(u64, bool)>,
     pub copy_link: Option<String>,
     pub play_queue_index: Option<usize>,
@@ -221,6 +224,19 @@ fn render_now_playing_inner(ui: &mut Ui, mut props: NowPlayingProps<'_>) -> NowP
             });
         }
 
+        // Karaoke word-sweep toggle pill when Lyrics mode is active
+        if mode == StageMode::Lyrics && props.enable_lyrics {
+            let karaoke_lbl = match props.lang {
+                Language::Vietnamese => "♪ Karaoke",
+                Language::ChineseSimplified => "♪ 卡拉OK",
+                _ => "♪ Karaoke",
+            };
+            if np_mode_pill(ui, karaoke_lbl, *props.karaoke_lyrics, props.accent, None) {
+                *props.karaoke_lyrics = !*props.karaoke_lyrics;
+                action.karaoke_toggled = true;
+            }
+        }
+
         // Copy SoundCloud link subtle button tucked in header
         if let Some(url) = props.current_track.and_then(|t| t.permalink_url.as_ref()) {
             let (cr, cresp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
@@ -263,19 +279,216 @@ fn render_now_playing_inner(ui: &mut Ui, mut props: NowPlayingProps<'_>) -> NowP
         pos2(area.right() - pad_x, area.bottom() - 18.0),
     );
 
-    match mode {
-        StageMode::Cover => {
-            render_cover_focus_stage(ui, content, track, &mut props, &mut action);
-        }
-        StageMode::Lyrics => {
-            render_split_lyrics_stage(ui, content, track, &mut props, &mut action);
-        }
-        StageMode::Queue => {
-            render_split_queue_stage(ui, content, track, &mut props, &mut action);
+    let wide = content.width() >= 760.0;
+    let split_t = ease_out_cubic(anim_bool(
+        ui.ctx(),
+        Id::new("motly_np_split_t"),
+        wide && mode != StageMode::Cover,
+        0.30,
+    ));
+
+    if wide {
+        render_unified_wide_stage(
+            ui,
+            content,
+            track,
+            mode,
+            mode_id,
+            prev_lyr_id,
+            split_t,
+            &mut props,
+            &mut action,
+        );
+    } else {
+        match mode {
+            StageMode::Cover => {
+                render_cover_focus_stage(ui, content, track, &mut props, &mut action);
+            }
+            StageMode::Lyrics => {
+                render_split_lyrics_stage(ui, content, track, &mut props, &mut action);
+            }
+            StageMode::Queue => {
+                render_split_queue_stage(ui, content, track, &mut props, &mut action);
+            }
         }
     }
 
     action
+}
+
+/// Unified Apple Music wide-stage renderer with:
+/// 1. Shared-element avatar zoom/morph from Player Bar dock (`open_t`: 0.0 -> 1.0)
+/// 2. Smooth horizontal glide of Album Cover + controls between Centered Cover Focus (`split_t = 0`)
+///    and Left Split Lyrics / Queue (`split_t = 1`), plus click-on-cover toggle!
+#[allow(clippy::too_many_arguments)]
+fn render_unified_wide_stage(
+    ui: &mut Ui,
+    content: Rect,
+    track: &Track,
+    mode: StageMode,
+    mode_id: Id,
+    prev_lyr_id: Id,
+    split_t: f32,
+    props: &mut NowPlayingProps<'_>,
+    action: &mut NowPlayingAction,
+) {
+    let s = tr(props.lang);
+    let open_t = props.slide_t.clamp(0.0, 1.0);
+    let play_scale_t = ease_out_cubic(anim_bool(
+        ui.ctx(),
+        Id::new("motly_np_art_breathe"),
+        props.snap.is_playing,
+        0.30,
+    ));
+    let breathe = 0.955 + 0.045 * play_scale_t;
+
+    // Centered Cover Focus geometry
+    let center_col_w = (content.width() - 24.0).clamp(240.0, 410.0);
+    let center_art = (content.height() - 255.0)
+        .min(center_col_w - 24.0)
+        .clamp(124.0, 344.0)
+        * breathe;
+    let center_top =
+        (content.top() + ((content.height() - (center_art + 225.0)) * 0.44).max(4.0))
+            .max(content.top());
+    let center_cx = content.center().x;
+    let center_cy = center_top + center_art * 0.5;
+
+    // Left Split geometry
+    let left_w = (content.width() * 0.42).clamp(270.0, 400.0);
+    let left_rect = Rect::from_min_size(content.min, vec2(left_w, content.height()));
+    let left_art = (left_rect.width() - 36.0)
+        .min(left_rect.height() - 210.0)
+        .clamp(120.0, 308.0)
+        * breathe;
+    let left_top = left_rect.top() + ((left_rect.height() - (left_art + 178.0)) * 0.44).max(6.0);
+    let left_cx = left_rect.center().x;
+    let left_cy = left_top + left_art * 0.5;
+
+    // Interpolate between Cover Focus and Split Left
+    let stage_cx = egui::lerp(center_cx..=left_cx, split_t);
+    let stage_cy = egui::lerp(center_cy..=left_cy, split_t);
+    let stage_side = egui::lerp(center_art..=left_art, split_t);
+    let stage_col_w = egui::lerp(center_col_w..=left_art.max(240.0).min(left_w - 16.0), split_t);
+
+    // Shared-element zoom from Player Bar mini-avatar position up into Now Playing stage
+    let origin_c = pos2(content.center().x, content.bottom() - 24.0);
+    let art_c = pos2(
+        egui::lerp(origin_c.x..=stage_cx, open_t),
+        egui::lerp(origin_c.y..=stage_cy, open_t),
+    );
+    let art_side = egui::lerp(46.0_f32..=stage_side, open_t);
+    let art_radius = egui::lerp(10.0_f32..=18.0_f32, open_t);
+
+    let base_art_rect = Rect::from_center_size(art_c, Vec2::splat(art_side));
+    let art_resp = ui
+        .interact(
+            base_art_rect,
+            Id::new("motly_np_hero_art_click"),
+            Sense::click(),
+        )
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let press_sc = spring_scale(
+        ui.ctx(),
+        Id::new("motly_np_hero_art_spring"),
+        art_resp.hovered() && open_t > 0.9,
+        art_resp.is_pointer_button_down_on(),
+    );
+    let art_rect = Rect::from_center_size(art_c, Vec2::splat(art_side * press_sc));
+    soft_shadow(ui.painter(), art_rect, art_radius, 36.0 * open_t, 0.60 * open_t);
+    paint_artwork_hero(
+        ui,
+        props.artwork,
+        track
+            .artwork_url
+            .as_deref()
+            .or(track.artist_avatar_url.as_deref()),
+        art_rect,
+        art_radius,
+    );
+
+    // Clicking the hero album cover smoothly toggles Cover Focus <-> Lyrics (Apple Music gesture)
+    if art_resp.clicked() && open_t > 0.85 && props.enable_lyrics {
+        let next = if mode == StageMode::Cover {
+            StageMode::Lyrics
+        } else {
+            StageMode::Cover
+        };
+        *props.show_lyrics = next == StageMode::Lyrics;
+        if *props.show_lyrics && props.lyrics.is_none() && !props.lyrics_busy {
+            action.fetch_lyrics = true;
+        }
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(mode_id, next as u8);
+            d.insert_temp(prev_lyr_id, *props.show_lyrics);
+        });
+    }
+
+    // Meta + Scrubber + Transport smoothly glide with the album cover
+    if open_t > 0.35 {
+        let mut y = art_rect.bottom() + egui::lerp(20.0_f32..=16.0_f32, split_t);
+        let title_sz = egui::lerp(19.0_f32..=17.5_f32, split_t);
+        let meta_rect = Rect::from_min_size(pos2(stage_cx - stage_col_w * 0.5, y), vec2(stage_col_w, 52.0));
+        let mut meta_ui = ui.new_child(egui::UiBuilder::new().max_rect(meta_rect));
+        meta_ui.vertical_centered(|ui| {
+            ui.add(
+                egui::Label::new(display_rich_text(
+                    ui,
+                    &track.title,
+                    bold(title_sz),
+                    TEXT_PRIMARY,
+                ))
+                .truncate(),
+            );
+            ui.add_space(3.0);
+            paint_clickable_artist(ui, track, 13.0, props.accent, props.lang, action);
+        });
+        y += 54.0;
+
+        let scrub_rect =
+            Rect::from_min_size(pos2(stage_cx - stage_col_w * 0.5, y), vec2(stage_col_w, 34.0));
+        paint_np_scrubber(ui, scrub_rect, track, props, action, split_t < 0.5);
+        y += egui::lerp(44.0_f32..=40.0_f32, split_t);
+
+        let trans_rect =
+            Rect::from_min_size(pos2(stage_cx - stage_col_w * 0.5, y), vec2(stage_col_w, 44.0));
+        paint_np_transport(ui, trans_rect, track, props, action, split_t >= 0.5);
+        y += 50.0;
+
+        if split_t < 0.35 && y + 26.0 <= content.bottom() {
+            let vol_rect =
+                Rect::from_min_size(pos2(stage_cx - stage_col_w * 0.5, y), vec2(stage_col_w, 26.0));
+            paint_np_volume(ui, vol_rect, props, action);
+            y += 30.0;
+        }
+
+        if split_t < 0.35
+            && props.current_quality.is_some_and(StreamQuality::is_preview)
+            && y + 18.0 <= content.bottom()
+        {
+            ui.painter().text(
+                pos2(stage_cx, y + 8.0),
+                Align2::CENTER_CENTER,
+                s.preview_now_playing_note,
+                semibold(11.0),
+                AMBER_PREVIEW,
+            );
+        }
+    }
+
+    // Right column (Lyrics or Queue) glides smoothly in from the right as `split_t` -> 1.0
+    if split_t > 0.04 && open_t > 0.45 {
+        let slide_in_x = (1.0 - split_t) * 28.0;
+        let right_rect = Rect::from_min_max(
+            pos2(left_rect.right() + 32.0 + slide_in_x, content.top()),
+            pos2(content.right() + slide_in_x, content.bottom()),
+        );
+        match mode {
+            StageMode::Lyrics => render_giant_lyrics_column(ui, right_rect, props, action),
+            StageMode::Queue => render_queue_right_panel(ui, right_rect, props, action),
+            StageMode::Cover => {}
+        }
+    }
 }
 
 fn np_mode_pill(
@@ -348,12 +561,18 @@ fn render_cover_focus_stage(
         .max(content.top());
     let cx = content.center().x;
 
-    // 1. Centered Giant Rounded Square Album Cover
-    let art_rect = Rect::from_center_size(
-        pos2(cx, top_y + art_side * 0.5),
-        Vec2::splat(art_side),
+    // 1. Centered Giant Rounded Square Album Cover with smooth Player-Bar zoom-in/out
+    let open_t = props.slide_t.clamp(0.0, 1.0);
+    let target_c = pos2(cx, top_y + art_side * 0.5);
+    let origin_c = pos2(cx, content.bottom() - 24.0);
+    let draw_c = pos2(
+        egui::lerp(origin_c.x..=target_c.x, open_t),
+        egui::lerp(origin_c.y..=target_c.y, open_t),
     );
-    soft_shadow(ui.painter(), art_rect, 18.0, 38.0, 0.62);
+    let draw_side = egui::lerp(46.0_f32..=art_side, open_t);
+    let draw_r = egui::lerp(10.0_f32..=18.0_f32, open_t);
+    let art_rect = Rect::from_center_size(draw_c, Vec2::splat(draw_side));
+    soft_shadow(ui.painter(), art_rect, draw_r, 38.0 * open_t, 0.62 * open_t);
     paint_artwork_hero(
         ui,
         props.artwork,
@@ -362,7 +581,7 @@ fn render_cover_focus_stage(
             .as_deref()
             .or(track.artist_avatar_url.as_deref()),
         art_rect,
-        18.0,
+        draw_r,
     );
 
     // 2. Centered Bold Title + Muted Clickable Artist
@@ -408,7 +627,7 @@ fn render_cover_focus_stage(
     }
 }
 
-/// Image 3 — Two-Column Giant Apple Music Synced Lyrics Stage (ZERO GPU Blur Shaders!).
+/// Narrow-viewport Giant Synced & Karaoke Lyrics Stage (wide viewports use `render_unified_wide_stage`).
 fn render_split_lyrics_stage(
     ui: &mut Ui,
     content: Rect,
@@ -416,48 +635,44 @@ fn render_split_lyrics_stage(
     props: &mut NowPlayingProps<'_>,
     action: &mut NowPlayingAction,
 ) {
-    let wide = content.width() >= 760.0;
-    let lyrics_rect = if wide {
-        let left_w = (content.width() * 0.42).clamp(270.0, 400.0);
-        let left_rect = Rect::from_min_size(content.min, vec2(left_w, content.height()));
-        paint_split_left_column(ui, left_rect, track, props, action);
-        Rect::from_min_max(pos2(left_rect.right() + 36.0, content.top()), content.max)
-    } else {
-        // Compact bottom mini-controls strip on narrow viewports so playback stays accessible
-        let ctrl_h = 84.0;
-        let lyr_r = Rect::from_min_max(
-            content.min,
-            pos2(content.right(), (content.bottom() - ctrl_h).max(content.top() + 80.0)),
-        );
-        let ctrl_r = Rect::from_min_max(pos2(content.left(), lyr_r.bottom() + 6.0), content.max);
-        let sc_r = Rect::from_min_size(ctrl_r.min, vec2(ctrl_r.width(), 32.0));
-        paint_np_scrubber(ui, sc_r, track, props, action, false);
-        let tr_r = Rect::from_min_size(pos2(ctrl_r.left(), sc_r.bottom() + 4.0), vec2(ctrl_r.width(), 40.0));
-        paint_np_transport(ui, tr_r, track, props, action, true);
-        lyr_r
-    };
+    let ctrl_h = 84.0;
+    let lyrics_rect = Rect::from_min_max(
+        content.min,
+        pos2(
+            content.right(),
+            (content.bottom() - ctrl_h).max(content.top() + 80.0),
+        ),
+    );
+    let ctrl_r = Rect::from_min_max(pos2(content.left(), lyrics_rect.bottom() + 6.0), content.max);
+    let sc_r = Rect::from_min_size(ctrl_r.min, vec2(ctrl_r.width(), 32.0));
+    paint_np_scrubber(ui, sc_r, track, props, action, false);
+    let tr_r = Rect::from_min_size(
+        pos2(ctrl_r.left(), sc_r.bottom() + 4.0),
+        vec2(ctrl_r.width(), 40.0),
+    );
+    paint_np_transport(ui, tr_r, track, props, action, true);
 
     render_giant_lyrics_column(ui, lyrics_rect, props, action);
 }
 
-/// Mode 2 — Two-Column Up Next Queue Stage.
+/// Mode 2 — Narrow-viewport Up Next Queue Stage (wide viewports use `render_unified_wide_stage`).
 fn render_split_queue_stage(
     ui: &mut Ui,
     content: Rect,
-    track: &Track,
+    _track: &Track,
+    props: &mut NowPlayingProps<'_>,
+    action: &mut NowPlayingAction,
+) {
+    render_queue_right_panel(ui, content, props, action);
+}
+
+fn render_queue_right_panel(
+    ui: &mut Ui,
+    right_rect: Rect,
     props: &mut NowPlayingProps<'_>,
     action: &mut NowPlayingAction,
 ) {
     let s = tr(props.lang);
-    let wide = content.width() >= 760.0;
-    let right_rect = if wide {
-        let left_w = (content.width() * 0.42).clamp(270.0, 400.0);
-        let left_rect = Rect::from_min_size(content.min, vec2(left_w, content.height()));
-        paint_split_left_column(ui, left_rect, track, props, action);
-        Rect::from_min_max(pos2(left_rect.right() + 28.0, content.top()), content.max)
-    } else {
-        content
-    };
 
     paint_liquid_glass_card(ui.painter(), right_rect, 18, 0.25, None);
     let inner = right_rect.shrink2(vec2(14.0, 12.0));
@@ -573,66 +788,54 @@ fn render_split_queue_stage(
         });
 }
 
-/// Left column shared by Lyrics (Image 3) & Queue split modes: large rounded square cover,
-/// centered title & artist, plus compact scrubber & transport so playback controls stay handy.
-fn paint_split_left_column(
-    ui: &mut Ui,
-    left_rect: Rect,
-    track: &Track,
-    props: &mut NowPlayingProps<'_>,
-    action: &mut NowPlayingAction,
-) {
-    let base_art = (left_rect.width() - 36.0)
-        .min(left_rect.height() - 210.0)
-        .clamp(120.0, 310.0);
-    let play_scale_t = ease_out_cubic(anim_bool(
-        ui.ctx(),
-        Id::new("motly_np_art_breathe"),
-        props.snap.is_playing,
-        0.30,
-    ));
-    let art_side = base_art * (0.96 + 0.04 * play_scale_t);
-    let block_h = art_side + 178.0;
-    let top_y = left_rect.top() + ((left_rect.height() - block_h) * 0.44).max(6.0);
-    let cx = left_rect.center().x;
-
-    let art_rect = Rect::from_center_size(pos2(cx, top_y + art_side * 0.5), Vec2::splat(art_side));
-    soft_shadow(ui.painter(), art_rect, 18.0, 34.0, 0.58);
-    paint_artwork_hero(
-        ui,
-        props.artwork,
-        track
-            .artwork_url
-            .as_deref()
-            .or(track.artist_avatar_url.as_deref()),
-        art_rect,
-        18.0,
-    );
-
-    let ctrl_w = art_side.max(240.0).min(left_rect.width() - 16.0);
-    let mut y = art_rect.bottom() + 18.0;
-    let meta_r = Rect::from_min_size(pos2(cx - ctrl_w * 0.5, y), vec2(ctrl_w, 48.0));
-    let mut meta_ui = ui.new_child(egui::UiBuilder::new().max_rect(meta_r));
-    meta_ui.vertical_centered(|ui| {
-        ui.add(
-            egui::Label::new(display_rich_text(ui, &track.title, bold(17.5), TEXT_PRIMARY))
-                .truncate(),
-        );
-        ui.add_space(2.0);
-        paint_clickable_artist(ui, track, 13.0, props.accent, props.lang, action);
-    });
-    y += 52.0;
-
-    let scrub_r = Rect::from_min_size(pos2(cx - ctrl_w * 0.5, y), vec2(ctrl_w, 34.0));
-    paint_np_scrubber(ui, scrub_r, track, props, action, false);
-    y += 40.0;
-
-    let trans_r = Rect::from_min_size(pos2(cx - ctrl_w * 0.5, y), vec2(ctrl_w, 42.0));
-    paint_np_transport(ui, trans_r, track, props, action, true);
+/// Computes smooth 60fps interpolated playback position between audio snapshot ticks so
+/// Karaoke line/word sweeps glide without 25fps stepping.
+fn smooth_playback_position(ctx: &egui::Context, snap_pos: f64, now: f64, playing: bool, speed: f32) -> f64 {
+    let id = Id::new("motly_np_smooth_clock");
+    let (prev_snap, prev_t) = ctx
+        .data(|d| d.get_temp::<(f64, f64)>(id))
+        .unwrap_or((snap_pos, now));
+    if (snap_pos - prev_snap).abs() > 0.001 || !playing {
+        ctx.data_mut(|d| d.insert_temp(id, (snap_pos, now)));
+        snap_pos
+    } else {
+        let dt = (now - prev_t).clamp(0.0, 0.25);
+        snap_pos + dt * f64::from(speed.clamp(0.5, 2.0))
+    }
 }
 
-/// Giant Apple Music Synced Lyrics (Image 3) — pure CPU distance-based opacity & scale,
-/// translucent hover seek bar, smooth auto-scroll yielding to user scroll, ZERO GPU blur shaders!
+/// Computes continuous karaoke fill progress `0.0..=1.0` for an active line:
+/// uses exact word-level timestamps when available (NetEase YRC / Enhanced LRC),
+/// otherwise smoothly sweeps across the line duration.
+fn karaoke_line_progress(line: &LyricLine, next_time: Option<f64>, pos: f64) -> f32 {
+    if !line.words.is_empty() {
+        let total_chars: usize = line.words.iter().map(|w| w.text.chars().count().max(1)).sum();
+        if total_chars == 0 {
+            return 1.0;
+        }
+        let mut filled = 0.0_f64;
+        for w in &line.words {
+            let w_chars = w.text.chars().count().max(1) as f64;
+            if pos >= w.time_secs + w.duration_secs {
+                filled += w_chars;
+            } else if pos > w.time_secs {
+                let frac = ((pos - w.time_secs) / w.duration_secs.max(0.06)).clamp(0.0, 1.0);
+                filled += w_chars * frac;
+                break;
+            } else {
+                break;
+            }
+        }
+        return (filled / total_chars as f64).clamp(0.0, 1.0) as f32;
+    }
+    let end = next_time
+        .filter(|&t| t > line.time_secs + 0.25)
+        .unwrap_or(line.time_secs + 4.5);
+    ((pos - line.time_secs) / (end - line.time_secs).max(0.35)).clamp(0.0, 1.0) as f32
+}
+
+/// Giant Apple Music Synced & Karaoke Lyrics — constant layout font size (zero height jump!),
+/// critically-damped exponential auto-scroll, smooth 60fps Karaoke progressive fill, ZERO GPU blur shaders!
 fn render_giant_lyrics_column(
     ui: &mut Ui,
     rect: Rect,
@@ -690,20 +893,40 @@ fn render_giant_lyrics_column(
     }
 
     if !lyr.synced.is_empty() {
+        let smooth_pos = smooth_playback_position(
+            lyr_ui.ctx(),
+            props.snap.position_secs,
+            props.time,
+            props.snap.is_playing,
+            props.playback_speed,
+        );
         let active_idx = lyr
             .synced
             .iter()
-            .rposition(|l| l.time_secs <= props.snap.position_secs + 0.25);
+            .rposition(|l| l.time_secs <= smooth_pos + 0.18);
 
-        // Smooth Apple Music auto-scroll state (yields immediately when user scrolls)
+        // Smooth critically-damped Apple Music auto-scroll (zero frame-lag jump!)
         let scroll_id = Id::new(("motly_np_giant_lyrics", lyr.track_id));
         let manual_until_id = scroll_id.with("manual_until");
         let cur_offset_id = scroll_id.with("cur_off");
         let target_offset_id = scroll_id.with("tgt_off");
+        let prev_active_id = scroll_id.with("prev_active");
+
+        let prev_active = lyr_ui
+            .ctx()
+            .data(|d| d.get_temp::<Option<usize>>(prev_active_id).flatten());
+        if prev_active != active_idx {
+            lyr_ui
+                .ctx()
+                .data_mut(|d| d.insert_temp(prev_active_id, active_idx));
+            lyr_ui.ctx().request_repaint();
+        }
 
         let pointer_inside = lyr_ui.rect_contains_pointer(rect);
         let user_scrolled = pointer_inside
-            && lyr_ui.ctx().input(|i| i.raw_scroll_delta.y.abs() > 0.1 || i.pointer.primary_down());
+            && lyr_ui
+                .ctx()
+                .input(|i| i.raw_scroll_delta.y.abs() > 0.1 || i.pointer.primary_down());
         if user_scrolled {
             lyr_ui
                 .ctx()
@@ -729,20 +952,28 @@ fn render_giant_lyrics_column(
         if auto_scroll_allowed {
             if let Some(tgt) = saved_tgt {
                 let diff = tgt - prev_off;
-                if diff.abs() > 1.2 {
-                    let dt = lyr_ui.ctx().input(|i| i.stable_dt).clamp(0.004, 0.05);
-                    let step = (dt * 7.5).clamp(0.08, 0.34);
-                    let next_off = (prev_off + diff * step).max(0.0);
+                if diff.abs() > 0.35 {
+                    let dt = lyr_ui.ctx().input(|i| i.stable_dt).clamp(0.001, 0.033);
+                    let k = 1.0 - (-dt * 9.0).exp();
+                    let next_off = (prev_off + diff * k).max(0.0);
                     sa = sa.vertical_scroll_offset(next_off);
                     lyr_ui.ctx().request_repaint();
+                } else if diff.abs() > 0.01 {
+                    sa = sa.vertical_scroll_offset(tgt.max(0.0));
                 }
             }
+        }
+
+        // Request smooth 60fps repaint ONLY while Karaoke is actively sweeping during playback
+        if *props.karaoke_lyrics && props.snap.is_playing && active_idx.is_some() {
+            lyr_ui.ctx().request_repaint();
         }
 
         let viewport_h = rect.height().max(200.0);
         let top_pad = viewport_h * 0.32;
         let bottom_pad = viewport_h * 0.48;
         let mut active_center_rel: Option<f32> = None;
+        let karaoke_on = *props.karaoke_lyrics;
 
         let out = sa.show(&mut lyr_ui, |ui| {
             let content_top = ui.cursor().top();
@@ -752,48 +983,95 @@ fn render_giant_lyrics_column(
                 let is_active = active_idx == Some(i);
                 let dist = active_idx.map_or(i.min(5), |a| a.abs_diff(i));
 
-                // Pure CPU Apple Music distance falloff (ZERO GPU blur shaders!)
-                let base_alpha: f32 = match dist {
-                    0 => 1.00,
-                    1 => 0.48,
-                    2 => 0.28,
-                    3 => 0.17,
-                    _ => 0.10,
-                };
-                let font_size: f32 = match dist {
-                    0 => 26.0,
-                    1 => 21.5,
-                    2 => 20.5,
-                    _ => 20.0,
-                };
-                let font = if is_active {
-                    bold(font_size)
-                } else {
-                    semibold(font_size)
-                };
-
                 let row_id = Id::new(("motly_lyr_row", lyr.track_id, i));
+                let act_t = ease_out_cubic(anim_bool(ui.ctx(), row_id.with("act"), is_active, 0.28));
                 let prev_hover = ui
                     .ctx()
                     .data(|d| d.get_temp::<bool>(row_id.with("prev_h")).unwrap_or(false));
                 let h = ease_out_cubic(anim_bool(ui.ctx(), row_id.with("h"), prev_hover, 0.14));
 
-                let alpha = (base_alpha + (0.88 - base_alpha) * h).clamp(0.08, 1.0);
+                // Constant 23pt layout font size across ALL rows => ZERO line-wrap jumps when advancing!
+                let base_alpha: f32 = match dist {
+                    0 => 0.44 + 0.56 * act_t,
+                    1 => 0.44,
+                    2 => 0.26,
+                    3 => 0.16,
+                    _ => 0.10,
+                };
+                let font = if is_active || act_t > 0.4 {
+                    bold(23.0)
+                } else {
+                    semibold(23.0)
+                };
+
+                let alpha = (base_alpha + (0.90 - base_alpha) * h).clamp(0.08, 1.0);
                 let col = with_alpha(Color32::WHITE, alpha);
                 let shaped = needs_arabic_layout(&line.text);
 
-                // Reserve a clean padded row so hover pill never clips text (exact Image 3 bar)
                 let avail_w = (ui.available_width() - 12.0).max(120.0);
                 let pill_pad_x = 12.0;
-                let pill_pad_y = 6.0;
+                let pill_pad_y = 7.0;
+                let text_max_w = (avail_w - pill_pad_x * 2.0).max(80.0);
                 let bg_slot = ui.painter().add(egui::Shape::Noop);
                 let row_top = ui.cursor().top();
 
-                let label_resp = ui
-                    .horizontal(|ui| {
+                let label_resp = if is_active && karaoke_on && !shaped {
+                    // ── Smooth 60fps Karaoke Progressive Fill (zero GPU blur, pure crisp clip!) ──
+                    let next_time = lyr.synced.get(i + 1).map(|n| n.time_secs);
+                    let progress = karaoke_line_progress(line, next_time, smooth_pos);
+                    let base_galley = ui.painter().layout(
+                        line.text.clone(),
+                        bold(23.0),
+                        with_alpha(Color32::WHITE, 0.34),
+                        text_max_w,
+                    );
+                    let bright_col = lerp_color(Color32::WHITE, props.accent, 0.12);
+                    let bright_galley = ui.painter().layout(
+                        line.text.clone(),
+                        bold(23.0),
+                        bright_col,
+                        text_max_w,
+                    );
+                    let row_h = base_galley.size().y + pill_pad_y * 2.0;
+                    let (r, resp) = ui.allocate_exact_size(vec2(avail_w, row_h), Sense::click());
+                    let text_pos = pos2(r.left() + pill_pad_x, r.top() + pill_pad_y);
+
+                    // Paint dim base text
+                    ui.painter()
+                        .galley(text_pos, base_galley, with_alpha(Color32::WHITE, 0.34));
+
+                    // Paint glowing filled portion smoothly row-by-row
+                    let total_w: f32 = bright_galley
+                        .rows
+                        .iter()
+                        .map(|row| row.rect().width().max(1.0))
+                        .sum();
+                    let mut remaining_px = total_w * progress;
+                    for row in &bright_galley.rows {
+                        let rr = row.rect();
+                        let rw = rr.width().max(1.0);
+                        if remaining_px <= 0.0 {
+                            break;
+                        }
+                        let fill_w = remaining_px.min(rw);
+                        let clip = Rect::from_min_max(
+                            pos2(text_pos.x + rr.left() - 2.0, text_pos.y + rr.top() - 2.0),
+                            pos2(
+                                text_pos.x + rr.left() + fill_w + 1.0,
+                                text_pos.y + rr.bottom() + 2.0,
+                            ),
+                        );
+                        ui.painter()
+                            .with_clip_rect(clip.intersect(ui.clip_rect()))
+                            .galley(text_pos, bright_galley.clone(), bright_col);
+                        remaining_px -= rw;
+                    }
+                    resp.on_hover_cursor(CursorIcon::PointingHand)
+                } else {
+                    ui.horizontal(|ui| {
                         ui.add_space(pill_pad_x);
                         ui.vertical(|ui| {
-                            ui.set_max_width((avail_w - pill_pad_x * 2.0).max(80.0));
+                            ui.set_max_width(text_max_w);
                             ui.add_space(pill_pad_y);
                             let r = ui
                                 .add(
@@ -808,7 +1086,8 @@ fn render_giant_lyrics_column(
                         })
                         .inner
                     })
-                    .inner;
+                    .inner
+                };
 
                 let row_bottom = ui.cursor().top();
                 let row_rect = Rect::from_min_max(
@@ -852,7 +1131,20 @@ fn render_giant_lyrics_column(
                     ui.ctx().data_mut(|d| d.insert_temp(manual_until_id, 0.0_f64));
                 }
 
-                ui.add_space(8.0);
+                ui.add_space(6.0);
+            }
+
+            if let Some(ref src) = lyr.source {
+                ui.add_space(18.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(12.0);
+                    let mode_tag = if karaoke_on { "Karaoke" } else { "Synced" };
+                    ui.label(
+                        egui::RichText::new(format!("{mode_tag} · {src}"))
+                            .font(regular(11.5))
+                            .color(with_alpha(Color32::WHITE, 0.34)),
+                    );
+                });
             }
 
             ui.add_space(bottom_pad);
@@ -888,6 +1180,14 @@ fn render_giant_lyrics_column(
                     .wrap()
                     .selectable(selectable),
                 );
+                if let Some(ref src) = lyr.source {
+                    ui.add_space(16.0);
+                    ui.label(
+                        egui::RichText::new(format!("Lyrics · {src}"))
+                            .font(regular(11.5))
+                            .color(with_alpha(Color32::WHITE, 0.34)),
+                    );
+                }
                 ui.add_space(48.0);
             });
     }

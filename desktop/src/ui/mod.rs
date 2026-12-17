@@ -2029,12 +2029,12 @@ impl NativeApp for MotlyApp {
         // Frameless 8-way resize edges
         handle_resize_edges(ctx, self.frameless);
 
-        // Animated slide-up Now Playing sheet progress (0.0 -> 1.0 over 260ms)
+        // Animated zoom-up Now Playing sheet progress (0.0 -> 1.0 over 320ms)
         let now_playing_t = ease_out_cubic(anim_bool(
             ctx,
             egui::Id::new("motly_np_sheet"),
             self.now_playing_open,
-            0.26,
+            0.32,
         ));
         let sheet_animating = now_playing_t > 0.01 && now_playing_t < 0.99;
 
@@ -2796,6 +2796,7 @@ impl NativeApp for MotlyApp {
         }
         if main_action.now_playing.volume_committed.is_some()
             || main_action.now_playing.time_mode_toggled
+            || main_action.now_playing.karaoke_toggled
         {
             self.save_config();
         }
