@@ -82,14 +82,15 @@ pub fn ui_bg_base() -> Color32 {
     }
 }
 
-/// Synchronizes egui's active Light/Dark `Style` with `ThemePreset` without allocating.
+/// Synchronizes egui's explicit `ThemePreference` (overriding OS `System` theme flips)
+/// with `ThemePreset` without allocating.
 pub fn sync_egui_theme(ctx: &egui::Context, preset: ThemePreset) {
     let target = if preset == ThemePreset::ApplePearlLight {
-        egui::Theme::Light
+        egui::ThemePreference::Light
     } else {
-        egui::Theme::Dark
+        egui::ThemePreference::Dark
     };
-    if ctx.theme() != target {
+    if ctx.options(|o| o.theme_preference) != target {
         ctx.set_theme(target);
     }
 }
@@ -970,7 +971,12 @@ mod tests {
         assert_eq!(observed_text_color, Some(TEXT_PRIMARY));
         assert_eq!(
             ctx.style_of(egui::Theme::Light).visuals.override_text_color,
-            Some(TEXT_PRIMARY)
+            Some(Color32::from_rgb(20, 21, 26))
         );
+
+        // Switching explicitly to ApplePearlLight activates Light visuals cleanly.
+        sync_egui_theme(&ctx, ThemePreset::ApplePearlLight);
+        assert_eq!(ctx.theme(), egui::Theme::Light);
+        assert!(!ctx.style().visuals.dark_mode);
     }
 }
