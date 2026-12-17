@@ -1754,7 +1754,7 @@ fn render_storage_tab(
     let lang = config.language;
     let s = tr(lang);
     let mb = cache_bytes as f64 / (1024.0 * 1024.0);
-    let limit_mb = f64::from(config.audio_cache_limit_mb.max(1));
+    let limit_mb = config.audio_cache_limit_mb.max(1) as f64;
     let frac = (mb / limit_mb).clamp(0.0, 1.0) as f32;
 
     // ── macOS System Settings Storage Meter Card ─────────────────────────────
