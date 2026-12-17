@@ -426,8 +426,8 @@ fn render_unified_wide_stage(
 
     // Meta + Scrubber + Transport smoothly glide with the album cover
     if open_t > 0.35 {
-        let mut y = art_rect.bottom() + egui::lerp(20.0_f32..=16.0_f32, split_t);
-        let title_sz = egui::lerp(19.0_f32..=17.5_f32, split_t);
+        let mut y = art_rect.bottom() + (20.0 - 4.0 * split_t);
+        let title_sz = 19.0 - 1.5 * split_t;
         let meta_rect = Rect::from_min_size(pos2(stage_cx - stage_col_w * 0.5, y), vec2(stage_col_w, 52.0));
         let mut meta_ui = ui.new_child(egui::UiBuilder::new().max_rect(meta_rect));
         meta_ui.vertical_centered(|ui| {
@@ -448,7 +448,7 @@ fn render_unified_wide_stage(
         let scrub_rect =
             Rect::from_min_size(pos2(stage_cx - stage_col_w * 0.5, y), vec2(stage_col_w, 34.0));
         paint_np_scrubber(ui, scrub_rect, track, props, action, split_t < 0.5);
-        y += egui::lerp(44.0_f32..=40.0_f32, split_t);
+        y += 44.0 - 4.0 * split_t;
 
         let trans_rect =
             Rect::from_min_size(pos2(stage_cx - stage_col_w * 0.5, y), vec2(stage_col_w, 44.0));
