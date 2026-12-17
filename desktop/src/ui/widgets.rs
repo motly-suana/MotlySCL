@@ -863,8 +863,7 @@ pub fn liquid_glass_card_frame<R>(
                         cr,
                         Stroke::new(1.25_f32, with_alpha(acc, 0.42 + 0.22 * hover_t)),
                         StrokeKind::Inside,
-                    )
-                    .into(),
+                    ),
                 );
             }
             return resp.inner;
