@@ -419,12 +419,7 @@ pub fn render_performance_tab(
     );
 
     // ── Card 4: Network & Background Modules (Light RAM Savings) ─────────────
-    let net_title = match lang {
-        Language::Vietnamese => "Tính năng mạng & nền (Giảm nhẹ 1–10 MB)",
-        Language::ChineseSimplified => "网络与后台模块（轻度省 1–10 MB）",
-        _ => "Network & Background Modules (Light 1–10 MB)",
-    };
-    section_card(ui, net_title, "", |ui| {
+    section_card(ui, s.perf_modules_card_title, s.perf_modules_card_sub, |ui| {
         badged_feature_switch_row(
             ui,
             action,

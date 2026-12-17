@@ -1599,13 +1599,16 @@ fn render_appearance_tab(
 
         card_divider(ui);
 
-        ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new(s.backdrop_title)
-                    .font(semibold(13.0))
-                    .color(ui_text_primary()),
-            );
-        });
+        ui.label(
+            egui::RichText::new(s.backdrop_title)
+                .font(semibold(13.0))
+                .color(ui_text_primary()),
+        );
+        ui.label(
+            egui::RichText::new(s.backdrop_sub)
+                .font(regular(11.5))
+                .color(ui_text_secondary()),
+        );
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
@@ -1679,7 +1682,7 @@ fn render_appearance_tab(
     });
 
     // ── 3. Layout Density, Window Chrome & Language ──────────────────────────
-    section_card(ui, s.density_title, "", |ui| {
+    section_card(ui, s.density_title, s.density_sub, |ui| {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.label(
@@ -1767,7 +1770,7 @@ fn render_storage_tab(
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let lim_lbl = if config.audio_cache_limit_mb >= 1024
-                    && config.audio_cache_limit_mb % 1024 == 0
+                    && config.audio_cache_limit_mb.is_multiple_of(1024)
                 {
                     format!("/ {} GB", config.audio_cache_limit_mb / 1024)
                 } else {
@@ -1812,7 +1815,7 @@ fn render_storage_tab(
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
             for &limit in CACHE_LIMIT_PRESETS_MB {
-                let lbl = if limit >= 1024 && limit % 1024 == 0 {
+                let lbl = if limit >= 1024 && limit.is_multiple_of(1024) {
                     format!("{} GB", limit / 1024)
                 } else {
                     format!("{limit} MB")
