@@ -26,8 +26,8 @@ use crate::ui::widgets::{
 };
 use crate::updater::UpdateInfo;
 
-pub const SIDEBAR_FULL_W: f32 = 244.0;
-pub const SIDEBAR_RAIL_W: f32 = 76.0;
+pub const SIDEBAR_FULL_W: f32 = 256.0;
+pub const SIDEBAR_RAIL_W: f32 = 74.0;
 pub const SIDEBAR_OUTER_INSET: f32 = 12.0;
 
 /// Returns the current animated width of the floating sidebar island.
@@ -56,6 +56,7 @@ pub struct SidebarProps<'a> {
     pub accent: Color32,
     pub dominant_tint: Color32,
     pub opacity_mul: f32,
+    pub overlay_tracks: bool,
     pub frameless: bool,
     pub enable_discover: bool,
     pub enable_following_feed: bool,
@@ -102,7 +103,8 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
         ),
     );
 
-    // Floating Apple HIG macOS Tahoe Sidebar Island on Order::Middle (paints AFTER full-bleed content).
+    // Floating Apple HIG macOS Tahoe Sidebar Island on Order::Middle (paints AFTER full-bleed content
+    // so horizontal Discover covers & track rows visibly blur and refract directly beneath the glass).
     egui::Area::new(Id::new("motly_sidebar"))
         .order(egui::Order::Middle)
         .fixed_pos(glass_rect.min)
@@ -112,12 +114,12 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
             ui.set_max_size(glass_rect.size());
             let _ = ui.allocate_exact_size(glass_rect.size(), Sense::hover());
 
-            let base_a = (156.0 * panel_alpha).round() as u8;
+            let base_a = (158.0 * panel_alpha).round() as u8;
             let unclipped = ui.painter().with_clip_rect(screen);
             paint_floating_glass_panel(
                 &unclipped,
                 glass_rect,
-                22,
+                24,
                 base_a,
                 props.dominant_tint,
                 panel_alpha > 0.25,
@@ -852,6 +854,26 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
                 }
             }
         });
+
+    // In track-list overlay mode, clicking outside the expanded glass sidebar folds it smoothly back to the icon rail.
+    if props.overlay_tracks
+        && !*props.collapsed
+        && !action.collapsed_changed
+        && panel_alpha > 0.5
+        && !egui::Popup::is_any_open(ctx)
+    {
+        let dock_top = screen.bottom() - crate::ui::player_bar::PLAYER_BAR_HEIGHT - 12.0;
+        let clicked_outside = ctx.input(|i| {
+            i.pointer.primary_pressed()
+                && i.pointer
+                    .interact_pos()
+                    .is_some_and(|p| !glass_rect.contains(p) && p.y < dock_top)
+        });
+        if clicked_outside {
+            *props.collapsed = true;
+            action.collapsed_changed = true;
+        }
+    }
 
     action
 }

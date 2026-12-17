@@ -731,8 +731,34 @@ pub fn liquid_glass_card_shapes(
     shapes
 }
 
-/// Paints a sleek rounded Liquid Glass card (`Settings` blocks, dialogs, queue dock)
-/// with smooth hover elevation and clean uniform border.
+fn content_glass_spec(
+    ctx: &egui::Context,
+    rect: Rect,
+    radius_pts: f32,
+    hover_t: f32,
+    accent: Option<Color32>,
+) -> crate::ui::glass_gl::GlassSurfaceSpec {
+    let pointer = ctx.input(|i| i.pointer.latest_pos());
+    let hover_intensity = if pointer.is_some_and(|p| rect.expand(40.0).contains(p)) {
+        (0.62 + 0.30 * hover_t).min(0.95)
+    } else {
+        0.20 + 0.16 * hover_t
+    };
+    let tint = accent.unwrap_or_else(crate::ui::theme::current_dominant_tint);
+    crate::ui::glass_gl::GlassSurfaceSpec::for_surface(
+        crate::ui::glass_gl::GlassVariant::ContentCard,
+        crate::ui::glass_gl::GlassPass::Content,
+        radius_pts,
+        1.0,
+        tint,
+        pointer,
+        hover_intensity,
+    )
+}
+
+/// Paints a sleek rounded Liquid Glass card (`Settings` blocks, Wave cards, Hero banners, queue dock)
+/// using Real OpenGL Liquid Glass (`GlassPass::Content`) when a glass theme is active, with crisp
+/// automatic fallback to 2D glass/flat cards on non-glass themes or disabled shader.
 pub fn paint_liquid_glass_card(
     painter: &Painter,
     rect: Rect,
@@ -740,13 +766,52 @@ pub fn paint_liquid_glass_card(
     hover_t: f32,
     accent: Option<Color32>,
 ) {
+    if !rect.is_positive() {
+        return;
+    }
+    let theme = crate::ui::theme::active_theme();
+    let effects = crate::ui::theme::backdrop_effects_enabled();
+    let eff_radius = effective_panel_radius(theme, effects, radius);
+    let cr = CornerRadius::same(eff_radius);
+    let r = eff_radius as f32;
+
+    if crate::ui::glass_gl::should_use_shader() {
+        let light = crate::ui::theme::is_light_theme();
+        if effects {
+            soft_shadow(
+                painter,
+                rect,
+                r,
+                if light { 16.0 } else { 20.0 },
+                if light {
+                    0.09 + 0.05 * hover_t
+                } else {
+                    0.24 + 0.10 * hover_t
+                },
+            );
+        }
+        let spec = content_glass_spec(painter.ctx(), rect, r, hover_t, accent);
+        if crate::ui::glass_gl::paint_glass_surface(painter, rect, spec) {
+            if let Some(acc) = accent {
+                painter.rect_stroke(
+                    rect,
+                    cr,
+                    Stroke::new(1.25_f32, with_alpha(acc, 0.44 + 0.24 * hover_t)),
+                    StrokeKind::Inside,
+                );
+            }
+            return;
+        }
+    }
+
     for shape in liquid_glass_card_shapes(rect, radius, hover_t, accent) {
         painter.add(shape);
     }
 }
 
-/// Wraps arbitrary content inside a properly measured Liquid Glass card (`Shape::Noop` slot
-/// filled with exact measured `resp.response.rect` after layout so tall cards never stretch or overlap).
+/// Wraps arbitrary content inside a properly measured Liquid Glass card (`Shape::Noop` slots
+/// filled with exact measured `resp.response.rect` after layout so tall cards never stretch or overlap
+/// and `Shape::Callback` sits directly in the painter list, never wrapped inside `Shape::Vec`).
 pub fn liquid_glass_card_frame<R>(
     ui: &mut Ui,
     radius: u8,
@@ -755,7 +820,9 @@ pub fn liquid_glass_card_frame<R>(
     margin: i8,
     add_contents: impl FnOnce(&mut Ui) -> R,
 ) -> R {
-    let bg_idx = ui.painter().add(Shape::Noop);
+    let shadow_slot = ui.painter().add(Shape::Noop);
+    let glass_slot = ui.painter().add(Shape::Noop);
+    let accent_slot = ui.painter().add(Shape::Noop);
     let resp = egui::Frame::NONE
         .fill(Color32::TRANSPARENT)
         .inner_margin(egui::Margin::same(margin))
@@ -764,8 +831,48 @@ pub fn liquid_glass_card_frame<R>(
             add_contents(ui)
         });
     let card_rect = resp.response.rect;
+    if !card_rect.is_positive() {
+        return resp.inner;
+    }
+
+    let theme = crate::ui::theme::active_theme();
+    let effects = crate::ui::theme::backdrop_effects_enabled();
+    let eff_radius = effective_panel_radius(theme, effects, radius);
+    let cr = CornerRadius::same(eff_radius);
+    let r = eff_radius as f32;
+
+    if crate::ui::glass_gl::should_use_shader() {
+        let light = crate::ui::theme::is_light_theme();
+        if effects {
+            let drop = egui::epaint::Shadow {
+                offset: [0, 5],
+                blur: if light { 16 } else { 20 },
+                spread: 0,
+                color: shade(if light { 0.10 } else { 0.28 }),
+            };
+            ui.painter().set(shadow_slot, Shape::from(drop.as_shape(card_rect, cr)));
+        }
+        let spec = content_glass_spec(ui.ctx(), card_rect, r, hover_t, accent);
+        if let Some(cb_shape) = crate::ui::glass_gl::glass_surface_shape(card_rect, spec) {
+            ui.painter().set(glass_slot, cb_shape);
+            if let Some(acc) = accent {
+                ui.painter().set(
+                    accent_slot,
+                    egui::epaint::RectShape::stroke(
+                        card_rect,
+                        cr,
+                        Stroke::new(1.25_f32, with_alpha(acc, 0.42 + 0.22 * hover_t)),
+                        StrokeKind::Inside,
+                    )
+                    .into(),
+                );
+            }
+            return resp.inner;
+        }
+    }
+
     let shapes = liquid_glass_card_shapes(card_rect, radius, hover_t, accent);
-    ui.painter().set(bg_idx, Shape::Vec(shapes));
+    ui.painter().set(glass_slot, Shape::Vec(shapes));
     resp.inner
 }
 

@@ -24,14 +24,20 @@ use crate::i18n::{
 };
 use crate::models::{LoginBrowserTab, SettingsTab, User};
 use crate::presence::discord::DEFAULT_DISCORD_APP_ID;
-use crate::ui::icons::{paint_brand_mark, paint_lucide, LUCIDE_REFRESH, LUCIDE_SPEAKER};
+use crate::ui::icons::{
+    paint_brand_mark, paint_lucide, LUCIDE_AUDIO_LINES, LUCIDE_CHECK, LUCIDE_COMPASS,
+    LUCIDE_LAYOUT_GRID, LUCIDE_PLAYLISTS, LUCIDE_REFRESH, LUCIDE_SLIDERS, LUCIDE_SPEAKER,
+    LUCIDE_USER,
+};
 use crate::ui::login_view::{render_account_login_card, LoginViewProps};
 use crate::ui::performance_view::render_performance_tab;
 use crate::ui::theme::{
-    bold, glass, regular, semibold, with_alpha, ACCENT, ui_text_muted, ui_text_primary, ui_text_secondary,
+    anim_bool, bold, ease_out_cubic, glass, is_light_theme, lerp_color, regular, semibold,
+    ui_text_muted, ui_text_primary, ui_text_secondary, with_alpha, ACCENT,
 };
 use crate::ui::widgets::{
-    card_divider, chip_toggle, liquid_glass_card_frame, pill_button, toggle_switch,
+    card_divider, chip_toggle, liquid_glass_card_frame, paint_luminous_tab_pill, pill_button,
+    toggle_switch,
 };
 use crate::updater::{InstallChannel, UpdateInfo};
 
@@ -109,175 +115,270 @@ pub fn render_settings_view(ui: &mut Ui, props: SettingsViewProps<'_>) -> Settin
     let lang = props.config.language;
     let s = tr(lang);
 
-    ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        ui.label(
-            egui::RichText::new(s.settings_title)
-                .font(bold(24.0))
-                .color(ui_text_primary()),
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            egui::ComboBox::from_id_salt("settings_lang_quick")
-                .selected_text(
-                    egui::RichText::new(props.config.language.native_name())
-                        .font(semibold(12.5))
-                        .color(ui_text_primary()),
-                )
-                .width(126.0)
-                .show_ui(ui, |ui| {
-                    for option in Language::ALL {
-                        if ui
-                            .selectable_label(props.config.language == option, option.native_name())
-                            .clicked()
-                            && props.config.language != option
-                        {
-                            props.config.language = option;
-                            action.config_changed = true;
-                            action.language_changed = true;
-                        }
-                    }
-                });
-        });
-    });
-    ui.add_space(12.0);
-
     if *props.active_tab == SettingsTab::Equalizer && !props.config.enable_eq {
         *props.active_tab = SettingsTab::Audio;
     }
 
-    // ── Section Tabs ─────────────────────────────────────────────────────────
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-        let mut tabs = Vec::with_capacity(7);
-        tabs.push((SettingsTab::Audio, s.tab_audio));
-        if props.config.enable_eq {
-            tabs.push((SettingsTab::Equalizer, s.tab_equalizer));
+    let avail_w = ui.available_width().max(320.0);
+    let col_w = avail_w.min(860.0);
+    let side_pad = ((avail_w - col_w) * 0.5).max(0.0);
+
+    // ── Centered Apple System Settings Header + Segmented Icon Tab Bar ───────
+    ui.horizontal(|ui| {
+        if side_pad > 0.5 {
+            ui.add_space(side_pad);
         }
-        tabs.push((SettingsTab::Appearance, s.tab_appearance));
-        tabs.push((SettingsTab::Performance, s.tab_performance));
-        tabs.push((SettingsTab::Storage, s.tab_storage));
-        tabs.push((SettingsTab::Account, s.tab_account));
-        tabs.push((SettingsTab::About, s.tab_about));
-        for (tab, label) in tabs {
-            if chip_toggle(ui, label, *props.active_tab == tab, props.accent).clicked() {
-                *props.active_tab = tab;
-                if tab == SettingsTab::Audio {
-                    action.refresh_devices = true;
-                } else if tab == SettingsTab::Storage {
-                    action.refresh_cache_stats = true;
-                }
+        ui.vertical(|ui| {
+            ui.set_width(col_w);
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(s.settings_title)
+                        .font(bold(28.0))
+                        .color(ui_text_primary()),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    egui::ComboBox::from_id_salt("settings_lang_quick")
+                        .selected_text(
+                            egui::RichText::new(props.config.language.native_name())
+                                .font(semibold(12.5))
+                                .color(ui_text_primary()),
+                        )
+                        .width(130.0)
+                        .show_ui(ui, |ui| {
+                            for option in Language::ALL {
+                                if ui
+                                    .selectable_label(
+                                        props.config.language == option,
+                                        option.native_name(),
+                                    )
+                                    .clicked()
+                                    && props.config.language != option
+                                {
+                                    props.config.language = option;
+                                    action.config_changed = true;
+                                    action.language_changed = true;
+                                }
+                            }
+                        });
+                });
+            });
+            ui.add_space(12.0);
+
+            // Apple-style Segmented Glass Tab Strip with Lucide icons
+            let mut tabs: Vec<(SettingsTab, &str, &'static str)> = Vec::with_capacity(7);
+            tabs.push((SettingsTab::Audio, s.tab_audio, LUCIDE_SPEAKER));
+            if props.config.enable_eq {
+                tabs.push((SettingsTab::Equalizer, s.tab_equalizer, LUCIDE_AUDIO_LINES));
             }
-        }
+            tabs.push((SettingsTab::Appearance, s.tab_appearance, LUCIDE_LAYOUT_GRID));
+            tabs.push((SettingsTab::Performance, s.tab_performance, LUCIDE_SLIDERS));
+            tabs.push((SettingsTab::Storage, s.tab_storage, LUCIDE_PLAYLISTS));
+            tabs.push((SettingsTab::Account, s.tab_account, LUCIDE_USER));
+            tabs.push((SettingsTab::About, s.tab_about, LUCIDE_COMPASS));
+
+            let strip_bg = if is_light_theme() {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 172)
+            } else {
+                glass(0.065)
+            };
+            let strip_border = if is_light_theme() {
+                Color32::from_rgba_unmultiplied(18, 22, 34, 22)
+            } else {
+                glass(0.13)
+            };
+            egui::Frame::NONE
+                .fill(strip_bg)
+                .stroke(Stroke::new(1.0_f32, strip_border))
+                .corner_radius(CornerRadius::same(16))
+                .inner_margin(egui::Margin::symmetric(6, 5))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                        for (tab, label, icon_path) in tabs {
+                            let active = *props.active_tab == tab;
+                            if settings_nav_tab(ui, label, icon_path, active, props.accent) {
+                                *props.active_tab = tab;
+                                if tab == SettingsTab::Audio {
+                                    action.refresh_devices = true;
+                                } else if tab == SettingsTab::Storage {
+                                    action.refresh_cache_stats = true;
+                                }
+                            }
+                        }
+                    });
+                });
+        });
     });
 
-    ui.add_space(14.0);
+    ui.add_space(16.0);
 
     ScrollArea::vertical()
         .id_salt(("motly_settings_scroll", *props.active_tab as u8))
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            let max_w = ui.available_width().min(780.0);
-            ui.set_max_width(max_w);
+            ui.horizontal(|ui| {
+                if side_pad > 0.5 {
+                    ui.add_space(side_pad);
+                }
+                ui.vertical(|ui| {
+                    ui.set_width(col_w);
 
-            match *props.active_tab {
-                SettingsTab::Audio => render_audio_tab(
-                    ui,
-                    &mut action,
-                    props.config,
-                    props.output_devices,
-                    props.accent,
-                ),
-                SettingsTab::Equalizer => {
-                    if props.config.enable_eq {
-                        render_equalizer_tab(
+                    match *props.active_tab {
+                        SettingsTab::Audio => render_audio_tab(
                             ui,
                             &mut action,
                             props.config,
-                            props.eq_preset_name,
+                            props.output_devices,
                             props.accent,
-                        )
+                        ),
+                        SettingsTab::Equalizer => {
+                            if props.config.enable_eq {
+                                render_equalizer_tab(
+                                    ui,
+                                    &mut action,
+                                    props.config,
+                                    props.eq_preset_name,
+                                    props.accent,
+                                )
+                            }
+                        }
+                        SettingsTab::Appearance => {
+                            render_appearance_tab(ui, &mut action, props.config, props.accent)
+                        }
+                        SettingsTab::Performance => {
+                            render_performance_tab(ui, &mut action, props.config, props.accent)
+                        }
+                        SettingsTab::Storage => render_storage_tab(
+                            ui,
+                            &mut action,
+                            props.config,
+                            props.cache_bytes,
+                            props.cache_tracks,
+                            props.cache_path,
+                            props.accent,
+                        ),
+                        SettingsTab::Account => render_account_tab(
+                            ui,
+                            &mut action,
+                            props.config,
+                            props.browser_tab,
+                            props.show_token,
+                            props.user,
+                            props.token_input,
+                            props.auth_busy,
+                            props.auth_error,
+                            props.oauth_waiting_url,
+                            props.oauth_waiting_host,
+                            props.has_session_auth,
+                            props.web_boost_input,
+                            props.web_boost_busy,
+                            props.web_boost_error,
+                            props.discord_id_input,
+                            props.accent,
+                            props.time,
+                        ),
+                        SettingsTab::About => render_about_tab(
+                            ui,
+                            &mut action,
+                            props.config,
+                            props.cfg_path,
+                            props.cache_path,
+                            props.crash_log_path,
+                            props.available_update,
+                            props.install_channel,
+                            props.update_check_busy,
+                            props.update_status_msg,
+                            props.accent,
+                        ),
                     }
-                }
-                SettingsTab::Appearance => {
-                    render_appearance_tab(ui, &mut action, props.config, props.accent)
-                }
-                SettingsTab::Performance => {
-                    render_performance_tab(ui, &mut action, props.config, props.accent)
-                }
-                SettingsTab::Storage => render_storage_tab(
-                    ui,
-                    &mut action,
-                    props.config,
-                    props.cache_bytes,
-                    props.cache_tracks,
-                    props.cache_path,
-                    props.accent,
-                ),
-                SettingsTab::Account => render_account_tab(
-                    ui,
-                    &mut action,
-                    props.config,
-                    props.browser_tab,
-                    props.show_token,
-                    props.user,
-                    props.token_input,
-                    props.auth_busy,
-                    props.auth_error,
-                    props.oauth_waiting_url,
-                    props.oauth_waiting_host,
-                    props.has_session_auth,
-                    props.web_boost_input,
-                    props.web_boost_busy,
-                    props.web_boost_error,
-                    props.discord_id_input,
-                    props.accent,
-                    props.time,
-                ),
-                SettingsTab::About => render_about_tab(
-                    ui,
-                    &mut action,
-                    props.config,
-                    props.cfg_path,
-                    props.cache_path,
-                    props.crash_log_path,
-                    props.available_update,
-                    props.install_channel,
-                    props.update_check_busy,
-                    props.update_status_msg,
-                    props.accent,
-                ),
-            }
-            ui.add_space(crate::ui::player_bar::FLOATING_BAR_CLEARANCE);
+                    ui.add_space(crate::ui::player_bar::FLOATING_BAR_CLEARANCE);
+                });
+            });
         });
 
     action
 }
 
+fn settings_nav_tab(
+    ui: &mut Ui,
+    label: &str,
+    icon_path: &'static str,
+    active: bool,
+    accent: Color32,
+) -> bool {
+    let font = if active { semibold(12.5) } else { regular(12.5) };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, ui_text_primary());
+    let size = vec2(galley.size().x + 40.0, 32.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    let h = ease_out_cubic(anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12));
+
+    if active {
+        paint_luminous_tab_pill(ui.painter(), rect, 12, accent, 1.0, false);
+    } else if h > 0.01 {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(12), glass(0.08 * h));
+    }
+
+    let icon_col = if active {
+        accent
+    } else {
+        lerp_color(ui_text_secondary(), ui_text_primary(), h)
+    };
+    let text_col = if active {
+        ui_text_primary()
+    } else {
+        lerp_color(ui_text_secondary(), ui_text_primary(), h)
+    };
+    paint_lucide(
+        ui.ctx(),
+        ui.painter(),
+        icon_path,
+        pos2(rect.left() + 16.0, rect.center().y),
+        14.0,
+        icon_col,
+    );
+    ui.painter().galley(
+        pos2(rect.left() + 29.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        text_col,
+    );
+    resp.clicked()
+}
+
 pub fn section_card(ui: &mut Ui, title: &str, subtitle: &str, add_contents: impl FnOnce(&mut Ui)) {
-    liquid_glass_card_frame(ui, 16, 0.14, None, 18, |ui| {
-        ui.set_width(ui.available_width());
-        if !title.is_empty() {
-            ui.label(
-                egui::RichText::new(title)
-                    .font(semibold(15.5))
-                    .color(ui_text_primary()),
-            );
-            if !subtitle.is_empty() {
-                ui.add_space(2.0);
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(subtitle)
-                            .font(regular(12.5))
-                            .color(ui_text_secondary()),
-                    )
-                    .wrap(),
+    if !title.is_empty() {
+        ui.horizontal(|ui| {
+            ui.add_space(6.0);
+            ui.vertical(|ui| {
+                ui.label(
+                    egui::RichText::new(title)
+                        .font(semibold(14.5))
+                        .color(ui_text_primary()),
                 );
-            }
-            ui.add_space(12.0);
-        }
+                if !subtitle.is_empty() {
+                    ui.add_space(1.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(subtitle)
+                                .font(regular(12.0))
+                                .color(ui_text_muted()),
+                        )
+                        .wrap(),
+                    );
+                }
+            });
+        });
+        ui.add_space(7.0);
+    }
+    liquid_glass_card_frame(ui, 18, 0.14, None, 18, |ui| {
+        ui.set_width(ui.available_width());
         add_contents(ui);
     });
-    ui.add_space(14.0);
+    ui.add_space(16.0);
 }
 
 pub fn render_gpu_fallback_hint(ui: &mut Ui, text: &str) {
@@ -302,22 +403,55 @@ pub fn setting_toggle_row(
     value: &mut bool,
     accent: Color32,
 ) -> bool {
+    setting_toggle_row_badged(ui, id_salt, title, subtitle, None, value, accent)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn setting_toggle_row_badged(
+    ui: &mut Ui,
+    id_salt: &str,
+    title: &str,
+    subtitle: &str,
+    impact_badge: Option<(&str, Color32)>,
+    value: &mut bool,
+    accent: Color32,
+) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
         let text_w = (ui.available_width() - 62.0).max(120.0);
         ui.vertical(|ui| {
             ui.set_max_width(text_w);
             ui.set_min_width(text_w.min(ui.available_width()));
-            ui.add(
-                egui::Label::new(
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                ui.label(
                     egui::RichText::new(title)
                         .font(semibold(13.5))
                         .color(ui_text_primary()),
-                )
-                .wrap(),
-            );
+                );
+                if let Some((badge_txt, badge_col)) = impact_badge {
+                    let g = ui
+                        .painter()
+                        .layout_no_wrap(badge_txt.to_string(), semibold(10.5), badge_col);
+                    let (br, _) =
+                        ui.allocate_exact_size(vec2(g.size().x + 14.0, 19.0), Sense::hover());
+                    ui.painter().rect_filled(
+                        br,
+                        CornerRadius::same(10),
+                        with_alpha(badge_col, 0.14),
+                    );
+                    ui.painter().rect_stroke(
+                        br,
+                        CornerRadius::same(10),
+                        Stroke::new(1.0_f32, with_alpha(badge_col, 0.30)),
+                        StrokeKind::Inside,
+                    );
+                    ui.painter()
+                        .galley(br.center() - g.size() * 0.5, g, badge_col);
+                }
+            });
             if !subtitle.is_empty() {
-                ui.add_space(2.0);
+                ui.add_space(3.0);
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(subtitle)
@@ -1022,29 +1156,42 @@ fn render_appearance_tab(
         ),
     };
     section_card(ui, theme_title, theme_sub, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-            for preset in ThemePreset::ALL {
-                if chip_toggle(
-                    ui,
-                    preset.label(lang),
-                    config.theme_preset == preset,
-                    accent,
-                )
-                .clicked()
-                {
-                    config.theme_preset = preset;
-                    if preset == ThemePreset::OledBlack {
-                        config.backdrop_style = BackdropStyle::Oled;
-                    } else if preset == ThemePreset::DeezerDark
-                        && config.backdrop_style == BackdropStyle::Oled
-                    {
-                        config.backdrop_style = BackdropStyle::SolidDark;
+        let gap = 10.0;
+        let avail = ui.available_width().max(240.0);
+        let cols: usize = if avail >= 640.0 {
+            3
+        } else if avail >= 400.0 {
+            2
+        } else {
+            1
+        };
+        let card_w = ((avail - gap * (cols.saturating_sub(1)) as f32) / cols as f32).max(180.0);
+        for chunk in ThemePreset::ALL.chunks(cols) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for &preset in chunk {
+                    if theme_swatch_card(
+                        ui,
+                        preset,
+                        config.theme_preset == preset,
+                        card_w,
+                        accent,
+                        lang,
+                    ) {
+                        config.theme_preset = preset;
+                        if preset == ThemePreset::OledBlack {
+                            config.backdrop_style = BackdropStyle::Oled;
+                        } else if preset == ThemePreset::DeezerDark
+                            && config.backdrop_style == BackdropStyle::Oled
+                        {
+                            config.backdrop_style = BackdropStyle::SolidDark;
+                        }
+                        action.config_changed = true;
                     }
-                    action.config_changed = true;
                 }
-            }
-        });
+            });
+            ui.add_space(gap);
+        }
 
         card_divider(ui);
 
@@ -1535,4 +1682,165 @@ fn render_about_tab(
                 .color(ui_text_muted()),
         );
     });
+}
+
+fn theme_swatch_card(
+    ui: &mut Ui,
+    preset: ThemePreset,
+    selected: bool,
+    width: f32,
+    accent: Color32,
+    lang: Language,
+) -> bool {
+    let card_h = 68.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, card_h), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    let h = ease_out_cubic(anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12));
+
+    let light_ui = is_light_theme();
+    let fill = if selected {
+        with_alpha(accent, if light_ui { 0.12 } else { 0.18 })
+    } else if light_ui {
+        Color32::from_rgba_unmultiplied(255, 255, 255, (150.0 + 55.0 * h) as u8)
+    } else {
+        glass(0.05 + 0.05 * h)
+    };
+    let border = if selected {
+        with_alpha(accent, 0.80)
+    } else if light_ui {
+        Color32::from_rgba_unmultiplied(18, 22, 34, (22.0 + 22.0 * h) as u8)
+    } else {
+        glass(0.11 + 0.08 * h)
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(14), fill);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(14),
+        Stroke::new(if selected { 1.5_f32 } else { 1.0_f32 }, border),
+        StrokeKind::Inside,
+    );
+
+    // Mini window preview swatch (canvas + floating sidebar + accent pill)
+    let (bg_c, sb_c, dot_c, is_glass) = match preset {
+        ThemePreset::ApplePearlLight => (
+            Color32::from_rgb(234, 236, 242),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 225),
+            Color32::from_rgb(250, 45, 72),
+            true,
+        ),
+        ThemePreset::AppleMusicDark => (
+            Color32::from_rgb(18, 16, 24),
+            Color32::from_rgba_unmultiplied(46, 40, 56, 210),
+            Color32::from_rgb(250, 45, 72),
+            true,
+        ),
+        ThemePreset::LiquidGlass => (
+            Color32::from_rgb(14, 17, 30),
+            Color32::from_rgba_unmultiplied(42, 48, 76, 195),
+            ACCENT,
+            true,
+        ),
+        ThemePreset::MidnightBlue => (
+            Color32::from_rgb(10, 18, 38),
+            Color32::from_rgba_unmultiplied(28, 44, 82, 200),
+            Color32::from_rgb(56, 189, 248),
+            true,
+        ),
+        ThemePreset::RosePine => (
+            Color32::from_rgb(25, 23, 36),
+            Color32::from_rgba_unmultiplied(48, 42, 68, 205),
+            Color32::from_rgb(235, 111, 146),
+            true,
+        ),
+        ThemePreset::DeezerDark => (
+            Color32::from_rgb(15, 12, 20),
+            Color32::from_rgb(32, 26, 44),
+            Color32::from_rgb(162, 56, 255),
+            false,
+        ),
+        ThemePreset::OledBlack => (
+            Color32::BLACK,
+            Color32::from_rgb(16, 16, 20),
+            ACCENT,
+            false,
+        ),
+        ThemePreset::NordDark => (
+            Color32::from_rgb(36, 41, 51),
+            Color32::from_rgb(52, 60, 74),
+            Color32::from_rgb(136, 192, 208),
+            false,
+        ),
+        ThemePreset::FlatMinimal => (
+            Color32::from_rgb(22, 24, 31),
+            Color32::from_rgb(32, 35, 44),
+            ACCENT,
+            false,
+        ),
+    };
+
+    let sw = Rect::from_min_size(pos2(rect.left() + 11.0, rect.center().y - 21.0), vec2(46.0, 42.0));
+    ui.painter().rect_filled(sw, CornerRadius::same(9), bg_c);
+    // Mini floating sidebar inside preview swatch
+    let mini_sb = Rect::from_min_size(pos2(sw.left() + 4.0, sw.top() + 4.0), vec2(13.0, 34.0));
+    ui.painter()
+        .rect_filled(mini_sb, CornerRadius::same(4), sb_c);
+    // Mini accent card + floating player pill inside preview swatch
+    ui.painter().rect_filled(
+        Rect::from_min_size(pos2(sw.left() + 20.0, sw.top() + 6.0), vec2(21.0, 14.0)),
+        CornerRadius::same(4),
+        with_alpha(dot_c, 0.85),
+    );
+    ui.painter().rect_filled(
+        Rect::from_min_size(pos2(sw.left() + 20.0, sw.bottom() - 10.0), vec2(21.0, 6.0)),
+        CornerRadius::same(3),
+        sb_c,
+    );
+    ui.painter().rect_stroke(
+        sw,
+        CornerRadius::same(9),
+        Stroke::new(1.0_f32, glass(0.22)),
+        StrokeKind::Inside,
+    );
+
+    let tx = sw.right() + 10.0;
+    let tw = (rect.right() - tx - 28.0).max(40.0);
+    crate::ui::widgets::text_elided(
+        ui,
+        pos2(tx, rect.center().y - 16.0),
+        preset.label(lang),
+        semibold(13.0),
+        ui_text_primary(),
+        tw,
+    );
+
+    let kind_lbl = if is_glass {
+        "Liquid Glass · GLSL"
+    } else if preset == ThemePreset::OledBlack {
+        "OLED · 0 GPU Glass"
+    } else {
+        "2D Crisp · Ultra-Light"
+    };
+    crate::ui::widgets::text_elided(
+        ui,
+        pos2(tx, rect.center().y + 3.0),
+        kind_lbl,
+        regular(11.0),
+        if is_glass { accent } else { ui_text_muted() },
+        tw,
+    );
+
+    if selected {
+        let chk_c = pos2(rect.right() - 16.0, rect.center().y);
+        ui.painter().circle_filled(chk_c, 9.0, accent);
+        paint_lucide(
+            ui.ctx(),
+            ui.painter(),
+            LUCIDE_CHECK,
+            chk_c,
+            10.5,
+            Color32::WHITE,
+        );
+    }
+
+    resp.clicked()
 }

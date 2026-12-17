@@ -128,21 +128,26 @@ pub fn destroy_all(gl: &glow::Context) {
 }
 
 /// Render layer pass used to schedule backdrop capture in the exact right order:
-/// - `Middle`: floating Sidebar, Player Bar capsule, Top Search/Action pills (captures Content Layer)
-/// - `Foreground`: floating Popovers, Queue Drawer, Modals (re-captures Content + Middle bars)
+/// - `Content`: Liquid Glass content cards (Wave track cards, Daily Mix Hero, Settings cards;
+///   captures the live DynamicBackdrop plasma/gradient once per frame)
+/// - `Middle`: floating Player Bar capsule and docked Sidebar (captures Content Layer)
+/// - `Foreground`: floating Overlay Sidebar, Queue Drawer, Popovers, Modals (re-captures Content + Middle)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GlassPass {
+    Content,
     Middle,
     Foreground,
 }
 
 /// Apple HIG Liquid Glass material variants (`materials.md › Liquid Glass`):
 /// - `ClearCapsule`: high-clarity optical crystal floating over rich scrolling album art (Player Bar)
-/// - `RegularPanel`: balanced frosted vibrancy for text-heavy floating panels (Sidebar, Popovers, Modals)
+/// - `RegularPanel`: balanced frosted vibrancy for text-heavy floating panels (Sidebar, Popovers, Drawers)
+/// - `ContentCard`: smooth frosted glass for Wave cards, Settings groups, and Hero banners when glass theme is active
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GlassVariant {
     ClearCapsule,
     RegularPanel,
+    ContentCard,
 }
 
 /// Computed offscreen FBO dimensions for a given physical screen size.
@@ -287,12 +292,14 @@ impl GlassSurfaceSpec {
                 // Soft pearlescent frosted sidebar & popovers letting warm art glow underneath.
                 GlassVariant::RegularPanel => {
                     let base_tint = if pass == GlassPass::Foreground {
-                        0.66
+                        0.62
                     } else {
-                        0.50
+                        0.48
                     };
-                    (17.0, 0.68, base_tint, 1.30, 0.0, 0.008, 1.6, 1.05)
+                    (19.0, 0.70, base_tint, 1.32, 0.0, 0.010, 1.8, 1.08)
                 }
+                // Luminous frosted studio glass for Wave track cards, Hero banner & Settings cards.
+                GlassVariant::ContentCard => (15.0, 0.74, 0.68, 1.24, 0.0, 0.007, 1.25, 0.92),
             }
         } else {
             match variant {
@@ -301,12 +308,14 @@ impl GlassSurfaceSpec {
                 // Balanced regular Liquid Glass for text-heavy Sidebar, Popovers, and Drawers.
                 GlassVariant::RegularPanel => {
                     let base_tint = if pass == GlassPass::Foreground {
-                        0.32
+                        0.30
                     } else {
-                        0.23
+                        0.22
                     };
-                    (17.0, 0.62, base_tint, 1.34, 0.24, 0.008, 1.7, 1.04)
+                    (19.0, 0.64, base_tint, 1.36, 0.24, 0.010, 1.9, 1.08)
                 }
+                // Sleek optical glass for Wave cards, Daily Mix Hero & Settings cards over live plasma.
+                GlassVariant::ContentCard => (15.0, 0.68, 0.28, 1.32, 0.20, 0.008, 1.45, 0.96),
             }
         };
 
@@ -397,6 +406,7 @@ struct GlassFbos {
 struct GlassEngine {
     programs: Option<GlassPrograms>,
     fbos: Option<GlassFbos>,
+    captured_content_frame: u64,
     captured_middle_frame: u64,
     captured_fg_frame: u64,
     failed: bool,
@@ -528,6 +538,7 @@ impl GlassEngine {
             match created {
                 Ok(fbos) => {
                     self.fbos = Some(fbos);
+                    self.captured_content_frame = 0;
                     self.captured_middle_frame = 0;
                     self.captured_fg_frame = 0;
                     true
@@ -551,6 +562,7 @@ impl GlassEngine {
                 gl.delete_texture(fbos.blur_tex_b);
             }
         }
+        self.captured_content_frame = 0;
         self.captured_middle_frame = 0;
         self.captured_fg_frame = 0;
     }
@@ -602,6 +614,7 @@ fn render_glass_callback(
     }
 
     let need_capture = match spec.pass {
+        GlassPass::Content => guard.captured_content_frame != frame_id,
         GlassPass::Middle => guard.captured_middle_frame != frame_id,
         GlassPass::Foreground => guard.captured_fg_frame != frame_id,
     };
@@ -786,6 +799,7 @@ fn render_glass_callback(
 
     if need_capture {
         match spec.pass {
+            GlassPass::Content => guard.captured_content_frame = frame_id,
             GlassPass::Middle => guard.captured_middle_frame = frame_id,
             GlassPass::Foreground => guard.captured_fg_frame = frame_id,
         }

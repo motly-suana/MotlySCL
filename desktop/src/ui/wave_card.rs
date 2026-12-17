@@ -34,8 +34,8 @@ use crate::ui::theme::{
 };
 use crate::ui::widgets::{
     attach_like_hover, effective_track_like, paint_artwork, paint_cover_repost_badge,
-    paint_cover_resume_bar, pill_button, render_track_context_menu, render_track_context_menu_items,
-    text_elided, TrackRowAction,
+    paint_cover_resume_bar, paint_liquid_glass_card, pill_button, render_track_context_menu,
+    render_track_context_menu_items, text_elided, TrackRowAction,
 };
 use crate::waveform::{fallback_waveform_bars, WaveformCache, WAVEFORM_BARS};
 
@@ -90,32 +90,21 @@ pub fn track_wave_card(
         let hovered = ui.rect_contains_pointer(card_r);
         let h = ease_out_cubic(anim_bool(ui.ctx(), id.with("wh"), hovered, 0.14));
 
-        // Subtle Liquid Glass card backdrop (matches SoundCloud dark card density cleanly)
-        let bg_fill = if is_current {
-            lerp_color(glass(0.065), with_alpha(accent, 0.14), 0.35)
-        } else {
-            glass(0.04 + 0.03 * h)
-        };
-        let border_col = if is_current {
-            with_alpha(accent, 0.52)
-        } else {
-            glass(0.09 + 0.06 * h)
-        };
-        ui.painter()
-            .rect_filled(card_r, CornerRadius::same(12), bg_fill);
-        ui.painter().rect_stroke(
+        // Full Real Liquid Glass GLSL card when glass theme is active (automatic 2D fallback otherwise)
+        paint_liquid_glass_card(
+            ui.painter(),
             card_r,
-            CornerRadius::same(12),
-            Stroke::new(1.0_f32, border_col),
-            StrokeKind::Inside,
+            16,
+            h,
+            is_current.then_some(accent),
         );
 
-        paint_artwork(ui, artwork, cover_url, art_r, 8.0);
+        paint_artwork(ui, artwork, cover_url, art_r, 12.0);
 
         if is_current {
             ui.painter().rect_stroke(
                 art_r,
-                CornerRadius::same(8),
+                CornerRadius::same(12),
                 Stroke::new(1.5_f32, with_alpha(accent, 0.85)),
                 StrokeKind::Inside,
             );
@@ -377,14 +366,14 @@ pub fn track_wave_card(
         }
         if track.duration_ms > 0 {
             let dur_txt = format_duration_ms(track.duration_ms);
-            let dg = painter.layout_no_wrap(dur_txt, regular(10.0), ui_text_primary());
+            let dg = painter.layout_no_wrap(dur_txt, regular(10.0), Color32::WHITE);
             let badge_sz = dg.size() + vec2(8.0, 4.0);
             let badge_r = Rect::from_min_size(
                 pos2(wave_r.right() - badge_sz.x, baseline_y - badge_sz.y + 1.0),
                 badge_sz,
             );
             painter.rect_filled(badge_r, CornerRadius::same(3), shade(0.82));
-            painter.galley(badge_r.center() - dg.size() * 0.5, dg, ui_text_primary());
+            painter.galley(badge_r.center() - dg.size() * 0.5, dg, Color32::WHITE);
         }
 
         if wave_resp.clicked() {

@@ -1834,6 +1834,7 @@ impl NativeApp for MotlyApp {
         // Windows/Linux, Command on macOS. Using it keeps the Windows/Linux bindings
         // byte-for-byte identical while making every shortcut a ⌘-shortcut on macOS.
         set_active_theme(self.config.theme_preset);
+        crate::ui::theme::set_dominant_tint(self.dominant_tint);
         sync_egui_theme(
             ctx,
             if self.now_playing_open || self.miniplayer_mode {
@@ -2068,12 +2069,28 @@ impl NativeApp for MotlyApp {
             &[]
         };
         let sidebar_hidden = now_playing_t >= 0.98;
-        let content_left_x = if sidebar_hidden {
+        let is_discover_home = !self.profile_view_open
+            && self.active_tab == NavTab::Discover
+            && self.selected_discover_playlist.is_none();
+        let overlay_tracks = !is_discover_home;
+        let sb_w = crate::ui::sidebar::sidebar_width(ctx, self.config.sidebar_collapsed);
+        let sidebar_clear_x = if sidebar_hidden {
             ctx.content_rect().left()
         } else {
-            let sb_w = crate::ui::sidebar::sidebar_width(ctx, self.config.sidebar_collapsed);
-            let reserved = crate::ui::sidebar::SIDEBAR_OUTER_INSET + sb_w + 12.0;
+            let reserved = crate::ui::sidebar::SIDEBAR_OUTER_INSET + sb_w + 18.0;
             ctx.content_rect().left() + reserved * (1.0 - now_playing_t)
+        };
+        let rail_clear_x = if sidebar_hidden {
+            ctx.content_rect().left()
+        } else {
+            let reserved =
+                crate::ui::sidebar::SIDEBAR_OUTER_INSET + crate::ui::sidebar::SIDEBAR_RAIL_W + 18.0;
+            ctx.content_rect().left() + reserved * (1.0 - now_playing_t)
+        };
+        let player_left_x = if is_discover_home {
+            sidebar_clear_x
+        } else {
+            rail_clear_x
         };
         let bar_action = render_player_bar(
             ctx,
@@ -2108,7 +2125,7 @@ impl NativeApp for MotlyApp {
                 muted_restore: &mut self.muted_restore,
                 accent: self.accent_color,
                 dominant_tint: self.dominant_tint,
-                content_left_x,
+                content_left_x: player_left_x,
                 time: now,
                 lang: self.config.language,
             },
@@ -2248,6 +2265,7 @@ impl NativeApp for MotlyApp {
                     accent: self.accent_color,
                     dominant_tint: self.dominant_tint,
                     opacity_mul: 1.0 - now_playing_t,
+                    overlay_tracks,
                     frameless: self.frameless,
                     enable_discover: self.config.enable_discover,
                     enable_following_feed: self.config.enable_following_feed,
@@ -2257,6 +2275,9 @@ impl NativeApp for MotlyApp {
                 },
             );
             if let Some(tab) = side_action.tab_clicked {
+                if tab != NavTab::Discover {
+                    self.config.sidebar_collapsed = true;
+                }
                 if tab == NavTab::Settings && page_before_sidebar.tab != NavTab::Settings {
                     self.return_page = Some(page_before_sidebar);
                 } else if tab != NavTab::Settings {
@@ -2317,12 +2338,14 @@ impl NativeApp for MotlyApp {
                 if self.active_tab == NavTab::Following {
                     self.clear_feed_state();
                 }
+                self.config.sidebar_collapsed = true;
                 self.trigger_playlist_tracks(pid, true);
             }
             if side_action.collapsed_changed {
                 self.save_config();
             }
             if let Some(q) = side_action.submit_search {
+                self.config.sidebar_collapsed = true;
                 self.trigger_search(q, false);
             }
             if side_action.clear_search {
@@ -2462,7 +2485,8 @@ impl NativeApp for MotlyApp {
                 update_status_msg: self.update_status_msg.as_deref(),
                 accent: self.accent_color,
                 now_playing_t,
-                content_left_x,
+                sidebar_clear_x,
+                rail_clear_x,
                 time: now,
                 frameless: self.frameless,
             },

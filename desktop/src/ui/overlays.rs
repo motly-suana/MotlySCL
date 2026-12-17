@@ -480,31 +480,31 @@ pub fn render_queue_drawer(ctx: &egui::Context, props: QueueDrawerProps<'_>) -> 
     let mut act = QueueDrawerAction::default();
     let s = tr(props.lang);
     let screen = ctx.content_rect();
-    let drawer_w = (screen.width() - 28.0).clamp(280.0, 356.0);
-    let top_y = TITLEBAR_HEIGHT + 10.0;
-    let drawer_h = (screen.height() - top_y - PLAYER_BAR_HEIGHT - 8.0).max(200.0);
-    let left_x = (screen.right() - drawer_w - 10.0).max(10.0);
+    let drawer_w = (screen.width() - 28.0).clamp(290.0, 388.0);
+    let top_y = TITLEBAR_HEIGHT + 4.0;
+    let drawer_h = (screen.height() - top_y - 12.0).max(240.0);
+    let left_x = (screen.right() - drawer_w - 12.0).max(12.0);
 
     let rect = Rect::from_min_size(pos2(left_x, top_y), vec2(drawer_w, drawer_h));
 
     Area::new(Id::new("motly_queue_drawer"))
         .order(Order::Foreground)
-        .fixed_pos(rect.min + vec2(12.0, 12.0))
+        .fixed_pos(rect.min + vec2(14.0, 14.0))
         .show(ctx, |ui| {
             let unclipped = ui.painter().with_clip_rect(screen);
             paint_floating_glass_panel(
                 &unclipped,
                 rect,
-                22,
-                226,
+                24,
+                220,
                 props.dominant_tint,
                 true,
                 crate::ui::glass_gl::GlassVariant::RegularPanel,
                 crate::ui::glass_gl::GlassPass::Foreground,
                 1.0,
             );
-            ui.set_width(drawer_w - 24.0);
-            ui.set_max_height(drawer_h - 24.0);
+            ui.set_width(drawer_w - 28.0);
+            ui.set_max_height(drawer_h - 28.0);
 
             ui.horizontal(|ui| {
                 if chip_toggle(
