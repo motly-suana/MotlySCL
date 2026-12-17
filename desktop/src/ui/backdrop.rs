@@ -14,6 +14,7 @@ use crate::artwork::ArtworkPalette;
 const TEX_W: usize = 64;
 const TEX_H: usize = 48;
 const UPLOAD_INTERVAL_SECS: f64 = 0.115; // ~8.7 fps smooth drift with ~half UI/GPU draw load
+const LYRICS_UPLOAD_INTERVAL_SECS: f64 = 0.033; // ~30 fps silky drift strictly on focused Lyrics stage (12 KB texture)
 const CROSSFADE_SECS: f32 = 0.85;
 
 #[derive(Clone, Copy)]
@@ -118,6 +119,7 @@ impl DynamicBackdrop {
         dt: f64,
         now: f64,
         animated: bool,
+        smooth_lyrics: bool,
         brightness: f32,
         now_playing_boost: f32,
         light_blend: f32,
@@ -160,7 +162,12 @@ impl DynamicBackdrop {
             self.needs_upload = true;
         }
 
-        let due_anim = animated && (now - self.last_upload_time >= UPLOAD_INTERVAL_SECS);
+        let upload_interval = if smooth_lyrics {
+            LYRICS_UPLOAD_INTERVAL_SECS
+        } else {
+            UPLOAD_INTERVAL_SECS
+        };
+        let due_anim = animated && (now - self.last_upload_time >= upload_interval);
         if self.tex.is_none()
             || (self.needs_upload && (now - self.last_upload_time >= 0.030))
             || due_anim

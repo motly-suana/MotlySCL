@@ -427,7 +427,7 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
         let top_inset = if is_discover_home {
             16.0
         } else if props.frameless {
-            46.0
+            54.0
         } else {
             18.0
         };

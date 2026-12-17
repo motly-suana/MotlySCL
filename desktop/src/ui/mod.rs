@@ -270,6 +270,7 @@ pub struct MotlyApp {
 
     // Lyrics widget
     show_lyrics: bool,
+    lyrics_smooth_pacing: bool,
     lyrics: Option<TrackLyrics>,
     lyrics_busy: bool,
     lyrics_gen: u64,
@@ -353,6 +354,10 @@ pub struct MotlyApp {
     dominant_tint: egui::Color32,
     bg_time: f64,
     last_frame_time: f64,
+    /// Tracks how long library lists have been hidden (Now Playing / Settings / Miniplayer)
+    /// so offscreen thumbnails & waveforms are evicted after a ~28s debounce without flashing
+    /// on quick visits.
+    hidden_list_since: Option<Instant>,
 
     toast: Option<Toast>,
     /// Set while the credential-store warning is active so we do not re-toast on
@@ -545,7 +550,9 @@ impl MotlyApp {
             tb.attach_headless_tx(headless.tx.clone());
         }
 
-        let output_devices = list_output_devices();
+        // Enumerate audio output devices lazily when the user opens Settings -> Audio
+        // instead of querying COM/WASAPI on cold startup.
+        let output_devices = Vec::new();
         let (cache_bytes, cache_tracks) = audio.cache_stats();
         let has_session_auth = config
             .oauth_session_id
@@ -717,6 +724,7 @@ impl MotlyApp {
             radio_busy: false,
             radio_gen: 0,
             show_lyrics: false,
+            lyrics_smooth_pacing: false,
             lyrics: None,
             lyrics_busy: false,
             lyrics_gen: 0,
@@ -791,6 +799,7 @@ impl MotlyApp {
             dominant_tint: initial_accent,
             bg_time: 0.0,
             last_frame_time: 0.0,
+            hidden_list_since: None,
             toast: None,
             secret_store_warned: false,
             token_pending_persist: false,
@@ -1014,6 +1023,21 @@ impl MotlyApp {
         });
     }
 
+    /// Releases tracks of older SoundCloud playlists when opening a new playlist, keeping at most
+    /// the most recently opened playlist in RAM (plus locally imported playlists) so Back/re-open
+    /// stays instant while browsing multiple playlists never accumulates stale track buffers.
+    pub(super) fn retain_single_cached_playlist(&mut self, keep_playlist_id: u64) {
+        for pl in &mut self.playlists {
+            if pl.id != keep_playlist_id
+                && !self.imported_playlists.iter().any(|ip| ip.id == pl.id)
+                && !pl.tracks.is_empty()
+            {
+                pl.tracks.clear();
+                pl.tracks.shrink_to_fit();
+            }
+        }
+    }
+
     fn release_idle_ui_resources(&mut self, ctx: &egui::Context) {
         self.sync_headless();
         self.quick_audio_open = false;
@@ -1026,6 +1050,10 @@ impl MotlyApp {
         self.likes_filtered_cache = None;
         self.discover_shelves_cache = None;
         self.pending_playlist_removed = None;
+        self.lyrics_smooth_pacing = false;
+        self.hidden_list_since = None;
+        self.output_devices.clear();
+        self.output_devices.shrink_to_fit();
         self.artwork.release_gpu_textures();
         self.waveform.clear();
         self.backdrop.release_texture();
@@ -1703,6 +1731,10 @@ impl NativeApp for MotlyApp {
         self.audio.is_background_playback_active()
     }
 
+    fn wants_smooth_lyrics_pacing(&self) -> bool {
+        self.lyrics_smooth_pacing
+    }
+
     fn on_exit(&mut self, window: &Window) {
         self.persist_window_geometry_on_exit(window);
         self.flush_progress_sync_on_exit();
@@ -1975,6 +2007,7 @@ impl NativeApp for MotlyApp {
 
         // Compact Floating Miniplayer Mode (Card + Winamp Windowshade strip)
         if self.miniplayer_mode {
+            self.lyrics_smooth_pacing = false;
             let _ = self.paint_backdrop(ctx, now, snap.is_playing, window_focused, art_url, 0.0);
             let mini_action = render_miniplayer(
                 ctx,
@@ -2018,6 +2051,15 @@ impl NativeApp for MotlyApp {
             if mini_action.exit_miniplayer {
                 self.toggle_miniplayer(ctx, window);
             }
+            let started = *self.hidden_list_since.get_or_insert_with(Instant::now);
+            if started.elapsed() >= Duration::from_secs(28) {
+                self.artwork.evict_offscreen(
+                    current_track_cloned
+                        .as_ref()
+                        .and_then(|t| t.artwork_url.as_deref().or(t.artist_avatar_url.as_deref())),
+                );
+                self.waveform.clear();
+            }
             if snap.is_playing {
                 ctx.request_repaint_after(Duration::from_millis(if window_focused {
                     250
@@ -2039,6 +2081,14 @@ impl NativeApp for MotlyApp {
             0.32,
         ));
         let sheet_animating = now_playing_t > 0.01 && now_playing_t < 0.99;
+
+        // Keep native VSync cadence strictly while the focused Lyrics tab is playing so
+        // animations never stutter when the mouse stops moving (zero impact on other tabs/Tray).
+        self.lyrics_smooth_pacing = window_focused
+            && self.now_playing_open
+            && self.show_lyrics
+            && self.config.enable_lyrics
+            && snap.is_playing;
 
         // ── 1. Moving Cover-Color Backdrop (64×48 CPU plasma, zero GLSL bloat) ─
         let crossfading = self.paint_backdrop(
@@ -2281,11 +2331,21 @@ impl NativeApp for MotlyApp {
                     page_before_sidebar.tab == NavTab::Discover && tab != NavTab::Discover;
                 let left_following =
                     page_before_sidebar.tab == NavTab::Following && tab != NavTab::Following;
+                let left_settings =
+                    page_before_sidebar.tab == NavTab::Settings && tab != NavTab::Settings;
+                let left_likes = page_before_sidebar.tab == NavTab::Likes && tab != NavTab::Likes;
                 if left_discover {
                     self.clear_discover_state();
                 }
                 if left_following {
                     self.clear_feed_state();
+                }
+                if left_settings {
+                    self.output_devices.clear();
+                    self.output_devices.shrink_to_fit();
+                }
+                if left_likes {
+                    self.likes_filtered_cache = None;
                 }
                 if was_profile || left_discover || left_following {
                     #[cfg(not(target_os = "windows"))]
@@ -3021,9 +3081,19 @@ impl NativeApp for MotlyApp {
         {
             self.artwork.release_hero();
         }
-        if !self.show_lyrics && self.lyrics.is_some() {
+        if !self.config.enable_lyrics
+            || self
+                .lyrics
+                .as_ref()
+                .is_some_and(|l| Some(l.track_id) != current_track_cloned.as_ref().map(|t| t.id))
+        {
             self.lyrics = None;
             self.lyrics_error = None;
+            lyrics_view::clear_lyrics_cache(ctx);
+        } else if !self.now_playing_open || !self.show_lyrics {
+            // Free rendered layout jobs immediately when Lyrics is closed, while keeping the
+            // tiny (~8 KB) parsed `TrackLyrics` for the active song so reopening is instant
+            // with zero redundant LRCLib/NetEase network calls.
             lyrics_view::clear_lyrics_cache(ctx);
         }
 
@@ -3335,20 +3405,32 @@ impl NativeApp for MotlyApp {
             self.toggle_miniplayer(ctx, window);
         }
         let toast_active = self.render_toast(ctx, now);
-        if !self.now_playing_open
+        let active_art_url = current_track_cloned
+            .as_ref()
+            .and_then(|t| t.artwork_url.as_deref().or(t.artist_avatar_url.as_deref()));
+        let library_lists_visible = !self.now_playing_open
             && now_playing_t <= 0.01
             && !self.miniplayer_mode
-            && self.active_tab != NavTab::Settings
-        {
-            self.artwork.evict_offscreen(
-                current_track_cloned
-                    .as_ref()
-                    .and_then(|t| t.artwork_url.as_deref().or(t.artist_avatar_url.as_deref())),
-            );
+            && self.active_tab != NavTab::Settings;
+        if library_lists_visible {
+            self.hidden_list_since = None;
+            self.artwork.evict_offscreen(active_art_url);
+        } else {
+            // Debounce 28s in Now Playing / Settings / Miniplayer before evicting offscreen
+            // library thumbnails & waveform bars so quick visits never flash white on return,
+            // while long stays free ~2-4 MB of hidden GPU textures cleanly.
+            let started = *self.hidden_list_since.get_or_insert_with(Instant::now);
+            if started.elapsed() >= Duration::from_secs(28) {
+                self.artwork.evict_offscreen(active_art_url);
+                self.waveform.clear();
+            }
         }
 
         // ── 6. Ultra-Low-CPU Frame Pacing ────────────────────────────────────
         // Never uses ControlFlow::Poll; idles at 0.0% CPU when paused or in System Tray.
+        let lyrics_active =
+            self.now_playing_open && self.show_lyrics && self.config.enable_lyrics;
+        self.lyrics_smooth_pacing = window_focused && lyrics_active && snap.is_playing;
         let visible_spinner = self.any_visible_spinner();
         let animating_ui = crossfading || accent_shifting || sheet_animating;
         if let Some(delay) = compute_repaint_delay(FramePacingInput {
@@ -3359,9 +3441,7 @@ impl NativeApp for MotlyApp {
             animating_ui,
             kawarp_backdrop: self.config.enable_backdrop_effects
                 && self.config.backdrop_style == BackdropStyle::Kawarp,
-            synced_lyrics_active: self.now_playing_open
-                && self.show_lyrics
-                && self.config.enable_lyrics,
+            synced_lyrics_active: lyrics_active,
         }) {
             ctx.request_repaint_after(delay);
         }
@@ -3443,10 +3523,10 @@ fn compute_repaint_delay(p: FramePacingInput) -> Option<Duration> {
     } else if p.animating_ui {
         Some(Duration::from_millis(33))
     } else if p.is_playing {
-        if p.kawarp_backdrop {
+        if p.synced_lyrics_active {
+            Some(Duration::ZERO)
+        } else if p.kawarp_backdrop {
             Some(Duration::from_millis(120))
-        } else if p.synced_lyrics_active {
-            Some(Duration::from_millis(250))
         } else {
             Some(Duration::from_millis(500))
         }
@@ -3511,5 +3591,29 @@ mod tests {
             synced_lyrics_active: true,
         });
         assert_eq!(unfocused_idle, None);
+
+        // Focused playing Lyrics stays locked to native VSync even when the mouse is still
+        let lyrics_live = compute_repaint_delay(FramePacingInput {
+            window_focused: true,
+            is_playing: true,
+            toast_active: false,
+            visible_spinner: false,
+            animating_ui: false,
+            kawarp_backdrop: true,
+            synced_lyrics_active: true,
+        });
+        assert_eq!(lyrics_live, Some(Duration::ZERO));
+
+        // Unfocused or paused Lyrics still drops back to power-saving / 0% idle
+        let lyrics_unfocused = compute_repaint_delay(FramePacingInput {
+            window_focused: false,
+            is_playing: true,
+            toast_active: false,
+            visible_spinner: false,
+            animating_ui: false,
+            kawarp_backdrop: true,
+            synced_lyrics_active: true,
+        });
+        assert_eq!(lyrics_unfocused, Some(Duration::from_millis(1000)));
     }
 }

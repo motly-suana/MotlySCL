@@ -899,11 +899,13 @@ pub fn paint_artwork_alpha(
     let draw_visible = ui.is_rect_visible(rect);
     let animate = crate::ui::theme::backdrop_effects_enabled();
     if let Some(u) = url {
-        let fade_id = Id::new(("motly_art_fade", u));
-        if let Some(tex) = artwork.get_or_request(ui.ctx(), u) {
+        if let Some((tex, raw_fade)) = artwork.get_or_request_with_fade(ui.ctx(), u, 0.22) {
             if draw_visible {
                 let fade = if animate {
-                    ease_out_cubic(ui.ctx().animate_value_with_time(fade_id, 1.0, 0.22))
+                    if raw_fade < 1.0 {
+                        ui.ctx().request_repaint();
+                    }
+                    ease_out_cubic(raw_fade)
                 } else {
                     1.0
                 };
@@ -928,9 +930,6 @@ pub fn paint_artwork_alpha(
                 );
             }
             return;
-        } else if animate {
-            // Reset fade to 0 while loading (0 extra repaints) so decoded cover fades in smoothly.
-            let _ = ui.ctx().animate_value_with_time(fade_id, 0.0, 0.0);
         }
     }
     if draw_visible {

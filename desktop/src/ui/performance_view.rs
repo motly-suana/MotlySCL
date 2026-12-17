@@ -13,8 +13,8 @@ use crate::config::{AppConfig, ArtworkMode};
 use crate::i18n::{perf_custom_status_label, tr, Language};
 use crate::ui::icons::{paint_lucide, LUCIDE_CHECK};
 use crate::ui::settings_view::{
-    render_gpu_fallback_hint, section_card, section_card_with_footer, setting_toggle_row_badged,
-    SettingsAction,
+    impact_badge_pill, render_gpu_fallback_hint, section_card, section_card_with_footer,
+    setting_toggle_row_badged, SettingsAction,
 };
 use crate::ui::theme::{
     anim_bool, bold, ease_out_cubic, glass, is_light_theme, regular, semibold, ui_text_muted,
@@ -161,9 +161,9 @@ pub fn render_performance_tab(
                 },
                 "~15–25 MB",
                 match lang {
-                    Language::Vietnamese => "Tắt ảnh bìa, kính lỏng, nền động & module phụ.",
-                    Language::ChineseSimplified => "关闭封面、液态玻璃、动态背景与附加模块。",
-                    _ => "Disables artwork, glass shader, backdrop & add-ons.",
+                    Language::Vietnamese => "Tắt ảnh bìa, kính lỏng & module phụ.",
+                    Language::ChineseSimplified => "关闭封面、液态玻璃与附加模块。",
+                    _ => "Disables artwork, glass & add-ons.",
                 },
                 s.perf_enable_ultra_lite,
                 GREEN_GO,
@@ -182,9 +182,9 @@ pub fn render_performance_tab(
                 },
                 "~25–38 MB",
                 match lang {
-                    Language::Vietnamese => "Giữ ảnh bìa bài đang phát, EQ, Lyrics; tắt GPU nặng.",
-                    Language::ChineseSimplified => "保留当前封面、EQ 和歌词，关闭高开销特效。",
-                    _ => "Now Playing cover, EQ & Lyrics; drops heavy GPU/feeds.",
+                    Language::Vietnamese => "Giữ ảnh bài đang phát, EQ & Lyrics.",
+                    Language::ChineseSimplified => "保留当前封面、EQ 与歌词。",
+                    _ => "Now Playing cover, EQ & Lyrics.",
                 },
                 "",
                 SKY_CPU,
@@ -200,9 +200,9 @@ pub fn render_performance_tab(
                 },
                 "~45–65 MB",
                 match lang {
-                    Language::Vietnamese => "Bật toàn bộ kính lỏng GLSL, nền động & 18 tính năng.",
-                    Language::ChineseSimplified => "启用完整 GLSL 液态玻璃、动态背景与全部功能。",
-                    _ => "All 18 features, full artwork & Real Liquid Glass GLSL.",
+                    Language::Vietnamese => "Kính lỏng GLSL, nền động & đủ tính năng.",
+                    Language::ChineseSimplified => "启用完整 GLSL 液态玻璃与全部功能。",
+                    _ => "Real Liquid Glass GLSL & all features.",
                 },
                 s.perf_restore_defaults,
                 accent,
@@ -211,19 +211,42 @@ pub fn render_performance_tab(
             ),
         ];
 
+        // Compute uniform card height from measured wrapped descriptions so text NEVER overflows
+        // the bottom border on any language or narrow split-view width.
+        let desc_wrap_w = (card_w - 24.0).max(100.0);
+        let max_desc_h = profiles
+            .iter()
+            .map(|(_, _, _, desc, _, _, _, _)| {
+                ui.painter()
+                    .layout(
+                        (*desc).to_string(),
+                        regular(11.0),
+                        ui_text_secondary(),
+                        desc_wrap_w,
+                    )
+                    .size()
+                    .y
+            })
+            .fold(0.0_f32, f32::max);
+        let card_h = (66.0 + max_desc_h).max(104.0);
+
         let mut picked = None;
         if cols == 3 {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 for (id_s, title, ram_lbl, desc, tip, col, active, idx) in profiles {
-                    if profile_preset_card(ui, id_s, title, ram_lbl, desc, tip, col, active, card_w) {
+                    if profile_preset_card(
+                        ui, id_s, title, ram_lbl, desc, tip, col, active, card_w, card_h,
+                    ) {
                         picked = Some(idx);
                     }
                 }
             });
         } else {
             for (id_s, title, ram_lbl, desc, tip, col, active, idx) in profiles {
-                if profile_preset_card(ui, id_s, title, ram_lbl, desc, tip, col, active, card_w) {
+                if profile_preset_card(
+                    ui, id_s, title, ram_lbl, desc, tip, col, active, card_w, card_h,
+                ) {
                     picked = Some(idx);
                 }
                 ui.add_space(8.0);
@@ -257,29 +280,23 @@ pub fn render_performance_tab(
 
     // ── Card 2: Graphics, Artwork & Fonts (Highest Real RAM/VRAM Impact) ─────
     section_card(ui, s.perf_visual_card_title, s.perf_visual_card_sub, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new(s.perf_artwork_title)
-                    .font(semibold(13.0))
-                    .color(ui_text_primary()),
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(7.0, 4.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(s.perf_artwork_title)
+                        .font(semibold(13.0))
+                        .color(ui_text_primary()),
+                )
+                .wrap(),
             );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    egui::RichText::new("-8~35 MB RAM")
-                        .font(semibold(11.0))
-                        .color(GREEN_GO),
-                );
-            });
+            impact_badge_pill(ui, "-8~35 MB RAM", GREEN_GO);
         });
-        ui.add_space(2.0);
+        ui.add_space(3.0);
         let art_extra = match lang {
-            Language::Vietnamese => {
-                "Chỉ bài đang phát giảm ~8–25 MB; Tắt hẳn ảnh bìa giảm ~15–35 MB (hiệu quả nhất)."
-            }
-            Language::ChineseSimplified => {
-                "仅保留当前封面约省 8–25 MB；完全关闭约省 15–35 MB（最明显）。"
-            }
-            _ => "Now Playing Only saves ~8–25 MB; Off saves ~15–35 MB (biggest RAM impact).",
+            Language::Vietnamese => "Chỉ bài đang phát: -8~25 MB · Tắt ảnh: -15~35 MB.",
+            Language::ChineseSimplified => "仅当前封面：-8~25 MB · 关闭：-15~35 MB。",
+            _ => "Now Playing Only: -8~25 MB · Off: -15~35 MB.",
         };
         ui.add(
             egui::Label::new(
@@ -595,8 +612,8 @@ fn profile_preset_card(
     tint: Color32,
     active: bool,
     width: f32,
+    card_h: f32,
 ) -> bool {
-    let card_h = 92.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(width, card_h), Sense::click());
     let mut resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     if !tooltip.is_empty() {
@@ -634,6 +651,7 @@ fn profile_preset_card(
 
     let inner = rect.shrink2(vec2(12.0, 10.0));
     let mut inner_ui = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+    inner_ui.set_clip_rect(inner);
     inner_ui.horizontal(|ui| {
         let g = ui
             .painter()

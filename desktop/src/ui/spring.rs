@@ -14,7 +14,7 @@ use crate::ui::theme::backdrop_effects_enabled;
 const MAX_DT_SECS: f32 = 0.05;
 const SUBSTEP_SECS: f32 = 1.0 / 120.0;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct SpringState {
     pub pos: f32,
     pub vel: f32,
@@ -86,9 +86,6 @@ pub fn spring_f32(
 ) -> (f32, f32) {
     let now = ctx.input(|i| i.time);
     if !backdrop_effects_enabled() {
-        ctx.data_mut(|d| {
-            d.insert_temp(id, SpringState::new(target, now));
-        });
         return (target, 0.0);
     }
 
@@ -131,7 +128,13 @@ pub fn spring_f32(
 
 /// Tactile physical spring scale for Play/Pause and action buttons
 /// (gentle swell on hover, crisp press compression, lively spring-back on release).
+/// Ephemeral storage: never inserts state while resting at `1.0` and removes settled resting
+/// entries from `ctx.data` so long sessions accumulate zero idle button entries.
 pub fn spring_button_scale(ctx: &Context, id: Id, hovered: bool, pressed: bool) -> f32 {
+    if !backdrop_effects_enabled() {
+        return if pressed { 0.94 } else { 1.0 };
+    }
+    let key = id.with("sp_v2");
     let target = if pressed {
         0.90
     } else if hovered {
@@ -139,7 +142,19 @@ pub fn spring_button_scale(ctx: &Context, id: Id, hovered: bool, pressed: bool) 
     } else {
         1.0
     };
-    let (scale, _) = spring_f32(ctx, id.with("sp_v2"), target, 460.0, 24.0, 0.0015);
+    if !hovered && !pressed {
+        let has_active = ctx.data(|d| d.get_temp::<SpringState>(key).is_some());
+        if !has_active {
+            return 1.0;
+        }
+    }
+    let (scale, vel) = spring_f32(ctx, key, target, 460.0, 24.0, 0.0015);
+    if !hovered && !pressed && (scale - 1.0).abs() <= 0.0015 && vel.abs() <= 0.02 {
+        ctx.data_mut(|d| {
+            d.remove_temp::<SpringState>(key);
+        });
+        return 1.0;
+    }
     scale.clamp(0.84, 1.14)
 }
 

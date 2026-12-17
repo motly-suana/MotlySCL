@@ -80,6 +80,13 @@ pub trait NativeApp {
     fn is_background_playback_active(&self) -> bool {
         false
     }
+    /// Returns `true` ONLY while the focused Lyrics view is actively playing so the
+    /// runner maintains native VSync frame cadence even when the mouse is completely still
+    /// (without ever using `ControlFlow::Poll`). Always `false` in other tabs, paused,
+    /// unfocused, minimized, or hidden in System Tray.
+    fn wants_smooth_lyrics_pacing(&self) -> bool {
+        false
+    }
     fn on_exit(&mut self, window: &Window);
 }
 
@@ -769,16 +776,32 @@ impl MotlyRunner {
         let dims: [u32; 2] = phys_size.into();
         if !st.occluded && dims[0] > 0 && dims[1] > 0 && !is_minimized {
             st.gl_state.ensure_surface_size(phys_size);
-            if crate::ui::glass_gl::should_use_shader() {
-                let _ = crate::ui::glass_gl::begin_frame();
-            } else if crate::ui::glass_gl::release_gpu_resources_if_allocated(&st.gl_state.gl) {
-                crate::platform::trim_process_memory();
-            }
+            let glass_frame_id = if crate::ui::glass_gl::should_use_shader() {
+                Some(crate::ui::glass_gl::begin_frame())
+            } else {
+                if crate::ui::glass_gl::release_gpu_resources_if_allocated(&st.gl_state.gl) {
+                    crate::platform::trim_process_memory();
+                }
+                None
+            };
             let clipped = st.egui_ctx.tessellate(shapes, pixels_per_point);
             st.painter.clear(dims, [0.03, 0.03, 0.05, 1.0]);
             st.painter
                 .paint_and_update_textures(dims, pixels_per_point, &clipped, &textures_delta);
+            if let Some(fid) = glass_frame_id {
+                crate::ui::glass_gl::release_unused_fbos(&st.gl_state.gl, fid, 3);
+            }
             st.gl_state.swap_buffers();
+
+            if !hidden.load(Ordering::Acquire)
+                && !st.occluded
+                && !is_minimized
+                && st.app.wants_smooth_lyrics_pacing()
+            {
+                let now = Instant::now();
+                st.redraw_queued_at = Some(now);
+                st.gl_state.window.request_redraw();
+            }
 
             if !st.first_frame_shown {
                 st.first_frame_shown = true;
@@ -974,7 +997,9 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
                     st.next_repaint = Some(now);
                 } else {
                     st.next_repaint = None;
-                    if !is_redraw_pending(st.redraw_queued_at, now) {
+                    if st.app.wants_smooth_lyrics_pacing()
+                        || !is_redraw_pending(st.redraw_queued_at, now)
+                    {
                         st.redraw_queued_at = Some(now);
                         st.gl_state.window.request_redraw();
                     }
@@ -1190,6 +1215,23 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
                 st.startup_trim_at = None;
                 crate::platform::trim_process_memory();
             }
+        }
+
+        if !st.occluded && st.app.wants_smooth_lyrics_pacing() {
+            st.next_repaint = None;
+            if !is_redraw_pending(st.redraw_queued_at, now) {
+                st.redraw_queued_at = Some(now);
+                st.gl_state.window.request_redraw();
+            }
+            if !event_loop.exiting() {
+                // Keep a high-resolution watchdog timer (never `ControlFlow::Poll`) strictly
+                // while focused Lyrics playback is active so Windows DWM / RDW_INTERNALPAINT
+                // never throttles or drops VSync frames when the mouse stops moving.
+                event_loop.set_control_flow(ControlFlow::WaitUntil(
+                    now + Duration::from_millis(8),
+                ));
+            }
+            return;
         }
 
         if let Some(when) = st.next_repaint {

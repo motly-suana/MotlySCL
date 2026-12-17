@@ -68,6 +68,7 @@ struct LoadedArtwork {
 struct CachedThumb {
     handle: TextureHandle,
     last_seen_frame: u64,
+    loaded_at: Instant,
 }
 
 /// Asynchronous cover-art loader backed by a strict 48-entry LRU texture cache
@@ -272,6 +273,7 @@ impl ArtworkCache {
                 let entry = CachedThumb {
                     handle,
                     last_seen_frame: self.frame_seq,
+                    loaded_at: Instant::now(),
                 };
                 if let Some((evicted_url, _)) = self.textures.push(item.url.clone(), entry) {
                     if evicted_url != item.url {
@@ -322,8 +324,46 @@ impl ArtworkCache {
     }
 
     /// Returns a cached `96×96` texture handle (promoting it in the LRU) or schedules async download.
+    #[cfg(test)]
     pub fn get_or_request(&mut self, ctx: &Context, raw_url: &str) -> Option<&TextureHandle> {
         self.get_or_request_thumb(ctx, raw_url, false)
+    }
+
+    /// Returns a cached thumbnail texture along with its smooth arrival fade (`0.0..=1.0`)
+    /// computed directly from `loaded_at` on the bounded 48-entry LRU — zero unbounded keys
+    /// in `egui::AnimationManager`.
+    pub fn get_or_request_with_fade(
+        &mut self,
+        ctx: &Context,
+        raw_url: &str,
+        fade_secs: f32,
+    ) -> Option<(&TextureHandle, f32)> {
+        if self.mode != ArtworkMode::Full {
+            return None;
+        }
+        let url = compact_artwork_url(Some(raw_url))?;
+        if self.textures.contains(&url) {
+            let frame_seq = self.frame_seq;
+            return self.textures.get_mut(&url).map(|entry| {
+                entry.last_seen_frame = frame_seq;
+                let fade = if fade_secs > 1e-4 {
+                    (entry.loaded_at.elapsed().as_secs_f32() / fade_secs).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                (&entry.handle, fade)
+            });
+        }
+        if self.is_in_failed_cooldown(&url)
+            || self.inflight.contains(&url)
+            || self.inflight.len() >= MAX_INFLIGHT_DOWNLOADS
+        {
+            return None;
+        }
+
+        self.inflight.insert(url.clone());
+        self.spawn_fetch(ctx.clone(), url, self.thumb_size_px, false, false);
+        None
     }
 
     fn get_or_request_thumb(
@@ -626,6 +666,7 @@ impl ArtworkCache {
                 CachedThumb {
                     handle,
                     last_seen_frame: self.frame_seq,
+                    loaded_at: Instant::now() - Duration::from_secs(1),
                 },
             );
             self.accents.put(compact.clone(), accent);
@@ -1108,6 +1149,7 @@ mod tests {
             CachedThumb {
                 handle: mk("active"),
                 last_seen_frame: 1,
+                loaded_at: Instant::now(),
             },
         );
         cache.textures.put(
@@ -1115,6 +1157,7 @@ mod tests {
             CachedThumb {
                 handle: mk("old"),
                 last_seen_frame: 1,
+                loaded_at: Instant::now(),
             },
         );
 
@@ -1126,6 +1169,7 @@ mod tests {
             CachedThumb {
                 handle: mk("vis"),
                 last_seen_frame: cache.frame_seq,
+                loaded_at: Instant::now(),
             },
         );
 

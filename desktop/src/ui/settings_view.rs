@@ -258,40 +258,6 @@ pub fn render_settings_view(ui: &mut Ui, mut props: SettingsViewProps<'_>) -> Se
                                         }
                                         ui.add_space(2.0);
                                     }
-
-                                    ui.add_space(10.0);
-                                    card_divider(ui);
-                                    ui.add_space(2.0);
-
-                                    // Compact Language Switcher tucked neatly at the foot of the sidebar
-                                    ui.horizontal(|ui| {
-                                        ui.add_space(4.0);
-                                        egui::ComboBox::from_id_salt("settings_lang_sidebar")
-                                            .selected_text(
-                                                egui::RichText::new(
-                                                    props.config.language.native_name(),
-                                                )
-                                                .font(regular(12.0))
-                                                .color(ui_text_primary()),
-                                            )
-                                            .width(nav_w - 30.0)
-                                            .show_ui(ui, |ui| {
-                                                for option in Language::ALL {
-                                                    if ui
-                                                        .selectable_label(
-                                                            props.config.language == option,
-                                                            option.native_name(),
-                                                        )
-                                                        .clicked()
-                                                        && props.config.language != option
-                                                    {
-                                                        props.config.language = option;
-                                                        action.config_changed = true;
-                                                        action.language_changed = true;
-                                                    }
-                                                }
-                                            });
-                                    });
                                 });
                         });
                 },
@@ -306,10 +272,11 @@ pub fn render_settings_view(ui: &mut Ui, mut props: SettingsViewProps<'_>) -> Se
                 .map(|(_, lbl, _, _)| *lbl)
                 .unwrap_or(s.settings_title);
             ui.allocate_ui_with_layout(
-                vec2(detail_w, avail_h),
+                vec2(detail_w, nav_h),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     ui.set_width(detail_w);
+                    ui.set_clip_rect(ui.max_rect());
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
                         ui.add_space(4.0);
@@ -320,53 +287,62 @@ pub fn render_settings_view(ui: &mut Ui, mut props: SettingsViewProps<'_>) -> Se
                         );
                     });
                     ui.add_space(12.0);
-                    render_settings_detail_scroll(ui, &mut props, &mut action, detail_w);
+                    render_settings_detail_scroll(ui, &mut props, &mut action);
                 },
             );
         });
     } else {
         // ── Compact Window Fallback (< 700px): Single-row horizontal scroll strip (never wraps!) ──
-        ui.horizontal(|ui| {
+        let compact_h = (avail_h - crate::ui::player_bar::FLOATING_BAR_CLEARANCE - 6.0).max(240.0);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
             if side_pad > 0.5 {
                 ui.add_space(side_pad);
             }
-            ui.vertical(|ui| {
-                ui.set_width(shell_w);
-                ScrollArea::horizontal()
-                    .id_salt("motly_settings_compact_tabs")
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            for &(tab, label, icon_path, badge_col) in &categories {
-                                let active = *props.active_tab == tab;
-                                if settings_compact_tab(
-                                    ui,
-                                    label,
-                                    icon_path,
-                                    badge_col,
-                                    active,
-                                    props.accent,
-                                ) {
-                                    select_tab(tab, props.active_tab, &mut action);
+            ui.allocate_ui_with_layout(
+                vec2(shell_w, compact_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(shell_w);
+                    ui.set_clip_rect(ui.max_rect());
+                    ScrollArea::horizontal()
+                        .id_salt("motly_settings_compact_tabs")
+                        .scroll_bar_visibility(
+                            egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                        )
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                for &(tab, label, icon_path, badge_col) in &categories {
+                                    let active = *props.active_tab == tab;
+                                    if settings_compact_tab(
+                                        ui,
+                                        label,
+                                        icon_path,
+                                        badge_col,
+                                        active,
+                                        props.accent,
+                                    ) {
+                                        select_tab(tab, props.active_tab, &mut action);
+                                    }
                                 }
-                            }
+                            });
                         });
-                    });
-                ui.add_space(10.0);
-                let active_pane_title = categories
-                    .iter()
-                    .find(|(t, _, _, _)| *t == *props.active_tab)
-                    .map(|(_, lbl, _, _)| *lbl)
-                    .unwrap_or(s.settings_title);
-                ui.label(
-                    egui::RichText::new(active_pane_title)
-                        .font(bold(22.0))
-                        .color(ui_text_primary()),
-                );
-                ui.add_space(10.0);
-                render_settings_detail_scroll(ui, &mut props, &mut action, shell_w);
-            });
+                    ui.add_space(10.0);
+                    let active_pane_title = categories
+                        .iter()
+                        .find(|(t, _, _, _)| *t == *props.active_tab)
+                        .map(|(_, lbl, _, _)| *lbl)
+                        .unwrap_or(s.settings_title);
+                    ui.label(
+                        egui::RichText::new(active_pane_title)
+                            .font(bold(22.0))
+                            .color(ui_text_primary()),
+                    );
+                    ui.add_space(10.0);
+                    render_settings_detail_scroll(ui, &mut props, &mut action);
+                },
+            );
         });
     }
 
@@ -377,13 +353,15 @@ fn render_settings_detail_scroll(
     ui: &mut Ui,
     props: &mut SettingsViewProps<'_>,
     action: &mut SettingsAction,
-    col_w: f32,
 ) {
     ScrollArea::vertical()
         .id_salt(("motly_settings_scroll", *props.active_tab as u8))
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            ui.set_width((col_w - 6.0).max(260.0));
+            // Reserve 14px for the vertical scrollbar track so right-aligned toggles & buttons
+            // are NEVER overlapped or clipped by the scrollbar.
+            let content_w = (ui.available_width() - 14.0).max(240.0);
+            ui.set_width(content_w);
             match *props.active_tab {
                 SettingsTab::Audio => render_audio_tab(
                     ui,
@@ -452,7 +430,7 @@ fn render_settings_detail_scroll(
                     props.accent,
                 ),
             }
-            ui.add_space(crate::ui::player_bar::FLOATING_BAR_CLEARANCE);
+            ui.add_space(18.0);
         });
 }
 
@@ -777,9 +755,29 @@ pub fn setting_toggle_row(
     setting_toggle_row_badged(ui, id_salt, title, subtitle, None, value, accent)
 }
 
+/// Renders a compact tinted Apple-style metric/impact pill badge (e.g. `-15~40 MB RAM`).
+pub fn impact_badge_pill(ui: &mut Ui, text: &str, color: Color32) {
+    let g = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), semibold(10.0), color);
+    let sz = vec2(g.size().x + 12.0, 17.0);
+    let (rect, _) = ui.allocate_exact_size(sz, Sense::hover());
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(8), with_alpha(color, 0.14));
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(0.8_f32, with_alpha(color, 0.28)),
+        StrokeKind::Inside,
+    );
+    ui.painter()
+        .galley(rect.center() - g.size() * 0.5, g, color);
+}
+
 /// Clean Apple System Settings two-column toggle row:
-/// - Left: Title (`13pt` Semibold) + optional wrapped description (`11.5pt` secondary).
-/// - Right: Optional right-aligned concise impact/status readout + native-feel Apple toggle switch.
+/// - Left: Wrapped Title (`13pt` Semibold) + optional inline tinted impact pill badge +
+///   wrapped description (`11.5pt` secondary) strictly constrained inside `avail - 56px`.
+/// - Right: Fixed `56px` lane holding ONLY the native-feel Apple toggle switch (zero overlap!).
 #[allow(clippy::too_many_arguments)]
 pub fn setting_toggle_row_badged(
     ui: &mut Ui,
@@ -790,41 +788,48 @@ pub fn setting_toggle_row_badged(
     value: &mut bool,
     accent: Color32,
 ) -> bool {
+    const SWITCH_COL_W: f32 = 56.0;
     let mut changed = false;
-    let note_reserve = impact_note.map_or(0.0, |(txt, _)| (txt.len() as f32 * 6.4).clamp(72.0, 180.0));
+    let total_w = ui.available_width().max(180.0);
+    let text_w = (total_w - SWITCH_COL_W).max(120.0);
+
     ui.horizontal(|ui| {
-        let text_w = (ui.available_width() - 56.0 - note_reserve).max(130.0);
-        ui.vertical(|ui| {
-            ui.set_max_width(text_w);
-            ui.set_min_width(text_w.min(ui.available_width()));
-            ui.label(
-                egui::RichText::new(title)
-                    .font(semibold(13.0))
-                    .color(ui_text_primary()),
-            );
-            if !subtitle.is_empty() {
-                ui.add_space(2.0);
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(subtitle)
-                            .font(regular(11.5))
-                            .color(ui_text_secondary()),
-                    )
-                    .wrap(),
-                );
-            }
-        });
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.allocate_ui_with_layout(
+            vec2(text_w, 0.0),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_max_width(text_w);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(7.0, 4.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(title)
+                                .font(semibold(13.0))
+                                .color(ui_text_primary()),
+                        )
+                        .wrap(),
+                    );
+                    if let Some((note_txt, note_col)) = impact_note {
+                        impact_badge_pill(ui, note_txt, note_col);
+                    }
+                });
+                if !subtitle.is_empty() {
+                    ui.add_space(3.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(subtitle)
+                                .font(regular(11.5))
+                                .color(ui_text_secondary()),
+                        )
+                        .wrap(),
+                    );
+                }
+            },
+        );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if toggle_switch(ui, id_salt, value, accent) {
                 changed = true;
-            }
-            if let Some((note_txt, note_col)) = impact_note {
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new(note_txt)
-                        .font(semibold(11.0))
-                        .color(note_col),
-                );
             }
         });
     });
@@ -847,7 +852,7 @@ fn render_audio_tab(
             let current_label = config.output_device.as_deref().unwrap_or(s.system_default);
 
             egui::ComboBox::from_id_salt("motly_output_device_combo")
-                .width((ui.available_width() - 48.0).clamp(200.0, 420.0))
+                .width((ui.available_width() - 44.0).clamp(120.0, 420.0))
                 .selected_text(current_label)
                 .show_ui(ui, |ui| {
                     let is_def = config.output_device.is_none();
@@ -1134,28 +1139,22 @@ fn render_equalizer_tab(
 
     // ── 10-Band Graphic Equalizer ────────────────────────────────────────────
     section_card(ui, s.eq_title, s.eq_sub, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(10.0, 6.0);
-            ui.label(
-                egui::RichText::new(s.eq_enable)
-                    .font(semibold(13.5))
-                    .color(ui_text_primary()),
-            );
-            if toggle_switch(ui, "eq_enabled", &mut config.eq_enabled, accent) {
-                action.eq_changed = true;
-                action.config_changed = true;
-            }
-            ui.add_space(8.0);
-            ui.label(
-                egui::RichText::new(s.eq_anti_clip)
-                    .font(regular(13.0))
-                    .color(ui_text_secondary()),
-            );
-            if toggle_switch(ui, "eq_noclip", &mut config.eq_no_clip, accent) {
-                action.eq_changed = true;
-                action.config_changed = true;
-            }
-        });
+        if setting_toggle_row(ui, "eq_enabled", s.eq_enable, "", &mut config.eq_enabled, accent) {
+            action.eq_changed = true;
+            action.config_changed = true;
+        }
+        card_divider(ui);
+        if setting_toggle_row(
+            ui,
+            "eq_noclip",
+            s.eq_anti_clip,
+            "",
+            &mut config.eq_no_clip,
+            accent,
+        ) {
+            action.eq_changed = true;
+            action.config_changed = true;
+        }
 
         ui.add_space(12.0);
         // Preset chips
@@ -1683,19 +1682,33 @@ fn render_appearance_tab(
 
     // ── 3. Layout Density, Window Chrome & Language ──────────────────────────
     section_card(ui, s.density_title, s.density_sub, |ui| {
+        let lang_row_w = ui.available_width().max(220.0);
+        let lang_text_w = (lang_row_w - 158.0).max(110.0);
         ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.label(
-                    egui::RichText::new(s.lang_card_title)
-                        .font(semibold(13.0))
-                        .color(ui_text_primary()),
-                );
-                ui.label(
-                    egui::RichText::new(s.lang_card_sub)
-                        .font(regular(11.5))
-                        .color(ui_text_secondary()),
-                );
-            });
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.allocate_ui_with_layout(
+                vec2(lang_text_w, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_max_width(lang_text_w);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(s.lang_card_title)
+                                .font(semibold(13.0))
+                                .color(ui_text_primary()),
+                        )
+                        .wrap(),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(s.lang_card_sub)
+                                .font(regular(11.5))
+                                .color(ui_text_secondary()),
+                        )
+                        .wrap(),
+                    );
+                },
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 egui::ComboBox::from_id_salt("appearance_lang_combo")
                     .selected_text(config.language.native_name())
@@ -1832,25 +1845,18 @@ fn render_storage_tab(
 
         card_divider(ui);
 
-        ui.horizontal(|ui| {
-            let text_w = (ui.available_width() - 140.0).max(120.0);
-            ui.vertical(|ui| {
-                ui.set_max_width(text_w);
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(cache_folder_label(lang, cache_path))
-                            .font(regular(11.5))
-                            .color(ui_text_muted()),
-                    )
-                    .wrap(),
-                );
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if pill_button(ui, s.clear_cache_btn, false, accent).clicked() {
-                    action.clear_cache = true;
-                }
-            });
-        });
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(cache_folder_label(lang, cache_path))
+                    .font(regular(11.5))
+                    .color(ui_text_muted()),
+            )
+            .wrap(),
+        );
+        ui.add_space(10.0);
+        if pill_button(ui, s.clear_cache_btn, false, accent).clicked() {
+            action.clear_cache = true;
+        }
     });
 }
 
@@ -1934,7 +1940,8 @@ fn render_discord_card(
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-            let box_w = (ui.available_width() - 180.0).max(160.0);
+            let max_box_w = ui.available_width().max(140.0);
+            let box_w = (max_box_w - 196.0).clamp(150.0, 360.0).min(max_box_w);
             let edit = framed_text_input(
                 ui,
                 "discord_client_id_input",
@@ -2026,6 +2033,7 @@ fn about_kv_row(ui: &mut Ui, label: &str, value: &str, copyable: bool) -> bool {
                 .font(semibold(12.5))
                 .color(ui_text_primary()),
         );
+        ui.add_space(12.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let mut resp = ui.add(
                 egui::Label::new(
@@ -2369,23 +2377,33 @@ fn theme_swatch_card(
         StrokeKind::Inside,
     );
 
-    // Centered Theme name below the thumbnail
+    // Centered Theme name below the thumbnail (elided cleanly so long names never overflow)
     let label_fg = if selected {
         ui_text_primary()
     } else {
         lerp_color(ui_text_secondary(), ui_text_primary(), h)
     };
-    let lg = ui.painter().layout_no_wrap(
-        preset.label(lang).to_string(),
-        if selected {
-            semibold(12.0)
-        } else {
-            regular(12.0)
-        },
+    let name_font = if selected {
+        semibold(12.0)
+    } else {
+        regular(12.0)
+    };
+    let max_lbl_w = (rect.width() - 6.0).max(40.0);
+    let measured_w = ui
+        .painter()
+        .layout_no_wrap(preset.label(lang).to_string(), name_font.clone(), label_fg)
+        .size()
+        .x
+        .min(max_lbl_w);
+    let lx = (rect.center().x - measured_w * 0.5).max(rect.left() + 3.0);
+    crate::ui::widgets::text_elided(
+        ui,
+        pos2(lx, thumb.bottom() + 7.0),
+        preset.label(lang),
+        name_font,
         label_fg,
+        max_lbl_w,
     );
-    let lx = (rect.center().x - lg.size().x * 0.5).max(rect.left() + 2.0);
-    ui.painter().galley(pos2(lx, thumb.bottom() + 7.0), lg, label_fg);
 
     resp.clicked()
 }

@@ -316,10 +316,16 @@ impl MotlyApp {
                 profile_view_open: self.profile_view_open,
             });
         }
+        if self.active_tab == NavTab::Likes {
+            self.likes_filtered_cache = None;
+        }
         self.now_playing_open = false;
         self.profile_view_open = false;
         self.active_tab = NavTab::Settings;
         self.settings_tab = tab;
+        if self.output_devices.is_empty() {
+            self.output_devices = list_output_devices();
+        }
     }
 
     pub(super) fn toggle_settings(&mut self, tab: SettingsTab) {
@@ -333,6 +339,10 @@ impl MotlyApp {
                 self.active_tab = page.tab;
                 self.now_playing_open = page.now_playing_open;
                 self.profile_view_open = page.profile_view_open;
+                if page.tab != NavTab::Settings {
+                    self.output_devices.clear();
+                    self.output_devices.shrink_to_fit();
+                }
                 return;
             }
         }
@@ -493,7 +503,18 @@ impl MotlyApp {
             self.now_playing_open = false;
             self.selected_playlist_id = Some(playlist_id);
         }
+        self.retain_single_cached_playlist(playlist_id);
         if self.imported_playlists.iter().any(|p| p.id == playlist_id) {
+            self.playlists_busy = false;
+            return;
+        }
+        if open_view
+            && self
+                .playlists
+                .iter()
+                .find(|p| p.id == playlist_id)
+                .is_some_and(|p| !playlist_needs_full_fetch(p))
+        {
             self.playlists_busy = false;
             return;
         }

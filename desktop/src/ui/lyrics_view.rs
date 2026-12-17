@@ -50,6 +50,7 @@ const FEATHER_BAND_PX: f32 = 6.0;
 
 const PLL_CLOCK_ID: &str = "motly_lyrics_pll_clock_v2";
 const LAYOUT_CACHE_ID: &str = "motly_lyrics_layout_cache_v2";
+const SCROLL_META_ID: &str = "motly_lyrics_scroll_meta_v2";
 
 pub struct LyricsColumnProps<'a> {
     pub lyrics: Option<&'a TrackLyrics>,
@@ -99,6 +100,13 @@ struct LyricsLayoutCache {
     total_rows_h: f32,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct LyricsScrollMeta {
+    track_id: u64,
+    manual_until: f64,
+    cur_off: f32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct DepthFocusStyle {
     scale: f32,
@@ -106,12 +114,13 @@ struct DepthFocusStyle {
     proximity: f32,
 }
 
-/// Drops cached lyric layout jobs and smooth clock state (called when hiding to Tray
-/// or closing Lyrics so zero lyric memory lingers while inactive).
+/// Drops cached lyric layout jobs, scroll metadata, and smooth clock state (called when
+/// hiding to Tray or closing Lyrics so zero lyric memory lingers while inactive).
 pub fn clear_lyrics_cache(ctx: &egui::Context) {
     ctx.data_mut(|d| {
         d.remove_temp::<Arc<LyricsLayoutCache>>(Id::new(LAYOUT_CACHE_ID));
         d.remove_temp::<SmoothLyricsClock>(Id::new(PLL_CLOCK_ID));
+        d.remove_temp::<LyricsScrollMeta>(Id::new(SCROLL_META_ID));
     });
 }
 
@@ -684,19 +693,18 @@ fn render_synced_depth_lyrics(
         Some((center_rel - viewport_h * FOCAL_ANCHOR_RATIO).clamp(0.0, max_off))
     });
 
-    let scroll_id = Id::new(("motly_np_giant_lyrics", lyr.track_id));
-    let manual_until_id = scroll_id.with("manual_until");
-    let cur_offset_id = scroll_id.with("cur_off");
-    let prev_active_id = scroll_id.with("prev_active");
-
-    let prev_active = lyr_ui
+    // Fixed-ID scroll metadata (O(1) memory across unlimited tracks; auto-resets on track change)
+    let scroll_id = Id::new("motly_np_giant_lyrics_slot");
+    let meta_id = Id::new(SCROLL_META_ID);
+    let mut meta = lyr_ui
         .ctx()
-        .data(|d| d.get_temp::<Option<usize>>(prev_active_id).flatten());
-    if prev_active != active_idx {
-        lyr_ui
-            .ctx()
-            .data_mut(|d| d.insert_temp(prev_active_id, active_idx));
-    }
+        .data(|d| d.get_temp::<LyricsScrollMeta>(meta_id))
+        .filter(|m| m.track_id == lyr.track_id)
+        .unwrap_or(LyricsScrollMeta {
+            track_id: lyr.track_id,
+            manual_until: 0.0,
+            cur_off: desired_tgt.unwrap_or(0.0),
+        });
 
     let pointer_inside = lyr_ui.rect_contains_pointer(rect);
     let user_scrolled = pointer_inside
@@ -704,18 +712,10 @@ fn render_synced_depth_lyrics(
             .ctx()
             .input(|i| i.raw_scroll_delta.y.abs() > 0.1 || i.pointer.primary_down());
     if user_scrolled {
-        lyr_ui
-            .ctx()
-            .data_mut(|d| d.insert_temp(manual_until_id, props.time + 4.5));
+        meta.manual_until = props.time + 4.5;
     }
-    let manual_until = lyr_ui
-        .ctx()
-        .data(|d| d.get_temp::<f64>(manual_until_id).unwrap_or(0.0));
-    let auto_scroll_allowed = props.time >= manual_until && desired_tgt.is_some();
-
-    let prev_off = lyr_ui
-        .ctx()
-        .data(|d| d.get_temp::<f32>(cur_offset_id).unwrap_or(0.0));
+    let auto_scroll_allowed = props.time >= meta.manual_until && desired_tgt.is_some();
+    let prev_off = meta.cur_off;
 
     let mut sa = ScrollArea::vertical()
         .id_salt(scroll_id)
@@ -795,7 +795,9 @@ fn render_synced_depth_lyrics(
             }
 
             let is_active = active_idx == Some(i);
-            let row_id = Id::new(("motly_lyr_row_v2", lyr.track_id, i));
+            // Slot-indexed ID (independent of track_id) caps AnimationManager entries to O(lines)
+            // instead of growing unboundedly across tracks over long sessions.
+            let row_id = Id::new(("motly_lyr_row_slot", i));
             let row_resp = ui
                 .interact(row_rect, row_id, Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand);
@@ -811,8 +813,8 @@ fn render_synced_depth_lyrics(
 
             if row_resp.clicked() {
                 action.seek_secs = Some(line.time_secs);
+                meta.manual_until = 0.0;
                 ui.ctx().data_mut(|d| {
-                    d.insert_temp(manual_until_id, 0.0_f64);
                     d.remove_temp::<SmoothLyricsClock>(Id::new(PLL_CLOCK_ID));
                 });
             }
@@ -923,15 +925,12 @@ fn render_synced_depth_lyrics(
         ui.add_space(bottom_pad);
     });
 
-    lyr_ui
-        .ctx()
-        .data_mut(|d| d.insert_temp(cur_offset_id, out.state.offset.y));
+    meta.cur_off = out.state.offset.y;
+    lyr_ui.ctx().data_mut(|d| d.insert_temp(meta_id, meta));
 
-    // Single VSync-locked 60/120Hz cadence ONLY when window is focused AND actively animating
-    // (Karaoke sweeping during playback, smooth auto-scroll settling, or row focus easing).
-    // Never spins when unfocused or paused!
-    let karaoke_sweeping = karaoke_on && props.is_playing && active_idx.is_some();
-    if props.window_focused && (karaoke_sweeping || scroll_animating || row_animating) {
+    // Single VSync-locked 60/120Hz cadence strictly while the focused Lyrics tab is playing
+    // or actively easing scroll/rows, regardless of whether Karaoke is ON or mouse is moving.
+    if props.window_focused && (props.is_playing || scroll_animating || row_animating) {
         lyr_ui.ctx().request_repaint();
     }
 }
