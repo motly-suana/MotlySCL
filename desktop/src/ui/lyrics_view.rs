@@ -638,7 +638,7 @@ pub fn render_lyrics_column(
     if !lyr.synced.is_empty() {
         render_synced_depth_lyrics(&mut lyr_ui, rect, lyr, &props, &mut action);
     } else if let Some(ref plain) = lyr.plain {
-        render_plain_lyrics(&mut lyr_ui, rect, lyr, plain);
+        render_plain_lyrics(&mut lyr_ui, rect, lyr, plain, props.lang, props.accent);
     }
 
     action
@@ -936,7 +936,15 @@ fn render_synced_depth_lyrics(
     }
 }
 
-fn render_plain_lyrics(lyr_ui: &mut Ui, rect: Rect, lyr: &TrackLyrics, plain: &str) {
+fn render_plain_lyrics(
+    lyr_ui: &mut Ui,
+    rect: Rect,
+    lyr: &TrackLyrics,
+    plain: &str,
+    lang: Language,
+    accent: Color32,
+) {
+    let s = tr(lang);
     let viewport_h = rect.height().max(200.0);
     ScrollArea::vertical()
         .id_salt(("motly_np_lyrics_plain", lyr.track_id))
@@ -985,17 +993,21 @@ fn render_plain_lyrics(lyr_ui: &mut Ui, rect: Rect, lyr: &TrackLyrics, plain: &s
                 }
             }
 
-            if let Some(ref src) = lyr.source {
-                ui.add_space(18.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(ROW_PAD_X);
+            ui.add_space(18.0);
+            ui.horizontal(|ui| {
+                ui.add_space(ROW_PAD_X);
+                if chip_toggle(ui, s.lyrics_copy, false, accent).clicked() {
+                    ui.ctx().copy_text(plain.to_owned());
+                }
+                if let Some(ref src) = lyr.source {
+                    ui.add_space(8.0);
                     ui.label(
                         egui::RichText::new(format!("Lyrics · {src}"))
                             .font(regular(11.5))
                             .color(with_alpha(Color32::WHITE, 0.34)),
                     );
-                });
-            }
+                }
+            });
             ui.add_space(viewport_h * 0.30);
         });
 }
