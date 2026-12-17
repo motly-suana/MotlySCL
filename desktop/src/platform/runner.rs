@@ -764,9 +764,11 @@ impl MotlyRunner {
             return;
         }
 
-        let dims: [u32; 2] = win.inner_size().into();
-        if !st.occluded && dims[0] > 0 && dims[1] > 0 && win.is_minimized() != Some(true) {
-            st.gl_state.ensure_surface_size(win.inner_size());
+        let phys_size = win.inner_size();
+        let is_minimized = win.is_minimized() == Some(true);
+        let dims: [u32; 2] = phys_size.into();
+        if !st.occluded && dims[0] > 0 && dims[1] > 0 && !is_minimized {
+            st.gl_state.ensure_surface_size(phys_size);
             if crate::ui::glass_gl::should_use_shader() {
                 let _ = crate::ui::glass_gl::begin_frame();
             } else if crate::ui::glass_gl::release_gpu_resources_if_allocated(&st.gl_state.gl) {
@@ -781,7 +783,7 @@ impl MotlyRunner {
             if !st.first_frame_shown {
                 st.first_frame_shown = true;
                 st.startup_trim_at = Some(Instant::now() + STARTUP_TRIM_DELAY);
-                win.set_visible(true);
+                st.gl_state.window.set_visible(true);
             }
 
             #[cfg(feature = "demo-capture")]
