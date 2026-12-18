@@ -170,6 +170,7 @@ pub struct MainViewProps<'a> {
     pub update_status_msg: Option<&'a str>,
     pub accent: Color32,
     pub now_playing_t: f32,
+    pub dock_art_rect: Rect,
     pub rail_clear_x: f32,
     pub time: f64,
     pub frameless: bool,
@@ -315,8 +316,9 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
         let stage = screen;
         ui.set_clip_rect(stage);
 
-        // Smooth animated zoom-up Now Playing sheet (keeps animating smoothly all the way to 0.02)
-        if props.now_playing_open || props.now_playing_t > 0.02 {
+        // Smooth animated zoom-up Now Playing sheet (keeps shared-element flying cover visible
+        // all the way to < 1 px of the Player Bar avatar slot before handing off cleanly)
+        if props.now_playing_open || props.now_playing_t > 0.004 {
             let np_rect = Rect::from_min_max(
                 pos2(stage.left() + 14.0, stage.top() + 8.0),
                 pos2(stage.right() - 14.0, stage.bottom()),
@@ -354,6 +356,7 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                     accent: props.accent,
                     time: props.time,
                     slide_t: props.now_playing_t,
+                    dock_art_rect: props.dock_art_rect,
                     frameless: props.frameless,
                     lang: props.config.language,
                 },

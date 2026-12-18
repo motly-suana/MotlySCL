@@ -101,12 +101,11 @@ pub fn build_ambient_cover_32(img: &ColorImage) -> Arc<[u8; AMBIENT_RGBA_LEN]> {
         }
     }
 
-    // Two fast separable 5-tap Gaussian blur passes eliminate harsh cover edges before GPU warp.
+    // Single separable 5-tap Gaussian pass smooths cover edges while keeping distinct color pockets
+    // so fluid light ribbons remain vividly visible under hardware bilinear magnification.
     let mut scratch = [[0.0_f32; 3]; AMBIENT_TEX_SIDE * AMBIENT_TEX_SIDE];
-    for _ in 0..2 {
-        separable_blur(&grid, &mut scratch, true);
-        separable_blur(&scratch, &mut grid, false);
-    }
+    separable_blur(&grid, &mut scratch, true);
+    separable_blur(&scratch, &mut grid, false);
 
     pack_ambient_grid(&grid)
 }
@@ -200,12 +199,12 @@ fn pack_ambient_grid(
 ) -> Arc<[u8; AMBIENT_RGBA_LEN]> {
     let mut out = Box::new([0u8; AMBIENT_RGBA_LEN]);
     for (i, &rgb) in grid.iter().enumerate() {
-        // Gentle saturation lift + dark studio floor so monochrome/pitch-black covers still glow subtly.
+        // Rich saturation lift + velvet studio floor preserves bright/dark color pocket contrast.
         let lum = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
-        let sat = 1.22_f32;
-        let r = (lum + (rgb[0] - lum) * sat).clamp(12.0, 255.0) as u8;
-        let g = (lum + (rgb[1] - lum) * sat).clamp(13.0, 255.0) as u8;
-        let b = (lum + (rgb[2] - lum) * sat).clamp(22.0, 255.0) as u8;
+        let sat = 1.32_f32;
+        let r = (lum + (rgb[0] - lum) * sat).clamp(8.0, 255.0) as u8;
+        let g = (lum + (rgb[1] - lum) * sat).clamp(9.0, 255.0) as u8;
+        let b = (lum + (rgb[2] - lum) * sat).clamp(16.0, 255.0) as u8;
         let base = i * 4;
         out[base] = r;
         out[base + 1] = g;
@@ -637,54 +636,66 @@ void main() {
     float bright = u_params.z;
     float alpha = u_params.w;
 
-    // Gentle non-repeating fluid domain warp (irrational frequencies).
-    vec2 warp = vec2(
-        sin(p.y * 2.35 + t * 0.24) * 0.095 + cos(p.x * 1.85 - t * 0.17) * 0.065,
-        cos(p.x * 2.15 + t * 0.21) * 0.095 + sin(p.y * 1.95 + t * 0.15) * 0.065
+    // Two-stage organic fluid domain warp (irrational periods: visibly flowing, never repetitive).
+    vec2 warp1 = vec2(
+        sin(p.y * 2.55 + t * 0.52) * 0.16 + cos(p.x * 2.05 - t * 0.41) * 0.11,
+        cos(p.x * 2.35 + t * 0.47) * 0.16 + sin(p.y * 2.15 + t * 0.37) * 0.11
+    );
+    vec2 warp = warp1 + vec2(
+        sin((p.y + warp1.y) * 3.1 - t * 0.63) * 0.08,
+        cos((p.x + warp1.x) * 2.9 + t * 0.58) * 0.08
     );
 
-    // Layer 1: deep slow clockwise foundation swirl.
-    vec2 uv1 = rot2(p * 0.58 + warp * 0.72, t * 0.055)
-        + vec2(0.5 + 0.06 * sin(t * 0.11), 0.5 + 0.05 * cos(t * 0.09));
+    // Layer 1: clockwise deep color current.
+    vec2 uv1 = rot2(p * 0.62 + warp * 0.85, t * 0.20)
+        + vec2(0.5 + 0.14 * sin(t * 0.27), 0.5 + 0.12 * cos(t * 0.23));
     vec3 c1 = sample_cover(uv1, mix_t);
 
-    // Layer 2: counter-rotating liquid ribbon for organic light flow.
-    vec2 uv2 = rot2(p * 0.76 - warp * 1.12, -t * 0.082 + 1.1)
-        + vec2(0.5 - 0.08 * cos(t * 0.13), 0.5 + 0.07 * sin(t * 0.10));
+    // Layer 2: counter-rotating liquid ribbon for unmistakable flowing Apple Music motion.
+    vec2 uv2 = rot2(p * 0.84 - warp * 1.40, -t * 0.30 + 1.1)
+        + vec2(0.5 - 0.18 * cos(t * 0.33), 0.5 + 0.16 * sin(t * 0.29));
     vec3 c2 = sample_cover(uv2, mix_t);
 
-    // Layer 3: drifting luminous bloom pool orbiting softly behind cover & stage.
-    vec2 drift3 = vec2(0.18 * sin(t * 0.14 + 0.7), 0.14 * cos(t * 0.12 + 1.8));
-    vec2 uv3 = rot2((p - drift3) * 0.52 + warp * 0.55, t * 0.038 + 2.3) + vec2(0.5);
+    // Layer 3: orbiting luminous aurora pool gliding behind album art & stage.
+    vec2 drift3 = vec2(0.34 * sin(t * 0.38 + 0.7), 0.26 * cos(t * 0.31 + 1.8));
+    vec2 uv3 = rot2((p - drift3) * 0.56 + warp * 0.70, t * 0.16 + 2.3) + vec2(0.5);
     vec3 c3 = sample_cover(uv3, mix_t);
 
-    float wave_a = 0.5 + 0.5 * sin(p.x * 2.1 - p.y * 1.7 + t * 0.19 + warp.x * 2.8);
-    float wave_b = 0.5 + 0.5 * cos(p.x * 1.5 + p.y * 2.3 - t * 0.15 + warp.y * 2.8);
-    vec3 col = mix(c1, c2, 0.36 + 0.40 * wave_a);
-    vec3 bloom = 1.0 - (1.0 - col) * (1.0 - c3 * (0.46 + 0.30 * wave_b));
-    col = mix(col, bloom, 0.56);
+    // Travelling diagonal light pools create deep velvet valleys and glowing moving streams.
+    vec2 pool_a = vec2(0.36 * cos(t * 0.34 + 0.4), 0.28 * sin(t * 0.29 + 1.3));
+    vec2 pool_b = vec2(-0.34 * sin(t * 0.27 + 2.1), -0.26 * cos(t * 0.36 + 0.6));
+    float glow_a = exp(-dot(p - pool_a, p - pool_a) * 3.2);
+    float glow_b = exp(-dot(p - pool_b, p - pool_b) * 2.8);
+    float wave_a = 0.5 + 0.5 * sin(p.x * 2.4 - p.y * 1.9 + t * 0.46 + warp.x * 3.2);
 
-    // Apple vibrancy boost + S-curve tonal depth.
+    vec3 col = mix(c1, c2, 0.30 + 0.52 * wave_a);
+    vec3 aurora = 1.0 - (1.0 - col) * (1.0 - c3 * (0.34 + 0.62 * glow_a));
+    col = mix(col, aurora, 0.68);
+    // Modulate brightness across moving pools & shadow troughs so motion reads clearly at a glance.
+    float light_field = 0.48 + 0.64 * glow_a + 0.48 * glow_b;
+    col *= light_field;
+
+    // Apple vibrancy boost + S-curve tonal contrast (vivid highlights, deep obsidian shadows).
     float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
-    col = clamp(mix(vec3(lum), col, 1.38), 0.0, 1.0);
+    col = clamp(mix(vec3(lum), col, 1.46), 0.0, 1.0);
     vec3 sc = col * col * (3.0 - 2.0 * col);
-    col = mix(col, sc, 0.24);
+    col = mix(col, sc, 0.34);
 
     // Soft tone-mapped luminance ceiling guarantees high white-text contrast on bright covers.
     float lyrics_k = clamp(u_lyrics_focus, 0.0, 1.0);
-    col *= bright * mix(0.68, 0.58, lyrics_k);
+    col *= bright * mix(0.84, 0.70, lyrics_k);
     float cur_lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
-    float max_lum = mix(0.36, 0.28, lyrics_k);
+    float max_lum = mix(0.46, 0.35, lyrics_k);
     if (cur_lum > 1e-4) {
-        float mapped = (cur_lum * max_lum) / (cur_lum + max_lum * 0.82);
+        float mapped = (cur_lum * max_lum) / (cur_lum + max_lum * 0.76);
         col *= mapped / cur_lum;
     }
 
     // Velvety obsidian base + edge vignette + subtle right-side scrim for focused Lyrics column.
-    vec2 dv = (uv - 0.5) * 1.15;
-    float vig = clamp(1.0 - dot(dv, dv) * 0.46, 0.38, 1.0);
-    float lyrics_scrim = 1.0 - lyrics_k * smoothstep(0.32, 0.78, uv.x) * 0.16;
-    vec3 deep_base = vec3(0.024, 0.024, 0.042);
+    vec2 dv = (uv - 0.5) * 1.12;
+    float vig = clamp(1.0 - dot(dv, dv) * 0.42, 0.42, 1.0);
+    float lyrics_scrim = 1.0 - lyrics_k * smoothstep(0.32, 0.78, uv.x) * 0.18;
+    vec3 deep_base = vec3(0.020, 0.020, 0.036);
     col = deep_base + col * vig * lyrics_scrim;
 
     // Triangular GPU dither (+/-0.75/255) eliminates 8-bit dark banding cleanly.

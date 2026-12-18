@@ -43,6 +43,56 @@ pub const FLOATING_BAR_CLEARANCE: f32 = 104.0;
 const CAPSULE_HEIGHT: f32 = 68.0;
 const CAPSULE_BOTTOM_FLOAT: f32 = 14.0;
 const CAPSULE_MAX_WIDTH: f32 = 880.0;
+pub const CAPSULE_ART_SIDE: f32 = 44.0;
+pub const CAPSULE_ART_RADIUS: f32 = 10.0;
+
+pub struct CapsuleGeometry {
+    pub dock: Rect,
+    pub row: Rect,
+    pub art_rect: Rect,
+}
+
+/// Single source of truth for the floating Player Capsule and its `44×44` mini-avatar rect,
+/// shared by `render_player_bar` and Now Playing's shared-element cover transition so the hero
+/// album cover launches from and docks straight back into the exact Player Bar avatar.
+pub fn compute_capsule_geometry(
+    screen: Rect,
+    content_left_x: f32,
+    now_playing_t: f32,
+) -> CapsuleGeometry {
+    let np_t = now_playing_t.clamp(0.0, 1.0);
+    let region_left = content_left_x.clamp(screen.left(), screen.right() - 320.0);
+    let region_w = (screen.right() - region_left).max(320.0);
+    let h_margin = 16.0;
+    let capsule_w = (region_w - h_margin * 2.0).clamp(300.0, CAPSULE_MAX_WIDTH);
+    let capsule_x = region_left + (region_w - capsule_w) * 0.5;
+    let slide_down = np_t * 24.0;
+    let capsule_y = (screen.bottom() - CAPSULE_HEIGHT - CAPSULE_BOTTOM_FLOAT + slide_down)
+        .max(screen.top() + 8.0);
+    let dock = Rect::from_min_size(pos2(capsule_x, capsule_y), vec2(capsule_w, CAPSULE_HEIGHT));
+    let row = Rect::from_min_max(
+        pos2(dock.left() + 18.0, dock.top() + 8.0),
+        pos2(dock.right() - 18.0, dock.bottom() - 8.0),
+    );
+    let cy = row.center().y;
+    let medium = row.width() >= 520.0;
+    let left_zone_w = 14.0
+        + if medium { 30.0 } else { 0.0 }
+        + 34.0
+        + 34.0
+        + 30.0
+        + if medium { 24.0 } else { 0.0 };
+    let center_left = row.left() + left_zone_w + 4.0;
+    let art_rect = Rect::from_center_size(
+        pos2(center_left + CAPSULE_ART_SIDE * 0.5, cy),
+        Vec2::splat(CAPSULE_ART_SIDE),
+    );
+    CapsuleGeometry {
+        dock,
+        row,
+        art_rect,
+    }
+}
 
 pub struct PlayerBarProps<'a> {
     pub artwork: &'a mut ArtworkCache,
@@ -77,6 +127,8 @@ pub struct PlayerBarProps<'a> {
     pub dominant_tint: Color32,
     /// Left edge of the main content region so the floating capsule centers cleanly beside the sidebar.
     pub content_left_x: f32,
+    /// True while Now Playing's shared-element cover is actively flying between Player Bar and stage.
+    pub dock_art_flying: bool,
     pub time: f64,
     pub lang: Language,
 }
@@ -117,15 +169,8 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
     let s = tr(props.lang);
 
     let screen = ctx.content_rect();
-    let region_left = props.content_left_x.clamp(screen.left(), screen.right() - 320.0);
-    let region_w = (screen.right() - region_left).max(320.0);
-    let h_margin = 16.0;
-    let capsule_w = (region_w - h_margin * 2.0).clamp(300.0, CAPSULE_MAX_WIDTH);
-    let capsule_x = region_left + (region_w - capsule_w) * 0.5;
-    let slide_down = np_t * 24.0;
-    let capsule_y =
-        (screen.bottom() - CAPSULE_HEIGHT - CAPSULE_BOTTOM_FLOAT + slide_down).max(screen.top() + 8.0);
-    let dock = Rect::from_min_size(pos2(capsule_x, capsule_y), vec2(capsule_w, CAPSULE_HEIGHT));
+    let geom = compute_capsule_geometry(screen, props.content_left_x, np_t);
+    let dock = geom.dock;
 
     // Detached Apple HIG Clear Liquid Glass Player Capsule floating on Order::Middle
     // strictly ABOVE the full-bleed scrollable Content Layer so album art refracts behind it.
@@ -151,10 +196,7 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
                 bar_alpha,
             );
 
-            let row = Rect::from_min_max(
-                pos2(dock.left() + 18.0, dock.top() + 8.0),
-                pos2(dock.right() - 18.0, dock.bottom() - 8.0),
-            );
+            let row = geom.row;
             let cy = row.center().y;
             let wide = row.width() >= 680.0;
             let medium = row.width() >= 520.0;
@@ -640,11 +682,7 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
             );
 
             if let Some(track) = props.current_track {
-                let art_side = 44.0;
-                let art_rect = Rect::from_center_size(
-                    pos2(center_rect.left() + art_side * 0.5, cy),
-                    Vec2::splat(art_side),
-                );
+                let art_rect = geom.art_rect;
                 let art_resp = ui
                     .interact(art_rect, Id::new("motly_bar_art"), Sense::click())
                     .on_hover_cursor(CursorIcon::PointingHand)
@@ -659,16 +697,24 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
                     art_resp.hovered(),
                     0.14,
                 ));
-                paint_artwork_active(
-                    ui,
-                    props.artwork,
-                    track
-                        .artwork_url
-                        .as_deref()
-                        .or(track.artist_avatar_url.as_deref()),
-                    art_rect,
-                    10.0,
-                );
+                if props.dock_art_flying {
+                    ui.painter().rect_filled(
+                        art_rect,
+                        CornerRadius::same(CAPSULE_ART_RADIUS as u8),
+                        glass(0.06 * bar_alpha),
+                    );
+                } else {
+                    paint_artwork_active(
+                        ui,
+                        props.artwork,
+                        track
+                            .artwork_url
+                            .as_deref()
+                            .or(track.artist_avatar_url.as_deref()),
+                        art_rect,
+                        CAPSULE_ART_RADIUS,
+                    );
+                }
                 if ah > 0.02 {
                     ui.painter()
                         .rect_filled(art_rect, CornerRadius::same(10), shade(0.45 * ah));
@@ -1287,4 +1333,19 @@ fn transport_icon(
         );
     }
     resp.clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capsule_geometry_places_44px_art_inside_capsule_left_of_center() {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 820.0));
+        let geom = compute_capsule_geometry(screen, 102.0, 0.0);
+        assert_eq!(geom.art_rect.width(), CAPSULE_ART_SIDE);
+        assert_eq!(geom.art_rect.height(), CAPSULE_ART_SIDE);
+        assert!(geom.dock.contains_rect(geom.art_rect));
+        assert!(geom.art_rect.center().x < geom.dock.center().x);
+    }
 }

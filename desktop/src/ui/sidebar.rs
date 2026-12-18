@@ -72,16 +72,17 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
         ctx,
         Id::new("motly_sidebar_collapse_sp"),
         if *props.collapsed { 1.0 } else { 0.0 },
-        340.0,
-        36.8,
-        0.002,
+        380.0,
+        39.0,
+        0.001,
     );
     let t = t_raw.clamp(0.0, 1.0);
     let expand_t = (1.0 - t).clamp(0.0, 1.0);
     let width = egui::lerp(SIDEBAR_RAIL_W..=SIDEBAR_FULL_W, expand_t);
     let is_rail = t > 0.5;
     let panel_alpha = props.opacity_mul.clamp(0.0, 1.0);
-    let label_alpha = ((expand_t * 1.6 - 0.6).clamp(0.0, 1.0)) * panel_alpha;
+    let label_curve = ((expand_t - 0.20) / 0.80).clamp(0.0, 1.0);
+    let label_alpha = label_curve * label_curve * panel_alpha;
 
     let screen = ctx.content_rect();
     let glass_rect = Rect::from_min_size(
@@ -96,12 +97,10 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
     );
 
     // Floating Apple HIG Liquid Glass Sidebar:
-    // - Collapsed icon rail (`t >= 0.96`) sits on Order::Middle + GlassPass::Middle (shares the
-    //   single per-frame capture pass with Player Capsule — 0 extra GPU work).
-    // - Expanded overlay (`t < 0.96`) glides onto Order::Foreground + GlassPass::Foreground right
-    //   OVER Home, Discover shelves, Tracks, Settings, and even the Player Bar without shifting
-    //   any underlying content.
-    let is_overlay_expanded = t < 0.96;
+    // - Only switches back to Order::Middle + GlassPass::Middle once 100% settled in the
+    //   compact icon rail (`*props.collapsed && t >= 0.998`), preventing any mid-collapse
+    //   layer-order or glass-tint hitch.
+    let is_overlay_expanded = !(*props.collapsed && t >= 0.998);
     let sidebar_order = if is_overlay_expanded {
         egui::Order::Foreground
     } else {
@@ -273,7 +272,7 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
                     StrokeKind::Inside,
                 );
 
-                if expand_t > 0.55 {
+                if expand_t >= 0.86 {
                     let field_resp = body
                         .interact(pill_rect, Id::new("motly_search_pill"), Sense::click())
                         .on_hover_cursor(CursorIcon::Text);
@@ -287,6 +286,7 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
                         text_rect,
                         egui::TextEdit::singleline(props.search_query)
                             .id(edit_id)
+                            .desired_width(text_rect.width().max(1.0))
                             .frame(false)
                             .font(regular(13.0))
                             .text_color(with_alpha(ui_text_primary(), label_alpha))
@@ -350,6 +350,37 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
                                 lerp_color(ui_text_muted(), ui_text_primary(), fh),
                                 label_alpha,
                             ),
+                        );
+                    }
+                } else {
+                    // During collapse/expand flight, render clipped lightweight preview text & icon
+                    // so `TextEdit` never jolts the shrinking layout or pops out abruptly mid-glide.
+                    let preview_txt = if props.search_query.is_empty() {
+                        s.search_placeholder
+                    } else {
+                        props.search_query.as_str()
+                    };
+                    let preview_col = if props.search_query.is_empty() {
+                        with_alpha(ui_text_muted(), label_alpha)
+                    } else {
+                        with_alpha(ui_text_primary(), label_alpha)
+                    };
+                    pill_painter.text(
+                        pos2(pill_rect.left() + 13.0, pill_rect.center().y),
+                        Align2::LEFT_CENTER,
+                        preview_txt,
+                        regular(12.5),
+                        preview_col,
+                    );
+                    if pill_rect.width() > 36.0 {
+                        let right_icon_c = pos2(pill_rect.right() - 16.0, pill_rect.center().y);
+                        paint_lucide(
+                            ctx,
+                            &pill_painter,
+                            LUCIDE_SEARCH,
+                            right_icon_c,
+                            13.5,
+                            with_alpha(ui_text_muted(), label_alpha),
                         );
                     }
                 }
@@ -477,28 +508,36 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
             let list_h = (body.available_height() - bottom_reserve).max(0.0);
 
             body.allocate_ui(vec2(body.available_width(), list_h), |ui| {
-                if label_alpha > 0.02 && !props.playlists.is_empty() {
-                    ui.horizontal(|ui| {
-                        ui.add_space(8.0);
-                        ui.label(
-                            egui::RichText::new(s.sidebar_playlists_header)
-                                .font(semibold(10.5))
-                                .color(with_alpha(ui_text_muted(), label_alpha)),
-                        );
-                    });
-                    ui.add_space(4.0);
+                // Zero vertical gap between header slot and ScrollArea so collapsing `head_h`
+                // all the way to `0.0px` never hits an 8px `item_spacing.y` cliff.
+                ui.spacing_mut().item_spacing.y = 0.0;
+                if !props.playlists.is_empty() {
+                    let head_h = 22.0 * expand_t;
+                    if head_h > 0.05 {
+                        let (hdr_r, _) = ui
+                            .allocate_exact_size(vec2(ui.available_width(), head_h), Sense::hover());
+                        if label_alpha > 0.01 {
+                            let hdr_painter = ui
+                                .painter()
+                                .with_clip_rect(hdr_r.intersect(glass_rect.shrink(1.5)));
+                            hdr_painter.text(
+                                pos2(hdr_r.left() + 8.0, hdr_r.top() + 8.0),
+                                Align2::LEFT_CENTER,
+                                s.sidebar_playlists_header,
+                                semibold(10.5),
+                                with_alpha(ui_text_muted(), label_alpha),
+                            );
+                        }
+                    }
                 }
 
                 ScrollArea::vertical()
                     .id_salt("motly_sidebar_playlists")
                     .auto_shrink([false, false])
                     .min_scrolled_height(0.0)
-                    .scroll_bar_visibility(if is_rail {
-                        egui::scroll_area::ScrollBarVisibility::AlwaysHidden
-                    } else {
-                        egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
-                    })
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                     .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = spacing_y;
                         for pl in props.playlists {
                             let selected = !props.now_playing_open
                                 && *props.active_tab == NavTab::Playlists
@@ -774,11 +813,11 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
                 acc_resp.hovered(),
                 0.14,
             ));
-            if !is_rail && ah > 0.01 {
+            if ah * expand_t > 0.01 {
                 body.painter().rect_filled(
                     acc_rect,
                     CornerRadius::same(12),
-                    glass(0.08 * ah * panel_alpha),
+                    glass(0.08 * ah * expand_t * panel_alpha),
                 );
             }
             paint_account_avatar(

@@ -35,7 +35,7 @@ use crate::ui::theme::{
 };
 use crate::ui::titlebar::{drag_area, right_controls_width, TITLEBAR_HEIGHT};
 use crate::ui::widgets::{
-    attach_like_hover, chip_toggle, effective_track_like, paint_artwork_hero,
+    attach_like_hover, chip_toggle, effective_track_like, paint_artwork_hero_on,
     paint_liquid_glass_card, paint_spinner, soft_shadow, track_row,
 };
 
@@ -65,6 +65,7 @@ pub struct NowPlayingProps<'a> {
     pub accent: Color32,
     pub time: f64,
     pub slide_t: f32,
+    pub dock_art_rect: Rect,
     pub frameless: bool,
     pub lang: Language,
 }
@@ -114,20 +115,25 @@ fn render_now_playing_inner(ui: &mut Ui, mut props: NowPlayingProps<'_>) -> NowP
         *props.show_lyrics = false;
     }
 
-    let slide_offset = (1.0 - props.slide_t.clamp(0.0, 1.0)) * 28.0;
+    let open_t = props.slide_t.clamp(0.0, 1.0);
+    let chrome_alpha = ((open_t - 0.16) / 0.56).clamp(0.0, 1.0);
+    let slide_offset = (1.0 - open_t) * 28.0;
     let area = ui.max_rect().translate(vec2(0.0, slide_offset));
+    let resting_area = ui.max_rect();
 
     // Top drag strip for frameless window (excluding top-right controls)
     let right_reserve = right_controls_width(props.frameless) + 12.0;
-    drag_area(
-        ui,
-        Rect::from_min_size(
-            ui.max_rect().min,
-            vec2((area.width() - right_reserve).max(80.0), TITLEBAR_HEIGHT),
-        ),
-        "now_playing",
-        props.frameless,
-    );
+    if open_t > 0.5 {
+        drag_area(
+            ui,
+            Rect::from_min_size(
+                ui.max_rect().min,
+                vec2((area.width() - right_reserve).max(80.0), TITLEBAR_HEIGHT),
+            ),
+            "now_playing",
+            props.frameless,
+        );
+    }
 
     // Sync StageMode with external `props.show_lyrics` toggles (e.g. clicking Lyrics mic on Player Bar)
     let mode_id = Id::new("motly_np_stage_mode");
@@ -161,8 +167,12 @@ fn render_now_playing_inner(ui: &mut Ui, mut props: NowPlayingProps<'_>) -> NowP
         pos2(area.left() + 18.0, area.top() + top_pad),
         vec2((area.width() - 20.0 - right_reserve).max(160.0), 34.0),
     );
-    let mut head_ui = ui.new_child(egui::UiBuilder::new().max_rect(header_rect));
-    head_ui.horizontal(|ui| {
+    if chrome_alpha > 0.01 {
+        let mut head_ui = ui.new_child(egui::UiBuilder::new().max_rect(header_rect));
+        if chrome_alpha < 0.995 {
+            head_ui.multiply_opacity(chrome_alpha);
+        }
+        head_ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
 
         // Subtle chevron-down close trigger (matches Image 1 top-left)
@@ -268,7 +278,8 @@ fn render_now_playing_inner(ui: &mut Ui, mut props: NowPlayingProps<'_>) -> NowP
                 action.copy_link = Some(url.clone());
             }
         }
-    });
+        });
+    }
 
     let Some(track) = props.current_track else {
         ui.add_space(140.0);
@@ -282,10 +293,10 @@ fn render_now_playing_inner(ui: &mut Ui, mut props: NowPlayingProps<'_>) -> NowP
         return action;
     };
 
-    let pad_x = if area.width() < 700.0 { 16.0 } else { 40.0 };
+    let pad_x = if resting_area.width() < 700.0 { 16.0 } else { 40.0 };
     let content = Rect::from_min_max(
-        pos2(area.left() + pad_x, header_rect.bottom() + 8.0),
-        pos2(area.right() - pad_x, area.bottom() - 18.0),
+        pos2(resting_area.left() + pad_x, resting_area.top() + top_pad + 42.0),
+        pos2(resting_area.right() - pad_x, resting_area.bottom() - 18.0),
     );
 
     let wide = content.width() >= 760.0;
@@ -390,14 +401,18 @@ fn render_unified_wide_stage(
     let stage_side = egui::lerp(center_art..=left_art, split_t);
     let stage_col_w = egui::lerp(center_col_w..=left_art.max(240.0).min(left_w - 16.0), split_t);
 
-    // Shared-element zoom from Player Bar mini-avatar position up into Now Playing stage
-    let origin_c = pos2(content.center().x, content.bottom() - 24.0);
+    // Shared-element zoom directly between the exact 44×44 Player Bar avatar and Now Playing hero
+    let origin_c = props.dock_art_rect.center();
+    let origin_side = props
+        .dock_art_rect
+        .width()
+        .max(crate::ui::player_bar::CAPSULE_ART_SIDE);
     let art_c = pos2(
         egui::lerp(origin_c.x..=stage_cx, open_t),
         egui::lerp(origin_c.y..=stage_cy, open_t),
     );
-    let art_side = egui::lerp(46.0_f32..=stage_side, open_t);
-    let art_radius = egui::lerp(10.0_f32..=18.0_f32, open_t);
+    let art_side = egui::lerp(origin_side..=stage_side, open_t);
+    let art_radius = egui::lerp(crate::ui::player_bar::CAPSULE_ART_RADIUS..=18.0_f32, open_t);
 
     let base_art_rect = Rect::from_center_size(art_c, Vec2::splat(art_side));
     let art_resp = ui
@@ -414,17 +429,7 @@ fn render_unified_wide_stage(
         art_resp.is_pointer_button_down_on(),
     );
     let art_rect = Rect::from_center_size(art_c, Vec2::splat(art_side * press_sc));
-    soft_shadow(ui.painter(), art_rect, art_radius, 36.0 * open_t, 0.60 * open_t);
-    paint_artwork_hero(
-        ui,
-        props.artwork,
-        track
-            .artwork_url
-            .as_deref()
-            .or(track.artist_avatar_url.as_deref()),
-        art_rect,
-        art_radius,
-    );
+    paint_np_hero_cover(ui, props.artwork, track, art_rect, art_radius, open_t, 36.0, 0.60);
 
     // Clicking the hero album cover smoothly toggles Cover Focus <-> Lyrics (Apple Music gesture)
     if art_resp.clicked() && open_t > 0.85 && props.enable_lyrics {
@@ -443,9 +448,15 @@ fn render_unified_wide_stage(
         });
     }
 
-    // Meta + Scrubber + Transport smoothly glide with the album cover
-    if open_t > 0.35 {
-        let mut y = art_rect.bottom() + (20.0 - 4.0 * split_t);
+    // Meta + Scrubber + Transport smoothly glide and crossfade with the album cover
+    let chrome_alpha = ((open_t - 0.18) / 0.54).clamp(0.0, 1.0);
+    if chrome_alpha > 0.01 {
+        let mut ctrl_ui = ui.new_child(egui::UiBuilder::new().max_rect(content));
+        if chrome_alpha < 0.995 {
+            ctrl_ui.multiply_opacity(chrome_alpha);
+        }
+        let ui = &mut ctrl_ui;
+        let mut y = stage_cy + stage_side * 0.5 + (20.0 - 4.0 * split_t) + (1.0 - open_t) * 20.0;
         let title_sz = 19.0 - 1.5 * split_t;
         let meta_rect = Rect::from_min_size(pos2(stage_cx - stage_col_w * 0.5, y), vec2(stage_col_w, 52.0));
         let mut meta_ui = ui.new_child(egui::UiBuilder::new().max_rect(meta_rect));
@@ -496,15 +507,16 @@ fn render_unified_wide_stage(
     }
 
     // Right column (Lyrics or Queue) glides smoothly in from the right as `split_t` -> 1.0
-    if split_t > 0.04 && open_t > 0.45 {
+    let right_alpha = (split_t * chrome_alpha).clamp(0.0, 1.0);
+    if right_alpha > 0.02 {
         let slide_in_x = (1.0 - split_t) * 28.0;
         let right_rect = Rect::from_min_max(
             pos2(left_rect.right() + 32.0 + slide_in_x, content.top()),
             pos2(content.right() + slide_in_x, content.bottom()),
         );
         let mut right_ui = ui.new_child(egui::UiBuilder::new().max_rect(right_rect));
-        if split_t < 0.99 {
-            right_ui.multiply_opacity(split_t);
+        if right_alpha < 0.99 {
+            right_ui.multiply_opacity(right_alpha);
         }
         match mode {
             StageMode::Lyrics => render_giant_lyrics_column(&mut right_ui, right_rect, props, action),
@@ -787,6 +799,48 @@ fn np_mode_pill(
     resp.clicked()
 }
 
+/// Paints the shared-element Now Playing hero cover: uses `Order::Foreground` during open/close
+/// flight so it glides cleanly over the floating Player Bar capsule into/out of its `44×44` slot.
+#[allow(clippy::too_many_arguments)]
+fn paint_np_hero_cover(
+    ui: &Ui,
+    artwork: &mut ArtworkCache,
+    track: &Track,
+    art_rect: Rect,
+    radius: f32,
+    open_t: f32,
+    shadow_blur: f32,
+    shadow_alpha: f32,
+) {
+    let cover_url = track
+        .artwork_url
+        .as_deref()
+        .or(track.artist_avatar_url.as_deref());
+    if open_t < 0.985 {
+        let fly_painter = ui.ctx().layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            Id::new("motly_np_flying_art"),
+        ));
+        soft_shadow(
+            &fly_painter,
+            art_rect,
+            radius,
+            shadow_blur * open_t,
+            shadow_alpha * open_t,
+        );
+        paint_artwork_hero_on(ui.ctx(), &fly_painter, artwork, cover_url, art_rect, radius);
+    } else {
+        soft_shadow(
+            ui.painter(),
+            art_rect,
+            radius,
+            shadow_blur * open_t,
+            shadow_alpha * open_t,
+        );
+        paint_artwork_hero_on(ui.ctx(), ui.painter(), artwork, cover_url, art_rect, radius);
+    }
+}
+
 /// Image 1 — Centered PureTune / Apple Music Cover Focus Stage.
 fn render_cover_focus_stage(
     ui: &mut Ui,
@@ -800,43 +854,50 @@ fn render_cover_focus_stage(
     let base_art = (content.height() - 255.0)
         .min(col_w - 24.0)
         .clamp(124.0, 344.0);
-    let play_scale_t = ease_out_cubic(anim_bool(
+    let (play_scale_raw, _) = crate::ui::spring::spring_f32(
         ui.ctx(),
-        Id::new("motly_np_art_breathe"),
-        props.snap.is_playing,
-        0.30,
-    ));
-    let art_side = base_art * (0.95 + 0.05 * play_scale_t);
+        Id::new("motly_np_art_breathe_sp"),
+        if props.snap.is_playing { 1.0 } else { 0.0 },
+        260.0,
+        28.0,
+        0.002,
+    );
+    let play_scale_t = play_scale_raw.clamp(0.0, 1.0);
+    let art_side = base_art * (0.955 + 0.045 * play_scale_t);
     let total_block_h = art_side + 225.0;
     let top_y = (content.top() + ((content.height() - total_block_h) * 0.44).max(4.0))
         .max(content.top());
     let cx = content.center().x;
 
-    // 1. Centered Giant Rounded Square Album Cover with smooth Player-Bar zoom-in/out
+    // 1. Centered Giant Rounded Square Album Cover zooming to/from exact Player Bar avatar
     let open_t = props.slide_t.clamp(0.0, 1.0);
     let target_c = pos2(cx, top_y + art_side * 0.5);
-    let origin_c = pos2(cx, content.bottom() - 24.0);
+    let origin_c = props.dock_art_rect.center();
+    let origin_side = props
+        .dock_art_rect
+        .width()
+        .max(crate::ui::player_bar::CAPSULE_ART_SIDE);
     let draw_c = pos2(
         egui::lerp(origin_c.x..=target_c.x, open_t),
         egui::lerp(origin_c.y..=target_c.y, open_t),
     );
-    let draw_side = egui::lerp(46.0_f32..=art_side, open_t);
-    let draw_r = egui::lerp(10.0_f32..=18.0_f32, open_t);
+    let draw_side = egui::lerp(origin_side..=art_side, open_t);
+    let draw_r = egui::lerp(crate::ui::player_bar::CAPSULE_ART_RADIUS..=18.0_f32, open_t);
     let art_rect = Rect::from_center_size(draw_c, Vec2::splat(draw_side));
-    soft_shadow(ui.painter(), art_rect, draw_r, 38.0 * open_t, 0.62 * open_t);
-    paint_artwork_hero(
-        ui,
-        props.artwork,
-        track
-            .artwork_url
-            .as_deref()
-            .or(track.artist_avatar_url.as_deref()),
-        art_rect,
-        draw_r,
-    );
+    paint_np_hero_cover(ui, props.artwork, track, art_rect, draw_r, open_t, 38.0, 0.62);
+
+    let chrome_alpha = ((open_t - 0.18) / 0.54).clamp(0.0, 1.0);
+    if chrome_alpha <= 0.01 {
+        return;
+    }
+    let mut ctrl_ui = ui.new_child(egui::UiBuilder::new().max_rect(content));
+    if chrome_alpha < 0.995 {
+        ctrl_ui.multiply_opacity(chrome_alpha);
+    }
+    let ui = &mut ctrl_ui;
 
     // 2. Centered Bold Title + Muted Clickable Artist
-    let mut y = art_rect.bottom() + 20.0;
+    let mut y = target_c.y + art_side * 0.5 + 20.0 + (1.0 - open_t) * 20.0;
     let meta_rect = Rect::from_min_size(pos2(cx - col_w * 0.5, y), vec2(col_w, 54.0));
     let mut meta_ui = ui.new_child(egui::UiBuilder::new().max_rect(meta_rect));
     meta_ui.vertical_centered(|ui| {

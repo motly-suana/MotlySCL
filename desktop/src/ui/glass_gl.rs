@@ -306,28 +306,15 @@ impl GlassSurfaceSpec {
                 // Crystal-clear luminous pill floating over colorful album art (Player Capsule).
                 GlassVariant::ClearCapsule => (26.0, 0.32, 0.28, 1.34, 0.0, 0.019, 2.4, 1.18),
                 // Molten-crystal pearlescent Liquid Glass for floating Sidebar, Queue & Popovers.
-                GlassVariant::RegularPanel => {
-                    let base_tint = if pass == GlassPass::Foreground {
-                        0.36
-                    } else {
-                        0.32
-                    };
-                    (24.0, 0.38, base_tint, 1.34, 0.0, 0.016, 2.2, 1.16)
-                }
+                // Equal tint across Middle/Foreground ensures an invisible handoff when Sidebar docks.
+                GlassVariant::RegularPanel => (24.0, 0.38, 0.34, 1.34, 0.0, 0.016, 2.2, 1.16),
             }
         } else {
             match variant {
                 // High-clarity convex glass lens floating over scrolling album covers & tracks.
                 GlassVariant::ClearCapsule => (26.0, 0.26, 0.13, 1.30, 0.26, 0.019, 2.6, 1.20),
                 // True molten-crystal Liquid Glass matching Player Bar optics for Sidebar & Queue.
-                GlassVariant::RegularPanel => {
-                    let base_tint = if pass == GlassPass::Foreground {
-                        0.19
-                    } else {
-                        0.16
-                    };
-                    (24.0, 0.34, base_tint, 1.34, 0.32, 0.016, 2.4, 1.20)
-                }
+                GlassVariant::RegularPanel => (24.0, 0.34, 0.17, 1.34, 0.32, 0.016, 2.4, 1.20),
             }
         };
 

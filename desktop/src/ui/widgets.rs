@@ -903,8 +903,9 @@ pub fn paint_artwork_active(
     paint_music_placeholder(ui.ctx(), ui.painter(), rect, cr);
 }
 
-pub fn paint_artwork_hero(
-    ui: &Ui,
+pub fn paint_artwork_hero_on(
+    ctx: &egui::Context,
+    painter: &Painter,
     artwork: &mut ArtworkCache,
     url: Option<&str>,
     rect: Rect,
@@ -912,12 +913,12 @@ pub fn paint_artwork_hero(
 ) {
     let cr = CornerRadius::same(radius.round() as u8);
     if let Some(u) = url {
-        if let Some(tex) = artwork.get_or_request_hero(ui.ctx(), u) {
-            ui.painter().add(
+        if let Some(tex) = artwork.get_or_request_hero(ctx, u) {
+            painter.add(
                 egui::epaint::RectShape::filled(rect, cr, Color32::WHITE)
                     .with_texture(tex.id(), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0))),
             );
-            ui.painter().rect_stroke(
+            painter.rect_stroke(
                 rect,
                 cr,
                 Stroke::new(1.0_f32, glass(0.20)),
@@ -926,7 +927,7 @@ pub fn paint_artwork_hero(
             return;
         }
     }
-    paint_music_placeholder(ui.ctx(), ui.painter(), rect, cr);
+    paint_music_placeholder(ctx, painter, rect, cr);
 }
 
 pub fn paint_equalizer_bars(painter: &Painter, rect: Rect, time: f64, color: Color32) {

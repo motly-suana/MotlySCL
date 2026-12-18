@@ -2210,15 +2210,26 @@ impl NativeApp for MotlyApp {
             &[]
         };
         let sidebar_hidden = now_playing_t >= 0.98;
+        let screen = ctx.content_rect();
+        let reserved_rail =
+            crate::ui::sidebar::SIDEBAR_OUTER_INSET + crate::ui::sidebar::SIDEBAR_RAIL_W + 16.0;
+        let resting_rail_clear_x = screen.left() + reserved_rail;
         // Fixed rail anchor: Home, Discover shelves, Track lists, Settings, and Player Bar
-        // NEVER shift when the floating Liquid Glass Sidebar expands/collapses over them.
+        // NEVER shift horizontally when the floating Sidebar expands/collapses or Player Bar fades.
         let rail_clear_x = if sidebar_hidden {
-            ctx.content_rect().left()
+            screen.left()
         } else {
-            let reserved =
-                crate::ui::sidebar::SIDEBAR_OUTER_INSET + crate::ui::sidebar::SIDEBAR_RAIL_W + 16.0;
-            ctx.content_rect().left() + reserved * (1.0 - now_playing_t)
+            screen.left() + reserved_rail * (1.0 - now_playing_t)
         };
+        let dock_art_rect = crate::ui::player_bar::compute_capsule_geometry(
+            screen,
+            resting_rail_clear_x,
+            now_playing_t,
+        )
+        .art_rect;
+        let dock_art_flying = now_playing_t > 0.004
+            && current_track_cloned.is_some()
+            && (screen.width() >= 868.0 || !self.show_lyrics);
         let bar_action = render_player_bar(
             ctx,
             PlayerBarProps {
@@ -2252,7 +2263,8 @@ impl NativeApp for MotlyApp {
                 muted_restore: &mut self.muted_restore,
                 accent: self.accent_color,
                 dominant_tint: self.dominant_tint,
-                content_left_x: rail_clear_x,
+                content_left_x: resting_rail_clear_x,
+                dock_art_flying,
                 time: now,
                 lang: self.config.language,
             },
@@ -2597,6 +2609,7 @@ impl NativeApp for MotlyApp {
                 update_status_msg: self.update_status_msg.as_deref(),
                 accent: self.accent_color,
                 now_playing_t,
+                dock_art_rect,
                 rail_clear_x,
                 time: now,
                 frameless: self.frameless,
@@ -3716,8 +3729,8 @@ fn compute_repaint_delay(p: FramePacingInput) -> Option<Duration> {
     } else if p.is_playing {
         if p.kawarp_backdrop {
             if p.now_playing_active {
-                // ~24 fps silky Apple Music Living Light drift in Cover Focus / Queue (60% less GPU than 60 fps)
-                Some(Duration::from_millis(42))
+                // ~30 fps silky Apple Music Living Light flow in Cover Focus / Queue (50% less GPU than 60 fps)
+                Some(Duration::from_millis(33))
             } else {
                 Some(Duration::from_millis(120))
             }
@@ -3789,7 +3802,7 @@ mod tests {
         });
         assert_eq!(unfocused_idle, None);
 
-        // Focused playing Cover Focus / Queue uses ~24 fps silky Living Light drift
+        // Focused playing Cover Focus / Queue uses ~30 fps silky Living Light drift
         let np_cover_live = compute_repaint_delay(FramePacingInput {
             window_focused: true,
             is_playing: true,
@@ -3800,7 +3813,7 @@ mod tests {
             now_playing_active: true,
             synced_lyrics_active: false,
         });
-        assert_eq!(np_cover_live, Some(Duration::from_millis(42)));
+        assert_eq!(np_cover_live, Some(Duration::from_millis(33)));
 
         // Focused playing Lyrics stays locked to native VSync even when the mouse is still
         let lyrics_live = compute_repaint_delay(FramePacingInput {
