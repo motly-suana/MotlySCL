@@ -74,8 +74,8 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
         *props.collapsed,
         0.24,
     ));
-    let width = egui::lerp(SIDEBAR_FULL_W..=SIDEBAR_RAIL_W, t);
     let expand_t = (1.0 - t).clamp(0.0, 1.0);
+    let width = egui::lerp(SIDEBAR_RAIL_W..=SIDEBAR_FULL_W, expand_t);
     let is_rail = t > 0.5;
     let panel_alpha = props.opacity_mul.clamp(0.0, 1.0);
     let label_alpha = ((expand_t * 1.6 - 0.6).clamp(0.0, 1.0)) * panel_alpha;
@@ -175,7 +175,7 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
                 );
             }
 
-            let menu_x = egui::lerp((head_rect.right() - 16.0)..=head_rect.center().x, t);
+            let menu_x = egui::lerp(head_rect.center().x..=(head_rect.right() - 16.0), expand_t);
             let menu_center = pos2(menu_x, head_rect.center().y);
             let menu_rect = Rect::from_center_size(menu_center, vec2(32.0, 30.0));
             let menu_resp = body
@@ -462,7 +462,7 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
 
             let bottom_reserve = egui::lerp(58.0_f32..=94.0_f32, t)
                 + if props.available_update.is_some() {
-                    egui::lerp(58.0_f32..=44.0_f32, t)
+                    egui::lerp(44.0_f32..=58.0_f32, expand_t)
                 } else {
                     0.0
                 };
