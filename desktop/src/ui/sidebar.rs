@@ -442,8 +442,8 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
                     label,
                     badge,
                     selected,
-                    false,
                     is_rail,
+                    t,
                     label_alpha,
                     panel_alpha,
                     props.accent,
@@ -460,12 +460,17 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
                 .rect_filled(div.shrink2(vec2(6.0, 0.0)), 0.0, glass(0.08 * panel_alpha));
             body.add_space(8.0);
 
-            let bottom_reserve = egui::lerp(58.0_f32..=94.0_f32, t)
-                + if props.available_update.is_some() {
-                    egui::lerp(44.0_f32..=58.0_f32, expand_t)
-                } else {
-                    0.0
-                };
+            let spacing_y = body.spacing().item_spacing.y;
+            let update_h = egui::lerp(38.0_f32..=50.0_f32, expand_t);
+            let update_reserve = if props.available_update.is_some() {
+                4.0 + update_h + spacing_y
+            } else {
+                0.0
+            };
+            let footer_divider_h = 11.0_f32;
+            let footer_content_h = egui::lerp(44.0_f32..=80.0_f32, t);
+            let footer_total_h = footer_divider_h + footer_content_h;
+            let bottom_reserve = spacing_y + update_reserve + footer_total_h;
             let list_h = (body.available_height() - bottom_reserve).max(0.0);
 
             body.allocate_ui(vec2(body.available_width(), list_h), |ui| {
@@ -536,7 +541,10 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
                             }
 
                             let thumb = Rect::from_center_size(
-                                pos2(rect.left() + 24.0, rect.center().y),
+                                pos2(
+                                    rect.left() + egui::lerp(24.0_f32..=27.0_f32, t),
+                                    rect.center().y,
+                                ),
                                 Vec2::splat(32.0),
                             );
                             paint_artwork(ui, props.artwork, pl.artwork_url.as_deref(), thumb, 8.0);
@@ -576,8 +584,10 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
             if let Some(upd) = props.available_update {
                 body.add_space(4.0);
                 if is_rail {
-                    let (ur, uresp) =
-                        body.allocate_exact_size(vec2(body.available_width(), 38.0), Sense::click());
+                    let (ur, uresp) = body.allocate_exact_size(
+                        vec2(body.available_width(), update_h),
+                        Sense::click(),
+                    );
                     let tip = update_available_label(props.lang, &upd.tag);
                     let uresp = uresp
                         .on_hover_cursor(CursorIcon::PointingHand)
@@ -611,7 +621,7 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
                     }
                 } else {
                     let (ur, _) = body.allocate_exact_size(
-                        vec2(body.available_width(), 50.0),
+                        vec2(body.available_width(), update_h),
                         Sense::hover(),
                     );
                     let uresp = body
@@ -694,184 +704,189 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
                 }
             }
 
-            body.add_space(4.0);
-            let (div2, _) =
-                body.allocate_exact_size(vec2(body.available_width(), 1.0), Sense::hover());
+            // ── PureTune Pinned Account Profile & Settings Footer ────────────
+            // Allocate one exact footer box anchored flush to `inner.bottom()` so neither
+            // rail nor expanded controls ever overflow into the outer 26px glass corner radius.
+            let (foot_box, _) = body.allocate_exact_size(
+                vec2(body.available_width(), footer_total_h),
+                Sense::hover(),
+            );
             body.painter().rect_filled(
-                div2.shrink2(vec2(6.0, 0.0)),
+                Rect::from_min_size(
+                    pos2(foot_box.left() + 6.0, foot_box.top() + 3.0),
+                    vec2((foot_box.width() - 12.0).max(0.0), 1.0),
+                ),
                 0.0,
                 glass(0.08 * panel_alpha),
             );
-            body.add_space(6.0);
+            let foot_r = Rect::from_min_max(
+                pos2(foot_box.left(), foot_box.top() + footer_divider_h),
+                foot_box.max,
+            );
 
-            // ── PureTune Pinned Account Profile & Settings Footer ────────────
             let settings_selected =
                 !props.now_playing_open && *props.active_tab == NavTab::Settings;
-            if is_rail {
-                // Rail mode: stacked Avatar button + Settings button
-                let (av_row, _) =
-                    body.allocate_exact_size(vec2(body.available_width(), 38.0), Sense::hover());
-                let av_c = av_row.center();
-                let tip = match props.user {
-                    Some(u) if u.is_go_plus => {
-                        format!("{} (Go+) · {}", u.username, s.account_settings_suffix)
-                    }
-                    Some(u) => format!("{} · {}", u.username, s.account_settings_suffix),
-                    None => s.account_signin_tip.to_string(),
-                };
-                let av_resp = body
-                    .interact(
-                        Rect::from_center_size(av_c, Vec2::splat(34.0)),
-                        Id::new("motly_sb_account_rail"),
-                        Sense::click(),
-                    )
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .on_hover_text(tip);
-                let ah = anim_bool(ctx, av_resp.id.with("h"), av_resp.hovered(), 0.14);
-                paint_account_avatar(&body, av_c, 14.5, props.user, props.accent, ah, panel_alpha);
-                if av_resp.clicked() {
-                    action.open_account_settings = true;
-                }
-                body.add_space(2.0);
-                if render_nav_row(
-                    &mut body,
-                    NavTab::Settings,
-                    s.nav_settings,
-                    None,
-                    settings_selected,
-                    true,
-                    true,
-                    label_alpha,
-                    panel_alpha,
-                    props.accent,
-                ) {
-                    *props.active_tab = NavTab::Settings;
-                    action.tab_clicked = Some(NavTab::Settings);
-                }
+
+            // Smoothly morph the Settings gear button from dead-center rail pill (`+27.0`)
+            // to bottom-right circular button (`right - 16.0`, aligned with the top menu toggle).
+            let gear_c = pos2(
+                egui::lerp((foot_r.left() + 27.0)..=(foot_r.right() - 16.0), expand_t),
+                foot_r.bottom() - egui::lerp(19.0_f32..=22.0_f32, expand_t),
+            );
+            let gear_w = egui::lerp(32.0_f32..=foot_r.width().min(54.0), t);
+            let gear_h = egui::lerp(32.0_f32..=38.0_f32, t);
+            let gear_r = egui::lerp(12.0_f32..=16.0_f32, expand_t);
+            let gear_rect = Rect::from_center_size(gear_c, vec2(gear_w, gear_h));
+
+            let av_c = pos2(
+                foot_r.left() + egui::lerp(20.0_f32..=27.0_f32, t),
+                foot_r.top() + egui::lerp(18.0_f32..=22.0_f32, expand_t),
+            );
+            let acc_rect = if is_rail {
+                Rect::from_center_size(av_c, Vec2::splat(34.0))
             } else {
-                let (foot_r, _) =
-                    body.allocate_exact_size(vec2(body.available_width(), 44.0), Sense::hover());
-                let gear_c = pos2(foot_r.right() - 18.0, foot_r.center().y);
-                let gear_rect = Rect::from_center_size(gear_c, Vec2::splat(32.0));
-                let acc_rect = Rect::from_min_max(
+                Rect::from_min_max(
                     foot_r.min,
-                    pos2((gear_rect.left() - 6.0).max(foot_r.left() + 36.0), foot_r.bottom()),
-                );
-
-                let tip = match props.user {
-                    Some(u) if u.is_go_plus => {
-                        format!("{} (Go+) · {}", u.username, s.account_settings_suffix)
-                    }
-                    Some(u) => format!("{} · {}", u.username, s.account_settings_suffix),
-                    None => s.account_signin_tip.to_string(),
-                };
-                let acc_resp = body
-                    .interact(acc_rect, Id::new("motly_sb_account"), Sense::click())
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .on_hover_text(tip);
-                let ah = ease_out_cubic(anim_bool(
-                    ctx,
-                    acc_resp.id.with("h"),
-                    acc_resp.hovered(),
-                    0.14,
-                ));
-                if ah > 0.01 {
-                    body.painter().rect_filled(
-                        acc_rect,
-                        CornerRadius::same(12),
-                        glass(0.08 * ah * panel_alpha),
-                    );
-                }
-                let av_c = pos2(acc_rect.left() + 20.0, acc_rect.center().y);
-                paint_account_avatar(&body, av_c, 15.0, props.user, props.accent, ah, panel_alpha);
-
-                if label_alpha > 0.02 {
-                    let tx = av_c.x + 22.0;
-                    let tw = (acc_rect.right() - tx - 4.0).max(16.0);
-                    let (name, sub) = match props.user {
-                        Some(u) => (
-                            u.username.as_str(),
-                            if u.is_go_plus {
-                                "SoundCloud Go+"
-                            } else {
-                                "SoundCloud"
-                            },
-                        ),
-                        None => (s.account_signin_tip, s.nav_settings),
-                    };
-                    text_elided(
-                        &body,
-                        pos2(tx, acc_rect.center().y - 14.5),
-                        name,
-                        semibold(12.5),
-                        with_alpha(ui_text_primary(), label_alpha),
-                        tw,
-                    );
-                    text_elided(
-                        &body,
-                        pos2(tx, acc_rect.center().y + 1.5),
-                        sub,
-                        regular(10.5),
-                        with_alpha(
-                            if props.user.is_some_and(|u| u.is_go_plus) {
-                                GREEN_GO
-                            } else {
-                                ui_text_muted()
-                            },
-                            label_alpha,
-                        ),
-                        tw,
-                    );
-                }
-                if acc_resp.clicked() {
-                    action.open_account_settings = true;
-                }
-
-                // Pinned Settings gear button on right of footer
-                let gear_resp = body
-                    .interact(gear_rect, Id::new("motly_sb_settings_gear"), Sense::click())
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .on_hover_text(s.nav_settings);
-                let gh = ease_out_cubic(anim_bool(
-                    ctx,
-                    gear_resp.id.with("h"),
-                    gear_resp.hovered(),
-                    0.14,
-                ));
-                if settings_selected {
-                    body.painter().circle_filled(
-                        gear_c,
-                        15.5,
-                        with_alpha(props.accent, 0.18 * panel_alpha),
-                    );
-                    body.painter().circle_stroke(
-                        gear_c,
-                        15.5,
-                        Stroke::new(1.0_f32, with_alpha(props.accent, 0.42 * panel_alpha)),
-                    );
-                } else if gh > 0.01 {
-                    body.painter()
-                        .circle_filled(gear_c, 15.5, glass(0.10 * gh * panel_alpha));
-                }
-                paint_lucide(
-                    ctx,
-                    body.painter(),
-                    LUCIDE_SETTINGS,
-                    gear_c,
-                    16.5,
-                    with_alpha(
-                        if settings_selected {
-                            props.accent
-                        } else {
-                            lerp_color(ui_text_secondary(), ui_text_primary(), gh)
-                        },
-                        panel_alpha,
+                    pos2(
+                        (gear_rect.left() - 6.0).max(foot_r.left() + 36.0),
+                        foot_r.bottom(),
                     ),
-                );
-                if gear_resp.clicked() {
-                    *props.active_tab = NavTab::Settings;
-                    action.tab_clicked = Some(NavTab::Settings);
+                )
+            };
+
+            let tip = match props.user {
+                Some(u) if u.is_go_plus => {
+                    format!("{} (Go+) · {}", u.username, s.account_settings_suffix)
                 }
+                Some(u) => format!("{} · {}", u.username, s.account_settings_suffix),
+                None => s.account_signin_tip.to_string(),
+            };
+            let acc_resp = body
+                .interact(acc_rect, Id::new("motly_sb_account"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(tip);
+            let ah = ease_out_cubic(anim_bool(
+                ctx,
+                acc_resp.id.with("h"),
+                acc_resp.hovered(),
+                0.14,
+            ));
+            if !is_rail && ah > 0.01 {
+                body.painter().rect_filled(
+                    acc_rect,
+                    CornerRadius::same(12),
+                    glass(0.08 * ah * panel_alpha),
+                );
+            }
+            paint_account_avatar(
+                &body,
+                av_c,
+                egui::lerp(14.5_f32..=15.0_f32, expand_t),
+                props.user,
+                props.accent,
+                ah,
+                panel_alpha,
+            );
+
+            if label_alpha > 0.02 {
+                let tx = av_c.x + 22.0;
+                let tw = (acc_rect.right() - tx - 4.0).max(16.0);
+                let (name, sub) = match props.user {
+                    Some(u) => (
+                        u.username.as_str(),
+                        if u.is_go_plus {
+                            "SoundCloud Go+"
+                        } else {
+                            "SoundCloud"
+                        },
+                    ),
+                    None => (s.account_signin_tip, s.nav_settings),
+                };
+                text_elided(
+                    &body,
+                    pos2(tx, av_c.y - 14.5),
+                    name,
+                    semibold(12.5),
+                    with_alpha(ui_text_primary(), label_alpha),
+                    tw,
+                );
+                text_elided(
+                    &body,
+                    pos2(tx, av_c.y + 1.5),
+                    sub,
+                    regular(10.5),
+                    with_alpha(
+                        if props.user.is_some_and(|u| u.is_go_plus) {
+                            GREEN_GO
+                        } else {
+                            ui_text_muted()
+                        },
+                        label_alpha,
+                    ),
+                    tw,
+                );
+            }
+            if acc_resp.clicked() {
+                action.open_account_settings = true;
+            }
+
+            let gear_resp = body
+                .interact(gear_rect, Id::new("motly_sb_settings_gear"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(s.nav_settings);
+            let gh = ease_out_cubic(anim_bool(
+                ctx,
+                gear_resp.id.with("h"),
+                gear_resp.hovered(),
+                0.14,
+            ));
+            let gear_cr = gear_r.round() as u8;
+            if settings_selected {
+                paint_luminous_tab_pill(
+                    body.painter(),
+                    gear_rect,
+                    gear_cr,
+                    props.accent,
+                    panel_alpha,
+                    false,
+                );
+                if t > 0.5 {
+                    let bar_a = ((t - 0.5) * 2.0).clamp(0.0, 1.0) * panel_alpha;
+                    let bar = Rect::from_center_size(
+                        pos2(gear_rect.left() + 3.0, gear_rect.center().y),
+                        vec2(3.0, 18.0),
+                    );
+                    body.painter().rect_filled(
+                        bar,
+                        CornerRadius::same(2),
+                        with_alpha(props.accent, bar_a),
+                    );
+                }
+            } else if gh > 0.01 {
+                body.painter().rect_filled(
+                    gear_rect,
+                    CornerRadius::same(gear_cr),
+                    glass(0.085 * gh * panel_alpha),
+                );
+            }
+            paint_lucide(
+                ctx,
+                body.painter(),
+                LUCIDE_SETTINGS,
+                gear_c,
+                18.0,
+                with_alpha(
+                    if settings_selected {
+                        props.accent
+                    } else {
+                        lerp_color(ui_text_secondary(), ui_text_primary(), gh)
+                    },
+                    panel_alpha,
+                ),
+            );
+            if gear_resp.clicked() {
+                *props.active_tab = NavTab::Settings;
+                action.tab_clicked = Some(NavTab::Settings);
             }
         });
 
@@ -960,8 +975,8 @@ fn render_nav_row(
     label: &str,
     badge: Option<usize>,
     selected: bool,
-    draw_self_pill: bool,
     is_rail: bool,
+    rail_t: f32,
     label_alpha: f32,
     panel_alpha: f32,
     accent: Color32,
@@ -975,33 +990,15 @@ fn render_nav_row(
     let h = ease_out_cubic(anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.14));
     let s = ease_out_cubic(anim_bool(ui.ctx(), resp.id.with("s"), selected, 0.18));
 
-    if draw_self_pill && s > 0.01 {
-        ui.painter().rect_filled(
-            rect,
-            CornerRadius::same(12),
-            glass((0.08 * h + 0.11 * s) * panel_alpha),
-        );
-        ui.painter().rect_stroke(
-            rect,
-            CornerRadius::same(12),
-            Stroke::new(1.0_f32, glass(0.16 * s * panel_alpha)),
-            StrokeKind::Inside,
-        );
-        let bar = Rect::from_center_size(
-            pos2(rect.left() + 3.0, rect.center().y),
-            vec2(3.0, 18.0 * s),
-        );
-        ui.painter().rect_filled(
-            bar,
-            CornerRadius::same(2),
-            with_alpha(accent, s * panel_alpha),
-        );
-    } else if !selected && h > 0.01 {
+    if !selected && h > 0.01 {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(12), glass(0.065 * h * panel_alpha));
     }
 
-    let icon_center = pos2(rect.left() + 24.0, rect.center().y);
+    let icon_center = pos2(
+        rect.left() + egui::lerp(24.0_f32..=27.0_f32, rail_t),
+        rect.center().y,
+    );
     let icon_col = with_alpha(
         lerp_color(lerp_color(ui_text_secondary(), ui_text_primary(), h), accent, s),
         panel_alpha,
