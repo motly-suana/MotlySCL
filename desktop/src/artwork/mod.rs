@@ -1143,6 +1143,7 @@ mod tests {
             image: Some(ColorImage::new([4, 4], vec![Color32::RED; 16])),
             accent: Some(Color32::RED),
             palette: None,
+            ambient_32: None,
         });
 
         let gen_before = cache.fetch_gen.load(Ordering::Acquire);
@@ -1150,6 +1151,7 @@ mod tests {
         assert!(cache.fetch_gen.load(Ordering::Acquire) > gen_before);
         assert!(cache.inflight.is_empty());
         assert!(cache.hero_inflight.is_none());
+        assert!(cache.active_ambient.is_none());
         assert!(cache.failed.is_empty());
         assert!(cache.rx.is_empty());
 
@@ -1161,6 +1163,7 @@ mod tests {
             image: Some(ColorImage::new([4, 4], vec![Color32::BLUE; 16])),
             accent: None,
             palette: None,
+            ambient_32: None,
         });
         cache.set_mode(ArtworkMode::Off);
         assert!(cache.rx.is_empty());
