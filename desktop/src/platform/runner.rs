@@ -432,6 +432,7 @@ impl MotlyRunner {
         st.shutdown_done = true;
         st.app.on_exit(&st.gl_state.window);
         crate::ui::glass_gl::destroy_all(&st.gl_state.gl);
+        crate::ui::ambient_gl::destroy_all(&st.gl_state.gl);
         st.painter.destroy();
     }
 
@@ -477,6 +478,7 @@ impl MotlyRunner {
             st.painter.free_texture(id);
         }
         let _ = crate::ui::glass_gl::release_gpu_resources(&st.gl_state.gl);
+        let _ = crate::ui::ambient_gl::release_gpu_resources(&st.gl_state.gl);
         st.gl_state.shrink_surface_for_sleep();
         crate::platform::trim_process_memory();
     }
@@ -888,6 +890,11 @@ impl MotlyRunner {
                 }
                 None
             };
+            if !crate::ui::theme::backdrop_effects_enabled()
+                && crate::ui::ambient_gl::release_gpu_resources_if_allocated(&st.gl_state.gl)
+            {
+                crate::platform::trim_process_memory();
+            }
             let clipped = st.egui_ctx.tessellate(shapes, pixels_per_point);
             st.painter.clear(dims, [0.03, 0.03, 0.05, 1.0]);
             st.painter

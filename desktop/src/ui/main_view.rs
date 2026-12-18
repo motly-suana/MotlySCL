@@ -705,8 +705,14 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
             }
         }
 
-        // Apple HIG soft scroll-edge feather at the bottom edge of the Content Layer
+        // Apple HIG soft scroll-edge feathers at top & bottom edges of the Content Layer
         // (paints right before Order::Middle floating Player Capsule captures FBO 0).
+        paint_scroll_edge_fade(
+            ui.painter(),
+            Rect::from_min_max(stage.min, pos2(stage.right(), stage.top() + 20.0)),
+            true,
+            0.16,
+        );
         paint_scroll_edge_fade(
             ui.painter(),
             Rect::from_min_max(pos2(stage.left(), stage.bottom() - 36.0), stage.max),

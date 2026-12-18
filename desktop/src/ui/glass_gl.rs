@@ -149,13 +149,10 @@ pub fn destroy_all(gl: &glow::Context) {
 }
 
 /// Render layer pass used to schedule backdrop capture in the exact right order:
-/// - `Content`: Liquid Glass content cards (Wave track cards, Daily Mix Hero, Settings cards;
-///   captures the live DynamicBackdrop plasma/gradient once per frame)
-/// - `Middle`: floating Player Bar capsule and docked Sidebar (captures Content Layer)
+/// - `Middle`: floating Player Bar capsule and collapsed Sidebar rail (captures Content Layer)
 /// - `Foreground`: floating Overlay Sidebar, Queue Drawer, Popovers, Modals (re-captures Content + Middle)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GlassPass {
-    Content,
     Middle,
     Foreground,
 }
@@ -163,12 +160,10 @@ pub enum GlassPass {
 /// Apple HIG Liquid Glass material variants (`materials.md › Liquid Glass`):
 /// - `ClearCapsule`: high-clarity optical crystal floating over rich scrolling album art (Player Bar)
 /// - `RegularPanel`: balanced frosted vibrancy for text-heavy floating panels (Sidebar, Popovers, Drawers)
-/// - `ContentCard`: smooth frosted glass for Wave cards, Settings groups, and Hero banners when glass theme is active
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GlassVariant {
     ClearCapsule,
     RegularPanel,
-    ContentCard,
 }
 
 /// Computed offscreen FBO dimensions for a given physical screen size.
@@ -319,8 +314,6 @@ impl GlassSurfaceSpec {
                     };
                     (24.0, 0.38, base_tint, 1.34, 0.0, 0.016, 2.2, 1.16)
                 }
-                // Luminous optical studio glass for Wave track cards & Daily Mix Hero.
-                GlassVariant::ContentCard => (18.0, 0.62, 0.54, 1.26, 0.0, 0.009, 1.65, 1.02),
             }
         } else {
             match variant {
@@ -335,8 +328,6 @@ impl GlassSurfaceSpec {
                     };
                     (24.0, 0.34, base_tint, 1.34, 0.32, 0.016, 2.4, 1.20)
                 }
-                // Sleek optical glass for Wave cards & Daily Mix Hero over live plasma.
-                GlassVariant::ContentCard => (18.0, 0.56, 0.22, 1.34, 0.22, 0.009, 1.7, 1.04),
             }
         };
 
@@ -427,7 +418,6 @@ struct GlassFbos {
 struct GlassEngine {
     programs: Option<GlassPrograms>,
     fbos: Option<GlassFbos>,
-    captured_content_frame: u64,
     captured_middle_frame: u64,
     captured_fg_frame: u64,
     last_drawn_frame: u64,
@@ -560,7 +550,6 @@ impl GlassEngine {
             match created {
                 Ok(fbos) => {
                     self.fbos = Some(fbos);
-                    self.captured_content_frame = 0;
                     self.captured_middle_frame = 0;
                     self.captured_fg_frame = 0;
                     true
@@ -584,7 +573,6 @@ impl GlassEngine {
                 gl.delete_texture(fbos.blur_tex_b);
             }
         }
-        self.captured_content_frame = 0;
         self.captured_middle_frame = 0;
         self.captured_fg_frame = 0;
     }
@@ -636,7 +624,6 @@ fn render_glass_callback(
     }
 
     let need_capture = match spec.pass {
-        GlassPass::Content => guard.captured_content_frame != frame_id,
         GlassPass::Middle => guard.captured_middle_frame != frame_id,
         GlassPass::Foreground => guard.captured_fg_frame != frame_id,
     };
@@ -708,36 +695,9 @@ fn render_glass_callback(
         }
 
         // ── Pass 2: Composite Liquid Glass surface into painter target FBO ───
-        // Lock #1 & #2: bind both READ & DRAW back to intermediate_fbo, restore widget
-        // scissor (intersected with viewport bounds) and viewport from pixel metrics.
-        gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
-        let clip = info.clip_rect_in_pixels();
-        let vp = info.viewport_in_pixels();
-        let sc_l = clip.left_px.max(vp.left_px);
-        let sc_b = clip.from_bottom_px.max(vp.from_bottom_px);
-        let sc_r = (clip.left_px + clip.width_px).min(vp.left_px + vp.width_px);
-        let sc_t = (clip.from_bottom_px + clip.height_px).min(vp.from_bottom_px + vp.height_px);
-        let sc_w = (sc_r - sc_l).max(0);
-        let sc_h = (sc_t - sc_b).max(0);
-
-        gl.enable(glow::SCISSOR_TEST);
-        gl.scissor(sc_l, sc_b, sc_w, sc_h);
-        gl.viewport(
-            vp.left_px,
-            vp.from_bottom_px,
-            vp.width_px.max(1),
-            vp.height_px.max(1),
-        );
-
-        // Lock #4: premultiplied sRGB alpha blending matching egui_glow 0.33.3.
-        gl.enable(glow::BLEND);
-        gl.blend_equation_separate(glow::FUNC_ADD, glow::FUNC_ADD);
-        gl.blend_func_separate(
-            glow::ONE,
-            glow::ONE_MINUS_SRC_ALPHA,
-            glow::ONE_MINUS_DST_ALPHA,
-            glow::ONE,
-        );
+        // Lock #1, #2 & #4: bind target FBO, restore intersected scissor/viewport, and
+        // configure premultiplied sRGB alpha blending matching egui_glow 0.33.3.
+        let vp = setup_egui_callback_pass(gl, &info, target_fbo);
 
         gl.use_program(Some(progs.glass.program));
         gl.bind_vertex_array(Some(progs.vao));
@@ -807,26 +767,67 @@ fn render_glass_callback(
         );
 
         gl.draw_arrays(glow::TRIANGLES, 0, 3);
-
-        // Lock #1: unbind TEXTURE1, restore active texture to TEXTURE0, clear our VAO/program,
-        // and ensure both READ_FRAMEBUFFER and DRAW_FRAMEBUFFER stay bound to intermediate_fbo().
-        gl.active_texture(glow::TEXTURE1);
-        gl.bind_texture(glow::TEXTURE_2D, None);
-        gl.active_texture(glow::TEXTURE0);
-        gl.bind_texture(glow::TEXTURE_2D, None);
-        gl.bind_vertex_array(None);
-        gl.use_program(None);
-        gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
+        restore_egui_callback_state(gl, target_fbo);
     }
 
     guard.last_drawn_frame = frame_id;
     if need_capture {
         match spec.pass {
-            GlassPass::Content => guard.captured_content_frame = frame_id,
             GlassPass::Middle => guard.captured_middle_frame = frame_id,
             GlassPass::Foreground => guard.captured_fg_frame = frame_id,
         }
     }
+}
+
+/// Configures framebuffer, HiDPI scissor/viewport, and premultiplied sRGB blending
+/// matching `egui_glow 0.33.3` for any fullscreen `Shape::Callback` shader pass.
+pub(crate) unsafe fn setup_egui_callback_pass(
+    gl: &glow::Context,
+    info: &PaintCallbackInfo,
+    target_fbo: Option<glow::Framebuffer>,
+) -> egui::epaint::ViewportInPixels {
+    gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
+    let clip = info.clip_rect_in_pixels();
+    let vp = info.viewport_in_pixels();
+    let sc_l = clip.left_px.max(vp.left_px);
+    let sc_b = clip.from_bottom_px.max(vp.from_bottom_px);
+    let sc_r = (clip.left_px + clip.width_px).min(vp.left_px + vp.width_px);
+    let sc_t = (clip.from_bottom_px + clip.height_px).min(vp.from_bottom_px + vp.height_px);
+    let sc_w = (sc_r - sc_l).max(0);
+    let sc_h = (sc_t - sc_b).max(0);
+
+    gl.enable(glow::SCISSOR_TEST);
+    gl.scissor(sc_l, sc_b, sc_w, sc_h);
+    gl.viewport(
+        vp.left_px,
+        vp.from_bottom_px,
+        vp.width_px.max(1),
+        vp.height_px.max(1),
+    );
+    gl.enable(glow::BLEND);
+    gl.blend_equation_separate(glow::FUNC_ADD, glow::FUNC_ADD);
+    gl.blend_func_separate(
+        glow::ONE,
+        glow::ONE_MINUS_SRC_ALPHA,
+        glow::ONE_MINUS_DST_ALPHA,
+        glow::ONE,
+    );
+    vp
+}
+
+/// Restores texture slots (`TEXTURE1`/`TEXTURE0`), VAO, shader program, and target framebuffer
+/// cleanly at the end of a custom `egui_glow` `Shape::Callback`.
+pub(crate) unsafe fn restore_egui_callback_state(
+    gl: &glow::Context,
+    target_fbo: Option<glow::Framebuffer>,
+) {
+    gl.active_texture(glow::TEXTURE1);
+    gl.bind_texture(glow::TEXTURE_2D, None);
+    gl.active_texture(glow::TEXTURE0);
+    gl.bind_texture(glow::TEXTURE_2D, None);
+    gl.bind_vertex_array(None);
+    gl.use_program(None);
+    gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -921,7 +922,7 @@ unsafe fn create_rgba8_fbo(
 
 /// Resolves the GLSL header for desktop OpenGL 3.2+ (`#version 150`) or GLES 3.0+
 /// (`#version 300 es`). Returns `None` on legacy OpenGL < 3.2 or GLES 2.0 so we fall back cleanly.
-fn resolve_glsl_header(gl: &glow::Context) -> Option<&'static str> {
+pub(crate) fn resolve_glsl_header(gl: &glow::Context) -> Option<&'static str> {
     match ShaderVersion::get(gl) {
         ShaderVersion::Es300 => Some("#version 300 es\nprecision highp float;\n"),
         ShaderVersion::Gl140 => {
@@ -936,7 +937,7 @@ fn resolve_glsl_header(gl: &glow::Context) -> Option<&'static str> {
     }
 }
 
-unsafe fn compile_and_link(
+pub(crate) unsafe fn compile_and_link(
     gl: &glow::Context,
     header: &str,
     vert_body: &str,
@@ -1019,7 +1020,7 @@ unsafe fn compile_glass_program(gl: &glow::Context, header: &str) -> Result<Glas
 }
 
 // Attribute-free fullscreen triangle using `gl_VertexID` (no VBO, no `layout(location=...)`).
-const FULLSCREEN_VERT_BODY: &str = r#"
+pub(crate) const FULLSCREEN_VERT_BODY: &str = r#"
 out vec2 v_uv;
 void main() {
     vec2 pos = vec2(

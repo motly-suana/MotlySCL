@@ -90,7 +90,7 @@ pub fn track_wave_card(
         let hovered = ui.rect_contains_pointer(card_r);
         let h = ease_out_cubic(anim_bool(ui.ctx(), id.with("wh"), hovered, 0.14));
 
-        // Full Real Liquid Glass GLSL card when glass theme is active (automatic 2D fallback otherwise)
+        // Apple HIG Standard Material 2D content card (keeps Real Liquid Glass GLSL for floating chrome)
         paint_liquid_glass_card(
             ui.painter(),
             card_r,

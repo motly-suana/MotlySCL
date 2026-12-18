@@ -1094,7 +1094,7 @@ fn render_synced_depth_lyrics(
                 ui.label(
                     egui::RichText::new(format!("{mode_tag} · {src}"))
                         .font(regular(11.5))
-                        .color(with_alpha(Color32::WHITE, 0.34)),
+                        .color(with_alpha(Color32::WHITE, 0.55)),
                 );
             });
         }

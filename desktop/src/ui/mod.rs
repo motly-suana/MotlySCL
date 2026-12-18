@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
 // SPDX-License-Identifier: GPL-3.0-only
 
+pub mod ambient_gl;
 mod auth_actions;
 pub mod backdrop;
 mod chrome;
@@ -101,7 +102,7 @@ use crate::ui::overlays::{
 use crate::ui::player_bar::{render_player_bar, PlayerBarProps};
 use crate::ui::sidebar::{render_sidebar, SidebarProps};
 use crate::ui::theme::{
-    anim_bool, apply_theme, detect_script_mask, ease_out_cubic, ensure_script_fonts, lerp_color,
+    apply_theme, detect_script_mask, ensure_script_fonts, lerp_color,
     reclaim_bloated_font_atlas_if_needed, reset_fonts_for_sleep, reset_heavy_script_fonts,
     resolve_accent, restore_ui_fonts, semibold, set_active_theme, set_backdrop_effects_enabled,
     sync_egui_theme, sync_script_fonts, with_alpha, BG_BASE, ERROR_RED, GLASS_MODAL, GREEN_GO,
@@ -2158,13 +2159,16 @@ impl NativeApp for MotlyApp {
         // Frameless 8-way resize edges
         handle_resize_edges(ctx, self.frameless);
 
-        // Animated zoom-up Now Playing sheet progress (0.0 -> 1.0 over 320ms)
-        let now_playing_t = ease_out_cubic(anim_bool(
+        // Animated zoom-up Now Playing sheet progress (critically-damped spring preserves velocity)
+        let (np_raw, _) = crate::ui::spring::spring_f32(
             ctx,
-            egui::Id::new("motly_np_sheet"),
-            self.now_playing_open,
-            0.32,
-        ));
+            egui::Id::new("motly_np_sheet_sp"),
+            if self.now_playing_open { 1.0 } else { 0.0 },
+            280.0,
+            33.5,
+            0.002,
+        );
+        let now_playing_t = np_raw.clamp(0.0, 1.0);
         let sheet_animating = now_playing_t > 0.01 && now_playing_t < 0.99;
 
         // Keep native VSync cadence strictly while the visible Lyrics tab is playing so
@@ -3169,7 +3173,11 @@ impl NativeApp for MotlyApp {
         }
 
         // ── 4.5 Floating Zero-Texture Liquid Glass Overlays ──────────────────
-        if self.quick_audio_open {
+        // Ephemeral critically-damped springs (0 B retained when closed) give every popover,
+        // drawer, and modal purposeful open/close glide matching Apple HIG `motion.md`.
+        let quick_audio_t =
+            crate::ui::spring::overlay_open_spring(ctx, "motly_qa_pop_t", self.quick_audio_open);
+        if self.quick_audio_open || quick_audio_t > 0.01 {
             let qa = render_quick_audio_popover(
                 ctx,
                 QuickAudioProps {
@@ -3179,6 +3187,7 @@ impl NativeApp for MotlyApp {
                     has_track: snap.has_track,
                     accent: self.accent_color,
                     dominant_tint: self.dominant_tint,
+                    open_t: quick_audio_t,
                 },
             );
             if qa.eq_changed && self.config.enable_eq {
@@ -3250,7 +3259,9 @@ impl NativeApp for MotlyApp {
             }
         }
 
-        if self.queue_drawer_open {
+        let queue_drawer_t =
+            crate::ui::spring::overlay_open_spring(ctx, "motly_qd_drawer_t", self.queue_drawer_open);
+        if self.queue_drawer_open || queue_drawer_t > 0.01 {
             let qd = render_queue_drawer(
                 ctx,
                 QueueDrawerProps {
@@ -3264,6 +3275,7 @@ impl NativeApp for MotlyApp {
                     dominant_tint: self.dominant_tint,
                     time: now,
                     lang: self.config.language,
+                    open_t: queue_drawer_t,
                 },
             );
             if let Some(idx) = qd.play_queue_index {
@@ -3315,7 +3327,10 @@ impl NativeApp for MotlyApp {
             }
         }
 
-        if self.config.enable_wifi_cast && self.cast_popover_open {
+        let cast_open = self.config.enable_wifi_cast && self.cast_popover_open;
+        let cast_popover_t =
+            crate::ui::spring::overlay_open_spring(ctx, "motly_cast_pop_t", cast_open);
+        if cast_open || cast_popover_t > 0.01 {
             let ca = render_cast_popover(
                 ctx,
                 CastPopoverProps {
@@ -3326,6 +3341,7 @@ impl NativeApp for MotlyApp {
                     dominant_tint: self.dominant_tint,
                     time: now,
                     lang: self.config.language,
+                    open_t: cast_popover_t,
                 },
             );
             if ca.rescan {
@@ -3365,101 +3381,111 @@ impl NativeApp for MotlyApp {
             }
         }
 
-        if self.config.enable_bookmarks && self.bookmarks_open {
-            if let Some(ref track) = current_track_cloned {
-                let dur = (track.duration_ms as f64 / 1000.0).max(snap.duration_secs);
-                let dur_opt = (dur > 0.0).then_some(dur);
-                let bm_act = render_bookmarks_popover(
-                    ctx,
-                    BookmarksPopoverProps {
-                        track_title: &track.title,
-                        current_pos_secs: snap.position_secs,
-                        ab_loop: snap.ab_loop,
-                        bookmarks: self.bookmarks.bookmarks_for(track.id),
-                        state: &mut self.bookmarks_ui,
-                        accent: self.accent_color,
-                        dominant_tint: self.dominant_tint,
-                        lang: self.config.language,
-                    },
-                );
-                if let Some((raw_time, raw_label)) = bm_act.add {
-                    match parse_timestamp_range_secs(&raw_time) {
-                        Some((start_s, end_s)) => {
-                            if self
-                                .bookmarks
-                                .add_or_update(track.id, start_s, end_s, &raw_label, dur_opt)
-                            {
-                                let _ = self.bookmarks.save(&self.cfg_path);
-                                self.bookmarks_ui.label_input.clear();
-                                let msg = tr(self.config.language).bookmarks_toast_saved;
-                                self.show_toast(ctx, ToastKind::Success, msg);
-                            }
+        let bm_open = self.config.enable_bookmarks && self.bookmarks_open;
+        if bm_open && current_track_cloned.is_none() {
+            self.close_bookmarks_popover();
+        }
+        let bm_visible = bm_open && current_track_cloned.is_some();
+        let bookmarks_t =
+            crate::ui::spring::overlay_open_spring(ctx, "motly_bm_pop_t", bm_visible);
+        if let Some(ref track) = current_track_cloned
+            .as_ref()
+            .filter(|_| bm_visible || bookmarks_t > 0.01)
+        {
+            let dur = (track.duration_ms as f64 / 1000.0).max(snap.duration_secs);
+            let dur_opt = (dur > 0.0).then_some(dur);
+            let bm_act = render_bookmarks_popover(
+                ctx,
+                BookmarksPopoverProps {
+                    track_title: &track.title,
+                    current_pos_secs: snap.position_secs,
+                    ab_loop: snap.ab_loop,
+                    bookmarks: self.bookmarks.bookmarks_for(track.id),
+                    state: &mut self.bookmarks_ui,
+                    accent: self.accent_color,
+                    dominant_tint: self.dominant_tint,
+                    lang: self.config.language,
+                    open_t: bookmarks_t,
+                },
+            );
+            if let Some((raw_time, raw_label)) = bm_act.add {
+                match parse_timestamp_range_secs(&raw_time) {
+                    Some((start_s, end_s)) => {
+                        if self
+                            .bookmarks
+                            .add_or_update(track.id, start_s, end_s, &raw_label, dur_opt)
+                        {
+                            let _ = self.bookmarks.save(&self.cfg_path);
+                            self.bookmarks_ui.label_input.clear();
+                            let msg = tr(self.config.language).bookmarks_toast_saved;
+                            self.show_toast(ctx, ToastKind::Success, msg);
                         }
-                        None => {
-                            let msg = tr(self.config.language).bookmarks_toast_invalid_time;
-                            self.show_toast(ctx, ToastKind::Error, msg);
-                        }
+                    }
+                    None => {
+                        let msg = tr(self.config.language).bookmarks_toast_invalid_time;
+                        self.show_toast(ctx, ToastKind::Error, msg);
                     }
                 }
-                if let Some(secs) = bm_act.seek_secs {
-                    self.seek_to(secs, snap.is_playing);
-                }
-                if let Some((start_s, end_s)) = bm_act.toggle_loop_range {
-                    let already_looping = snap.ab_loop.is_some_and(|(a, b_opt)| {
-                        b_opt.is_some_and(|b| (a - start_s).abs() < 0.5 && (b - end_s).abs() < 0.5)
-                    });
-                    if already_looping {
-                        self.audio.clear_ab_loop();
-                        let msg = tr(self.config.language).bookmarks_toast_loop_off;
-                        self.show_toast(ctx, ToastKind::Info, msg);
-                    } else if self.audio.set_ab_loop_range(start_s, end_s) {
-                        if snap.position_secs < start_s || snap.position_secs > end_s {
-                            self.seek_to(start_s, snap.is_playing);
-                        }
-                        let msg = tr(self.config.language).bookmarks_toast_loop_on;
-                        self.show_toast(ctx, ToastKind::Success, msg);
-                    }
-                }
-                if let Some((time_ms, new_label)) = bm_act.rename {
-                    if self.bookmarks.rename_by_time(track.id, time_ms, &new_label) {
-                        let _ = self.bookmarks.save(&self.cfg_path);
-                    }
-                }
-                if let Some(time_ms) = bm_act.remove_time_ms {
-                    if self.bookmarks.remove_by_time(track.id, time_ms) {
-                        let _ = self.bookmarks.save(&self.cfg_path);
-                    }
-                }
-                if bm_act.clear_all && self.bookmarks.clear_track(track.id) {
-                    let _ = self.bookmarks.save(&self.cfg_path);
-                    let msg = tr(self.config.language).bookmarks_toast_cleared;
+            }
+            if let Some(secs) = bm_act.seek_secs {
+                self.seek_to(secs, snap.is_playing);
+            }
+            if let Some((start_s, end_s)) = bm_act.toggle_loop_range {
+                let already_looping = snap.ab_loop.is_some_and(|(a, b_opt)| {
+                    b_opt.is_some_and(|b| (a - start_s).abs() < 0.5 && (b - end_s).abs() < 0.5)
+                });
+                if already_looping {
+                    self.audio.clear_ab_loop();
+                    let msg = tr(self.config.language).bookmarks_toast_loop_off;
                     self.show_toast(ctx, ToastKind::Info, msg);
-                }
-                if let Some(raw) = bm_act.import_tracklist {
-                    self.import_bookmarks_text(ctx, track.id, dur_opt, &raw);
-                }
-                if bm_act.copy_tracklist {
-                    let text = format_tracklist_text(self.bookmarks.bookmarks_for(track.id));
-                    if !text.is_empty() {
-                        ctx.copy_text(text);
-                        let msg = tr(self.config.language).bookmarks_toast_copied;
-                        self.show_toast(ctx, ToastKind::Success, msg);
+                } else if self.audio.set_ab_loop_range(start_s, end_s) {
+                    if snap.position_secs < start_s || snap.position_secs > end_s {
+                        self.seek_to(start_s, snap.is_playing);
                     }
+                    let msg = tr(self.config.language).bookmarks_toast_loop_on;
+                    self.show_toast(ctx, ToastKind::Success, msg);
                 }
-                if bm_act.close {
-                    self.close_bookmarks_popover();
+            }
+            if let Some((time_ms, new_label)) = bm_act.rename {
+                if self.bookmarks.rename_by_time(track.id, time_ms, &new_label) {
+                    let _ = self.bookmarks.save(&self.cfg_path);
                 }
-            } else {
+            }
+            if let Some(time_ms) = bm_act.remove_time_ms {
+                if self.bookmarks.remove_by_time(track.id, time_ms) {
+                    let _ = self.bookmarks.save(&self.cfg_path);
+                }
+            }
+            if bm_act.clear_all && self.bookmarks.clear_track(track.id) {
+                let _ = self.bookmarks.save(&self.cfg_path);
+                let msg = tr(self.config.language).bookmarks_toast_cleared;
+                self.show_toast(ctx, ToastKind::Info, msg);
+            }
+            if let Some(raw) = bm_act.import_tracklist {
+                self.import_bookmarks_text(ctx, track.id, dur_opt, &raw);
+            }
+            if bm_act.copy_tracklist {
+                let text = format_tracklist_text(self.bookmarks.bookmarks_for(track.id));
+                if !text.is_empty() {
+                    ctx.copy_text(text);
+                    let msg = tr(self.config.language).bookmarks_toast_copied;
+                    self.show_toast(ctx, ToastKind::Success, msg);
+                }
+            }
+            if bm_act.close {
                 self.close_bookmarks_popover();
             }
         }
 
-        if self.shortcuts_open
+        let shortcuts_t =
+            crate::ui::spring::overlay_open_spring(ctx, "motly_shortcuts_t", self.shortcuts_open);
+        if (self.shortcuts_open || shortcuts_t > 0.01)
             && render_shortcuts_modal(
                 ctx,
                 self.accent_color,
                 self.dominant_tint,
                 self.config.language,
+                shortcuts_t,
             )
         {
             self.shortcuts_open = false;
@@ -3523,6 +3549,7 @@ impl NativeApp for MotlyApp {
             animating_ui,
             kawarp_backdrop: self.config.enable_backdrop_effects
                 && self.config.backdrop_style == BackdropStyle::Kawarp,
+            now_playing_active: self.now_playing_open && !lyrics_active,
             synced_lyrics_active: lyrics_active,
         }) {
             ctx.request_repaint_after(delay);
@@ -3665,6 +3692,7 @@ struct FramePacingInput {
     visible_spinner: bool,
     animating_ui: bool,
     kawarp_backdrop: bool,
+    now_playing_active: bool,
     synced_lyrics_active: bool,
 }
 
@@ -3688,7 +3716,12 @@ fn compute_repaint_delay(p: FramePacingInput) -> Option<Duration> {
         Some(Duration::from_millis(33))
     } else if p.is_playing {
         if p.kawarp_backdrop {
-            Some(Duration::from_millis(120))
+            if p.now_playing_active {
+                // ~24 fps silky Apple Music Living Light drift in Cover Focus / Queue (60% less GPU than 60 fps)
+                Some(Duration::from_millis(42))
+            } else {
+                Some(Duration::from_millis(120))
+            }
         } else {
             Some(Duration::from_millis(500))
         }
@@ -3728,6 +3761,7 @@ mod tests {
             visible_spinner: true,
             animating_ui: false,
             kawarp_backdrop: false,
+            now_playing_active: false,
             synced_lyrics_active: false,
         });
         assert_eq!(spinner_delay, Some(Duration::from_millis(16)));
@@ -3739,6 +3773,7 @@ mod tests {
             visible_spinner: false,
             animating_ui: false,
             kawarp_backdrop: false,
+            now_playing_active: false,
             synced_lyrics_active: false,
         });
         assert_eq!(idle_delay, None);
@@ -3750,9 +3785,23 @@ mod tests {
             visible_spinner: true,
             animating_ui: true,
             kawarp_backdrop: true,
+            now_playing_active: true,
             synced_lyrics_active: true,
         });
         assert_eq!(unfocused_idle, None);
+
+        // Focused playing Cover Focus / Queue uses ~24 fps silky Living Light drift
+        let np_cover_live = compute_repaint_delay(FramePacingInput {
+            window_focused: true,
+            is_playing: true,
+            toast_active: false,
+            visible_spinner: false,
+            animating_ui: false,
+            kawarp_backdrop: true,
+            now_playing_active: true,
+            synced_lyrics_active: false,
+        });
+        assert_eq!(np_cover_live, Some(Duration::from_millis(42)));
 
         // Focused playing Lyrics stays locked to native VSync even when the mouse is still
         let lyrics_live = compute_repaint_delay(FramePacingInput {
@@ -3762,6 +3811,7 @@ mod tests {
             visible_spinner: false,
             animating_ui: false,
             kawarp_backdrop: true,
+            now_playing_active: false,
             synced_lyrics_active: true,
         });
         assert_eq!(lyrics_live, Some(Duration::ZERO));
@@ -3776,6 +3826,7 @@ mod tests {
             visible_spinner: false,
             animating_ui: false,
             kawarp_backdrop: true,
+            now_playing_active: false,
             synced_lyrics_active: true,
         });
         assert_eq!(lyrics_unfocused, Some(Duration::ZERO));
@@ -3788,6 +3839,7 @@ mod tests {
             visible_spinner: false,
             animating_ui: false,
             kawarp_backdrop: true,
+            now_playing_active: true,
             synced_lyrics_active: false,
         });
         assert_eq!(library_unfocused, Some(Duration::from_millis(1000)));

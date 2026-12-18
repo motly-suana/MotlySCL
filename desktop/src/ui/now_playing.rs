@@ -190,36 +190,23 @@ fn render_now_playing_inner(ui: &mut Ui, mut props: NowPlayingProps<'_>) -> NowP
             action.close = true;
         }
 
-        // Translucent segmented pill: Now Playing (Cover) | Lyrics | Up Next
+        // Unified Apple segmented glass capsule: Cover | Lyrics | Up Next
+        // with spring-sliding active pill (interpolates x + width with gentle velocity stretch).
         let queue_lbl = format!("{} · {}", s.up_next, props.queue.len());
-        let mut next_mode = mode;
+        let mut segments: Vec<(StageMode, &str, Option<&str>)> = Vec::with_capacity(3);
+        segments.push((StageMode::Cover, s.now_playing_tab, Some(s.now_playing_upper)));
+        if props.enable_lyrics {
+            segments.push((StageMode::Lyrics, s.lyrics_tab, None));
+        }
+        segments.push((StageMode::Queue, &queue_lbl, None));
 
-        if np_mode_pill(
-            ui,
-            s.now_playing_tab,
-            mode == StageMode::Cover,
-            props.accent,
-            Some(s.now_playing_upper),
-        ) {
-            next_mode = StageMode::Cover;
-            *props.show_lyrics = false;
-        }
-        if props.enable_lyrics
-            && np_mode_pill(ui, s.lyrics_tab, mode == StageMode::Lyrics, props.accent, None)
-        {
-            next_mode = StageMode::Lyrics;
-            *props.show_lyrics = true;
-            if props.lyrics.is_none() && !props.lyrics_busy {
-                action.fetch_lyrics = true;
-            }
-        }
-        if np_mode_pill(ui, &queue_lbl, mode == StageMode::Queue, props.accent, None) {
-            next_mode = StageMode::Queue;
-            *props.show_lyrics = false;
-        }
-
+        let next_mode = np_segmented_mode_capsule(ui, &segments, mode, props.accent);
         if next_mode != mode {
             mode = next_mode;
+            *props.show_lyrics = mode == StageMode::Lyrics;
+            if *props.show_lyrics && props.lyrics.is_none() && !props.lyrics_busy {
+                action.fetch_lyrics = true;
+            }
             mode_raw = next_mode as u8;
             ui.ctx().data_mut(|d| {
                 d.insert_temp(mode_id, mode_raw);
@@ -302,12 +289,19 @@ fn render_now_playing_inner(ui: &mut Ui, mut props: NowPlayingProps<'_>) -> NowP
     );
 
     let wide = content.width() >= 760.0;
-    let split_t = ease_out_cubic(anim_bool(
+    let (split_raw, _) = crate::ui::spring::spring_f32(
         ui.ctx(),
-        Id::new("motly_np_split_t"),
-        wide && mode != StageMode::Cover,
-        0.30,
-    ));
+        Id::new("motly_np_split_sp"),
+        if wide && mode != StageMode::Cover {
+            1.0
+        } else {
+            0.0
+        },
+        280.0,
+        33.5,
+        0.002,
+    );
+    let split_t = split_raw.clamp(0.0, 1.0);
 
     if wide {
         render_unified_wide_stage(
@@ -356,12 +350,15 @@ fn render_unified_wide_stage(
 ) {
     let s = tr(props.lang);
     let open_t = props.slide_t.clamp(0.0, 1.0);
-    let play_scale_t = ease_out_cubic(anim_bool(
+    let (play_scale_raw, _) = crate::ui::spring::spring_f32(
         ui.ctx(),
-        Id::new("motly_np_art_breathe"),
-        props.snap.is_playing,
-        0.30,
-    ));
+        Id::new("motly_np_art_breathe_sp"),
+        if props.snap.is_playing { 1.0 } else { 0.0 },
+        260.0,
+        28.0,
+        0.002,
+    );
+    let play_scale_t = play_scale_raw.clamp(0.0, 1.0);
     let breathe = 0.955 + 0.045 * play_scale_t;
 
     // Centered Cover Focus geometry
@@ -505,9 +502,13 @@ fn render_unified_wide_stage(
             pos2(left_rect.right() + 32.0 + slide_in_x, content.top()),
             pos2(content.right() + slide_in_x, content.bottom()),
         );
+        let mut right_ui = ui.new_child(egui::UiBuilder::new().max_rect(right_rect));
+        if split_t < 0.99 {
+            right_ui.multiply_opacity(split_t);
+        }
         match mode {
-            StageMode::Lyrics => render_giant_lyrics_column(ui, right_rect, props, action),
-            StageMode::Queue => render_queue_right_panel(ui, right_rect, props, action),
+            StageMode::Lyrics => render_giant_lyrics_column(&mut right_ui, right_rect, props, action),
+            StageMode::Queue => render_queue_right_panel(&mut right_ui, right_rect, props, action),
             StageMode::Cover => {}
         }
     }
@@ -630,6 +631,117 @@ fn np_sync_stepper_pill(
     changed
 }
 
+fn np_segmented_mode_capsule(
+    ui: &mut Ui,
+    segments: &[(StageMode, &str, Option<&str>)],
+    current: StageMode,
+    accent: Color32,
+) -> StageMode {
+    let mut selected = current;
+    let pad = 2.0_f32;
+    let total_h = 28.0_f32;
+    let pill_h = total_h - pad * 2.0;
+
+    let mut widths = Vec::with_capacity(segments.len());
+    let mut offsets = Vec::with_capacity(segments.len());
+    let mut cursor_x = pad;
+    for &(_, label, _) in segments {
+        let w = (ui
+            .painter()
+            .layout_no_wrap(label.to_string(), semibold(11.5), Color32::WHITE)
+            .size()
+            .x
+            + 20.0)
+            .max(54.0);
+        offsets.push(cursor_x);
+        widths.push(w);
+        cursor_x += w;
+    }
+    let total_w = cursor_x + pad;
+    let (capsule_rect, _) = ui.allocate_exact_size(vec2(total_w, total_h), Sense::hover());
+
+    ui.painter()
+        .rect_filled(capsule_rect, CornerRadius::same(14), glass(0.07));
+    ui.painter().rect_stroke(
+        capsule_rect,
+        CornerRadius::same(14),
+        Stroke::new(1.0_f32, glass(0.14)),
+        StrokeKind::Inside,
+    );
+
+    if let Some(active_idx) = segments.iter().position(|(m, _, _)| *m == current) {
+        let target_x = offsets[active_idx];
+        let target_w = widths[active_idx];
+        let (pill_x, pill_vel) = crate::ui::spring::spring_f32(
+            ui.ctx(),
+            Id::new("motly_np_seg_x"),
+            target_x,
+            420.0,
+            30.0,
+            0.15,
+        );
+        let (pill_w, _) = crate::ui::spring::spring_f32(
+            ui.ctx(),
+            Id::new("motly_np_seg_w"),
+            target_w,
+            420.0,
+            32.0,
+            0.15,
+        );
+        let stretch = (pill_vel.abs() * 0.004).min(5.0);
+        let inner_bounds = capsule_rect.shrink(pad);
+        let active_pill = Rect::from_min_size(
+            pos2(capsule_rect.left() + pill_x - stretch * 0.5, capsule_rect.top() + pad),
+            vec2((pill_w + stretch).max(20.0), pill_h),
+        )
+        .intersect(inner_bounds);
+        ui.painter().rect_filled(
+            active_pill,
+            CornerRadius::same(12),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 38),
+        );
+        ui.painter().rect_stroke(
+            active_pill,
+            CornerRadius::same(12),
+            Stroke::new(1.0_f32, with_alpha(accent, 0.48)),
+            StrokeKind::Inside,
+        );
+    }
+
+    for (idx, &(seg_mode, label, tooltip)) in segments.iter().enumerate() {
+        let seg_r = Rect::from_min_size(
+            pos2(capsule_rect.left() + offsets[idx], capsule_rect.top() + pad),
+            vec2(widths[idx], pill_h),
+        );
+        let mut resp = ui
+            .interact(seg_r, Id::new(("motly_np_seg_btn", idx)), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        if let Some(tip) = tooltip {
+            resp = resp.on_hover_text(tip);
+        }
+        let active = seg_mode == current;
+        let h = ease_out_cubic(anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12));
+        if !active && h > 0.01 {
+            ui.painter()
+                .rect_filled(seg_r, CornerRadius::same(12), glass(0.08 * h));
+        }
+        let fg = if active {
+            Color32::WHITE
+        } else {
+            lerp_color(TEXT_SECONDARY, Color32::WHITE, h)
+        };
+        let g = ui
+            .painter()
+            .layout_no_wrap(label.to_string(), semibold(11.5), fg);
+        ui.painter().galley(seg_r.center() - g.size() * 0.5, g, fg);
+        if resp.clicked() {
+            selected = seg_mode;
+        }
+    }
+
+    selected
+}
+
 fn np_mode_pill(
     ui: &mut Ui,
     label: &str,
@@ -643,7 +755,7 @@ fn np_mode_pill(
         TEXT_SECONDARY
     };
     let g = ui.painter().layout_no_wrap(label.to_string(), semibold(11.5), fg);
-    let size = vec2(g.size().x + 20.0, 26.0);
+    let size = vec2(g.size().x + 20.0, 28.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let mut resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     if let Some(tip) = tooltip {
@@ -660,10 +772,10 @@ fn np_mode_pill(
     } else {
         Color32::from_rgba_unmultiplied(255, 255, 255, (20.0 + 16.0 * h) as u8)
     };
-    ui.painter().rect_filled(rect, CornerRadius::same(13), fill);
+    ui.painter().rect_filled(rect, CornerRadius::same(14), fill);
     ui.painter().rect_stroke(
         rect,
-        CornerRadius::same(13),
+        CornerRadius::same(14),
         Stroke::new(1.0_f32, border),
         StrokeKind::Inside,
     );

@@ -58,10 +58,62 @@ impl MotlyApp {
         let screen = ctx.content_rect();
         let bg_painter = ctx.layer_painter(egui::LayerId::background());
         let brightness = self.config.bg_brightness;
+        let lyrics_focus = if self.now_playing_open && self.show_lyrics && self.config.enable_lyrics
+        {
+            1.0_f32
+        } else {
+            0.0_f32
+        };
 
-        match self.config.backdrop_style {
-            BackdropStyle::Kawarp | BackdropStyle::StaticCover => {
-                let is_anim = animated;
+        // Apple Music Living Light GLSL (4 KB 32x32 cover texture, 0 FBOs) strictly inside
+        // Now Playing (Cover Focus, Lyrics, Queue). Once fully open (`now_playing_t >= 0.99`),
+        // release the 12 KB CPU DynamicBackdrop texture completely for net -4 KB RAM!
+        let use_ambient_gl = now_playing_t > 0.01
+            && !self.miniplayer_mode
+            && self.config.backdrop_style != BackdropStyle::Oled
+            && crate::ui::ambient_gl::is_supported();
+        let ambient_motion_time = if self.config.backdrop_style == BackdropStyle::Kawarp {
+            self.bg_time
+        } else {
+            0.0
+        };
+
+        if use_ambient_gl && now_playing_t >= 0.99 {
+            let active_cover = self.artwork.ambient_cover_for(current_art_url);
+            if let Some(amb_fading) = crate::ui::ambient_gl::paint_now_playing_ambient(
+                &bg_painter,
+                screen,
+                active_cover,
+                palette,
+                ambient_motion_time,
+                now,
+                brightness,
+                1.0,
+                lyrics_focus,
+            ) {
+                self.backdrop.release_texture();
+                return amb_fading;
+            }
+        }
+
+        let base_transitioning = match self.config.backdrop_style {
+            BackdropStyle::Kawarp | BackdropStyle::StaticCover => self.backdrop.paint(
+                ctx,
+                &bg_painter,
+                screen,
+                palette,
+                self.bg_time,
+                dt,
+                now,
+                animated,
+                self.lyrics_smooth_pacing,
+                brightness,
+                now_playing_t,
+                light_blend,
+            ),
+            BackdropStyle::AmbientGlow | BackdropStyle::SolidDark
+                if now_playing_t > 0.35 && !use_ambient_gl =>
+            {
                 self.backdrop.paint(
                     ctx,
                     &bg_painter,
@@ -70,70 +122,55 @@ impl MotlyApp {
                     self.bg_time,
                     dt,
                     now,
-                    is_anim,
-                    self.lyrics_smooth_pacing,
+                    false,
+                    false,
                     brightness,
                     now_playing_t,
-                    light_blend,
+                    0.0,
                 )
             }
             BackdropStyle::AmbientGlow => {
-                if now_playing_t > 0.35 {
-                    self.backdrop.paint(
-                        ctx,
-                        &bg_painter,
-                        screen,
-                        palette,
-                        self.bg_time,
-                        dt,
-                        now,
-                        false,
-                        false,
-                        brightness,
-                        now_playing_t,
-                        0.0,
-                    )
+                self.backdrop.release_texture();
+                let glow_accent = if self.config.theme_preset == ThemePreset::DeezerDark
+                    && self.config.accent_mode == AccentMode::Dynamic
+                {
+                    egui::Color32::from_rgb(162, 56, 255)
                 } else {
-                    self.backdrop.release_texture();
-                    let glow_accent = if self.config.theme_preset == ThemePreset::DeezerDark
-                        && self.config.accent_mode == AccentMode::Dynamic
-                    {
-                        egui::Color32::from_rgb(162, 56, 255)
-                    } else {
-                        self.accent_color
-                    };
-                    ambient_backdrop(&bg_painter, screen, glow_accent, brightness);
-                    false
-                }
+                    self.accent_color
+                };
+                ambient_backdrop(&bg_painter, screen, glow_accent, brightness);
+                false
             }
             BackdropStyle::SolidDark => {
-                if now_playing_t > 0.35 {
-                    self.backdrop.paint(
-                        ctx,
-                        &bg_painter,
-                        screen,
-                        palette,
-                        self.bg_time,
-                        dt,
-                        now,
-                        false,
-                        false,
-                        brightness,
-                        now_playing_t,
-                        0.0,
-                    )
-                } else {
-                    self.backdrop.release_texture();
-                    bg_painter.rect_filled(screen, 0.0, crate::ui::theme::ui_bg_base());
-                    false
-                }
+                self.backdrop.release_texture();
+                bg_painter.rect_filled(screen, 0.0, crate::ui::theme::ui_bg_base());
+                false
             }
             BackdropStyle::Oled => {
                 self.backdrop.release_texture();
                 bg_painter.rect_filled(screen, 0.0, egui::Color32::BLACK);
                 false
             }
+        };
+
+        if use_ambient_gl {
+            let active_cover = self.artwork.ambient_cover_for(current_art_url);
+            if let Some(amb_fading) = crate::ui::ambient_gl::paint_now_playing_ambient(
+                &bg_painter,
+                screen,
+                active_cover,
+                palette,
+                ambient_motion_time,
+                now,
+                brightness,
+                now_playing_t,
+                lyrics_focus,
+            ) {
+                return base_transitioning || amb_fading;
+            }
         }
+
+        base_transitioning
     }
 
     pub(super) fn render_toast(&mut self, ctx: &egui::Context, now: f64) -> bool {

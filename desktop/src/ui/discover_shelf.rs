@@ -133,7 +133,11 @@ pub fn render_horizontal_shelf<R>(
                     true,
                     prev_scroll_x + 4.0 < prev_max_scroll,
                 ) {
-                    let next_x = (prev_scroll_x + step).min(prev_max_scroll);
+                    let base_x = ui
+                        .ctx()
+                        .data(|d| d.get_temp::<f32>(pending_key))
+                        .unwrap_or(prev_scroll_x);
+                    let next_x = (base_x + step).min(prev_max_scroll);
                     ui.ctx().data_mut(|d| d.insert_temp(pending_key, next_x));
                     ui.ctx().request_repaint();
                 }
@@ -143,7 +147,11 @@ pub fn render_horizontal_shelf<R>(
                     false,
                     prev_scroll_x > 4.0,
                 ) {
-                    let next_x = (prev_scroll_x - step).max(0.0);
+                    let base_x = ui
+                        .ctx()
+                        .data(|d| d.get_temp::<f32>(pending_key))
+                        .unwrap_or(prev_scroll_x);
+                    let next_x = (base_x - step).max(0.0);
                     ui.ctx().data_mut(|d| d.insert_temp(pending_key, next_x));
                     ui.ctx().request_repaint();
                 }
@@ -152,14 +160,38 @@ pub fn render_horizontal_shelf<R>(
     });
     ui.add_space(9.0);
 
-    let target_x = ui.ctx().data_mut(|d| d.remove_temp::<f32>(pending_key));
-
+    // Smooth, immediately cancellable horizontal scroll easing (`motion.md › Providing feedback`):
+    // manual wheel/trackpad/drag input cancels arrow easing right away; settles to 0% idle CPU.
     let mut sa = ScrollArea::horizontal()
         .id_salt(("motly_shelf_scroll", shelf_id))
         .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
         .auto_shrink([false, true]);
-    if let Some(x) = target_x {
-        sa = sa.horizontal_scroll_offset(x);
+    let active_target = ui.ctx().data(|d| d.get_temp::<f32>(pending_key));
+    if let Some(target_x) = active_target {
+        let user_scroll_x = ui.ctx().input(|i| i.raw_scroll_delta.x.abs() > 0.25);
+        if user_scroll_x {
+            ui.ctx().data_mut(|d| {
+                d.remove_temp::<f32>(pending_key);
+            });
+        } else if !crate::ui::theme::backdrop_effects_enabled() {
+            sa = sa.horizontal_scroll_offset(target_x);
+            ui.ctx().data_mut(|d| {
+                d.remove_temp::<f32>(pending_key);
+            });
+        } else {
+            let diff = target_x - prev_scroll_x;
+            if diff.abs() <= 0.6 {
+                sa = sa.horizontal_scroll_offset(target_x);
+                ui.ctx().data_mut(|d| {
+                    d.remove_temp::<f32>(pending_key);
+                });
+            } else {
+                let dt = ui.ctx().input(|i| i.stable_dt).clamp(0.004, 0.033);
+                let k = 1.0 - (-dt * 13.5).exp();
+                sa = sa.horizontal_scroll_offset((prev_scroll_x + diff * k).clamp(0.0, prev_max_scroll));
+                ui.ctx().request_repaint();
+            }
+        }
     }
 
     // Start the first card peeking right beneath the trailing edge of the Liquid Glass Sidebar
@@ -306,7 +338,7 @@ pub fn render_daily_mix_hero(
     let avail_w = ui.available_width().max(260.0);
     let (card_r, _) = ui.allocate_exact_size(vec2(avail_w, card_h), Sense::hover());
 
-    // Real Liquid Glass GLSL (`GlassPass::Content`) on glass themes; clean elevated card fallback otherwise
+    // Apple HIG Standard Material 2D Hero card (keeps Real Liquid Glass GLSL for floating chrome)
     let light = is_light_theme();
     paint_liquid_glass_card(ui.painter(), card_r, 20, 0.22, None);
 

@@ -63,6 +63,7 @@ struct LoadedArtwork {
     image: Option<ColorImage>,
     accent: Option<Color32>,
     palette: Option<ArtworkPalette>,
+    ambient_32: Option<Arc<[u8; crate::ui::ambient_gl::AMBIENT_RGBA_LEN]>>,
 }
 
 struct CachedThumb {
@@ -84,6 +85,9 @@ pub struct ArtworkCache {
     accents: lru::LruCache<String, Color32>,
     palettes: lru::LruCache<String, ArtworkPalette>,
     hero: Option<(String, TextureHandle)>,
+    /// Single-slot `32×32` pre-blurred cover (`4 KB`) strictly for the active track's
+    /// Apple Music Living Light GLSL backdrop in Now Playing (zero per-row LRU growth).
+    active_ambient: Option<(String, Arc<[u8; crate::ui::ambient_gl::AMBIENT_RGBA_LEN]>)>,
     hero_inflight: Option<String>,
     inflight: HashSet<String>,
     failed: HashMap<String, Instant>,
@@ -116,6 +120,7 @@ impl ArtworkCache {
             accents: lru::LruCache::new(NonZeroUsize::new(MAX_PALETTE_CACHE).unwrap()),
             palettes: lru::LruCache::new(NonZeroUsize::new(MAX_PALETTE_CACHE).unwrap()),
             hero: None,
+            active_ambient: None,
             hero_inflight: None,
             inflight: HashSet::new(),
             failed: HashMap::new(),
@@ -273,6 +278,7 @@ impl ArtworkCache {
         self.hero_gen.fetch_add(1, Ordering::AcqRel);
         self.textures.clear();
         self.release_hero();
+        self.active_ambient = None;
         self.inflight.clear();
         self.inflight.shrink_to_fit();
         self.failed.clear();
@@ -302,6 +308,9 @@ impl ArtworkCache {
                         TextureOptions::LINEAR,
                     );
                     self.hero = Some((item.url.clone(), handle));
+                    if let Some(amb) = item.ambient_32 {
+                        self.active_ambient = Some((item.url.clone(), amb));
+                    }
                 } else {
                     // Cooldown failed hero fetches so we do not spam every frame,
                     // while allowing automatic recovery after transient network errors.
@@ -327,6 +336,9 @@ impl ArtworkCache {
                     if evicted_url != item.url {
                         self.accents.pop(&evicted_url);
                     }
+                }
+                if let Some(amb) = item.ambient_32 {
+                    self.active_ambient = Some((item.url.clone(), amb));
                 }
                 self.record_color_meta(&item.url, item.accent, item.palette);
             } else {
@@ -524,6 +536,26 @@ impl ArtworkCache {
         self.palettes.get(&hero).copied()
     }
 
+    /// Returns the single-slot `32×32` pre-blurred cover buffer (`4 KB`) for the currently
+    /// playing track if decoded, matching either its hero URL or priority thumbnail URL.
+    pub fn ambient_cover_for(
+        &self,
+        raw_url: Option<&str>,
+    ) -> Option<(&str, Arc<[u8; crate::ui::ambient_gl::AMBIENT_RGBA_LEN]>)> {
+        let raw = raw_url?;
+        let (stored_url, buf) = self.active_ambient.as_ref()?;
+        let hero = hero_artwork_url(raw);
+        if stored_url == &hero {
+            return Some((stored_url.as_str(), buf.clone()));
+        }
+        if let Some(compact) = compact_artwork_url(Some(raw)) {
+            if stored_url == &compact {
+                return Some((stored_url.as_str(), buf.clone()));
+            }
+        }
+        None
+    }
+
     fn spawn_fetch(&self, ctx: Context, url: String, size_px: u32, is_hero: bool, priority: bool) {
         let tx = self.tx.clone();
         let http = self.http.clone();
@@ -555,6 +587,7 @@ impl ArtworkCache {
                     image: None,
                     accent: None,
                     palette: None,
+                    ambient_32: None,
                 });
             };
             if is_stale() {
@@ -570,6 +603,7 @@ impl ArtworkCache {
                     image: None,
                     accent: None,
                     palette: None,
+                    ambient_32: None,
                 });
                 return;
             };
@@ -657,7 +691,12 @@ impl ArtworkCache {
                     drop(resized);
                     let accent = extract_accent_color(&color);
                     let palette = extract_artwork_palette(&color);
-                    Some((color, accent, palette))
+                    let ambient_32 = if is_hero || priority {
+                        Some(crate::ui::ambient_gl::build_ambient_cover_32(&color))
+                    } else {
+                        None
+                    };
+                    Some((color, accent, palette, ambient_32))
                 })
                 .await
                 .ok()
@@ -671,9 +710,9 @@ impl ArtworkCache {
                 send_cancelled(url);
                 return;
             }
-            let (image, accent, palette) = match decoded {
-                Some((img, acc, pal)) => (Some(img), acc, Some(pal)),
-                None => (None, None, None),
+            let (image, accent, palette, ambient_32) = match decoded {
+                Some((img, acc, pal, amb)) => (Some(img), acc, Some(pal), amb),
+                None => (None, None, None, None),
             };
             let _ = tx.send(LoadedArtwork {
                 url,
@@ -683,6 +722,7 @@ impl ArtworkCache {
                 image,
                 accent,
                 palette,
+                ambient_32,
             });
             if !hidden.load(Ordering::Acquire) {
                 ctx.request_repaint();
@@ -690,7 +730,7 @@ impl ArtworkCache {
         });
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.textures.len()
     }
@@ -722,8 +762,10 @@ impl ArtworkCache {
         }
         if let Some(hero) = hero_img {
             let hero_url = hero_artwork_url(raw_url);
+            let amb = crate::ui::ambient_gl::build_ambient_cover_32(&hero);
             let handle = ctx.load_texture(format!("hero:{hero_url}"), hero, TextureOptions::LINEAR);
             self.hero = Some((hero_url.clone(), handle));
+            self.active_ambient = Some((hero_url.clone(), amb));
             self.accents.put(hero_url.clone(), accent);
             self.palettes.put(hero_url, palette);
         }

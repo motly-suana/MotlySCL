@@ -18,8 +18,8 @@ use crate::ui::icons::{
     LUCIDE_QUEUE, LUCIDE_RSS, LUCIDE_SEARCH, LUCIDE_SETTINGS, LUCIDE_USER, LUCIDE_X,
 };
 use crate::ui::theme::{
-    anim_bool, bold, ease_in_out, ease_out_cubic, glass, is_light_theme, lerp_color, regular,
-    semibold, ui_text_muted, ui_text_primary, ui_text_secondary, with_alpha, GREEN_GO,
+    anim_bool, bold, ease_out_cubic, glass, is_light_theme, lerp_color, regular, semibold,
+    ui_text_muted, ui_text_primary, ui_text_secondary, with_alpha, GREEN_GO,
 };
 use crate::ui::widgets::{
     paint_artwork, paint_floating_glass_panel, paint_luminous_tab_pill, paint_spinner, text_elided,
@@ -68,12 +68,15 @@ pub struct SidebarAction {
 pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAction {
     let mut action = SidebarAction::default();
     let s = tr(props.lang);
-    let t = ease_in_out(anim_bool(
+    let (t_raw, _) = crate::ui::spring::spring_f32(
         ctx,
-        Id::new("motly_sidebar_collapse"),
-        *props.collapsed,
-        0.24,
-    ));
+        Id::new("motly_sidebar_collapse_sp"),
+        if *props.collapsed { 1.0 } else { 0.0 },
+        340.0,
+        36.8,
+        0.002,
+    );
+    let t = t_raw.clamp(0.0, 1.0);
     let expand_t = (1.0 - t).clamp(0.0, 1.0);
     let width = egui::lerp(SIDEBAR_RAIL_W..=SIDEBAR_FULL_W, expand_t);
     let is_rail = t > 0.5;

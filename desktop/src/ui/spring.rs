@@ -126,6 +126,64 @@ pub fn spring_f32(
     (state.pos, state.vel)
 }
 
+/// Evaluates an ephemeral 1D physical spring (popovers, drawers, modals) that inserts zero
+/// state into `ctx.data` while resting at `rest_value` and removes its entry as soon as it
+/// settles back at `rest_value` — guaranteeing `0 B` memory retention when closed.
+#[allow(clippy::too_many_arguments)]
+pub fn spring_ephemeral_f32(
+    ctx: &Context,
+    id: Id,
+    target: f32,
+    stiffness: f32,
+    damping: f32,
+    pos_eps: f32,
+    rest_value: f32,
+) -> f32 {
+    if !backdrop_effects_enabled() {
+        ctx.data_mut(|d| {
+            d.remove_temp::<SpringState>(id);
+        });
+        return target;
+    }
+    let at_rest_target = (target - rest_value).abs() <= pos_eps;
+    if at_rest_target && ctx.data(|d| d.get_temp::<SpringState>(id).is_none()) {
+        return rest_value;
+    }
+    // Seed from `rest_value` when opening from an evicted state so the very first frame animates
+    // smoothly from `rest_value -> target` instead of snapping to `target`.
+    let needs_seed = !at_rest_target && ctx.data(|d| d.get_temp::<SpringState>(id).is_none());
+    if needs_seed {
+        let now = ctx.input(|i| i.time);
+        ctx.data_mut(|d| {
+            d.insert_temp(id, SpringState::new(rest_value, now));
+        });
+    }
+    let (pos, vel) = spring_f32(ctx, id, target, stiffness, damping, pos_eps);
+    let vel_eps = (pos_eps * 12.0).max(0.01);
+    if at_rest_target && (pos - rest_value).abs() <= pos_eps && vel.abs() <= vel_eps {
+        ctx.data_mut(|d| {
+            d.remove_temp::<SpringState>(id);
+        });
+        return rest_value;
+    }
+    pos
+}
+
+/// Critically-damped ephemeral `0.0..=1.0` spring for floating popovers, drawers, and modals
+/// (~200 ms open/close glide, `0 B` heap retention once settled closed).
+pub fn overlay_open_spring(ctx: &Context, id_key: &'static str, open: bool) -> f32 {
+    spring_ephemeral_f32(
+        ctx,
+        Id::new(id_key),
+        if open { 1.0 } else { 0.0 },
+        420.0,
+        34.0,
+        0.003,
+        0.0,
+    )
+    .clamp(0.0, 1.0)
+}
+
 /// Tactile physical spring scale for Play/Pause and action buttons
 /// (gentle swell on hover, crisp press compression, lively spring-back on release).
 /// Ephemeral storage: never inserts state while resting at `1.0` and removes settled resting
@@ -197,6 +255,27 @@ mod tests {
         let _ = s.step(200.0, 5.0, 400.0, 26.0, 0.1, 1.0);
         assert!(s.pos.is_finite() && s.vel.is_finite());
         assert!(!s.step(f32::NAN, 0.016, 400.0, 26.0, 0.1, 1.0));
+        assert_eq!(s.vel, 0.0);
+    }
+
+    #[test]
+    fn critically_damped_spring_reverses_mid_flight_without_overshoot() {
+        let mut s = SpringState::new(0.0, 0.0);
+        for _ in 0..8 {
+            s.step(1.0, 1.0 / 60.0, 280.0, 33.5, 0.002, 0.02);
+        }
+        assert!(s.pos > 0.25 && s.pos < 0.85 && s.vel > 0.0);
+        // Reverse target mid-flight; momentum should decelerate smoothly back to 0.0 without exploding
+        let mut moving = true;
+        for _ in 0..120 {
+            moving = s.step(0.0, 1.0 / 60.0, 280.0, 33.5, 0.002, 0.02);
+            assert!(s.pos >= -0.02 && s.pos <= 1.02);
+            if !moving {
+                break;
+            }
+        }
+        assert!(!moving);
+        assert_eq!(s.pos, 0.0);
         assert_eq!(s.vel, 0.0);
     }
 }
