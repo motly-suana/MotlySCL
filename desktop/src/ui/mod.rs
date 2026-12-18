@@ -1154,6 +1154,32 @@ impl MotlyApp {
         }
     }
 
+    fn restore_visible_ui(&mut self) {
+        self.hide_requested = false;
+        self.headless.release_queue_if_visible();
+        if let Some(ref tray) = self.tray {
+            tray.mark_shown();
+        }
+        restore_ui_fonts(
+            &self.egui_ctx,
+            self.loaded_script_fonts,
+            self.config.language.prefers_chinese_font(),
+        );
+        self.scan_loaded_scripts();
+        if let Some(art_url) = self
+            .current_track()
+            .and_then(|t| t.artwork_url.as_deref().or(t.artist_avatar_url.as_deref()))
+            .map(str::to_string)
+        {
+            self.artwork.prefetch_active_on_restore(
+                &self.egui_ctx,
+                &art_url,
+                self.now_playing_open,
+            );
+        }
+        self.ensure_visible_lyrics_loaded();
+    }
+
     fn show_toast(&mut self, ctx: &egui::Context, kind: ToastKind, msg: impl Into<String>) {
         self.toast = Some(Toast {
             message: msg.into(),
@@ -1764,29 +1790,7 @@ impl NativeApp for MotlyApp {
     }
 
     fn on_restore_from_tray(&mut self) {
-        self.hide_requested = false;
-        self.headless.release_queue_if_visible();
-        if let Some(ref tray) = self.tray {
-            tray.mark_shown();
-        }
-        restore_ui_fonts(
-            &self.egui_ctx,
-            self.loaded_script_fonts,
-            self.config.language.prefers_chinese_font(),
-        );
-        self.scan_loaded_scripts();
-        if let Some(art_url) = self
-            .current_track()
-            .and_then(|t| t.artwork_url.as_deref().or(t.artist_avatar_url.as_deref()))
-            .map(str::to_string)
-        {
-            self.artwork.prefetch_active_on_restore(
-                &self.egui_ctx,
-                &art_url,
-                self.now_playing_open,
-            );
-        }
-        self.ensure_visible_lyrics_loaded();
+        self.restore_visible_ui();
     }
 
     fn on_minimize_to_taskbar(&mut self, ctx: &egui::Context) {
@@ -1797,29 +1801,7 @@ impl NativeApp for MotlyApp {
     }
 
     fn on_restore_from_minimize(&mut self) {
-        self.hide_requested = false;
-        self.headless.release_queue_if_visible();
-        if let Some(ref tray) = self.tray {
-            tray.mark_shown();
-        }
-        restore_ui_fonts(
-            &self.egui_ctx,
-            self.loaded_script_fonts,
-            self.config.language.prefers_chinese_font(),
-        );
-        self.scan_loaded_scripts();
-        if let Some(art_url) = self
-            .current_track()
-            .and_then(|t| t.artwork_url.as_deref().or(t.artist_avatar_url.as_deref()))
-            .map(str::to_string)
-        {
-            self.artwork.prefetch_active_on_restore(
-                &self.egui_ctx,
-                &art_url,
-                self.now_playing_open,
-            );
-        }
-        self.ensure_visible_lyrics_loaded();
+        self.restore_visible_ui();
     }
 
     fn on_headless_tray_sync(&mut self, track: Option<(&str, &str)>, playing: bool) {
