@@ -75,9 +75,10 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
         0.24,
     ));
     let width = egui::lerp(SIDEBAR_FULL_W..=SIDEBAR_RAIL_W, t);
-    let is_rail = *props.collapsed;
+    let expand_t = (1.0 - t).clamp(0.0, 1.0);
+    let is_rail = t > 0.5;
     let panel_alpha = props.opacity_mul.clamp(0.0, 1.0);
-    let label_alpha = (((1.0 - t) * 1.6 - 0.6).clamp(0.0, 1.0)) * panel_alpha;
+    let label_alpha = ((expand_t * 1.6 - 0.6).clamp(0.0, 1.0)) * panel_alpha;
 
     let screen = ctx.content_rect();
     let glass_rect = Rect::from_min_size(
@@ -174,11 +175,8 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
                 );
             }
 
-            let menu_center = if is_rail {
-                pos2(head_rect.center().x, head_rect.center().y)
-            } else {
-                pos2(head_rect.right() - 16.0, head_rect.center().y)
-            };
+            let menu_x = egui::lerp((head_rect.right() - 16.0)..=head_rect.center().x, t);
+            let menu_center = pos2(menu_x, head_rect.center().y);
             let menu_rect = Rect::from_center_size(menu_center, vec2(32.0, 30.0));
             let menu_resp = body
                 .interact(menu_rect, body.id().with("menu_toggle"), Sense::click())
@@ -215,17 +213,34 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
             }
 
             // ── Integrated PureTune Search Pill inside Sidebar ───────────────
+            // Continuously interpolate the search slot height (`12px -> 54px`) with `expand_t`
+            // so nav items below glide smoothly instead of teleporting +42px mid-animation.
+            let focus_flag_id = Id::new("motly_sb_pending_search_focus");
             let shortcut_focus = !props.now_playing_open
                 && body.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F));
-            if shortcut_focus && is_rail {
-                *props.collapsed = false;
-                action.collapsed_changed = true;
-                ctx.memory_mut(|m| m.request_focus(Id::new("motly_search_input")));
+            if shortcut_focus {
+                if *props.active_tab == NavTab::Search && *props.collapsed {
+                    ctx.memory_mut(|m| m.request_focus(Id::new("motly_search_page_input")));
+                } else {
+                    if *props.collapsed {
+                        *props.collapsed = false;
+                        action.collapsed_changed = true;
+                    }
+                    ctx.data_mut(|d| d.insert_temp(focus_flag_id, true));
+                }
             }
-            if !is_rail && label_alpha > 0.15 {
-                body.add_space(10.0);
-                let (pill_rect, _) =
-                    body.allocate_exact_size(vec2(body.available_width(), 34.0), Sense::hover());
+            let search_slot_h = 12.0 + 42.0 * expand_t;
+            let (search_slot, _) = body.allocate_exact_size(
+                vec2(body.available_width(), search_slot_h),
+                Sense::hover(),
+            );
+            if expand_t > 0.12 && label_alpha > 0.02 {
+                let pill_rect = Rect::from_min_size(
+                    pos2(search_slot.left(), search_slot.top() + 10.0 * expand_t),
+                    vec2(search_slot.width(), (34.0 * expand_t).min(34.0)),
+                );
+                let pill_clip = search_slot.intersect(glass_rect.shrink(1.5));
+                let pill_painter = body.painter().with_clip_rect(pill_clip);
                 let edit_id = Id::new("motly_search_input");
                 let focused = ctx.memory(|m| m.has_focus(edit_id));
                 let fh = anim_bool(ctx, Id::new("motly_search_focus"), focused, 0.16);
@@ -247,89 +262,94 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
                 } else {
                     glass(0.14 * label_alpha)
                 };
-                body.painter()
-                    .rect_filled(pill_rect, CornerRadius::same(17), pill_fill);
-                body.painter().rect_stroke(
+                pill_painter.rect_filled(pill_rect, CornerRadius::same(17), pill_fill);
+                pill_painter.rect_stroke(
                     pill_rect,
                     CornerRadius::same(17),
                     Stroke::new(1.0_f32, pill_border),
                     StrokeKind::Inside,
                 );
 
-                let field_resp = body
-                    .interact(pill_rect, Id::new("motly_search_pill"), Sense::click())
-                    .on_hover_cursor(CursorIcon::Text);
+                if expand_t > 0.55 {
+                    let field_resp = body
+                        .interact(pill_rect, Id::new("motly_search_pill"), Sense::click())
+                        .on_hover_cursor(CursorIcon::Text);
 
-                let clearable = !props.search_query.is_empty();
-                let text_rect = Rect::from_min_max(
-                    pos2(pill_rect.left() + 13.0, pill_rect.top() + 5.0),
-                    pos2(pill_rect.right() - 32.0, pill_rect.bottom() - 5.0),
-                );
-                let edit = body.put(
-                    text_rect,
-                    egui::TextEdit::singleline(props.search_query)
-                        .id(edit_id)
-                        .frame(false)
-                        .font(regular(13.0))
-                        .text_color(with_alpha(ui_text_primary(), label_alpha))
-                        .hint_text(
-                            egui::RichText::new(s.search_placeholder)
-                                .font(regular(12.5))
-                                .color(with_alpha(ui_text_muted(), label_alpha)),
-                        ),
-                );
-                if field_resp.clicked() || shortcut_focus {
-                    edit.request_focus();
-                }
-                if edit.lost_focus() && body.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    let q = props.search_query.trim().to_string();
-                    if !q.is_empty() {
-                        action.submit_search = Some(q);
-                    }
-                }
-
-                let right_icon_c = pos2(pill_rect.right() - 16.0, pill_rect.center().y);
-                if props.search_busy {
-                    paint_spinner(body.painter(), right_icon_c, 6.0, props.time, props.accent);
-                } else if clearable {
-                    let xr = Rect::from_center_size(right_icon_c, Vec2::splat(22.0));
-                    let xresp = body
-                        .interact(xr, Id::new("motly_search_clear"), Sense::click())
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text(s.search_clear);
-                    if xresp.hovered() {
-                        body.painter()
-                            .circle_filled(right_icon_c, 10.0, glass(0.12 * label_alpha));
-                    }
-                    paint_lucide(
-                        ctx,
-                        body.painter(),
-                        LUCIDE_X,
-                        right_icon_c,
-                        12.0,
-                        with_alpha(ui_text_secondary(), label_alpha),
+                    let clearable = !props.search_query.is_empty();
+                    let text_rect = Rect::from_min_max(
+                        pos2(pill_rect.left() + 13.0, pill_rect.top() + 5.0),
+                        pos2(pill_rect.right() - 32.0, pill_rect.bottom() - 5.0),
                     );
-                    if xresp.clicked() {
-                        props.search_query.clear();
-                        action.clear_search = true;
+                    let edit = body.put(
+                        text_rect,
+                        egui::TextEdit::singleline(props.search_query)
+                            .id(edit_id)
+                            .frame(false)
+                            .font(regular(13.0))
+                            .text_color(with_alpha(ui_text_primary(), label_alpha))
+                            .hint_text(
+                                egui::RichText::new(s.search_placeholder)
+                                    .font(regular(12.5))
+                                    .color(with_alpha(ui_text_muted(), label_alpha)),
+                            ),
+                    );
+                    let wants_pending_focus = ctx.data_mut(|d| {
+                        let v = d.get_temp::<bool>(focus_flag_id).unwrap_or(false);
+                        if v {
+                            d.remove_temp::<bool>(focus_flag_id);
+                        }
+                        v
+                    });
+                    if field_resp.clicked() || shortcut_focus || wants_pending_focus {
                         edit.request_focus();
                     }
-                } else {
-                    paint_lucide(
-                        ctx,
-                        body.painter(),
-                        LUCIDE_SEARCH,
-                        right_icon_c,
-                        13.5,
-                        with_alpha(
-                            lerp_color(ui_text_muted(), ui_text_primary(), fh),
-                            label_alpha,
-                        ),
-                    );
+                    if edit.lost_focus() && body.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        let q = props.search_query.trim().to_string();
+                        if !q.is_empty() {
+                            action.submit_search = Some(q);
+                        }
+                    }
+
+                    let right_icon_c = pos2(pill_rect.right() - 16.0, pill_rect.center().y);
+                    if props.search_busy {
+                        paint_spinner(&pill_painter, right_icon_c, 6.0, props.time, props.accent);
+                    } else if clearable {
+                        let xr = Rect::from_center_size(right_icon_c, Vec2::splat(22.0));
+                        let xresp = body
+                            .interact(xr, Id::new("motly_search_clear"), Sense::click())
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(s.search_clear);
+                        if xresp.hovered() {
+                            pill_painter
+                                .circle_filled(right_icon_c, 10.0, glass(0.12 * label_alpha));
+                        }
+                        paint_lucide(
+                            ctx,
+                            &pill_painter,
+                            LUCIDE_X,
+                            right_icon_c,
+                            12.0,
+                            with_alpha(ui_text_secondary(), label_alpha),
+                        );
+                        if xresp.clicked() {
+                            props.search_query.clear();
+                            action.clear_search = true;
+                            edit.request_focus();
+                        }
+                    } else {
+                        paint_lucide(
+                            ctx,
+                            &pill_painter,
+                            LUCIDE_SEARCH,
+                            right_icon_c,
+                            13.5,
+                            with_alpha(
+                                lerp_color(ui_text_muted(), ui_text_primary(), fh),
+                                label_alpha,
+                            ),
+                        );
+                    }
                 }
-                body.add_space(10.0);
-            } else {
-                body.add_space(12.0);
             }
 
             // ── Animated Sliding Active Indicator & Primary Navigation ───────
@@ -377,15 +397,16 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
             });
             if !props.now_playing_open {
                 if let Some(idx) = active_top_idx {
-                    let target_y = nav_start_y + idx as f32 * row_stride;
-                    let (pill_y, pill_vel) = crate::ui::spring::spring_f32(
+                    let target_rel_y = idx as f32 * row_stride;
+                    let (pill_rel_y, pill_vel) = crate::ui::spring::spring_f32(
                         ctx,
                         Id::new("motly_sidebar_nav_spring_y"),
-                        target_y,
+                        target_rel_y,
                         380.0,
                         28.0,
                         0.15,
                     );
+                    let pill_y = nav_start_y + pill_rel_y;
                     let stretch = (pill_vel.abs() * 0.0045).min(4.0);
                     let pill_rect = Rect::from_min_size(
                         pos2(body.min_rect().left(), pill_y - stretch * 0.5),
@@ -439,13 +460,9 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
                 .rect_filled(div.shrink2(vec2(6.0, 0.0)), 0.0, glass(0.08 * panel_alpha));
             body.add_space(8.0);
 
-            let bottom_reserve = if is_rail { 94.0 } else { 58.0 }
+            let bottom_reserve = egui::lerp(58.0_f32..=94.0_f32, t)
                 + if props.available_update.is_some() {
-                    if is_rail {
-                        44.0
-                    } else {
-                        58.0
-                    }
+                    egui::lerp(58.0_f32..=44.0_f32, t)
                 } else {
                     0.0
                 };

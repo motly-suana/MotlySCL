@@ -2395,20 +2395,20 @@ impl NativeApp for MotlyApp {
                     && !self.feed_busy
                 {
                     self.trigger_following_feed(false);
-                } else if tab == NavTab::Search
-                    && self.search_results.is_empty()
-                    && self.search_users.is_empty()
-                    && !self.search_query.trim().is_empty()
-                    && !self.search_busy
-                {
-                    self.trigger_search(self.search_query.clone(), false);
+                } else if tab == NavTab::Search {
+                    if self.search_query.trim().is_empty() {
+                        ctx.memory_mut(|m| m.request_focus(egui::Id::new("motly_search_page_input")));
+                    } else if self.search_results.is_empty()
+                        && self.search_users.is_empty()
+                        && !self.search_busy
+                    {
+                        self.trigger_search(self.search_query.clone(), false);
+                    }
                 } else if tab == NavTab::Playlists {
                     self.selected_playlist_id = None;
                 } else if tab == NavTab::Settings {
-                    self.output_devices = list_output_devices();
-                    let (b, c) = self.audio.cache_stats();
-                    self.cache_bytes = b;
-                    self.cache_tracks = c;
+                    self.trigger_output_devices_refresh();
+                    self.trigger_cache_stats_refresh();
                 }
             }
             if let Some(pid) = side_action.open_playlist {
@@ -2514,6 +2514,7 @@ impl NativeApp for MotlyApp {
                 import_busy: self.import_busy,
                 import_progress: self.import_progress,
                 import_error: self.import_error.as_deref(),
+                search_query: &mut self.search_query,
                 search_mode: &mut self.search_mode,
                 search_results: &self.search_results,
                 search_has_more: self.search_has_more,
@@ -2571,6 +2572,12 @@ impl NativeApp for MotlyApp {
         );
 
         // Handle main view actions
+        if let Some(q) = main_action.submit_search {
+            self.trigger_search(q, false);
+        }
+        if main_action.clear_search {
+            self.clear_search_state();
+        }
         if main_action.refresh_discover {
             self.trigger_discover();
         }

@@ -37,7 +37,7 @@ use crate::ui::discover_shelf::{
     render_daily_mix_hero, render_horizontal_shelf, web_shelf_card, SHELF_CARD_W,
 };
 use crate::ui::feed_view::render_following_view;
-use crate::ui::icons::{paint_lucide, LUCIDE_REFRESH, LUCIDE_SEARCH};
+use crate::ui::icons::{paint_lucide, LUCIDE_REFRESH, LUCIDE_SEARCH, LUCIDE_X};
 use crate::ui::now_playing::{render_now_playing, NowPlayingAction, NowPlayingProps};
 use crate::ui::player_bar::FLOATING_BAR_CLEARANCE;
 use crate::ui::profile_view::{
@@ -45,8 +45,8 @@ use crate::ui::profile_view::{
 };
 use crate::ui::settings_view::{render_settings_view, SettingsAction, SettingsViewProps};
 use crate::ui::theme::{
-    bold, ease_out_cubic, glass, regular, with_alpha, ERROR_RED, ui_text_muted, ui_text_primary,
-    ui_text_secondary,
+    anim_bool, bold, ease_out_cubic, glass, is_light_theme, lerp_color, regular, with_alpha,
+    ui_text_muted, ui_text_primary, ui_text_secondary, ERROR_RED,
 };
 use crate::ui::titlebar::{drag_area, right_controls_width, TITLEBAR_HEIGHT};
 use crate::ui::widgets::{
@@ -119,6 +119,7 @@ pub struct MainViewProps<'a> {
     pub import_busy: bool,
     pub import_progress: Option<(usize, usize)>,
     pub import_error: Option<&'a str>,
+    pub search_query: &'a mut String,
     pub search_mode: &'a mut SearchMode,
     pub search_results: &'a [Track],
     pub search_has_more: bool,
@@ -176,6 +177,8 @@ pub struct MainViewProps<'a> {
 
 #[derive(Default)]
 pub struct MainViewAction {
+    pub submit_search: Option<String>,
+    pub clear_search: bool,
     pub search_mode_changed: bool,
     pub load_more_search: bool,
     pub refresh_discover: bool,
@@ -318,6 +321,10 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                 pos2(stage.left() + 14.0, stage.top() + 8.0),
                 pos2(stage.right() - 14.0, stage.bottom()),
             );
+            let lyrics_sync_offset = props
+                .current_track
+                .map(|t| props.config.lyrics_offset_for(t.id))
+                .unwrap_or(0.0);
             let mut np_ui = ui.new_child(egui::UiBuilder::new().max_rect(np_rect));
             action.now_playing = render_now_playing(
                 &mut np_ui,
@@ -336,10 +343,7 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                     queue_index: props.queue_index,
                     show_lyrics: props.show_lyrics,
                     karaoke_lyrics: &mut props.config.karaoke_lyrics,
-                    lyrics_sync_offset: props
-                        .current_track
-                        .map(|t| props.config.lyrics_offset_for(t.id))
-                        .unwrap_or(0.0),
+                    lyrics_sync_offset,
                     playback_speed: props.config.playback_speed,
                     enable_lyrics: props.config.enable_lyrics,
                     enable_radio: props.config.enable_radio,
@@ -579,6 +583,7 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                 }
                 NavTab::Search => render_search_tab(
                     &mut body,
+                    props.search_query,
                     props.search_mode,
                     props.search_results,
                     props.search_has_more,
@@ -716,6 +721,7 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
 #[allow(clippy::too_many_arguments)]
 fn render_search_tab(
     ui: &mut Ui,
+    search_query: &mut String,
     mode: &mut SearchMode,
     results: &[Track],
     has_more: bool,
@@ -737,6 +743,101 @@ fn render_search_tab(
     action: &mut MainViewAction,
 ) {
     let s = tr(lang);
+
+    // Inline Apple Glass Search Bar directly on the Search page so clicking the magnifying
+    // glass in the left icon rail gives immediate typing without forcing the sidebar open.
+    let bar_w = ui.available_width().clamp(220.0, 520.0);
+    let (pill_rect, _) = ui.allocate_exact_size(vec2(bar_w, 38.0), Sense::hover());
+    let edit_id = Id::new("motly_search_page_input");
+    let focused = ui.ctx().memory(|m| m.has_focus(edit_id));
+    let fh = anim_bool(ui.ctx(), Id::new("motly_search_page_focus"), focused, 0.16);
+    let light = is_light_theme();
+    let pill_fill = if light {
+        Color32::from_rgba_unmultiplied(255, 255, 255, (195.0 + 45.0 * fh) as u8)
+    } else {
+        glass(0.08 + 0.05 * fh)
+    };
+    let pill_border = if fh > 0.05 {
+        with_alpha(accent, 0.72 * fh)
+    } else if light {
+        Color32::from_rgba_unmultiplied(18, 22, 34, 24)
+    } else {
+        glass(0.14)
+    };
+    ui.painter()
+        .rect_filled(pill_rect, CornerRadius::same(19), pill_fill);
+    ui.painter().rect_stroke(
+        pill_rect,
+        CornerRadius::same(19),
+        Stroke::new(1.0_f32, pill_border),
+        StrokeKind::Inside,
+    );
+    let field_resp = ui
+        .interact(pill_rect, Id::new("motly_search_page_pill"), Sense::click())
+        .on_hover_cursor(CursorIcon::Text);
+    paint_lucide(
+        ui.ctx(),
+        ui.painter(),
+        LUCIDE_SEARCH,
+        pos2(pill_rect.left() + 18.0, pill_rect.center().y),
+        15.0,
+        lerp_color(ui_text_muted(), ui_text_primary(), fh),
+    );
+    let text_rect = Rect::from_min_max(
+        pos2(pill_rect.left() + 36.0, pill_rect.top() + 7.0),
+        pos2(pill_rect.right() - 36.0, pill_rect.bottom() - 7.0),
+    );
+    let edit = ui.put(
+        text_rect,
+        egui::TextEdit::singleline(search_query)
+            .id(edit_id)
+            .frame(false)
+            .font(regular(13.5))
+            .text_color(ui_text_primary())
+            .hint_text(
+                egui::RichText::new(s.search_placeholder)
+                    .font(regular(13.0))
+                    .color(ui_text_muted()),
+            ),
+    );
+    if field_resp.clicked() {
+        edit.request_focus();
+    }
+    if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+        let q = search_query.trim().to_string();
+        if !q.is_empty() {
+            action.submit_search = Some(q);
+        }
+    }
+    let right_icon_c = pos2(pill_rect.right() - 18.0, pill_rect.center().y);
+    if busy {
+        paint_spinner(ui.painter(), right_icon_c, 6.5, time, accent);
+    } else if !search_query.is_empty() {
+        let xr = Rect::from_center_size(right_icon_c, Vec2::splat(24.0));
+        let xresp = ui
+            .interact(xr, Id::new("motly_search_page_clear"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(s.search_clear);
+        if xresp.hovered() {
+            ui.painter()
+                .circle_filled(right_icon_c, 11.0, glass(0.12));
+        }
+        paint_lucide(
+            ui.ctx(),
+            ui.painter(),
+            LUCIDE_X,
+            right_icon_c,
+            12.5,
+            ui_text_secondary(),
+        );
+        if xresp.clicked() {
+            search_query.clear();
+            action.clear_search = true;
+            edit.request_focus();
+        }
+    }
+    ui.add_space(10.0);
+
     ui.horizontal(|ui| {
         if chip_toggle(ui, s.search_tab_tracks, *mode == SearchMode::Tracks, accent).clicked()
             && *mode != SearchMode::Tracks
