@@ -181,8 +181,11 @@ pub struct MotlyApp {
     loaded_script_fonts: u8,
 
     output_devices: Vec<String>,
+    output_devices_gen: u64,
     cache_bytes: u64,
     cache_tracks: usize,
+    cache_stats_gen: u64,
+    pending_settings_trim_at: Option<Instant>,
 
     search_query: String,
     search_mode: SearchMode,
@@ -649,8 +652,11 @@ impl MotlyApp {
             discord_id_input: initial_discord_id,
             loaded_script_fonts: 0,
             output_devices,
+            output_devices_gen: 0,
             cache_bytes,
             cache_tracks,
+            cache_stats_gen: 0,
+            pending_settings_trim_at: None,
             search_query: String::new(),
             search_mode: SearchMode::Tracks,
             search_gen: 0,
@@ -1052,6 +1058,7 @@ impl MotlyApp {
         self.pending_playlist_removed = None;
         self.lyrics_smooth_pacing = false;
         self.hidden_list_since = None;
+        self.pending_settings_trim_at = None;
         self.output_devices.clear();
         self.output_devices.shrink_to_fit();
         self.artwork.release_gpu_textures();
@@ -1502,9 +1509,35 @@ impl MotlyApp {
         self.sync_headless();
 
         if trim_os_memory {
-            icons::clear_icon_cache(ctx);
-            crate::platform::trim_process_memory();
+            // Defer OS memory trim until after the 180ms toggle-switch spring animation finishes
+            // so flipping Performance toggles glides smoothly at 60fps without a mid-frame stall.
+            self.pending_settings_trim_at = Some(Instant::now() + Duration::from_millis(320));
         }
+    }
+
+    pub(super) fn trigger_output_devices_refresh(&mut self) {
+        self.output_devices_gen = self.output_devices_gen.wrapping_add(1);
+        let gen = self.output_devices_gen;
+        let tx = self.event_tx.clone();
+        let wake = self.wake_ui_closure();
+        self.rt.spawn_blocking(move || {
+            let devices = list_output_devices();
+            let _ = tx.send(AppEvent::OutputDevicesLoaded { gen, devices });
+            wake();
+        });
+    }
+
+    pub(super) fn trigger_cache_stats_refresh(&mut self) {
+        self.cache_stats_gen = self.cache_stats_gen.wrapping_add(1);
+        let gen = self.cache_stats_gen;
+        let audio = self.audio.clone();
+        let tx = self.event_tx.clone();
+        let wake = self.wake_ui_closure();
+        self.rt.spawn_blocking(move || {
+            let (bytes, tracks) = audio.cache_stats();
+            let _ = tx.send(AppEvent::CacheStatsLoaded { gen, bytes, tracks });
+            wake();
+        });
     }
 
     fn compute_needed_script_mask(&self) -> u8 {
@@ -2863,6 +2896,12 @@ impl NativeApp for MotlyApp {
         {
             self.save_config();
         }
+        if let Some(new_off) = main_action.now_playing.set_lyrics_offset {
+            if let Some(tid) = self.current_track().map(|t| t.id) {
+                self.config.set_lyrics_offset(tid, new_off);
+                self.save_config();
+            }
+        }
         if let Some(secs) = main_action.now_playing.seek_secs {
             self.seek_to(secs, snap.is_playing);
         }
@@ -2924,7 +2963,7 @@ impl NativeApp for MotlyApp {
             self.show_toast(ctx, ToastKind::Info, msg);
         }
         if st.refresh_devices {
-            self.output_devices = list_output_devices();
+            self.trigger_output_devices_refresh();
         }
         if st.clear_cache {
             match self.audio.clear_cache() {
@@ -2946,9 +2985,7 @@ impl NativeApp for MotlyApp {
             self.cache_tracks = c;
         }
         if st.refresh_cache_stats {
-            let (b, c) = self.audio.cache_stats();
-            self.cache_bytes = b;
-            self.cache_tracks = c;
+            self.trigger_cache_stats_refresh();
         }
         if st.start_browser_oauth {
             self.start_browser_oauth(ctx);
@@ -3423,6 +3460,16 @@ impl NativeApp for MotlyApp {
             if started.elapsed() >= Duration::from_secs(28) {
                 self.artwork.evict_offscreen(active_art_url);
                 self.waveform.clear();
+            }
+        }
+
+        if let Some(trim_at) = self.pending_settings_trim_at {
+            let now_inst = Instant::now();
+            if now_inst >= trim_at {
+                self.pending_settings_trim_at = None;
+                crate::platform::trim_process_memory();
+            } else {
+                ctx.request_repaint_after(trim_at.saturating_duration_since(now_inst));
             }
         }
 

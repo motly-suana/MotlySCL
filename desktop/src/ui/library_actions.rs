@@ -324,7 +324,10 @@ impl MotlyApp {
         self.active_tab = NavTab::Settings;
         self.settings_tab = tab;
         if self.output_devices.is_empty() {
-            self.output_devices = list_output_devices();
+            self.trigger_output_devices_refresh();
+        }
+        if tab == SettingsTab::Storage {
+            self.trigger_cache_stats_refresh();
         }
     }
 

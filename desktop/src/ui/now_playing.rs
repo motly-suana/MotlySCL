@@ -54,6 +54,7 @@ pub struct NowPlayingProps<'a> {
     pub queue_index: Option<usize>,
     pub show_lyrics: &'a mut bool,
     pub karaoke_lyrics: &'a mut bool,
+    pub lyrics_sync_offset: f32,
     pub playback_speed: f32,
     pub enable_lyrics: bool,
     pub enable_radio: bool,
@@ -80,6 +81,7 @@ pub struct NowPlayingAction {
     pub volume_committed: Option<f32>,
     pub time_mode_toggled: bool,
     pub karaoke_toggled: bool,
+    pub set_lyrics_offset: Option<f32>,
     pub toggle_like: Option<(u64, bool)>,
     pub copy_link: Option<String>,
     pub play_queue_index: Option<usize>,
@@ -225,7 +227,7 @@ fn render_now_playing_inner(ui: &mut Ui, mut props: NowPlayingProps<'_>) -> NowP
             });
         }
 
-        // Karaoke word-sweep toggle pill when Lyrics mode is active
+        // Karaoke word-sweep toggle pill + compact per-track Sync Offset pill when Lyrics is active
         if mode == StageMode::Lyrics && props.enable_lyrics {
             let karaoke_lbl = match props.lang {
                 Language::Vietnamese => "♪ Karaoke",
@@ -235,6 +237,25 @@ fn render_now_playing_inner(ui: &mut Ui, mut props: NowPlayingProps<'_>) -> NowP
             if np_mode_pill(ui, karaoke_lbl, *props.karaoke_lyrics, props.accent, None) {
                 *props.karaoke_lyrics = !*props.karaoke_lyrics;
                 action.karaoke_toggled = true;
+            }
+            if props.lyrics.is_some_and(|l| !l.synced.is_empty()) {
+                let shift_down = ui.input(|i| i.modifiers.shift);
+                let step = if shift_down { 0.05_f32 } else { 0.25_f32 };
+                let cur_off = props.lyrics_sync_offset;
+                let off_tip = match props.lang {
+                    Language::Vietnamese => {
+                        "Chỉnh độ lệch lời (±0.25s, giữ Shift ±0.05s). Bấm vào số để đặt lại 0.0s, hoặc chuột phải vào 1 câu hát để khớp ngay."
+                    }
+                    Language::ChineseSimplified => {
+                        "调整歌词偏移（±0.25s，按住 Shift ±0.05s）。点击数值重置，或右键任意歌词行立即同步。"
+                    }
+                    _ => {
+                        "Adjust lyrics sync (±0.25s, Shift ±0.05s). Click value to reset, or right-click any lyric line to snap immediately."
+                    }
+                };
+                if np_sync_stepper_pill(ui, cur_off, step, props.accent, off_tip, &mut action) {
+                    ui.ctx().request_repaint();
+                }
             }
         }
 
@@ -490,6 +511,123 @@ fn render_unified_wide_stage(
             StageMode::Cover => {}
         }
     }
+}
+
+/// Compact translucent Apple-style `− | +0.0s | +` lyrics sync stepper tucked into the Lyrics header.
+fn np_sync_stepper_pill(
+    ui: &mut Ui,
+    cur_off: f32,
+    step: f32,
+    accent: Color32,
+    tooltip: &str,
+    action: &mut NowPlayingAction,
+) -> bool {
+    let active = cur_off.abs() >= 0.01;
+    let val_lbl = if !active {
+        "0.0s".to_string()
+    } else if (cur_off * 10.0 - (cur_off * 10.0).round()).abs() < 0.05 {
+        format!("{cur_off:+.1}s")
+    } else {
+        format!("{cur_off:+.2}s")
+    };
+    let val_g = ui.painter().layout_no_wrap(
+        val_lbl,
+        semibold(11.5),
+        if active { Color32::WHITE } else { TEXT_SECONDARY },
+    );
+    let btn_w = 22.0_f32;
+    let mid_w = (val_g.size().x + 10.0).max(40.0);
+    let total_w = btn_w * 2.0 + mid_w;
+    let (pill_rect, _) = ui.allocate_exact_size(vec2(total_w, 28.0), Sense::hover());
+
+    let fill = if active {
+        with_alpha(accent, 0.24)
+    } else {
+        glass(0.07)
+    };
+    let stroke = if active {
+        with_alpha(accent, 0.55)
+    } else {
+        glass(0.14)
+    };
+    ui.painter()
+        .rect_filled(pill_rect, CornerRadius::same(14), fill);
+    ui.painter().rect_stroke(
+        pill_rect,
+        CornerRadius::same(14),
+        Stroke::new(1.0_f32, stroke),
+        StrokeKind::Inside,
+    );
+
+    let minus_rect = Rect::from_min_size(pill_rect.min, vec2(btn_w, 28.0));
+    let mid_rect = Rect::from_min_size(pos2(minus_rect.right(), pill_rect.top()), vec2(mid_w, 28.0));
+    let plus_rect = Rect::from_min_size(pos2(mid_rect.right(), pill_rect.top()), vec2(btn_w, 28.0));
+
+    let minus_resp = ui
+        .interact(minus_rect, Id::new("motly_np_lyr_off_minus"), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(tooltip);
+    let mid_resp = ui
+        .interact(mid_rect, Id::new("motly_np_lyr_off_reset"), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(tooltip);
+    let plus_resp = ui
+        .interact(plus_rect, Id::new("motly_np_lyr_off_plus"), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(tooltip);
+
+    if minus_resp.hovered() {
+        ui.painter()
+            .circle_filled(minus_rect.center(), 10.0, glass(0.14));
+    }
+    if plus_resp.hovered() {
+        ui.painter()
+            .circle_filled(plus_rect.center(), 10.0, glass(0.14));
+    }
+    ui.painter().text(
+        minus_rect.center(),
+        Align2::CENTER_CENTER,
+        "−",
+        bold(13.0),
+        if minus_resp.hovered() {
+            Color32::WHITE
+        } else {
+            TEXT_SECONDARY
+        },
+    );
+    ui.painter().galley(
+        mid_rect.center() - val_g.size() * 0.5,
+        val_g,
+        if active || mid_resp.hovered() {
+            Color32::WHITE
+        } else {
+            TEXT_SECONDARY
+        },
+    );
+    ui.painter().text(
+        plus_rect.center(),
+        Align2::CENTER_CENTER,
+        "+",
+        bold(13.0),
+        if plus_resp.hovered() {
+            Color32::WHITE
+        } else {
+            TEXT_SECONDARY
+        },
+    );
+
+    let mut changed = false;
+    if minus_resp.clicked() {
+        action.set_lyrics_offset = Some((cur_off - step).clamp(-30.0, 30.0));
+        changed = true;
+    } else if plus_resp.clicked() {
+        action.set_lyrics_offset = Some((cur_off + step).clamp(-30.0, 30.0));
+        changed = true;
+    } else if mid_resp.clicked() && active {
+        action.set_lyrics_offset = Some(0.0);
+        changed = true;
+    }
+    changed
 }
 
 fn np_mode_pill(
@@ -809,6 +947,7 @@ fn render_giant_lyrics_column(
             is_playing: props.snap.is_playing,
             playback_speed: props.playback_speed,
             karaoke_enabled: *props.karaoke_lyrics,
+            sync_offset_secs: props.lyrics_sync_offset,
             accent: props.accent,
             time: props.time,
             lang: props.lang,
@@ -819,6 +958,9 @@ fn render_giant_lyrics_column(
     }
     if out.fetch_lyrics {
         action.fetch_lyrics = true;
+    }
+    if let Some(off) = out.set_sync_offset {
+        action.set_lyrics_offset = Some(off);
     }
 }
 

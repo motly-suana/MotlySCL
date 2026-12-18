@@ -509,6 +509,11 @@ pub struct AppConfig {
     // Discord Rich Presence
     #[serde(default)]
     pub discord_client_id: Option<String>,
+
+    /// Per-track manual lyrics sync offsets in seconds (LRU-capped at 128 tracks, ~2 KB max).
+    /// Positive shifts lyrics earlier (when lyrics lag behind vocals); negative shifts later.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lyrics_offsets: Vec<(u64, f32)>,
 }
 
 pub const PERF_FEATURE_COUNT: usize = 18;
@@ -600,6 +605,32 @@ impl AppConfig {
     pub fn is_ultra_lite(&self) -> bool {
         self.disabled_feature_count() == PERF_FEATURE_COUNT
     }
+
+    pub fn lyrics_offset_for(&self, track_id: u64) -> f32 {
+        self.lyrics_offsets
+            .iter()
+            .rev()
+            .find(|&&(id, _)| id == track_id)
+            .map(|&(_, off)| off.clamp(-30.0, 30.0))
+            .unwrap_or(0.0)
+    }
+
+    pub fn set_lyrics_offset(&mut self, track_id: u64, offset_secs: f32) {
+        self.lyrics_offsets.retain(|&(id, _)| id != track_id);
+        let clean = if offset_secs.is_finite() {
+            (offset_secs.clamp(-30.0, 30.0) * 100.0).round() / 100.0
+        } else {
+            0.0
+        };
+        if clean.abs() >= 0.01 {
+            self.lyrics_offsets.push((track_id, clean));
+            const MAX_OFFSETS: usize = 128;
+            if self.lyrics_offsets.len() > MAX_OFFSETS {
+                let excess = self.lyrics_offsets.len() - MAX_OFFSETS;
+                self.lyrics_offsets.drain(0..excess);
+            }
+        }
+    }
 }
 
 impl Default for AppConfig {
@@ -659,6 +690,7 @@ impl Default for AppConfig {
             enable_playback_progress: true,
             enable_bookmarks: true,
             discord_client_id: None,
+            lyrics_offsets: Vec::new(),
         }
     }
 }
@@ -2202,5 +2234,25 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lyrics_offsets_clamps_clears_zero_and_caps_lru() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.lyrics_offset_for(42), 0.0);
+
+        cfg.set_lyrics_offset(42, 1.75);
+        assert!((cfg.lyrics_offset_for(42) - 1.75).abs() < 1e-4);
+
+        cfg.set_lyrics_offset(42, 0.0);
+        assert_eq!(cfg.lyrics_offset_for(42), 0.0);
+        assert!(cfg.lyrics_offsets.is_empty());
+
+        for id in 1..=140u64 {
+            cfg.set_lyrics_offset(id, 0.5);
+        }
+        assert_eq!(cfg.lyrics_offsets.len(), 128);
+        assert_eq!(cfg.lyrics_offset_for(1), 0.0);
+        assert!((cfg.lyrics_offset_for(140) - 0.5).abs() < 1e-4);
     }
 }

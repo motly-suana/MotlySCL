@@ -1145,12 +1145,16 @@ pub fn toggle_switch(
         *on = !*on;
         changed = true;
     }
-    let t = ease_out_cubic(anim_bool(
+    let target = if *on { 1.0_f32 } else { 0.0_f32 };
+    let (raw_t, vel) = crate::ui::spring::spring_f32(
         ui.ctx(),
         Id::new(("motly_sw", id_salt)),
-        *on,
-        0.18,
-    ));
+        target,
+        460.0,
+        30.0,
+        0.002,
+    );
+    let t = raw_t.clamp(0.0, 1.0);
     let bg = lerp_color(glass(0.14), accent, t);
     ui.painter().rect_filled(rect, CornerRadius::same(12), bg);
     ui.painter().rect_stroke(
@@ -1159,10 +1163,11 @@ pub fn toggle_switch(
         Stroke::new(1.0_f32, glass(0.18)),
         StrokeKind::Inside,
     );
+    let vel_stretch = (vel.abs() * 0.025).min(0.14);
     let stretch = if resp.is_pointer_button_down_on() {
         1.15
     } else {
-        1.0
+        1.0 + vel_stretch
     };
     let knob_x = egui::lerp((rect.left() + 12.0)..=(rect.right() - 12.0), t);
     let knob_r = Rect::from_center_size(pos2(knob_x, rect.center().y), vec2(18.0 * stretch, 18.0));

@@ -240,10 +240,55 @@ pub fn render_settings_view(ui: &mut Ui, mut props: SettingsViewProps<'_>) -> Se
                             card_divider(ui);
 
                             // Vertical Category List with colorful 22x22 Apple squircle badges
+                            // and a damped-spring sliding active pill (left sidebar stays anchored).
                             ScrollArea::vertical()
                                 .id_salt("motly_settings_nav_scroll")
                                 .auto_shrink([false, true])
                                 .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.y = 3.0;
+                                    let nav_start_y = ui.cursor().top();
+                                    let row_h = 34.0_f32;
+                                    let row_stride = row_h + 3.0;
+                                    if let Some(active_idx) = categories
+                                        .iter()
+                                        .position(|(t, _, _, _)| *t == *props.active_tab)
+                                    {
+                                        let target_rel_y = active_idx as f32 * row_stride;
+                                        let (pill_rel_y, pill_vel) = crate::ui::spring::spring_f32(
+                                            ui.ctx(),
+                                            Id::new("motly_settings_nav_spring_y"),
+                                            target_rel_y,
+                                            420.0,
+                                            30.0,
+                                            0.15,
+                                        );
+                                        let pill_y = nav_start_y + pill_rel_y;
+                                        let stretch = (pill_vel.abs() * 0.003).min(2.5);
+                                        let pill_rect = Rect::from_min_size(
+                                            pos2(ui.min_rect().left(), pill_y - stretch * 0.5),
+                                            vec2(ui.available_width(), row_h + stretch),
+                                        );
+                                        ui.painter().rect_filled(
+                                            pill_rect,
+                                            CornerRadius::same(9),
+                                            with_alpha(
+                                                props.accent,
+                                                if light { 0.14 } else { 0.22 },
+                                            ),
+                                        );
+                                        ui.painter().rect_stroke(
+                                            pill_rect,
+                                            CornerRadius::same(9),
+                                            Stroke::new(
+                                                1.0_f32,
+                                                with_alpha(
+                                                    props.accent,
+                                                    if light { 0.28 } else { 0.36 },
+                                                ),
+                                            ),
+                                            StrokeKind::Inside,
+                                        );
+                                    }
                                     for &(tab, label, icon_path, badge_col) in &categories {
                                         let active = *props.active_tab == tab;
                                         if settings_sidebar_row(
@@ -252,11 +297,9 @@ pub fn render_settings_view(ui: &mut Ui, mut props: SettingsViewProps<'_>) -> Se
                                             icon_path,
                                             badge_col,
                                             active,
-                                            props.accent,
                                         ) {
                                             select_tab(tab, props.active_tab, &mut action);
                                         }
-                                        ui.add_space(2.0);
                                     }
                                 });
                         });
@@ -354,10 +397,41 @@ fn render_settings_detail_scroll(
     props: &mut SettingsViewProps<'_>,
     action: &mut SettingsAction,
 ) {
+    // Subtle right-pane-only vertical settle when switching Settings categories (6px -> 0px over 150ms)
+    // while keeping the left navigation sidebar completely stationary.
+    let pane_slide = if !props.config.enable_backdrop_effects {
+        0.0
+    } else {
+        let tab_key = *props.active_tab as u8;
+        let key_id = Id::new("motly_settings_pane_tab");
+        let t0_id = Id::new("motly_settings_pane_t0");
+        let changed = ui.ctx().data_mut(|d| {
+            let prev = d.get_temp::<u8>(key_id);
+            if prev != Some(tab_key) {
+                d.insert_temp(key_id, tab_key);
+                d.insert_temp(t0_id, props.time);
+                true
+            } else {
+                false
+            }
+        });
+        let t0 = ui
+            .ctx()
+            .data(|d| d.get_temp::<f64>(t0_id).unwrap_or(props.time - 1.0));
+        let elapsed = ((props.time - t0) / 0.15).clamp(0.0, 1.0) as f32;
+        if changed || elapsed < 1.0 {
+            ui.ctx().request_repaint();
+        }
+        (1.0 - ease_out_cubic(if changed { 0.0 } else { elapsed })) * 6.0
+    };
+
     ScrollArea::vertical()
         .id_salt(("motly_settings_scroll", *props.active_tab as u8))
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            if pane_slide > 0.05 {
+                ui.add_space(pane_slide);
+            }
             // Reserve 14px for the vertical scrollbar track so right-aligned toggles & buttons
             // are NEVER overlapped or clipped by the scrollbar.
             let content_w = (ui.available_width() - 14.0).max(240.0);
@@ -444,23 +518,26 @@ fn settings_account_header_row(
     let w = ui.available_width().max(120.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 48.0), Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-    let h = ease_out_cubic(anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12));
+    let h = ease_out_cubic(anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.14));
+    let a = ease_out_cubic(anim_bool(ui.ctx(), resp.id.with("a"), active, 0.16));
 
     let light = is_light_theme();
-    if active {
+    if a > 0.01 {
         ui.painter().rect_filled(
             rect,
             CornerRadius::same(10),
-            with_alpha(accent, if light { 0.14 } else { 0.20 }),
+            with_alpha(accent, (if light { 0.14 } else { 0.20 }) * a),
         );
-    } else if h > 0.01 {
+    }
+    if h > 0.01 && a < 0.99 {
+        let hv = h * (1.0 - a);
         ui.painter().rect_filled(
             rect,
             CornerRadius::same(10),
             if light {
-                Color32::from_rgba_unmultiplied(18, 22, 34, (14.0 * h) as u8)
+                Color32::from_rgba_unmultiplied(18, 22, 34, (14.0 * hv) as u8)
             } else {
-                glass(0.06 * h)
+                glass(0.06 * hv)
             },
         );
     }
@@ -532,34 +609,23 @@ fn settings_sidebar_row(
     icon_path: &'static str,
     badge_col: Color32,
     active: bool,
-    accent: Color32,
 ) -> bool {
     let w = ui.available_width().max(120.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 34.0), Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-    let h = ease_out_cubic(anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12));
+    let h = ease_out_cubic(anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.14));
+    let a = ease_out_cubic(anim_bool(ui.ctx(), resp.id.with("a"), active, 0.16));
 
     let light = is_light_theme();
-    if active {
-        ui.painter().rect_filled(
-            rect,
-            CornerRadius::same(9),
-            with_alpha(accent, if light { 0.14 } else { 0.22 }),
-        );
-        ui.painter().rect_stroke(
-            rect,
-            CornerRadius::same(9),
-            Stroke::new(1.0_f32, with_alpha(accent, if light { 0.28 } else { 0.36 })),
-            StrokeKind::Inside,
-        );
-    } else if h > 0.01 {
+    if h > 0.01 && a < 0.95 {
+        let hv = h * (1.0 - a);
         ui.painter().rect_filled(
             rect,
             CornerRadius::same(9),
             if light {
-                Color32::from_rgba_unmultiplied(18, 22, 34, (12.0 * h) as u8)
+                Color32::from_rgba_unmultiplied(18, 22, 34, (12.0 * hv) as u8)
             } else {
-                glass(0.065 * h)
+                glass(0.065 * hv)
             },
         );
     }
@@ -577,11 +643,7 @@ fn settings_sidebar_row(
         Color32::WHITE,
     );
 
-    let fg = if active {
-        ui_text_primary()
-    } else {
-        lerp_color(ui_text_secondary(), ui_text_primary(), h)
-    };
+    let fg = lerp_color(ui_text_secondary(), ui_text_primary(), h.max(a));
     let tx = badge_r.right() + 10.0;
     let tw = (rect.right() - tx - 8.0).max(40.0);
     crate::ui::widgets::text_elided(

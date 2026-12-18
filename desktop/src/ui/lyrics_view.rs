@@ -53,6 +53,7 @@ const KARAOKE_FEATHER_PX: f32 = 28.0;
 const PLL_CLOCK_ID: &str = "motly_lyrics_pll_clock_v2";
 const LAYOUT_CACHE_ID: &str = "motly_lyrics_layout_cache_v2";
 const SCROLL_META_ID: &str = "motly_lyrics_scroll_meta_v2";
+const PLAIN_TRACK_ID: &str = "motly_lyrics_plain_track_v2";
 
 pub struct LyricsColumnProps<'a> {
     pub lyrics: Option<&'a TrackLyrics>,
@@ -62,6 +63,7 @@ pub struct LyricsColumnProps<'a> {
     pub is_playing: bool,
     pub playback_speed: f32,
     pub karaoke_enabled: bool,
+    pub sync_offset_secs: f32,
     pub accent: Color32,
     pub time: f64,
     pub lang: Language,
@@ -71,6 +73,7 @@ pub struct LyricsColumnProps<'a> {
 pub struct LyricsColumnAction {
     pub seek_secs: Option<f64>,
     pub fetch_lyrics: bool,
+    pub set_sync_offset: Option<f32>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -106,6 +109,7 @@ struct LyricsScrollMeta {
     track_id: u64,
     manual_until: f64,
     cur_off: f32,
+    needs_reset: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -122,6 +126,7 @@ pub fn clear_lyrics_cache(ctx: &egui::Context) {
         d.remove_temp::<Arc<LyricsLayoutCache>>(Id::new(LAYOUT_CACHE_ID));
         d.remove_temp::<SmoothLyricsClock>(Id::new(PLL_CLOCK_ID));
         d.remove_temp::<LyricsScrollMeta>(Id::new(SCROLL_META_ID));
+        d.remove_temp::<u64>(Id::new(PLAIN_TRACK_ID));
     });
 }
 
@@ -247,14 +252,18 @@ fn karaoke_word_char_progress(line: &LyricLine, pos: f64) -> Option<(f64, usize)
 
 /// Computes continuous karaoke fill progress `0.0..=1.0` for an active line:
 /// uses exact word-level timestamps when available (NetEase YRC / Enhanced LRC),
-/// otherwise smoothly sweeps across the line duration.
+/// otherwise smoothly sweeps across the line duration (capped naturally across long
+/// instrumental breaks so lines finish singing cleanly instead of crawling for 15+ seconds).
 fn karaoke_line_progress(line: &LyricLine, next_time: Option<f64>, pos: f64) -> f32 {
     if let Some((filled, total_chars)) = karaoke_word_char_progress(line, pos) {
         return (filled / total_chars as f64).clamp(0.0, 1.0) as f32;
     }
+    let char_count = line.text.chars().count();
+    let natural_cap = (char_count as f64 * 0.13).clamp(2.8, 7.5);
     let end = next_time
         .filter(|&t| t > line.time_secs + 0.25)
-        .unwrap_or(line.time_secs + 4.5);
+        .map(|t| t.min(line.time_secs + natural_cap))
+        .unwrap_or(line.time_secs + natural_cap.min(4.5));
     ((pos - line.time_secs) / (end - line.time_secs).max(0.35)).clamp(0.0, 1.0) as f32
 }
 
@@ -800,10 +809,12 @@ fn render_synced_depth_lyrics(
         props.is_playing,
         props.playback_speed,
     );
+    let sync_offset = f64::from(props.sync_offset_secs.clamp(-30.0, 30.0));
+    let effective_pos = (smooth_pos + sync_offset).max(0.0);
     let active_idx = lyr
         .synced
         .iter()
-        .rposition(|l| l.time_secs <= smooth_pos + 0.14);
+        .rposition(|l| l.time_secs <= effective_pos + 0.14);
 
     let avail_w = (rect.width() - 12.0).max(120.0);
     let text_max_w = (avail_w - ROW_PAD_X * 2.0).max(80.0);
@@ -816,15 +827,20 @@ fn render_synced_depth_lyrics(
     let total_content_h = top_pad + cache.total_rows_h + footer_h + bottom_pad;
     let max_off = (total_content_h - viewport_h).max(0.0);
 
-    // Exact auto-scroll target is known BEFORE ScrollArea::show (zero 1-frame lag!)
-    let desired_tgt = active_idx.and_then(|idx| {
-        let top = *cache.row_tops.get(idx)?;
-        let slot_h = cache.rows.get(idx)?.slot_height;
+    // Exact auto-scroll target is known BEFORE ScrollArea::show (zero 1-frame lag!).
+    // During a song's intro (`active_idx == None`), pre-center on line 0 (top of track)
+    // so switching to a new track ALWAYS snaps cleanly to the start instead of carrying
+    // over the previous track's mid-song ScrollArea offset.
+    let target_idx = active_idx.unwrap_or(0);
+    let desired_tgt = cache.row_tops.get(target_idx).and_then(|&top| {
+        let slot_h = cache.rows.get(target_idx)?.slot_height;
         let center_rel = top_pad + top + slot_h * 0.5;
         Some((center_rel - viewport_h * FOCAL_ANCHOR_RATIO).clamp(0.0, max_off))
     });
+    let initial_target = desired_tgt.unwrap_or(0.0);
 
-    // Fixed-ID scroll metadata (O(1) memory across unlimited tracks; auto-resets on track change)
+    // Fixed-ID scroll metadata (O(1) memory across unlimited tracks; explicit `needs_reset`
+    // flag forces `ScrollArea` back to the top on every track change / replay).
     let scroll_id = Id::new("motly_np_giant_lyrics_slot");
     let meta_id = Id::new(SCROLL_META_ID);
     let mut meta = lyr_ui
@@ -834,7 +850,8 @@ fn render_synced_depth_lyrics(
         .unwrap_or(LyricsScrollMeta {
             track_id: lyr.track_id,
             manual_until: 0.0,
-            cur_off: desired_tgt.unwrap_or(0.0),
+            cur_off: initial_target,
+            needs_reset: true,
         });
 
     let pointer_inside = lyr_ui.rect_contains_pointer(rect);
@@ -842,7 +859,7 @@ fn render_synced_depth_lyrics(
         && lyr_ui
             .ctx()
             .input(|i| i.raw_scroll_delta.y.abs() > 0.1 || i.pointer.primary_down());
-    if user_scrolled {
+    if user_scrolled && !meta.needs_reset {
         meta.manual_until = props.time + 4.5;
     }
     let auto_scroll_allowed = props.time >= meta.manual_until && desired_tgt.is_some();
@@ -854,7 +871,9 @@ fn render_synced_depth_lyrics(
         .auto_shrink([false, false]);
 
     let mut scroll_animating = false;
-    if auto_scroll_allowed {
+    if meta.needs_reset {
+        sa = sa.vertical_scroll_offset(initial_target.max(0.0));
+    } else if auto_scroll_allowed {
         if let Some(tgt) = desired_tgt {
             let diff = tgt - prev_off;
             if diff.abs() > 0.35 {
@@ -943,20 +962,46 @@ fn render_synced_depth_lyrics(
             let hover_t = ease_out_cubic(hover_raw);
 
             if row_resp.clicked() {
-                action.seek_secs = Some(line.time_secs);
+                // Seek to the audible audio timestamp matching this lyric line under current offset.
+                action.seek_secs = Some((line.time_secs - sync_offset).max(0.0));
                 meta.manual_until = 0.0;
                 ui.ctx().data_mut(|d| {
                     d.remove_temp::<SmoothLyricsClock>(Id::new(PLL_CLOCK_ID));
                 });
             }
-            if cached_row.is_rtl {
-                row_resp.context_menu(|ui| {
-                    if ui.button(s.lyrics_copy_line).clicked() {
-                        ui.ctx().copy_text(line.text.clone());
-                        ui.close();
-                    }
-                });
-            }
+            let sync_line_lbl = match props.lang {
+                Language::Vietnamese => "Khớp dòng này vào lúc này",
+                Language::German => "Diese Zeile jetzt synchronisieren",
+                Language::Russian => "Синхронизировать эту строку с текущим моментом",
+                Language::Spanish => "Sincronizar esta línea con ahora",
+                Language::ChineseSimplified => "将此行同步到当前进度",
+                Language::English => "Sync this line to now",
+            };
+            let reset_sync_lbl = match props.lang {
+                Language::Vietnamese => "Đặt lại độ lệch lời (0.0s)",
+                Language::German => "Sync-Versatz zurücksetzen (0.0s)",
+                Language::Russian => "Сбросить сдвиг текста (0.0s)",
+                Language::Spanish => "Restablecer desfase (0.0s)",
+                Language::ChineseSimplified => "重置歌词偏移 (0.0s)",
+                Language::English => "Reset lyrics sync (0.0s)",
+            };
+            row_resp.context_menu(|ui| {
+                if ui.button(sync_line_lbl).clicked() {
+                    let new_off = (line.time_secs - smooth_pos).clamp(-30.0, 30.0) as f32;
+                    action.set_sync_offset = Some(new_off);
+                    meta.manual_until = 0.0;
+                    ui.close();
+                }
+                if props.sync_offset_secs.abs() >= 0.01 && ui.button(reset_sync_lbl).clicked() {
+                    action.set_sync_offset = Some(0.0);
+                    meta.manual_until = 0.0;
+                    ui.close();
+                }
+                if ui.button(s.lyrics_copy_line).clicked() {
+                    ui.ctx().copy_text(line.text.clone());
+                    ui.close();
+                }
+            });
 
             let style = compute_depth_focus(row_rect.center().y, viewport, act_t, hover_t);
             let galley = ui.painter().layout_job((*cached_row.job).clone());
@@ -1016,7 +1061,7 @@ fn render_synced_depth_lyrics(
                     &item.galley,
                     item.line,
                     next_time,
-                    smooth_pos,
+                    effective_pos,
                     item.text_origin,
                     item.pivot,
                     item.style.scale,
@@ -1057,6 +1102,9 @@ fn render_synced_depth_lyrics(
         ui.add_space(bottom_pad);
     });
 
+    if !lyr.synced.is_empty() {
+        meta.needs_reset = false;
+    }
     meta.cur_off = out.state.offset.y;
     lyr_ui.ctx().data_mut(|d| d.insert_temp(meta_id, meta));
 
@@ -1078,11 +1126,24 @@ fn render_plain_lyrics(
 ) {
     let s = tr(lang);
     let viewport_h = rect.height().max(200.0);
-    ScrollArea::vertical()
-        .id_salt(("motly_np_lyrics_plain", lyr.track_id))
+    let plain_track_key = Id::new(PLAIN_TRACK_ID);
+    let reset_plain = lyr_ui.ctx().data_mut(|d| {
+        let prev = d.get_temp::<u64>(plain_track_key);
+        if prev != Some(lyr.track_id) {
+            d.insert_temp(plain_track_key, lyr.track_id);
+            true
+        } else {
+            false
+        }
+    });
+    let mut sa = ScrollArea::vertical()
+        .id_salt("motly_np_lyrics_plain_slot")
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-        .auto_shrink([false, false])
-        .show(lyr_ui, |ui| {
+        .auto_shrink([false, false]);
+    if reset_plain {
+        sa = sa.vertical_scroll_offset(0.0);
+    }
+    sa.show(lyr_ui, |ui| {
             ui.add_space(viewport_h * 0.14);
             let avail_w = (rect.width() - 24.0).max(120.0);
             let font = semibold(20.0);
@@ -1240,10 +1301,14 @@ mod tests {
 
         let plain_line = LyricLine {
             time_secs: 20.0,
-            text: "Synced line".into(),
+            text: "Synced line with natural singing length".into(),
             words: Vec::new(),
         };
         assert!((karaoke_line_progress(&plain_line, Some(24.0), 22.0) - 0.5).abs() < 1e-4);
+
+        // Long instrumental break (20s gap) finishes sweeping in natural vocal duration instead of crawling
+        let after_bridge = karaoke_line_progress(&plain_line, Some(45.0), 28.0);
+        assert!((after_bridge - 1.0).abs() < 1e-4);
 
         // Smooth analog glow curve transitions continuously across the feather width
         let g_left = karaoke_glow_t(80.0, 100.0, KARAOKE_FEATHER_PX);

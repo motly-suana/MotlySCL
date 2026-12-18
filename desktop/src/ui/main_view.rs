@@ -336,6 +336,10 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                     queue_index: props.queue_index,
                     show_lyrics: props.show_lyrics,
                     karaoke_lyrics: &mut props.config.karaoke_lyrics,
+                    lyrics_sync_offset: props
+                        .current_track
+                        .map(|t| props.config.lyrics_offset_for(t.id))
+                        .unwrap_or(0.0),
                     playback_speed: props.config.playback_speed,
                     enable_lyrics: props.config.enable_lyrics,
                     enable_radio: props.config.enable_radio,
@@ -368,7 +372,9 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
             props.frameless,
         );
 
-        // ── Smooth Page-Enter Slide Transition on Tab / Playlist / Profile Change
+        // ── Smooth Page-Enter Slide Transition on Top-Level Tab / Playlist / Profile Change
+        // Note: `*props.settings_tab` is deliberately excluded so clicking categories inside
+        // Settings NEVER jolts the outer container or the stationary Settings left sidebar.
         let page_key = (
             if props.profile_view_open {
                 250u8
@@ -389,7 +395,7 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
             if props.profile_view_open {
                 *props.profile_tab as u8
             } else {
-                *props.settings_tab as u8
+                0u8
             },
         );
         let slide_y = if !props.config.enable_backdrop_effects {
@@ -409,8 +415,11 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
             });
             let t0 = ctx.data(|d| d.get_temp::<f64>(time_id).unwrap_or(props.time - 1.0));
             let elapsed = ((props.time - t0) / 0.18).clamp(0.0, 1.0) as f32;
+            if changed || elapsed < 1.0 {
+                ctx.request_repaint();
+            }
             let eased = ease_out_cubic(if changed { 0.0 } else { elapsed });
-            (1.0 - eased) * 11.0
+            (1.0 - eased) * 6.0
         };
 
         // ── Main Scrollable Page Body ────────────────────────────────────────

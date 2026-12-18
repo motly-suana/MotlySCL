@@ -623,29 +623,35 @@ fn profile_preset_card(
         ui.ctx(),
         egui::Id::new(("motly_perf_prof", id_salt)),
         resp.hovered(),
-        0.12,
+        0.14,
+    ));
+    let a = ease_out_cubic(anim_bool(
+        ui.ctx(),
+        egui::Id::new(("motly_perf_prof_act", id_salt)),
+        active,
+        0.18,
     ));
 
     let light_ui = is_light_theme();
-    let fill = if active {
-        with_alpha(tint, if light_ui { 0.13 } else { 0.18 })
-    } else if light_ui {
+    let base_fill = if light_ui {
         Color32::from_rgba_unmultiplied(255, 255, 255, (150.0 + 55.0 * h) as u8)
     } else {
         glass(0.05 + 0.05 * h)
     };
-    let border = if active {
-        with_alpha(tint, 0.78)
-    } else if light_ui {
+    let active_fill = with_alpha(tint, if light_ui { 0.13 } else { 0.18 });
+    let fill = crate::ui::theme::lerp_color(base_fill, active_fill, a);
+
+    let base_border = if light_ui {
         Color32::from_rgba_unmultiplied(18, 22, 34, (22.0 + 20.0 * h) as u8)
     } else {
         glass(0.11 + 0.08 * h)
     };
+    let border = crate::ui::theme::lerp_color(base_border, with_alpha(tint, 0.78), a);
     ui.painter().rect_filled(rect, CornerRadius::same(14), fill);
     ui.painter().rect_stroke(
         rect,
         CornerRadius::same(14),
-        Stroke::new(if active { 1.5_f32 } else { 1.0_f32 }, border),
+        Stroke::new(1.0_f32 + 0.5_f32 * a, border),
         StrokeKind::Inside,
     );
 
