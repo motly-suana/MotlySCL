@@ -757,6 +757,7 @@ impl AudioEngine {
                             if !engine.device_suspended.load(Ordering::Acquire)
                                 && started.elapsed() >= Duration::from_secs(AUDIO_IDLE_SUSPEND_SECS)
                             {
+                                engine.clear_prefetch();
                                 let _ = engine.audio_tx.send(AudioThreadCmd::Suspend);
                                 idle_since = None;
                             }
@@ -783,6 +784,7 @@ impl AudioEngine {
                             if !engine.device_suspended.load(Ordering::Acquire)
                                 && started.elapsed() >= Duration::from_secs(AUDIO_IDLE_SUSPEND_SECS)
                             {
+                                engine.clear_prefetch();
                                 let _ = engine.audio_tx.send(AudioThreadCmd::Suspend);
                                 idle_since = None;
                             }
@@ -803,6 +805,7 @@ impl AudioEngine {
                         if !engine.device_suspended.load(Ordering::Acquire)
                             && started.elapsed() >= Duration::from_secs(AUDIO_IDLE_SUSPEND_SECS)
                         {
+                            engine.clear_prefetch();
                             let _ = engine.audio_tx.send(AudioThreadCmd::Suspend);
                             idle_since = None;
                         }

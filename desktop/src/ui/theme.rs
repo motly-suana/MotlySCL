@@ -532,7 +532,11 @@ pub fn sync_script_fonts(
     apply_system_fonts(ctx, target_mask, true, prefer_cn);
 }
 
-const SLEEP_FONT_ATLAS_MAX_BYTES: usize = 512 * 1024;
+// With `MAX_UI_TEXTURE_SIDE = 4096`, an empty `4096×32` atlas is 512 KiB and a small
+// Latin session (`4096×64`) is 1 MiB. Resetting on Tray/Minimize above 1 MiB reclaims
+// `>= 2 MiB` grown atlases back to 512 KiB without re-rasterizing tiny sessions, while
+// live reclamation above 4 MiB trims `>= 8 MiB` giant Lyrics atlases with zero thrash.
+const SLEEP_FONT_ATLAS_MAX_BYTES: usize = 1024 * 1024;
 const LIVE_FONT_ATLAS_RECLAIM_BYTES: usize = 4 * 1024 * 1024;
 
 /// Returns the current resident byte size of egui's managed font glyph atlas texture.

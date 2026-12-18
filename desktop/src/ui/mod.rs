@@ -919,24 +919,30 @@ impl MotlyApp {
     }
 
     fn sync_headless(&self) {
+        self.sync_headless_inner(self.window_hidden.load(Ordering::Acquire));
+    }
+
+    fn sync_headless_inner(&self, mirror_queue: bool) {
         let transitions_enabled =
             self.config.enable_transitions && self.config.transition_mode != TransitionMode::Off;
-        self.headless.sync_from_ui(
-            &self.queue,
-            self.queue_index,
-            self.repeat,
-            self.shuffle,
-            self.auto_skip_unplayable,
-            self.consecutive_unplayable_skips,
-            self.config.prefer_hq,
-            self.config.audio_cache_limit_mb,
-            transitions_enabled,
-            self.active_load_gen,
-            self.is_buffering,
-            self.current_quality == Some(StreamQuality::Preview),
-            self.config.artwork_mode == ArtworkMode::Off,
-            self.config.enable_playback_progress,
-        );
+        if mirror_queue {
+            self.headless.sync_from_ui(
+                &self.queue,
+                self.queue_index,
+                self.repeat,
+                self.shuffle,
+                self.auto_skip_unplayable,
+                self.consecutive_unplayable_skips,
+                self.config.prefer_hq,
+                self.config.audio_cache_limit_mb,
+                transitions_enabled,
+                self.active_load_gen,
+                self.is_buffering,
+                self.current_quality == Some(StreamQuality::Preview),
+                self.config.artwork_mode == ArtworkMode::Off,
+                self.config.enable_playback_progress,
+            );
+        }
         let hint = if transitions_enabled {
             compute_next_track_hint(
                 &self.queue,
@@ -950,6 +956,26 @@ impl MotlyApp {
             None
         };
         self.audio.set_next_track_hint(hint);
+    }
+
+    pub(super) fn cleanup_on_tab_leave(&mut self, prev_tab: NavTab, next_tab: NavTab) -> bool {
+        let mut freed_heavy = false;
+        if prev_tab == NavTab::Discover && next_tab != NavTab::Discover {
+            self.clear_discover_state();
+            freed_heavy = true;
+        }
+        if prev_tab == NavTab::Following && next_tab != NavTab::Following {
+            self.clear_feed_state();
+            freed_heavy = true;
+        }
+        if prev_tab == NavTab::Settings && next_tab != NavTab::Settings {
+            self.output_devices.clear();
+            self.output_devices.shrink_to_fit();
+        }
+        if prev_tab == NavTab::Likes && next_tab != NavTab::Likes {
+            self.likes_filtered_cache = None;
+        }
+        freed_heavy
     }
 
     fn sync_presence(&self) {
@@ -1057,7 +1083,6 @@ impl MotlyApp {
     }
 
     fn release_idle_ui_resources(&mut self, ctx: &egui::Context) {
-        self.sync_headless();
         self.quick_audio_open = false;
         self.queue_drawer_open = false;
         self.close_cast_popover();
@@ -1713,6 +1738,7 @@ impl NativeApp for MotlyApp {
 
     fn on_restore_from_tray(&mut self) {
         self.hide_requested = false;
+        self.headless.release_queue_if_visible();
         if let Some(ref tray) = self.tray {
             tray.mark_shown();
         }
@@ -1744,6 +1770,7 @@ impl NativeApp for MotlyApp {
 
     fn on_restore_from_minimize(&mut self) {
         self.hide_requested = false;
+        self.headless.release_queue_if_visible();
         if let Some(ref tray) = self.tray {
             tray.mark_shown();
         }
@@ -1780,6 +1807,10 @@ impl NativeApp for MotlyApp {
 
     fn is_background_playback_active(&self) -> bool {
         self.audio.is_background_playback_active()
+    }
+
+    fn sync_headless_for_sleep(&self) {
+        self.sync_headless_inner(true);
     }
 
     fn wants_smooth_lyrics_pacing(&self) -> bool {
@@ -2376,27 +2407,8 @@ impl NativeApp for MotlyApp {
                 if tab != NavTab::Settings {
                     self.clear_profile_state();
                 }
-                let left_discover =
-                    page_before_sidebar.tab == NavTab::Discover && tab != NavTab::Discover;
-                let left_following =
-                    page_before_sidebar.tab == NavTab::Following && tab != NavTab::Following;
-                let left_settings =
-                    page_before_sidebar.tab == NavTab::Settings && tab != NavTab::Settings;
-                let left_likes = page_before_sidebar.tab == NavTab::Likes && tab != NavTab::Likes;
-                if left_discover {
-                    self.clear_discover_state();
-                }
-                if left_following {
-                    self.clear_feed_state();
-                }
-                if left_settings {
-                    self.output_devices.clear();
-                    self.output_devices.shrink_to_fit();
-                }
-                if left_likes {
-                    self.likes_filtered_cache = None;
-                }
-                if was_profile || left_discover || left_following {
+                let freed_heavy = self.cleanup_on_tab_leave(page_before_sidebar.tab, tab);
+                if was_profile || freed_heavy {
                     self.post_paint_trim_requested = true;
                 }
                 if tab == NavTab::Discover && self.discover_tracks.is_empty() && !self.discover_busy
@@ -2426,10 +2438,13 @@ impl NativeApp for MotlyApp {
                 }
             }
             if let Some(pid) = side_action.open_playlist {
+                let was_profile = self.profile_view_open;
                 self.profile_view_open = false;
                 self.clear_profile_state();
-                if self.active_tab == NavTab::Following {
-                    self.clear_feed_state();
+                self.return_page = None;
+                let freed_heavy = self.cleanup_on_tab_leave(self.active_tab, NavTab::Playlists);
+                if was_profile || freed_heavy {
+                    self.post_paint_trim_requested = true;
                 }
                 self.config.sidebar_collapsed = true;
                 self.trigger_playlist_tracks(pid, true);

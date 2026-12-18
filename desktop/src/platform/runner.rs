@@ -80,6 +80,10 @@ pub trait NativeApp {
     fn is_background_playback_active(&self) -> bool {
         false
     }
+    /// Mirrors UI playback queue/state into `HeadlessController` right BEFORE
+    /// `window_hidden` flips to `true` so Tray/Minimize background playback is
+    /// 100% race-free without holding a duplicate queue clone while the window is open.
+    fn sync_headless_for_sleep(&self) {}
     /// Returns `true` ONLY while the visible Lyrics view is actively playing so the
     /// runner maintains native VSync frame cadence even when the mouse is completely still
     /// or another small window (e.g. Task Manager) opens/closes without returning focus
@@ -113,7 +117,7 @@ struct GlState {
 }
 
 impl GlState {
-    fn create(event_loop: &ActiveEventLoop, cfg: &NativeWindowConfig) -> Result<Self, String> {
+    fn create(event_loop: &ActiveEventLoop, cfg: &mut NativeWindowConfig) -> Result<Self, String> {
         let mut attrs = WindowAttributes::default()
             .with_title(cfg.title.clone())
             .with_decorations(cfg.decorations)
@@ -138,8 +142,8 @@ impl GlState {
             attrs = attrs.with_name("motly-scl", "motly-scl");
         }
 
-        if let Some((rgba, w, h)) = &cfg.icon_rgba {
-            if let Ok(icon) = Icon::from_rgba(rgba.clone(), *w, *h) {
+        if let Some((rgba, w, h)) = cfg.icon_rgba.take() {
+            if let Ok(icon) = Icon::from_rgba(rgba, w, h) {
                 attrs = attrs.with_window_icon(Some(icon));
             }
         }
@@ -299,6 +303,19 @@ impl GlState {
     }
 }
 
+/// Cap `egui`'s reported `max_texture_side` at `4096` (`4096×4096` = 16.77M px).
+/// Modern GPUs report `16384`–`32768`, which makes `epaint::FontsImpl` allocate a
+/// `16384`-wide glyph atlas (`2 MiB` CPU + `2 MiB` GPU even empty in Tray, ballooning
+/// to `16–64 MiB` as soon as a single tall Lyrics/heading row wraps). Every texture
+/// MotlySCL uploads is `<= 320×320`, while `4096×4096` still comfortably fits `3.0×`
+/// HiDPI + CJK + giant Lyrics without mid-frame atlas overflow.
+const MAX_UI_TEXTURE_SIDE: usize = 4096;
+
+#[inline]
+fn cap_ui_texture_side(gl_max_texture_side: usize) -> usize {
+    gl_max_texture_side.min(MAX_UI_TEXTURE_SIDE)
+}
+
 const STARTUP_TRIM_DELAY: Duration = Duration::from_secs(4);
 /// One-shot post-hide settle delay (`22s`, just past the `20s` HTTP idle pool timeout and
 /// `20s` idle audio output suspend) to reclaim pages faulted in by finishing background tasks
@@ -418,12 +435,28 @@ impl MotlyRunner {
         st.painter.destroy();
     }
 
+    fn sleep_flush_input(st: &ActiveRunner) -> egui::RawInput {
+        let now_time = st.egui_ctx.input(|i| i.time);
+        let mut raw = egui::RawInput {
+            time: Some(now_time),
+            focused: false,
+            system_theme: st.egui_ctx.options(|o| o.system_theme),
+            ..Default::default()
+        };
+        raw.viewports
+            .insert(ViewportId::ROOT, st.viewport_info.clone());
+        raw
+    }
+
     fn flush_and_trim_working_set(st: &mut ActiveRunner) {
-        // Run one minimal empty egui pass so queued `set_fonts(...)` (from
-        // `reset_heavy_script_fonts`) actually swaps & drops the old `epaint::Fonts`
-        // and CPU glyph atlas BEFORE we free GL textures and trim OS memory.
+        // Drop any cached frame computations before running one metadata-preserving empty
+        // egui pass so queued `set_fonts(...)` (from `reset_fonts_for_sleep`) actually swaps
+        // & drops the old `epaint::Fonts` and CPU glyph atlas without skewing `input.time`
+        // or clobbering HiDPI `native_pixels_per_point`.
+        st.egui_ctx.memory_mut(|m| m.caches = Default::default());
+        let flush_input = Self::sleep_flush_input(st);
         st.suppress_repaint_cb.store(true, Ordering::Release);
-        let flush_out = st.egui_ctx.run(egui::RawInput::default(), |_| {});
+        let flush_out = st.egui_ctx.run(flush_input, |_| {});
         st.suppress_repaint_cb.store(false, Ordering::Release);
         for (id, image_delta) in &flush_out.textures_delta.set {
             st.painter.set_texture(*id, image_delta);
@@ -437,6 +470,9 @@ impl MotlyRunner {
             let mut tm = tex_mgr.write();
             tm.take_delta()
         };
+        for (id, image_delta) in &delta.set {
+            st.painter.set_texture(*id, image_delta);
+        }
         for id in delta.free {
             st.painter.free_texture(id);
         }
@@ -454,6 +490,7 @@ impl MotlyRunner {
             event_loop.set_control_flow(ControlFlow::Wait);
             return;
         }
+        st.app.sync_headless_for_sleep();
         st.minimized_sleep = false;
         st.occluded = false;
         st.covered_by_foreground = false;
@@ -491,6 +528,7 @@ impl MotlyRunner {
         if !st.first_frame_shown || st.minimized_sleep || hidden.load(Ordering::Acquire) {
             return;
         }
+        st.app.sync_headless_for_sleep();
         st.minimized_sleep = true;
         st.occluded = false;
         st.covered_by_foreground = false;
@@ -923,7 +961,7 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
         if self.state.is_some() {
             return;
         }
-        let gl_state = match GlState::create(event_loop, &self.cfg) {
+        let gl_state = match GlState::create(event_loop, &mut self.cfg) {
             Ok(s) => s,
             Err(err) => {
                 self.startup_error = Some(err);
@@ -943,7 +981,7 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
         let _ = crate::ui::glass_gl::probe_gpu_support(&gl_state.gl);
 
         let egui_ctx = egui::Context::default();
-        let max_tex = painter.max_texture_side();
+        let max_tex = cap_ui_texture_side(painter.max_texture_side());
         let egui_winit = egui_winit::State::new(
             egui_ctx.clone(),
             ViewportId::ROOT,
@@ -1487,5 +1525,14 @@ mod tests {
             Some(now),
             now + REDRAW_QUEUE_TIMEOUT + Duration::from_millis(1)
         ));
+    }
+
+    #[test]
+    fn ui_texture_side_caps_16k_gpus_to_4096_while_preserving_smaller_limits() {
+        assert_eq!(cap_ui_texture_side(32_768), 4096);
+        assert_eq!(cap_ui_texture_side(16_384), 4096);
+        assert_eq!(cap_ui_texture_side(4096), 4096);
+        assert_eq!(cap_ui_texture_side(2048), 2048);
+        assert_eq!(cap_ui_texture_side(1024), 1024);
     }
 }

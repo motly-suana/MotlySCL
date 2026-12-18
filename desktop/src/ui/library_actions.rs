@@ -19,9 +19,18 @@ impl MotlyApp {
             self.resolve_and_open_url(&ctx, trimmed);
             return;
         }
+        let prev_tab = self.active_tab;
+        let was_profile = self.profile_view_open;
         self.active_tab = NavTab::Search;
         self.profile_view_open = false;
         self.now_playing_open = false;
+        self.return_page = None;
+        if was_profile {
+            self.clear_profile_state();
+        }
+        if self.cleanup_on_tab_leave(prev_tab, NavTab::Search) || was_profile {
+            self.post_paint_trim_requested = true;
+        }
 
         let mode = self.search_mode;
         let active_query = if append {
@@ -502,9 +511,14 @@ impl MotlyApp {
 
     pub(super) fn trigger_playlist_tracks(&mut self, playlist_id: u64, open_view: bool) {
         if open_view {
+            let prev_tab = self.active_tab;
             self.active_tab = NavTab::Playlists;
             self.now_playing_open = false;
+            self.return_page = None;
             self.selected_playlist_id = Some(playlist_id);
+            if self.cleanup_on_tab_leave(prev_tab, NavTab::Playlists) {
+                self.post_paint_trim_requested = true;
+            }
         }
         self.retain_single_cached_playlist(playlist_id);
         if self.imported_playlists.iter().any(|p| p.id == playlist_id) {
