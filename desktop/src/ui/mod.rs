@@ -4,6 +4,7 @@
 pub mod ambient_gl;
 mod auth_actions;
 pub mod backdrop;
+pub mod changelog_modal;
 mod chrome;
 #[cfg(feature = "demo-capture")]
 pub mod demo;
@@ -329,6 +330,8 @@ pub struct MotlyApp {
     cast_scan_cancel: Arc<AtomicBool>,
     cast_devices: Vec<CastDevice>,
     shortcuts_open: bool,
+    changelog_open: bool,
+    changelog_state: changelog_modal::ChangelogModalState,
     url_resolve_busy: bool,
     url_resolve_gen: u64,
     wrapped_export_busy: bool,
@@ -786,6 +789,8 @@ impl MotlyApp {
             cast_scan_cancel: Arc::new(AtomicBool::new(false)),
             cast_devices: Vec::new(),
             shortcuts_open: false,
+            changelog_open: false,
+            changelog_state: changelog_modal::ChangelogModalState::default(),
             url_resolve_busy: false,
             url_resolve_gen: 0,
             wrapped_export_busy: false,
@@ -904,6 +909,16 @@ impl MotlyApp {
 
         if app.config.check_updates_on_startup && !is_demo {
             app.trigger_update_check(false);
+        }
+        if changelog_modal::should_auto_open_changelog(
+            app.config.show_changelog_on_update,
+            app.config.last_seen_version.as_deref(),
+            is_demo,
+        ) {
+            app.changelog_state = changelog_modal::ChangelogModalState::for_post_update(
+                app.config.last_seen_version.as_deref(),
+            );
+            app.changelog_open = true;
         }
 
         app
@@ -1089,6 +1104,7 @@ impl MotlyApp {
         self.close_cast_popover();
         self.close_bookmarks_popover();
         self.shortcuts_open = false;
+        self.changelog_open = false;
         self.update_status_msg = None;
         self.toast = None;
         self.likes_filtered_cache = None;
@@ -1224,6 +1240,17 @@ impl MotlyApp {
         self.bookmarks_open = false;
         self.right_drag_range = None;
         self.bookmarks_ui.clear_transient();
+    }
+
+    fn dismiss_changelog_modal(&mut self) {
+        self.changelog_open = false;
+        if self.config.last_seen_version.as_deref()
+            != Some(changelog_modal::EFFECTIVE_RELEASE_STAMP)
+        {
+            self.config.last_seen_version =
+                Some(changelog_modal::EFFECTIVE_RELEASE_STAMP.to_string());
+            self.save_config();
+        }
     }
 
     fn open_bookmarks_popover(&mut self, secs: f64, end_secs: Option<f64>, anchor_x: Option<f32>) {
@@ -1985,7 +2012,9 @@ impl NativeApp for MotlyApp {
             {
                 self.toggle_miniplayer(ctx, window);
             } else if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                if self.shortcuts_open {
+                if self.changelog_open {
+                    self.dismiss_changelog_modal();
+                } else if self.shortcuts_open {
                     self.shortcuts_open = false;
                 } else if self.bookmarks_open {
                     if self.bookmarks_ui.editing_time_ms.is_some() {
@@ -3106,7 +3135,15 @@ impl NativeApp for MotlyApp {
             self.show_toast(ctx, ToastKind::Success, msg);
         }
         if st.open_shortcuts {
+            self.changelog_open = false;
             self.shortcuts_open = true;
+        }
+        if st.open_changelog {
+            self.shortcuts_open = false;
+            self.changelog_state = changelog_modal::ChangelogModalState::for_manual_open(
+                self.config.last_seen_version.as_deref(),
+            );
+            self.changelog_open = true;
         }
         if (st.export_wrapped || main_action.export_wrapped) && !self.wrapped_export_busy {
             self.wrapped_export_busy = true;
@@ -3501,6 +3538,34 @@ impl NativeApp for MotlyApp {
             )
         {
             self.shortcuts_open = false;
+        }
+
+        let changelog_t = crate::ui::spring::overlay_open_spring(
+            ctx,
+            "motly_changelog_t",
+            self.changelog_open && !self.miniplayer_mode,
+        );
+        if !self.miniplayer_mode && (self.changelog_open || changelog_t > 0.01) {
+            let cl_act = changelog_modal::render_changelog_modal(
+                ctx,
+                changelog_modal::ChangelogModalProps {
+                    state: &mut self.changelog_state,
+                    show_on_update: &mut self.config.show_changelog_on_update,
+                    accent: self.accent_color,
+                    dominant_tint: self.dominant_tint,
+                    lang: self.config.language,
+                    open_t: changelog_t,
+                },
+            );
+            if cl_act.config_changed {
+                self.save_config();
+            }
+            if let Some(url) = cl_act.open_external_url {
+                let _ = crate::api::open_safe_https_url(&url);
+            }
+            if cl_act.close {
+                self.dismiss_changelog_modal();
+            }
         }
 
         // ── 5. Frameless Window Controls + Toast Overlay ─────────────────────

@@ -1370,7 +1370,7 @@ pub struct BookmarksPopoverAction {
 }
 
 /// Compact circular Lucide icon button used inside floating popovers.
-fn popover_circle_icon_btn(
+pub(crate) fn popover_circle_icon_btn(
     ui: &mut Ui,
     size: f32,
     icon: &'static str,

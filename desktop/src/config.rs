@@ -464,6 +464,12 @@ pub struct AppConfig {
     pub check_updates_on_startup: bool,
     #[serde(default)]
     pub dismissed_update_tag: Option<String>,
+    /// Show the zero-RAM What's New / Changelog comparison modal once after updating.
+    #[serde(default = "default_true")]
+    pub show_changelog_on_update: bool,
+    /// Last seen release stamp (`<pkg>@<changelog_head>`) so What's New appears once per update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_version: Option<String>,
 
     // Modular Performance & Feature Toggles (all default ON; disabled features stay OFF across restarts)
     #[serde(default = "default_true")]
@@ -671,6 +677,8 @@ impl Default for AppConfig {
             window_maximized: false,
             check_updates_on_startup: true,
             dismissed_update_tag: None,
+            show_changelog_on_update: true,
+            last_seen_version: None,
             enable_backdrop_effects: true,
             enable_liquid_glass_shader: true,
             artwork_mode: ArtworkMode::Full,

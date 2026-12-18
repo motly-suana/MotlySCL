@@ -95,6 +95,7 @@ pub struct SettingsAction {
     pub open_external_url: Option<String>,
     pub copy_text: Option<String>,
     pub open_shortcuts: bool,
+    pub open_changelog: bool,
     pub export_wrapped: bool,
     pub check_for_updates: bool,
     pub view_my_profile: Option<u64>,
@@ -2189,6 +2190,17 @@ fn render_about_tab(
         card_divider(ui);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+            let changelog_btn_lbl = match lang {
+                Language::Vietnamese => "Có gì mới & Lịch sử",
+                Language::German => "Neuigkeiten & Verlauf",
+                Language::Russian => "Что нового и история",
+                Language::Spanish => "Novedades e historial",
+                Language::ChineseSimplified => "更新日志与版本对比",
+                Language::English => "What's New & Changelog",
+            };
+            if pill_button(ui, changelog_btn_lbl, false, accent).clicked() {
+                action.open_changelog = true;
+            }
             if pill_button(ui, &format!("{} (?)", s.shortcuts_title), false, accent).clicked() {
                 action.open_shortcuts = true;
             }
@@ -2210,6 +2222,43 @@ fn render_about_tab(
                 s.update_startup_title,
                 s.update_startup_sub,
                 &mut config.check_updates_on_startup,
+                accent,
+            ) {
+                action.config_changed = true;
+            }
+            card_divider(ui);
+            let (cl_title, cl_sub) = match lang {
+                Language::Vietnamese => (
+                    "Tự hiện Có gì mới sau khi cập nhật",
+                    "Hiển thị tóm tắt tính năng mới và so sánh bản cũ/mới 1 lần sau khi nâng cấp.",
+                ),
+                Language::German => (
+                    "Neuigkeiten nach Updates automatisch zeigen",
+                    "Zeigt nach einem Update einmalig neue Funktionen und Versionsvergleich.",
+                ),
+                Language::Russian => (
+                    "Показывать «Что нового» после обновления",
+                    "Один раз показывает новые функции и сравнение версий после обновления.",
+                ),
+                Language::Spanish => (
+                    "Mostrar Novedades tras actualizar",
+                    "Muestra un resumen de cambios y comparación de versiones una vez al actualizar.",
+                ),
+                Language::ChineseSimplified => (
+                    "更新后自动显示更新日志",
+                    "升级到新版本后首次打开时展示新功能与新旧版本对比。",
+                ),
+                Language::English => (
+                    "Show What's New after updating",
+                    "Displays a one-time summary of new features and old-vs-new version comparison after upgrades.",
+                ),
+            };
+            if setting_toggle_row(
+                ui,
+                "show_changelog_on_update",
+                cl_title,
+                cl_sub,
+                &mut config.show_changelog_on_update,
                 accent,
             ) {
                 action.config_changed = true;
