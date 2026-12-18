@@ -102,9 +102,10 @@ use crate::ui::player_bar::{render_player_bar, PlayerBarProps};
 use crate::ui::sidebar::{render_sidebar, SidebarProps};
 use crate::ui::theme::{
     anim_bool, apply_theme, detect_script_mask, ease_out_cubic, ensure_script_fonts, lerp_color,
-    reset_heavy_script_fonts, resolve_accent, restore_ui_fonts, semibold, set_active_theme,
-    set_backdrop_effects_enabled, sync_egui_theme, sync_script_fonts, with_alpha, BG_BASE,
-    ERROR_RED, GLASS_MODAL, GREEN_GO, TEXT_PRIMARY,
+    reclaim_bloated_font_atlas_if_needed, reset_fonts_for_sleep, reset_heavy_script_fonts,
+    resolve_accent, restore_ui_fonts, semibold, set_active_theme, set_backdrop_effects_enabled,
+    sync_egui_theme, sync_script_fonts, with_alpha, BG_BASE, ERROR_RED, GLASS_MODAL, GREEN_GO,
+    TEXT_PRIMARY,
 };
 use crate::ui::titlebar::{handle_resize_edges, render_window_controls};
 use crate::ui::widgets::{
@@ -116,6 +117,7 @@ use crate::updater::{
 use crate::waveform::WaveformCache;
 
 const SEARCH_PAGE_SIZE: usize = 25;
+const HIDDEN_LIST_EVICT_DELAY: Duration = Duration::from_secs(28);
 
 pub(super) struct PendingLikeToggle {
     pub req_gen: u64,
@@ -358,9 +360,16 @@ pub struct MotlyApp {
     bg_time: f64,
     last_frame_time: f64,
     /// Tracks how long library lists have been hidden (Now Playing / Settings / Miniplayer)
-    /// so offscreen thumbnails & waveforms are evicted after a ~28s debounce without flashing
-    /// on quick visits.
+    /// so offscreen thumbnails are evicted after a ~28s debounce without flashing on quick visits.
     hidden_list_since: Option<Instant>,
+    /// True once the 28s hidden-list thumbnail eviction has already run for the current visit.
+    hidden_list_evicted: bool,
+    /// One-shot flag telling `runner.rs` to reclaim process pages AFTER `paint_and_update_textures`
+    /// + `swap_buffers` finish deleting freed GPU textures / FBOs.
+    post_paint_trim_requested: bool,
+    /// Tracks whether the giant Lyrics view was open so closing Now Playing can run a single
+    /// bounded check to reclaim an oversized glyph atlas (> 4 MiB).
+    lyrics_session_rendered: bool,
 
     toast: Option<Toast>,
     /// Set while the credential-store warning is active so we do not re-toast on
@@ -806,6 +815,9 @@ impl MotlyApp {
             bg_time: 0.0,
             last_frame_time: 0.0,
             hidden_list_since: None,
+            hidden_list_evicted: false,
+            post_paint_trim_requested: false,
+            lyrics_session_rendered: false,
             toast: None,
             secret_store_warned: false,
             token_pending_persist: false,
@@ -1058,6 +1070,9 @@ impl MotlyApp {
         self.pending_playlist_removed = None;
         self.lyrics_smooth_pacing = false;
         self.hidden_list_since = None;
+        self.hidden_list_evicted = false;
+        self.post_paint_trim_requested = false;
+        self.lyrics_session_rendered = false;
         self.pending_settings_trim_at = None;
         self.output_devices.clear();
         self.output_devices.shrink_to_fit();
@@ -1068,7 +1083,7 @@ impl MotlyApp {
         display_text::clear_wrapped_text_cache(ctx);
         lyrics_view::clear_lyrics_cache(ctx);
         ctx.clear_animations();
-        reset_heavy_script_fonts(ctx, &mut self.loaded_script_fonts);
+        reset_fonts_for_sleep(ctx, &mut self.loaded_script_fonts);
         if !self.profile_view_open {
             self.clear_profile_state();
         }
@@ -1371,7 +1386,10 @@ impl MotlyApp {
                 .map(str::to_string)
             {
                 self.artwork.get_or_request_active_thumb(ctx, &url);
-                self.artwork.get_or_request_hero(ctx, &url);
+                if self.now_playing_open || self.config.artwork_mode == ArtworkMode::NowPlayingOnly
+                {
+                    self.artwork.get_or_request_hero(ctx, &url);
+                }
             }
         }
 
@@ -1768,6 +1786,13 @@ impl NativeApp for MotlyApp {
         self.lyrics_smooth_pacing
     }
 
+    fn take_post_paint_trim_request(&mut self) -> bool {
+        if self.lyrics_smooth_pacing {
+            return false;
+        }
+        std::mem::replace(&mut self.post_paint_trim_requested, false)
+    }
+
     fn on_exit(&mut self, window: &Window) {
         self.persist_window_geometry_on_exit(window);
         self.flush_progress_sync_on_exit();
@@ -1945,9 +1970,6 @@ impl NativeApp for MotlyApp {
                 } else if self.queue_drawer_open {
                     self.queue_drawer_open = false;
                 } else if self.now_playing_open {
-                    if self.now_playing_open && self.config.artwork_mode == ArtworkMode::Full {
-                        self.artwork.release_hero();
-                    }
                     self.now_playing_open = false;
                 }
             } else if ctx.input(|i| {
@@ -2008,14 +2030,11 @@ impl NativeApp for MotlyApp {
                 i.modifiers.command
                     && (i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals))
             }) {
-                self.ui_zoom = (self.ui_zoom + 0.1).clamp(0.75, 1.5);
-                ctx.set_zoom_factor(self.ui_zoom);
+                self.apply_ui_zoom(ctx, (self.ui_zoom + 0.1).clamp(0.75, 1.5));
             } else if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Minus)) {
-                self.ui_zoom = (self.ui_zoom - 0.1).clamp(0.75, 1.5);
-                ctx.set_zoom_factor(self.ui_zoom);
+                self.apply_ui_zoom(ctx, (self.ui_zoom - 0.1).clamp(0.75, 1.5));
             } else if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Num0)) {
-                self.ui_zoom = 1.0;
-                ctx.set_zoom_factor(1.0);
+                self.apply_ui_zoom(ctx, 1.0);
             }
 
             let pasted_text = ctx.input(|i| {
@@ -2084,15 +2103,17 @@ impl NativeApp for MotlyApp {
             if mini_action.exit_miniplayer {
                 self.toggle_miniplayer(ctx, window);
             }
-            let started = *self.hidden_list_since.get_or_insert_with(Instant::now);
-            if started.elapsed() >= Duration::from_secs(28) {
-                self.artwork.evict_offscreen(
-                    current_track_cloned
-                        .as_ref()
-                        .and_then(|t| t.artwork_url.as_deref().or(t.artist_avatar_url.as_deref())),
-                );
-                self.waveform.clear();
+            if self.config.artwork_mode != ArtworkMode::NowPlayingOnly && self.artwork.release_hero()
+            {
+                self.post_paint_trim_requested = true;
             }
+            lyrics_view::clear_lyrics_cache(ctx);
+            self.reclaim_lyrics_font_atlas_if_left(ctx);
+            let mini_active_art = current_track_cloned
+                .as_ref()
+                .and_then(|t| t.artwork_url.as_deref().or(t.artist_avatar_url.as_deref()));
+            self.run_hidden_list_cache_eviction(ctx, mini_active_art);
+            self.poll_deferred_trim(ctx);
             if snap.is_playing {
                 ctx.request_repaint_after(Duration::from_millis(if window_focused {
                     250
@@ -2243,9 +2264,6 @@ impl NativeApp for MotlyApp {
         }
         if bar_action.toggle_lyrics && self.config.enable_lyrics {
             if self.now_playing_open && self.show_lyrics {
-                if self.now_playing_open && self.config.artwork_mode == ArtworkMode::Full {
-                    self.artwork.release_hero();
-                }
                 self.now_playing_open = false;
             } else {
                 self.now_playing_open = true;
@@ -2352,9 +2370,6 @@ impl NativeApp for MotlyApp {
                 } else if tab != NavTab::Settings {
                     self.return_page = None;
                 }
-                if self.now_playing_open && self.config.artwork_mode == ArtworkMode::Full {
-                    self.artwork.release_hero();
-                }
                 self.now_playing_open = false;
                 let was_profile = self.profile_view_open;
                 self.profile_view_open = false;
@@ -2382,8 +2397,7 @@ impl NativeApp for MotlyApp {
                     self.likes_filtered_cache = None;
                 }
                 if was_profile || left_discover || left_following {
-                    #[cfg(not(target_os = "windows"))]
-                    crate::platform::trim_process_memory();
+                    self.post_paint_trim_requested = true;
                 }
                 if tab == NavTab::Discover && self.discover_tracks.is_empty() && !self.discover_busy
                 {
@@ -2875,9 +2889,6 @@ impl NativeApp for MotlyApp {
         }
         if main_action.now_playing.close {
             self.now_playing_open = false;
-            if self.config.artwork_mode == ArtworkMode::Full {
-                self.artwork.release_hero();
-            }
         }
         if main_action.now_playing.toggle_play {
             self.toggle_play_or_start();
@@ -3122,8 +3133,9 @@ impl NativeApp for MotlyApp {
         if self.config.artwork_mode != ArtworkMode::NowPlayingOnly
             && !self.now_playing_open
             && now_playing_t <= 0.01
+            && self.artwork.release_hero()
         {
-            self.artwork.release_hero();
+            self.post_paint_trim_requested = true;
         }
         if !self.config.enable_lyrics
             || self
@@ -3452,38 +3464,39 @@ impl NativeApp for MotlyApp {
         let active_art_url = current_track_cloned
             .as_ref()
             .and_then(|t| t.artwork_url.as_deref().or(t.artist_avatar_url.as_deref()));
+        let lyrics_active =
+            self.now_playing_open && self.show_lyrics && self.config.enable_lyrics;
+        if lyrics_active {
+            self.lyrics_session_rendered = true;
+        } else if !self.now_playing_open && now_playing_t <= 0.01 {
+            self.reclaim_lyrics_font_atlas_if_left(ctx);
+        }
+        if self.active_tab != NavTab::Likes && self.likes_filtered_cache.is_some() {
+            self.likes_filtered_cache = None;
+        }
+        if self.active_tab != NavTab::Settings && !self.output_devices.is_empty() {
+            self.output_devices.clear();
+            self.output_devices.shrink_to_fit();
+        }
+        if self.active_tab != NavTab::Discover && self.discover_shelves_cache.is_some() {
+            self.discover_shelves_cache = None;
+        }
         let library_lists_visible = !self.now_playing_open
             && now_playing_t <= 0.01
             && !self.miniplayer_mode
             && self.active_tab != NavTab::Settings;
         if library_lists_visible {
             self.hidden_list_since = None;
+            self.hidden_list_evicted = false;
             self.artwork.evict_offscreen(active_art_url);
         } else {
-            // Debounce 28s in Now Playing / Settings / Miniplayer before evicting offscreen
-            // library thumbnails & waveform bars so quick visits never flash white on return,
-            // while long stays free ~2-4 MB of hidden GPU textures cleanly.
-            let started = *self.hidden_list_since.get_or_insert_with(Instant::now);
-            if started.elapsed() >= Duration::from_secs(28) {
-                self.artwork.evict_offscreen(active_art_url);
-                self.waveform.clear();
-            }
+            self.run_hidden_list_cache_eviction(ctx, active_art_url);
         }
 
-        if let Some(trim_at) = self.pending_settings_trim_at {
-            let now_inst = Instant::now();
-            if now_inst >= trim_at {
-                self.pending_settings_trim_at = None;
-                crate::platform::trim_process_memory();
-            } else {
-                ctx.request_repaint_after(trim_at.saturating_duration_since(now_inst));
-            }
-        }
+        self.poll_deferred_trim(ctx);
 
         // ── 6. Ultra-Low-CPU Frame Pacing ────────────────────────────────────
         // Never uses ControlFlow::Poll; idles at 0.0% CPU when paused or in System Tray.
-        let lyrics_active =
-            self.now_playing_open && self.show_lyrics && self.config.enable_lyrics;
         self.lyrics_smooth_pacing = lyrics_active && snap.is_playing;
         let visible_spinner = self.any_visible_spinner();
         let animating_ui = crossfading || accent_shifting || sheet_animating;
@@ -3503,6 +3516,83 @@ impl NativeApp for MotlyApp {
 }
 
 impl MotlyApp {
+    fn poll_deferred_trim(&mut self, ctx: &egui::Context) {
+        if let Some(trim_at) = self.pending_settings_trim_at {
+            let now_inst = Instant::now();
+            if now_inst >= trim_at {
+                self.pending_settings_trim_at = None;
+                self.post_paint_trim_requested = true;
+            } else {
+                ctx.request_repaint_after(trim_at.saturating_duration_since(now_inst));
+            }
+        }
+    }
+
+    fn reclaim_lyrics_font_atlas_if_left(&mut self, ctx: &egui::Context) {
+        if !self.lyrics_session_rendered {
+            return;
+        }
+        self.lyrics_session_rendered = false;
+        if reclaim_bloated_font_atlas_if_needed(
+            ctx,
+            self.loaded_script_fonts,
+            self.config.language.prefers_chinese_font(),
+        ) {
+            // `ctx.set_fonts(...)` drops the old `epaint::Fonts` atlas on the next pass;
+            // request one immediate repaint and trim reclaimed pages ~60ms afterward.
+            ctx.request_repaint();
+            let trim_at = Instant::now() + Duration::from_millis(60);
+            self.pending_settings_trim_at = Some(
+                self.pending_settings_trim_at
+                    .map_or(trim_at, |existing| existing.max(trim_at)),
+            );
+        }
+    }
+
+    fn apply_ui_zoom(&mut self, ctx: &egui::Context, next_zoom: f32) {
+        if (self.ui_zoom - next_zoom).abs() < 1e-4 {
+            return;
+        }
+        self.ui_zoom = next_zoom;
+        ctx.set_zoom_factor(next_zoom);
+        icons::clear_icon_cache(ctx);
+        lyrics_view::clear_lyrics_cache(ctx);
+        display_text::clear_wrapped_text_cache(ctx);
+        self.post_paint_trim_requested = true;
+    }
+
+    fn run_hidden_list_cache_eviction(
+        &mut self,
+        ctx: &egui::Context,
+        active_art_url: Option<&str>,
+    ) {
+        // Release lightweight Wave bars & memoized Discover shelf indices immediately on
+        // entering Now Playing / Settings / Miniplayer (0 flicker on return).
+        self.waveform.clear();
+        self.discover_shelves_cache = None;
+        if self.hidden_list_evicted {
+            return;
+        }
+        if !self.artwork.has_non_active_thumbs(active_art_url) {
+            self.hidden_list_evicted = true;
+            return;
+        }
+        // Debounce 28s before evicting offscreen library thumbnails so quick visits never
+        // flash white on return, while scheduling one exact wakeup so paused/idle views
+        // still reclaim ~2–4 MB of hidden GPU textures cleanly at 0% CPU.
+        let started = *self.hidden_list_since.get_or_insert_with(Instant::now);
+        let elapsed = started.elapsed();
+        if elapsed >= HIDDEN_LIST_EVICT_DELAY {
+            let evicted = self.artwork.evict_all_except_active(active_art_url);
+            self.hidden_list_evicted = true;
+            if evicted > 0 {
+                self.post_paint_trim_requested = true;
+            }
+        } else {
+            ctx.request_repaint_after(HIDDEN_LIST_EVICT_DELAY.saturating_sub(elapsed));
+        }
+    }
+
     fn any_visible_spinner(&self) -> bool {
         self.is_buffering
             || self.url_resolve_busy

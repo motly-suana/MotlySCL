@@ -88,6 +88,12 @@ pub trait NativeApp {
     fn wants_smooth_lyrics_pacing(&self) -> bool {
         false
     }
+    /// Returns `true` once after a discrete UI/GPU cache eviction or tab leave so the
+    /// runner can reclaim freed pages AFTER `paint_and_update_textures` + `swap_buffers`
+    /// have released evicted OpenGL textures and FBOs (never during smooth 60fps animations).
+    fn take_post_paint_trim_request(&mut self) -> bool {
+        false
+    }
     fn on_exit(&mut self, window: &Window);
 }
 
@@ -848,10 +854,13 @@ impl MotlyRunner {
             st.painter.clear(dims, [0.03, 0.03, 0.05, 1.0]);
             st.painter
                 .paint_and_update_textures(dims, pixels_per_point, &clipped, &textures_delta);
-            if let Some(fid) = glass_frame_id {
-                crate::ui::glass_gl::release_unused_fbos(&st.gl_state.gl, fid, 3);
-            }
+            let fbos_released = glass_frame_id
+                .is_some_and(|fid| crate::ui::glass_gl::release_unused_fbos(&st.gl_state.gl, fid, 1));
             st.gl_state.swap_buffers();
+            let want_trim = fbos_released || st.app.take_post_paint_trim_request();
+            if want_trim && !st.app.wants_smooth_lyrics_pacing() {
+                crate::platform::trim_process_memory();
+            }
 
             if !hidden.load(Ordering::Acquire)
                 && !gpu_occluded

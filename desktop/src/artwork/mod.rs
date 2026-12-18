@@ -154,6 +154,50 @@ impl ArtworkCache {
         self.frame_seq = self.frame_seq.wrapping_add(1);
     }
 
+    /// Returns `true` if any thumbnail texture other than the active track's Player Bar
+    /// cover is currently resident in GPU memory.
+    pub fn has_non_active_thumbs(&self, active_raw_url: Option<&str>) -> bool {
+        if self.textures.is_empty() {
+            return false;
+        }
+        let active_compact = compact_artwork_url(active_raw_url);
+        self.textures
+            .iter()
+            .any(|(k, _)| active_compact.as_deref() != Some(k.as_str()))
+    }
+
+    /// Evicts every cached list/grid thumbnail except the active track's Player Bar cover
+    /// immediately (regardless of `frame_seq` advances) and cancels pending background
+    /// thumbnail fetches. Used after the 28-second debounce in Now Playing / Settings /
+    /// Miniplayer so paused/idle views reclaim hidden GPU textures cleanly.
+    pub fn evict_all_except_active(&mut self, active_raw_url: Option<&str>) -> usize {
+        if self.textures.is_empty() && self.inflight.is_empty() {
+            return 0;
+        }
+        let active_compact = compact_artwork_url(active_raw_url);
+        let stale_keys: Vec<String> = self
+            .textures
+            .iter()
+            .filter_map(|(k, _)| {
+                if active_compact.as_deref() == Some(k.as_str()) {
+                    None
+                } else {
+                    Some(k.clone())
+                }
+            })
+            .collect();
+        let evicted = stale_keys.len();
+        for key in stale_keys {
+            self.textures.pop(&key);
+        }
+        if evicted > 0 || !self.inflight.is_empty() {
+            self.fetch_gen.fetch_add(1, Ordering::AcqRel);
+            self.inflight.clear();
+            self.inflight.shrink_to_fit();
+        }
+        evicted
+    }
+
     /// Evicts thumbnail GPU textures that have left both the viewport and its 1-row buffer
     /// for more than `OFFSCREEN_GRACE_FRAMES` rendered frames, while preserving the active
     /// track's Player Bar thumbnail.
@@ -211,10 +255,14 @@ impl ArtworkCache {
     }
 
     /// Drops only the `320×320` Now Playing hero texture when the Now Playing sheet closes.
-    pub fn release_hero(&mut self) {
-        self.hero_gen.fetch_add(1, Ordering::AcqRel);
-        self.hero = None;
-        self.hero_inflight = None;
+    /// Returns `true` if a resident GPU hero texture was actually freed.
+    pub fn release_hero(&mut self) -> bool {
+        let had_hero = self.hero.take().is_some();
+        if had_hero || self.hero_inflight.is_some() {
+            self.hero_gen.fetch_add(1, Ordering::AcqRel);
+            self.hero_inflight = None;
+        }
+        had_hero
     }
 
     /// Drops all decoded thumbnail & hero GPU textures (plus any unread decoded images in the
@@ -1193,5 +1241,63 @@ mod tests {
             cache.textures.is_empty(),
             "switching 96->128 clears old sized thumbs"
         );
+    }
+
+    #[test]
+    fn evict_all_except_active_drops_all_hidden_thumbs_even_without_frame_advances() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut cache = ArtworkCache::new(
+            rt.handle().clone(),
+            reqwest::Client::new(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let ctx = egui::Context::default();
+        let mk = |name: &str| {
+            ctx.load_texture(
+                name,
+                ColorImage::filled([2, 2], Color32::WHITE),
+                TextureOptions::LINEAR,
+            )
+        };
+
+        let active_raw = "https://i1.sndcdn.com/artworks-active-large.jpg";
+        let active_key = compact_artwork_url(Some(active_raw)).unwrap();
+        let hidden_a = "https://i1.sndcdn.com/artworks-a-t200x200.jpg".to_string();
+        let hidden_b = "https://i1.sndcdn.com/artworks-b-t200x200.jpg".to_string();
+
+        cache.begin_frame();
+        for (key, name) in [
+            (active_key.clone(), "active"),
+            (hidden_a.clone(), "a"),
+            (hidden_b.clone(), "b"),
+        ] {
+            cache.textures.put(
+                key,
+                CachedThumb {
+                    handle: mk(name),
+                    last_seen_frame: cache.frame_seq,
+                    loaded_at: Instant::now(),
+                },
+            );
+        }
+        cache.hero = Some((active_key.clone(), mk("hero")));
+
+        // Without advancing frame_seq (paused/idle), evict_offscreen keeps all thumbs.
+        cache.evict_offscreen(Some(active_raw));
+        assert_eq!(cache.textures.len(), 3);
+        assert!(cache.has_non_active_thumbs(Some(active_raw)));
+
+        // After the 28s hidden-list debounce, evict_all_except_active drops all non-active
+        // thumbs immediately while preserving the active thumb & hero cover.
+        let evicted = cache.evict_all_except_active(Some(active_raw));
+        assert_eq!(evicted, 2);
+        assert!(!cache.has_non_active_thumbs(Some(active_raw)));
+        assert!(cache.textures.contains(&active_key));
+        assert!(!cache.textures.contains(&hidden_a));
+        assert!(!cache.textures.contains(&hidden_b));
+        assert!(cache.hero.is_some());
     }
 }

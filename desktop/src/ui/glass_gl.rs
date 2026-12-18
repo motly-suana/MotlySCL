@@ -366,8 +366,8 @@ pub fn glass_surface_shape(rect: Rect, spec: GlassSurfaceSpec) -> Option<Shape> 
     if !should_use_shader() || !rect.is_positive() || spec.opacity <= 0.01 {
         return None;
     }
-    let frame_id = CURRENT_FRAME_ID.load(Ordering::Acquire);
     let cb = egui_glow::CallbackFn::new(move |info, glow_painter| {
+        let frame_id = CURRENT_FRAME_ID.load(Ordering::Acquire);
         render_glass_callback(info, glow_painter, spec, frame_id);
     });
     Some(Shape::Callback(PaintCallback {

@@ -532,13 +532,57 @@ pub fn sync_script_fonts(
     apply_system_fonts(ctx, target_mask, true, prefer_cn);
 }
 
-/// Drops heavy optional CJK / Emoji (and macOS symbol) fallback font buffers before
-/// hiding to tray/menu bar so idle RAM footprint stays minimal.
+const SLEEP_FONT_ATLAS_MAX_BYTES: usize = 512 * 1024;
+const LIVE_FONT_ATLAS_RECLAIM_BYTES: usize = 4 * 1024 * 1024;
+
+/// Returns the current resident byte size of egui's managed font glyph atlas texture.
+pub fn font_atlas_bytes(ctx: &egui::Context) -> usize {
+    ctx.tex_manager()
+        .read()
+        .meta(egui::TextureId::default())
+        .map(|m| {
+            m.size[0]
+                .saturating_mul(m.size[1])
+                .saturating_mul(m.bytes_per_pixel)
+        })
+        .unwrap_or(0)
+}
+
+/// Drops heavy optional CJK / Emoji (and macOS symbol) fallback font buffers while the
+/// window remains visible (e.g. toggling CJK script loading OFF in Settings).
 pub fn reset_heavy_script_fonts(ctx: &egui::Context, loaded_mask: &mut u8) {
     let was_loaded = *loaded_mask != 0;
     *loaded_mask = 0;
     if was_loaded || cfg!(target_os = "macos") {
         apply_system_fonts(ctx, 0, false, false);
+    }
+}
+
+/// Resets optional script fonts AND reclaims bloated glyph atlases (e.g. giant 26–30pt
+/// Lyrics glyphs on Latin/Vietnamese songs where `loaded_mask == 0`) before parking in
+/// System Tray or Minimize sleep.
+pub fn reset_fonts_for_sleep(ctx: &egui::Context, loaded_mask: &mut u8) {
+    let was_loaded = *loaded_mask != 0;
+    *loaded_mask = 0;
+    if was_loaded || cfg!(target_os = "macos") || font_atlas_bytes(ctx) > SLEEP_FONT_ATLAS_MAX_BYTES
+    {
+        force_apply_system_fonts(ctx, 0, false, false);
+    }
+}
+
+/// One-shot reclamation of an oversized glyph atlas (> 4 MiB, typically grown by giant
+/// 26–30pt Lyrics rendering) when returning to the normal library UI. Returns `true` if
+/// the font atlas was rebuilt so the caller can trim reclaimed process pages after swap.
+pub fn reclaim_bloated_font_atlas_if_needed(
+    ctx: &egui::Context,
+    loaded_mask: u8,
+    prefer_cn: bool,
+) -> bool {
+    if font_atlas_bytes(ctx) > LIVE_FONT_ATLAS_RECLAIM_BYTES {
+        force_apply_system_fonts(ctx, loaded_mask, true, prefer_cn);
+        true
+    } else {
+        false
     }
 }
 
@@ -548,6 +592,23 @@ pub fn restore_ui_fonts(ctx: &egui::Context, loaded_mask: u8, prefer_cn: bool) {
     apply_system_fonts(ctx, loaded_mask, true, prefer_cn);
     #[cfg(not(target_os = "macos"))]
     let _ = (ctx, loaded_mask, prefer_cn);
+}
+
+fn force_apply_system_fonts(
+    ctx: &egui::Context,
+    script_mask: u8,
+    include_ui_symbols: bool,
+    prefer_cn: bool,
+) {
+    let key = (script_mask, include_ui_symbols, prefer_cn);
+    let key_id = egui::Id::new("motly_applied_font_key");
+    ctx.set_fonts(build_font_definitions(
+        script_mask,
+        include_ui_symbols,
+        prefer_cn,
+    ));
+    ctx.data_mut(|d| d.insert_temp(key_id, key));
+    crate::ui::display_text::clear_wrapped_text_cache(ctx);
 }
 
 fn apply_system_fonts(
@@ -561,13 +622,7 @@ fn apply_system_fonts(
     if ctx.data(|d| d.get_temp::<(u8, bool, bool)>(key_id)) == Some(key) {
         return false;
     }
-    ctx.set_fonts(build_font_definitions(
-        script_mask,
-        include_ui_symbols,
-        prefer_cn,
-    ));
-    ctx.data_mut(|d| d.insert_temp(key_id, key));
-    crate::ui::display_text::clear_wrapped_text_cache(ctx);
+    force_apply_system_fonts(ctx, script_mask, include_ui_symbols, prefer_cn);
     true
 }
 
@@ -989,5 +1044,19 @@ mod tests {
         sync_egui_theme(&ctx, ThemePreset::ApplePearlLight);
         assert_eq!(ctx.theme(), egui::Theme::Light);
         assert!(!ctx.style().visuals.dark_mode);
+    }
+
+    #[test]
+    fn font_atlas_bytes_reports_resident_atlas_and_sleep_reset_clears_mask() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.label("MotlySCL font atlas probe");
+            });
+        });
+        assert!(font_atlas_bytes(&ctx) > 0);
+        let mut mask = 0b0101;
+        reset_fonts_for_sleep(&ctx, &mut mask);
+        assert_eq!(mask, 0);
     }
 }
