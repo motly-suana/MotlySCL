@@ -440,7 +440,7 @@ impl MotlyRunner {
         let mut raw = egui::RawInput {
             time: Some(now_time),
             focused: false,
-            system_theme: st.egui_ctx.options(|o| o.system_theme),
+            system_theme: st.egui_ctx.system_theme(),
             ..Default::default()
         };
         raw.viewports
