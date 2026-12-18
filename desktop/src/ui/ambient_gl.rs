@@ -732,11 +732,15 @@ mod tests {
         let empty = ColorImage::new([0, 0], Vec::new());
         let fallback = build_ambient_cover_32(&empty);
         assert_eq!(fallback.len(), AMBIENT_RGBA_LEN);
-        assert!(fallback.chunks_exact(4).all(|px| px[3] == 255));
+        assert!(fallback.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
 
         let pal_buf = build_ambient_from_palette(ArtworkPalette::idle());
         assert_eq!(pal_buf.len(), AMBIENT_RGBA_LEN);
-        assert!(pal_buf.chunks_exact(4).any(|px| px[0] > 80 || px[2] > 80));
+        assert!(pal_buf
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[0] > 80 || px[2] > 80));
     }
 
     #[test]

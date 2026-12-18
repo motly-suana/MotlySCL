@@ -730,11 +730,6 @@ impl ArtworkCache {
         });
     }
 
-    #[cfg(test)]
-    pub fn len(&self) -> usize {
-        self.textures.len()
-    }
-
     /// Injects a synthetic high-resolution demo cover directly into the GPU cache for
     /// offline screenshot verification (`--features demo-capture` only; never in release `.exe`).
     #[cfg(feature = "demo-capture")]

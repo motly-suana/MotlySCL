@@ -1958,7 +1958,6 @@ impl NativeApp for MotlyApp {
         // Windows/Linux, Command on macOS. Using it keeps the Windows/Linux bindings
         // byte-for-byte identical while making every shortcut a ⌘-shortcut on macOS.
         set_active_theme(self.config.theme_preset);
-        crate::ui::theme::set_dominant_tint(self.dominant_tint);
         sync_egui_theme(
             ctx,
             if self.now_playing_open || self.miniplayer_mode {
@@ -3388,7 +3387,7 @@ impl NativeApp for MotlyApp {
         let bm_visible = bm_open && current_track_cloned.is_some();
         let bookmarks_t =
             crate::ui::spring::overlay_open_spring(ctx, "motly_bm_pop_t", bm_visible);
-        if let Some(ref track) = current_track_cloned
+        if let Some(track) = current_track_cloned
             .as_ref()
             .filter(|_| bm_visible || bookmarks_t > 0.01)
         {

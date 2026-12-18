@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use egui::{
@@ -16,17 +16,6 @@ use crate::config::{AccentMode, ThemePreset};
 static ACTIVE_THEME: AtomicU8 = AtomicU8::new(0);
 static BACKDROP_EFFECTS_ENABLED: AtomicBool = AtomicBool::new(true);
 static FORCE_DARK_SURFACE: AtomicBool = AtomicBool::new(false);
-static DOMINANT_TINT_RGB: AtomicU32 = AtomicU32::new(0x00FF_5500);
-
-pub fn set_dominant_tint(c: Color32) {
-    let packed = (u32::from(c.r()) << 16) | (u32::from(c.g()) << 8) | u32::from(c.b());
-    DOMINANT_TINT_RGB.store(packed, Ordering::Relaxed);
-}
-
-pub fn current_dominant_tint() -> Color32 {
-    let p = DOMINANT_TINT_RGB.load(Ordering::Relaxed);
-    Color32::from_rgb(((p >> 16) & 0xFF) as u8, ((p >> 8) & 0xFF) as u8, (p & 0xFF) as u8)
-}
 
 pub fn set_active_theme(preset: ThemePreset) {
     ACTIVE_THEME.store(preset.as_u8(), Ordering::Relaxed);
