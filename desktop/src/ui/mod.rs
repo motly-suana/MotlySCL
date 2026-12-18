@@ -281,6 +281,7 @@ pub struct MotlyApp {
     lyrics: Option<TrackLyrics>,
     lyrics_busy: bool,
     lyrics_gen: u64,
+    lyrics_abort: Option<tokio::task::AbortHandle>,
     lyrics_error: Option<String>,
 
     // Floating Miniplayer & window geometry
@@ -747,6 +748,7 @@ impl MotlyApp {
             lyrics: None,
             lyrics_busy: false,
             lyrics_gen: 0,
+            lyrics_abort: None,
             lyrics_error: None,
             miniplayer_mode: false,
             miniplayer_layout: MiniplayerLayout::Card,
@@ -1129,9 +1131,9 @@ impl MotlyApp {
         if !self.profile_view_open {
             self.clear_profile_state();
         }
+        self.abort_inflight_lyrics();
         if !self.show_lyrics {
-            self.lyrics = None;
-            self.lyrics_error = None;
+            self.reset_lyrics_state();
         }
         if self.active_tab != NavTab::Search {
             self.clear_search_state();
@@ -1510,10 +1512,7 @@ impl MotlyApp {
         }
 
         if !self.config.enable_lyrics {
-            self.lyrics_gen = self.lyrics_gen.wrapping_add(1);
-            self.lyrics_busy = false;
-            self.lyrics_error = None;
-            self.lyrics = None;
+            self.reset_lyrics_state();
             self.show_lyrics = false;
         }
 
@@ -1787,6 +1786,7 @@ impl NativeApp for MotlyApp {
                 self.now_playing_open,
             );
         }
+        self.ensure_visible_lyrics_loaded();
     }
 
     fn on_minimize_to_taskbar(&mut self, ctx: &egui::Context) {
@@ -1819,6 +1819,7 @@ impl NativeApp for MotlyApp {
                 self.now_playing_open,
             );
         }
+        self.ensure_visible_lyrics_loaded();
     }
 
     fn on_headless_tray_sync(&mut self, track: Option<(&str, &str)>, playing: bool) {
@@ -2340,6 +2341,9 @@ impl NativeApp for MotlyApp {
         }
         if bar_action.toggle_now_playing {
             self.now_playing_open = !self.now_playing_open;
+            if self.now_playing_open {
+                self.ensure_visible_lyrics_loaded();
+            }
         }
         if bar_action.toggle_lyrics && self.config.enable_lyrics {
             if self.now_playing_open && self.show_lyrics {
@@ -3215,8 +3219,7 @@ impl NativeApp for MotlyApp {
                 .as_ref()
                 .is_some_and(|l| Some(l.track_id) != current_track_cloned.as_ref().map(|t| t.id))
         {
-            self.lyrics = None;
-            self.lyrics_error = None;
+            self.reset_lyrics_state();
             lyrics_view::clear_lyrics_cache(ctx);
         } else if !self.now_playing_open || !self.show_lyrics {
             // Free rendered layout jobs immediately when Lyrics is closed, while keeping the
