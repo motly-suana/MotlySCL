@@ -17,14 +17,16 @@ use rodio::Player;
 
 use crate::api::play_history::cached_play_report_delay;
 use crate::api::SoundCloudClient;
+use crate::audio::bass_boost::BassBoostConfig;
 use crate::audio::cache::{
     get_live, is_stream_waiting, register_live, AudioCache, DiskStreamSink, GrowingReader,
     LiveDownload,
 };
 use crate::audio::decode::{create_player_from_reader, is_ogg_opus};
 use crate::audio::eq::{EqParams, Gains};
+use crate::audio::fx_chain::MasterFxHandles;
 use crate::audio::headless::BgAction;
-use crate::audio::loudness::LoudnessParams;
+use crate::audio::space_reverb::SpaceReverbConfig;
 pub use crate::audio::output::list_output_devices;
 use crate::audio::output::{
     default_output_signature, open_device_sink_resilient, reconnect_backoff_ms,
@@ -277,7 +279,7 @@ pub struct AudioEngine {
     selected_device: Arc<Mutex<Option<String>>>,
     eq_params: Arc<EqParams>,
     time_pitch: Arc<TimePitchParams>,
-    loudness: Arc<LoudnessParams>,
+    fx: MasterFxHandles,
     sleep_timer: Arc<Mutex<Option<SleepTimerState>>>,
     ab_loop: Arc<Mutex<AbLoopRange>>,
     automix_badge: Arc<Mutex<Option<AutoMixBadge>>>,
@@ -572,7 +574,7 @@ impl AudioEngine {
             selected_device,
             eq_params,
             time_pitch,
-            loudness: Arc::new(LoudnessParams::default()),
+            fx: MasterFxHandles::default(),
             sleep_timer,
             ab_loop: Arc::new(Mutex::new(None)),
             automix_badge: Arc::new(Mutex::new(None)),
@@ -723,6 +725,10 @@ impl AudioEngine {
                 let mut last_ab_seek = Instant::now() - Duration::from_secs(5);
 
                 loop {
+                    // Periodically drop reclaimed Space Reverb buffers off the audio thread
+                    // and fulfill rare crossfade supply requests cleanly.
+                    engine.service_fx_buffers();
+
                     {
                         let guard = lock_unpoisoned(&engine.watcher_wake.0);
                         if active_playing {
@@ -745,6 +751,8 @@ impl AudioEngine {
                             ));
                         }
                     }
+
+                    engine.service_fx_buffers();
 
                     if engine.loading_gen.load(Ordering::Acquire) != 0 {
                         set_platform_playback_activity(true);
@@ -1143,7 +1151,7 @@ impl AudioEngine {
             initial_seek_secs,
             self.eq_params.clone(),
             self.time_pitch.clone(),
-            self.loudness.clone(),
+            self.fx.clone(),
             start_paused,
         )?;
         Ok((player, dur, applied, mgen))
@@ -1203,6 +1211,73 @@ impl AudioEngine {
 
     pub fn eq_active(&self) -> bool {
         self.eq_params.is_active()
+    }
+
+    pub fn set_bass_boost(&self, cfg: &BassBoostConfig) {
+        self.fx.bass_boost.set(cfg);
+    }
+
+    pub fn disable_bass_boost(&self) {
+        self.fx.bass_boost.set_disabled();
+    }
+
+    pub fn bass_boost_active(&self) -> bool {
+        self.fx.bass_boost.is_active()
+    }
+
+    pub fn set_space_reverb(&self, cfg: &SpaceReverbConfig) {
+        let clean = cfg.sanitized();
+        let was_active = self.fx.space_reverb.is_active();
+        let want_active = clean.is_effectively_active();
+
+        if want_active {
+            if (!was_active || self.fx.reverb_needs_supply.swap(false, Ordering::AcqRel))
+                && self.has_track.load(Ordering::Acquire)
+            {
+                let sr = self.fx.active_sample_rate.load(Ordering::Acquire);
+                let count = if lock_unpoisoned(&self.fading_out).is_some() {
+                    2
+                } else {
+                    1
+                };
+                self.fx.reverb_exchange.preallocate_for_rate(sr, count);
+            }
+            self.fx.space_reverb.set(&clean);
+            self.fx.reverb_exchange.drain_reclaimed();
+        } else {
+            self.fx.space_reverb.set(&clean);
+            self.fx.reverb_needs_supply.store(false, Ordering::Release);
+            self.fx.reverb_exchange.drain_unused_supply();
+            self.fx.reverb_exchange.drain_reclaimed();
+            self.wake_watcher();
+        }
+    }
+
+    pub fn disable_space_reverb(&self) {
+        self.fx.space_reverb.set_disabled();
+        self.fx.reverb_needs_supply.store(false, Ordering::Release);
+        self.fx.reverb_exchange.drain_unused_supply();
+        self.fx.reverb_exchange.drain_reclaimed();
+        self.wake_watcher();
+    }
+
+    pub fn space_reverb_active(&self) -> bool {
+        self.fx.space_reverb.is_active()
+    }
+
+    fn service_fx_buffers(&self) {
+        self.fx.reverb_exchange.drain_reclaimed();
+        if self.fx.space_reverb.is_active() {
+            if self.fx.reverb_needs_supply.swap(false, Ordering::AcqRel)
+                && self.has_track.load(Ordering::Acquire)
+            {
+                let sr = self.fx.active_sample_rate.load(Ordering::Acquire);
+                self.fx.reverb_exchange.preallocate_for_rate(sr, 1);
+            }
+        } else {
+            self.fx.reverb_needs_supply.store(false, Ordering::Release);
+            self.fx.reverb_exchange.drain_unused_supply();
+        }
     }
 
     pub fn active_track_id(&self) -> Option<u64> {
@@ -1280,7 +1355,12 @@ impl AudioEngine {
         let old_player = lock_unpoisoned(&self.player).take();
         if let Some(old) = old_player {
             old.stop();
+            drop(old);
         }
+        self.fx.crossfade_active.store(false, Ordering::Release);
+        self.fx.reverb_needs_supply.store(false, Ordering::Release);
+        self.fx.reverb_exchange.drain_unused_supply();
+        self.fx.reverb_exchange.drain_reclaimed();
         let old_active = lock_unpoisoned(&self.active).take();
         if let Some(old) = old_active {
             if let Some(cancel) = old.download_cancel {
@@ -1711,7 +1791,7 @@ impl AudioEngine {
                                 sub_offset_secs,
                                 engine_for_decode.eq_params.clone(),
                                 engine_for_decode.time_pitch.clone(),
-                                engine_for_decode.loudness.clone(),
+                                engine_for_decode.fx.clone(),
                                 start_paused,
                             )?;
                             Ok((player, dur, applied, used_mgen))
@@ -2057,7 +2137,12 @@ impl AudioEngine {
         let old_player = lock_unpoisoned(&self.player).take();
         if let Some(old) = old_player {
             old.stop();
+            drop(old);
         }
+        self.fx.crossfade_active.store(false, Ordering::Release);
+        self.fx.reverb_needs_supply.store(false, Ordering::Release);
+        self.fx.reverb_exchange.drain_unused_supply();
+        self.fx.reverb_exchange.drain_reclaimed();
         let old_active = lock_unpoisoned(&self.active).take();
         if let Some(old) = old_active {
             if let Some(cancel) = old.download_cancel {
@@ -2097,7 +2182,7 @@ impl AudioEngine {
     }
 
     pub fn set_normalize_volume(&self, enabled: bool) {
-        self.loudness.set_enabled(enabled);
+        self.fx.loudness.set_enabled(enabled);
     }
 
     pub fn set_sleep_timer_mins(&self, mins: u32) {
@@ -2294,6 +2379,7 @@ impl AudioEngine {
     }
 
     fn cleanup_fading_out(&self) {
+        self.fx.crossfade_active.store(false, Ordering::Release);
         if let Some(fading) = lock_unpoisoned(&self.fading_out).take() {
             fading.player.set_volume(0.0);
             fading.player.stop();
@@ -2311,6 +2397,7 @@ impl AudioEngine {
                 self.remove_part_file_with_retry(part);
             }
         }
+        self.fx.reverb_exchange.drain_reclaimed();
     }
 
     fn clear_prefetch(&self) {
@@ -2887,7 +2974,7 @@ impl AudioEngine {
                         0.0,
                         eng_build.eq_params.clone(),
                         eng_build.time_pitch.clone(),
-                        eng_build.loudness.clone(),
+                        eng_build.fx.clone(),
                         false,
                     )?;
                     Ok((p, d, a, used_mgen))
@@ -3027,6 +3114,7 @@ impl AudioEngine {
                         download_cancel,
                         download_abort,
                     });
+                    engine.fx.crossfade_active.store(true, Ordering::Release);
                 } else if let Some(a) = old_active {
                     if let Some(c) = a.download_cancel {
                         c.store(true, Ordering::Release);
