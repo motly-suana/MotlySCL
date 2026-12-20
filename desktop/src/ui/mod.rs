@@ -44,7 +44,9 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
 use crate::api::auth::is_unauthorized_auth_error;
-use crate::api::catalog::{is_soundcloud_url, playlist_needs_full_fetch, ResolvedSoundCloudUrl};
+use crate::api::catalog::{
+    extract_soundcloud_url, playlist_needs_full_fetch, ResolvedSoundCloudUrl,
+};
 use crate::api::feed::{append_dedup_capped, MAX_FEED_ITEMS};
 use crate::api::importer::{
     extract_playlist_seeds, load_imported_playlists, match_seeds_on_soundcloud,
@@ -2109,8 +2111,8 @@ impl NativeApp for MotlyApp {
                 })
             });
             if let Some(pasted) = pasted_text {
-                if is_soundcloud_url(&pasted) {
-                    self.resolve_and_open_url(ctx, pasted.trim().to_string());
+                if let Some(sc_url) = extract_soundcloud_url(&pasted) {
+                    self.resolve_and_open_url(ctx, sc_url);
                 } else if let (true, Some(ref track)) = (
                     self.config.enable_bookmarks && self.bookmarks_open,
                     &current_track_cloned,
@@ -3629,14 +3631,18 @@ impl NativeApp for MotlyApp {
         self.lyrics_smooth_pacing = synced_lyrics_active && snap.is_playing;
         let visible_spinner = self.any_visible_spinner();
         let animating_ui = crossfading || accent_shifting || sheet_animating;
+        let in_now_playing =
+            (self.now_playing_open || now_playing_t > 0.01) && !self.miniplayer_mode;
+        let living_backdrop_active = self.config.enable_backdrop_effects
+            && chrome::living_backdrop_motion_scale(self.config.backdrop_style, in_now_playing)
+                > 0.0;
         if let Some(delay) = compute_repaint_delay(FramePacingInput {
             window_focused,
             is_playing: snap.is_playing,
             toast_active,
             visible_spinner,
             animating_ui,
-            kawarp_backdrop: self.config.enable_backdrop_effects
-                && self.config.backdrop_style == BackdropStyle::Kawarp,
+            kawarp_backdrop: living_backdrop_active,
             now_playing_active: self.now_playing_open && !synced_lyrics_active,
             synced_lyrics_active,
         }) {
@@ -4024,5 +4030,60 @@ mod tests {
         tray_tx.send(TrayAction::Quit).unwrap();
         assert!(forward_pending_tray_playback_actions(&tray_rx, &bg_tx));
         assert!(bg_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn frame_pacing_animates_ambient_glow_in_now_playing_and_idles_when_paused_or_static() {
+        let glow_np = compute_repaint_delay(FramePacingInput {
+            window_focused: true,
+            is_playing: true,
+            toast_active: false,
+            visible_spinner: false,
+            animating_ui: false,
+            kawarp_backdrop: chrome::living_backdrop_motion_scale(BackdropStyle::AmbientGlow, true)
+                > 0.0,
+            now_playing_active: true,
+            synced_lyrics_active: false,
+        });
+        assert_eq!(glow_np, Some(Duration::from_millis(33)));
+
+        let glow_library = compute_repaint_delay(FramePacingInput {
+            window_focused: true,
+            is_playing: true,
+            toast_active: false,
+            visible_spinner: false,
+            animating_ui: false,
+            kawarp_backdrop: chrome::living_backdrop_motion_scale(BackdropStyle::AmbientGlow, false)
+                > 0.0,
+            now_playing_active: false,
+            synced_lyrics_active: false,
+        });
+        assert_eq!(glow_library, Some(Duration::from_millis(500)));
+
+        let static_np = compute_repaint_delay(FramePacingInput {
+            window_focused: true,
+            is_playing: true,
+            toast_active: false,
+            visible_spinner: false,
+            animating_ui: false,
+            kawarp_backdrop: chrome::living_backdrop_motion_scale(BackdropStyle::StaticCover, true)
+                > 0.0,
+            now_playing_active: true,
+            synced_lyrics_active: false,
+        });
+        assert_eq!(static_np, Some(Duration::from_millis(500)));
+
+        let glow_np_paused = compute_repaint_delay(FramePacingInput {
+            window_focused: true,
+            is_playing: false,
+            toast_active: false,
+            visible_spinner: false,
+            animating_ui: false,
+            kawarp_backdrop: chrome::living_backdrop_motion_scale(BackdropStyle::AmbientGlow, true)
+                > 0.0,
+            now_playing_active: true,
+            synced_lyrics_active: false,
+        });
+        assert_eq!(glow_np_paused, None);
     }
 }
