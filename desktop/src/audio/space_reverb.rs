@@ -532,8 +532,8 @@ impl ReverbBufferExchange {
     pub fn new() -> Self {
         // Capacity 2 covers active + fading_out Crossfade player simultaneously.
         let (supply_tx, supply_rx) = bounded(2);
-        // Capacity 4 absorbs rapid toggles or crossfade handoffs without stalling RT thread.
-        let (reclaim_tx, reclaim_rx) = bounded(4);
+        // Capacity 32 absorbs rapid toggles or crossfade handoffs without stalling RT thread.
+        let (reclaim_tx, reclaim_rx) = bounded(32);
         Self {
             supply_tx,
             supply_rx,
@@ -585,7 +585,13 @@ impl ReverbBufferExchange {
                 buf.reconfigure_rate_in_place(target_rate);
                 return Some(buf);
             }
-            let _ = self.reclaim_tx.try_send(buf);
+            if let Err(err) = self.reclaim_tx.try_send(buf) {
+                // Reclaim queue temporarily full: return the oversized/undersized buffer to
+                // supply_tx (guaranteed space since we just popped from supply_rx) so off-thread
+                // drain drops it without freeing on the audio thread.
+                let _ = self.supply_tx.try_send(err.into_inner());
+                break;
+            }
         }
         None
     }

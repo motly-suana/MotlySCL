@@ -276,20 +276,13 @@ impl BiquadState {
     }
 
     #[inline]
-    fn flush_denormals(&mut self) -> bool {
+    fn flush_denormals(&mut self) {
         if self.z1.abs() < DENORMAL_GUARD {
             self.z1 = 0.0;
         }
         if self.z2.abs() < DENORMAL_GUARD {
             self.z2 = 0.0;
         }
-        self.z1.abs() > 1e-9 || self.z2.abs() > 1e-9
-    }
-
-    #[inline]
-    fn reset(&mut self) {
-        self.z1 = 0.0;
-        self.z2 = 0.0;
     }
 }
 
@@ -363,23 +356,21 @@ impl ChannelState {
         *self = Self::default();
     }
 
-    fn flush_denormals(&mut self) -> bool {
-        let mut r = false;
-        r |= self.lp1.flush_denormals();
-        r |= self.lp2.flush_denormals();
-        r |= self.hp1.flush_denormals();
-        r |= self.hp2.flush_denormals();
-        r |= self.subsonic.flush_denormals();
-        r |= self.sub_peak.flush_denormals();
-        r |= self.kick_peak.flush_denormals();
-        r |= self.warmth_lp.flush_denormals();
+    fn flush_denormals(&mut self) {
+        self.lp1.flush_denormals();
+        self.lp2.flush_denormals();
+        self.hp1.flush_denormals();
+        self.hp2.flush_denormals();
+        self.subsonic.flush_denormals();
+        self.sub_peak.flush_denormals();
+        self.kick_peak.flush_denormals();
+        self.warmth_lp.flush_denormals();
         if self.warmth_dc_x.abs() < DENORMAL_GUARD {
             self.warmth_dc_x = 0.0;
         }
         if self.warmth_dc_y.abs() < DENORMAL_GUARD {
             self.warmth_dc_y = 0.0;
         }
-        r
     }
 }
 
@@ -514,8 +505,9 @@ impl PunchyBassProcessor {
             self.recompute_coefs();
         }
 
-        let ringing = self.ch[0].flush_denormals() | self.ch[1].flush_denormals();
-        if !moved && self.target_mix <= 0.0 && self.wet_mix <= 0.0 && !ringing {
+        self.ch[0].flush_denormals();
+        self.ch[1].flush_denormals();
+        if !moved && self.target_mix <= 0.0 && self.wet_mix <= 0.0 {
             self.active = false;
             self.ch[0].reset();
             self.ch[1].reset();
@@ -633,15 +625,18 @@ mod tests {
 
     fn measure_tone_gain_db(proc: &mut PunchyBassProcessor, freq_hz: f64, rate: f64) -> f64 {
         let total = rate as usize;
-        let mut peak = 0.0_f64;
+        let mut in_sq = 0.0_f64;
+        let mut out_sq = 0.0_f64;
         for k in 0..total {
             let s = (2.0 * PI * freq_hz * k as f64 / rate).sin() as f32 * 0.20;
             let (l, _) = proc.process_stereo(s, s);
             if k > total / 2 {
-                peak = peak.max(l.abs() as f64);
+                in_sq += (s as f64) * (s as f64);
+                out_sq += (l as f64) * (l as f64);
             }
         }
-        20.0 * (peak / 0.20).max(1e-12).log10()
+        let ratio = (out_sq / in_sq.max(1e-24)).sqrt();
+        20.0 * ratio.max(1e-12).log10()
     }
 
     #[test]
@@ -672,18 +667,22 @@ mod tests {
                 let mut hp1 = BiquadState::default();
                 let mut hp2 = BiquadState::default();
                 let n = rate as usize;
-                let mut peak = 0.0_f64;
+                let mut in_sq = 0.0_f64;
+                let mut out_sq = 0.0_f64;
                 for k in 0..n {
                     let x = (2.0 * PI * freq * k as f64 / rate).sin();
                     let l = lp2.process(lp1.process(x, &lp), &lp);
                     let h = hp2.process(hp1.process(x, &hp), &hp);
                     if k > n / 2 {
-                        peak = peak.max((l + h).abs());
+                        let y = l + h;
+                        in_sq += x * x;
+                        out_sq += y * y;
                     }
                 }
+                let rms_gain = (out_sq / in_sq.max(1e-24)).sqrt();
                 assert!(
-                    (peak - 1.0).abs() < 0.02,
-                    "LR4 unity sum drifted at {freq}Hz / {rate}Hz: peak={peak}"
+                    (rms_gain - 1.0).abs() < 0.005,
+                    "LR4 unity sum drifted at {freq}Hz / {rate}Hz: rms_gain={rms_gain}"
                 );
             }
         }
@@ -778,5 +777,33 @@ mod tests {
         }
         let dc_avg = (sum / 24_000.0).abs();
         assert!(dc_avg < 0.01, "DC offset after warmth must stay negligible, got {dc_avg}");
+    }
+
+    #[test]
+    fn disabling_under_continuous_signal_returns_to_bit_exact_bypass() {
+        let params = Arc::new(BassBoostParams::default());
+        params.set(&BassBoostPreset::Punchy.default_config());
+        let mut proc = PunchyBassProcessor::new(params.clone(), 48_000);
+
+        for k in 0..4_800 {
+            let s = (2.0 * PI * 75.0 * k as f64 / 48_000.0).sin() as f32 * 0.4;
+            let _ = proc.process_stereo(s, s);
+        }
+        assert!(proc.is_active());
+
+        // Disable while continuous signal keeps flowing: wet ramp finishes in ~15 ms,
+        // after which processor must deactivate and return bit-exact bypass.
+        params.set_disabled();
+        for k in 4_800..12_000 {
+            let s = (2.0 * PI * 75.0 * k as f64 / 48_000.0).sin() as f32 * 0.4;
+            let _ = proc.process_stereo(s, s);
+        }
+        assert!(
+            !proc.is_active(),
+            "bass processor must deactivate after wet fade completes even under continuous input"
+        );
+        let (l, r) = proc.process_stereo(0.271_828, -0.314_159);
+        assert_eq!(l.to_bits(), 0.271_828_f32.to_bits());
+        assert_eq!(r.to_bits(), (-0.314_159_f32).to_bits());
     }
 }

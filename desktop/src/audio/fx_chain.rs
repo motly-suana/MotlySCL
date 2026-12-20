@@ -11,7 +11,7 @@
 use std::f64::consts::PI;
 use std::num::NonZero;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rodio::source::SeekError;
@@ -29,6 +29,11 @@ const NORMAL_CEILING: f32 = 0.96;
 const CROSSFADE_CEILING: f32 = 0.84;
 const HARD_CAP: f32 = 0.995;
 
+/// Per-source reverb buffer slot shared with `AudioEngine` strictly for off-thread
+/// drop ownership and instant memory reclamation when Space Reverb is disabled while paused.
+/// Audio threads ONLY touch it via non-blocking `try_lock()`, and only while `reverb_attached`.
+type ReverbSlot = Arc<Mutex<Option<Box<SpaceReverbState>>>>;
+
 /// Shared lock-free handles passed from `AudioEngine` into every `MasterFxSource` player.
 #[derive(Clone)]
 pub struct MasterFxHandles {
@@ -39,6 +44,8 @@ pub struct MasterFxHandles {
     pub reverb_needs_supply: Arc<AtomicBool>,
     pub crossfade_active: Arc<AtomicBool>,
     pub active_sample_rate: Arc<AtomicU32>,
+    pub prev_sample_rate: Arc<AtomicU32>,
+    live_reverb_slots: Arc<Mutex<Vec<ReverbSlot>>>,
 }
 
 impl Default for MasterFxHandles {
@@ -51,7 +58,63 @@ impl Default for MasterFxHandles {
             reverb_needs_supply: Arc::new(AtomicBool::new(false)),
             crossfade_active: Arc::new(AtomicBool::new(false)),
             active_sample_rate: Arc::new(AtomicU32::new(48_000)),
+            prev_sample_rate: Arc::new(AtomicU32::new(0)),
+            live_reverb_slots: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+}
+
+impl MasterFxHandles {
+    /// Returns the highest sample rate among currently live players so pre-allocated
+    /// reverb buffers satisfy both incoming and outgoing crossfade players even when
+    /// crossing between 44.1 kHz and 48 kHz tracks.
+    pub fn max_live_sample_rate(&self, crossfading: bool) -> u32 {
+        let cur = self.active_sample_rate.load(Ordering::Acquire).max(8_000);
+        if crossfading {
+            cur.max(self.prev_sample_rate.load(Ordering::Acquire))
+        } else {
+            cur
+        }
+    }
+
+    /// Off-thread: registers a freshly constructed `MasterFxSource`'s reverb slot and
+    /// drops any slots whose owning source was already dropped on the audio thread.
+    fn register_reverb_slot(&self, slot: ReverbSlot) {
+        if let Ok(mut slots) = self.live_reverb_slots.lock() {
+            slots.retain(|s| Arc::strong_count(s) > 1);
+            slots.push(slot);
+        }
+    }
+
+    /// Off-thread: drops reverb buffers belonging to sources already retired on the audio
+    /// thread (`Arc::strong_count == 1`). Returns how many dead slots were collected.
+    pub fn prune_dead_reverb_slots(&self) -> usize {
+        let mut dropped = 0usize;
+        if let Ok(mut slots) = self.live_reverb_slots.lock() {
+            let before = slots.len();
+            slots.retain(|s| Arc::strong_count(s) > 1);
+            dropped = before.saturating_sub(slots.len());
+        }
+        dropped
+    }
+
+    /// Off-thread: immediately frees attached reverb buffers on paused/idle players when
+    /// Space Reverb is turned Off (e.g. Ultra-Lite while paused). Uses non-blocking
+    /// `try_lock()` so a concurrently resuming audio thread is never stalled and instead
+    /// completes its normal smooth wet fade-out.
+    pub fn retire_paused_reverb_buffers(&self) -> usize {
+        let mut freed = 0usize;
+        if let Ok(mut slots) = self.live_reverb_slots.lock() {
+            slots.retain(|s| Arc::strong_count(s) > 1);
+            for slot in slots.iter() {
+                if let Ok(mut guard) = slot.try_lock() {
+                    if guard.take().is_some() {
+                        freed += 1;
+                    }
+                }
+            }
+        }
+        freed
     }
 }
 
@@ -176,7 +239,8 @@ pub struct MasterFxSource<S: Source> {
     loudness_enabled: bool,
     bass_enabled_hint: bool,
     bass: PunchyBassProcessor,
-    reverb: Option<Box<SpaceReverbState>>,
+    reverb_slot: ReverbSlot,
+    reverb_attached: bool,
     pending_reclaim: Option<Box<SpaceReverbState>>,
     reverb_seen_ver: u32,
     reverb_target: SpaceReverbConfig,
@@ -194,15 +258,16 @@ impl<S: Source> MasterFxSource<S> {
     pub fn new(inner: S, handles: MasterFxHandles) -> Self {
         let channels = inner.channels().get().max(1) as usize;
         let sample_rate = inner.sample_rate().get().max(8_000);
-        handles
+        let prev_sr = handles
             .active_sample_rate
-            .store(sample_rate, Ordering::Release);
+            .swap(sample_rate, Ordering::AcqRel);
+        handles.prev_sample_rate.store(prev_sr, Ordering::Release);
 
         let loudness_enabled = handles.loudness.is_enabled();
         let bass_enabled_hint = handles.bass_boost.is_active();
         let bass = PunchyBassProcessor::new(handles.bass_boost.clone(), sample_rate);
         let (reverb_seen_ver, reverb_target) = handles.space_reverb.read_snapshot();
-        let reverb = if reverb_target.is_effectively_active() {
+        let initial_reverb = if reverb_target.is_effectively_active() {
             let mut st = handles
                 .reverb_exchange
                 .try_take_for_rt(sample_rate)
@@ -212,6 +277,9 @@ impl<S: Source> MasterFxSource<S> {
         } else {
             None
         };
+        let reverb_attached = initial_reverb.is_some();
+        let reverb_slot = Arc::new(Mutex::new(initial_reverb));
+        handles.register_reverb_slot(Arc::clone(&reverb_slot));
 
         let mut limiter = StereoSoftLimiter::new(sample_rate);
         limiter.set_crossfade_headroom(handles.crossfade_active.load(Ordering::Acquire));
@@ -226,7 +294,8 @@ impl<S: Source> MasterFxSource<S> {
             loudness_enabled,
             bass_enabled_hint,
             bass,
-            reverb,
+            reverb_slot,
+            reverb_attached,
             pending_reclaim: None,
             reverb_seen_ver,
             reverb_target,
@@ -240,7 +309,12 @@ impl<S: Source> MasterFxSource<S> {
 
     #[cfg(test)]
     pub(crate) fn has_reverb_buffer(&self) -> bool {
-        self.reverb.is_some() || self.pending_reclaim.is_some()
+        let slot_has = self
+            .reverb_slot
+            .try_lock()
+            .map(|g| g.is_some())
+            .unwrap_or(self.reverb_attached);
+        slot_has || self.pending_reclaim.is_some()
     }
 
     fn flush_pending_reclaim(&mut self) {
@@ -267,24 +341,34 @@ impl<S: Source> MasterFxSource<S> {
         }
 
         let want_reverb = self.reverb_target.is_effectively_active();
-        if want_reverb && self.reverb.is_none() {
+        if want_reverb && !self.reverb_attached {
             // Reuse a recently-parked buffer if toggled back on quickly, else pull lock-free
             // from the off-thread supply queue (zero malloc on audio thread).
-            if let Some(mut recycled) = self.pending_reclaim.take() {
+            let candidate = if let Some(mut recycled) = self.pending_reclaim.take() {
                 recycled.clear();
                 recycled.prepare_fade_in(&self.reverb_target);
-                self.reverb = Some(recycled);
+                Some(recycled)
             } else if let Some(mut fresh) = self
                 .handles
                 .reverb_exchange
                 .try_take_for_rt(self.sample_rate)
             {
                 fresh.prepare_fade_in(&self.reverb_target);
-                self.reverb = Some(fresh);
+                Some(fresh)
             } else {
                 self.handles
                     .reverb_needs_supply
                     .store(true, Ordering::Release);
+                None
+            };
+
+            if let Some(buf) = candidate {
+                if let Ok(mut guard) = self.reverb_slot.try_lock() {
+                    *guard = Some(buf);
+                    self.reverb_attached = true;
+                } else {
+                    self.pending_reclaim = Some(buf);
+                }
             }
         }
 
@@ -292,7 +376,7 @@ impl<S: Source> MasterFxSource<S> {
     }
 
     #[inline]
-    fn process_stereo_frame(&mut self, in_l: f32, in_r: f32) -> (f32, f32) {
+    fn process_stereo_frame(&mut self, in_l: f32, in_r: f32, mono_agc: bool) -> (f32, f32) {
         if self.block_counter.is_multiple_of(BLOCK_FRAMES) {
             self.sync_block();
         }
@@ -301,14 +385,20 @@ impl<S: Source> MasterFxSource<S> {
         if !in_l.is_finite() || !in_r.is_finite() {
             self.bass.reset();
             self.limiter.reset();
-            if let Some(ref mut rev) = self.reverb {
-                rev.clear();
+            if self.reverb_attached {
+                if let Ok(mut guard) = self.reverb_slot.try_lock() {
+                    if let Some(ref mut rev) = *guard {
+                        rev.clear();
+                    } else {
+                        self.reverb_attached = false;
+                    }
+                }
             }
             return (0.0, 0.0);
         }
 
         let bass_might_run = self.bass.is_active() || self.bass_enabled_hint;
-        let any_fx = self.loudness_enabled || bass_might_run || self.reverb.is_some();
+        let any_fx = self.loudness_enabled || bass_might_run || self.reverb_attached;
 
         if !any_fx && self.fade_in_remaining == 0 {
             // Zero-cost bit-exact passthrough (0 B heap, 0 DSP math).
@@ -318,9 +408,16 @@ impl<S: Source> MasterFxSource<S> {
         let (mut l, mut r) = (in_l, in_r);
 
         // Stage 1: Smart Volume Normalization AGC (keeps Bass warmth & Reverb Duck consistent).
+        // For mono sources, advance AGC strictly once per input sample to match its 1-ch time constants.
         if self.loudness_enabled {
-            l = self.loudness_agc.process_sample(l);
-            r = self.loudness_agc.process_sample(r);
+            if mono_agc {
+                let s = self.loudness_agc.process_sample(l);
+                l = s;
+                r = s;
+            } else {
+                l = self.loudness_agc.process_sample(l);
+                r = self.loudness_agc.process_sample(r);
+            }
         }
 
         // Stage 2: Punchy Bass Boost (LR4 split + sub/kick/warmth/mono bass).
@@ -330,15 +427,28 @@ impl<S: Source> MasterFxSource<S> {
 
         // Stage 3: Space Reverb (8-line Hadamard FDN with lazy off-thread reclaim).
         let want_reverb = self.reverb_target.is_effectively_active();
-        if let Some(ref mut rev) = self.reverb {
-            let ((rl, rr), reclaim_now) =
-                rev.process_stereo(l, r, &self.reverb_target, want_reverb);
-            l = rl;
-            r = rr;
-            if reclaim_now {
-                if let Some(old) = self.reverb.take() {
-                    if let Err(parked) = self.handles.reverb_exchange.try_reclaim_from_rt(old) {
-                        self.pending_reclaim = Some(parked);
+        if self.reverb_attached {
+            if let Ok(mut guard) = self.reverb_slot.try_lock() {
+                if let Some(ref mut rev) = *guard {
+                    let ((rl, rr), reclaim_now) =
+                        rev.process_stereo(l, r, &self.reverb_target, want_reverb);
+                    l = rl;
+                    r = rr;
+                    if reclaim_now {
+                        if let Some(old) = guard.take() {
+                            if let Err(parked) =
+                                self.handles.reverb_exchange.try_reclaim_from_rt(old)
+                            {
+                                self.pending_reclaim = Some(parked);
+                            }
+                        }
+                        self.reverb_attached = false;
+                    }
+                } else {
+                    // Reverb buffer was retired off-thread while the player was paused.
+                    self.reverb_attached = false;
+                    if !self.loudness_enabled && !bass_might_run && self.fade_in_remaining == 0 {
+                        return (in_l, in_r);
                     }
                 }
             }
@@ -364,11 +474,18 @@ impl<S: Source> MasterFxSource<S> {
 
 impl<S: Source> Drop for MasterFxSource<S> {
     fn drop(&mut self) {
-        if let Some(rev) = self.reverb.take() {
-            let _ = self.handles.reverb_exchange.try_reclaim_from_rt(rev);
-        }
-        if let Some(rev) = self.pending_reclaim.take() {
-            let _ = self.handles.reverb_exchange.try_reclaim_from_rt(rev);
+        // `reverb_slot` is co-owned by `handles.live_reverb_slots` (`strong_count >= 2`),
+        // so dropping our Arc handle here only decrements an atomic refcount (0 RT `free()`).
+        // `AudioEngine` prunes dead slots off-thread in `service_fx_buffers()`.
+        if let Some(parked) = self.pending_reclaim.take() {
+            if let Err(still_parked) = self.handles.reverb_exchange.try_reclaim_from_rt(parked) {
+                // Park into our co-owned slot if empty so off-thread slot pruning drops it.
+                if let Ok(mut guard) = self.reverb_slot.try_lock() {
+                    if guard.is_none() {
+                        *guard = Some(still_parked);
+                    }
+                }
+            }
         }
     }
 }
@@ -384,12 +501,12 @@ impl<S: Source> Iterator for MasterFxSource<S> {
             }
             let in_l = self.inner.next()?;
             let in_r = self.inner.next().unwrap_or(in_l);
-            let (out_l, out_r) = self.process_stereo_frame(in_l, in_r);
+            let (out_l, out_r) = self.process_stereo_frame(in_l, in_r, false);
             self.pending_right = Some(out_r);
             Some(out_l)
         } else if self.channels == 1 {
             let s = self.inner.next()?;
-            let (out_l, _) = self.process_stereo_frame(s, s);
+            let (out_l, _) = self.process_stereo_frame(s, s, true);
             Some(out_l)
         } else {
             // Rare >2ch fallback: sanitize + optional loudness AGC without stereo assumptions.
@@ -432,8 +549,14 @@ impl<S: Source> Source for MasterFxSource<S> {
             self.pending_right = None;
             self.loudness_agc.reset();
             self.bass.reset();
-            if let Some(ref mut rev) = self.reverb {
-                rev.clear();
+            if self.reverb_attached {
+                if let Ok(mut guard) = self.reverb_slot.try_lock() {
+                    if let Some(ref mut rev) = *guard {
+                        rev.clear();
+                    } else {
+                        self.reverb_attached = false;
+                    }
+                }
             }
             self.limiter.reset();
             self.fade_in_remaining = self.fade_in_total;
@@ -582,5 +705,76 @@ mod tests {
             max_after_seek < 1e-4,
             "seek must flush stale reverb tail, got max={max_after_seek}"
         );
+    }
+
+    #[test]
+    fn mono_loudness_agc_advances_once_per_sample_like_single_channel_agc() {
+        let handles = MasterFxHandles::default();
+        handles.loudness.set_enabled(true);
+
+        // Quiet mono sine wave where AGC ramps gain upward over time.
+        let data: Vec<f32> = (0..8_000)
+            .map(|k| (TAU * 440.0 * k as f32 / 48_000.0).sin() * 0.05)
+            .collect();
+
+        let mut expected_agc = LoudnessAgc::new(48_000, 1);
+        let mut expected_lim = StereoSoftLimiter::new(48_000);
+        let expected: Vec<f32> = data
+            .iter()
+            .map(|&s| {
+                let n = expected_agc.process_sample(s);
+                expected_lim.process_stereo(n, n).0
+            })
+            .collect();
+
+        let src = MasterFxSource::new(SamplesBuffer::new(nz!(1), nz!(48_000), data), handles);
+        let actual: Vec<f32> = src.collect();
+        assert_eq!(actual.len(), expected.len());
+        for (idx, (a, e)) in actual.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (a - e).abs() < 1e-5,
+                "mono AGC diverged at sample {idx}: actual={a}, expected={e}"
+            );
+        }
+    }
+
+    #[test]
+    fn paused_retirement_and_drop_reclaim_buffers_off_thread() {
+        let handles = MasterFxHandles::default();
+        handles
+            .space_reverb
+            .set(&SpaceReverbPreset::Room.default_config());
+
+        // Crossfade 48 kHz -> 44.1 kHz tracks highest live rate for buffer supply.
+        let data_48 = vec![0.1_f32; 512];
+        let src_48 = MasterFxSource::new(
+            SamplesBuffer::new(nz!(2), nz!(48_000), data_48),
+            handles.clone(),
+        );
+        let data_44 = vec![0.1_f32; 512];
+        let mut src_44 = MasterFxSource::new(
+            SamplesBuffer::new(nz!(2), nz!(44_100), data_44),
+            handles.clone(),
+        );
+        assert_eq!(handles.max_live_sample_rate(true), 48_000);
+        assert_eq!(handles.max_live_sample_rate(false), 44_100);
+        assert!(src_48.has_reverb_buffer());
+        assert!(src_44.has_reverb_buffer());
+
+        // Disable while paused (never polling `next()`): off-thread retirement frees both buffers immediately.
+        handles.space_reverb.set_disabled();
+        assert_eq!(handles.retire_paused_reverb_buffers(), 2);
+        assert!(!src_48.has_reverb_buffer());
+        assert!(!src_44.has_reverb_buffer());
+
+        // Resuming after paused retirement returns bit-exact passthrough.
+        let s = src_44.next().unwrap();
+        assert_eq!(s.to_bits(), 0.1_f32.to_bits());
+
+        // Dropping sources leaves slot cleanup to off-thread `prune_dead_reverb_slots()`.
+        drop(src_48);
+        drop(src_44);
+        assert_eq!(handles.prune_dead_reverb_slots(), 2);
+        assert_eq!(handles.prune_dead_reverb_slots(), 0);
     }
 }
