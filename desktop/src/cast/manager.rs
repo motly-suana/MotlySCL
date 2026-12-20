@@ -474,10 +474,11 @@ impl CastManager {
             .ok()
             .flatten();
 
+            if !still_active() {
+                return;
+            }
+
             if let Some((cached_path, fmt, len, quality)) = cached_probe {
-                if !still_active() {
-                    return;
-                }
                 let rel_path = relay.set_entry(RelayEntry {
                     gen,
                     track_id: req.track_id,
@@ -730,7 +731,10 @@ impl CastManager {
                                     evict_cache.write_quality(dl_track_id, quality);
                                     evict_cache.enforce_limit(dl_limit, Some(dl_track_id));
                                 });
-                            } else {
+                            } else if should_remove_part_after_failed_publish(
+                                still_active(),
+                                cancel.load(Ordering::Acquire),
+                            ) {
                                 remove_part_with_retry(part_path).await;
                             }
                         } else if cancel.load(Ordering::Acquire) {
@@ -1531,6 +1535,10 @@ async fn run_dlna_session(
     }
 }
 
+fn should_remove_part_after_failed_publish(still_active: bool, cancelled: bool) -> bool {
+    cancelled || !still_active
+}
+
 async fn remove_part_with_retry(path: std::path::PathBuf) {
     for _ in 0..6 {
         match tokio::fs::remove_file(&path).await {
@@ -1588,5 +1596,13 @@ mod tests {
                 .abs()
                 < 0.001
         );
+    }
+
+    #[test]
+    fn failed_publish_keeps_part_readable_while_cast_track_is_still_active() {
+        assert!(!should_remove_part_after_failed_publish(true, false));
+        assert!(should_remove_part_after_failed_publish(false, false));
+        assert!(should_remove_part_after_failed_publish(true, true));
+        assert!(should_remove_part_after_failed_publish(false, true));
     }
 }

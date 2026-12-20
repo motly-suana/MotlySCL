@@ -55,7 +55,7 @@ use crate::api::made_for_you::DiscoverShelf;
 use crate::api::oauth_login::run_browser_oauth_flow;
 use crate::api::{SoundCloudClient, MOTLY_AUTH_API_HOST};
 use crate::artwork::{ArtworkCache, ArtworkPalette, THUMB_SIZE_GRID_PX, THUMB_SIZE_LIST_PX};
-use crate::audio::headless::compute_next_track_hint;
+use crate::audio::headless::{compute_next_track_hint, BgAction};
 use crate::audio::{
     list_output_devices, AudioEngine, EqParams, HeadlessController, MediaAction, MediaController,
     PlayTrackRequest,
@@ -1786,6 +1786,9 @@ impl NativeApp for MotlyApp {
     }
 
     fn on_hide_to_tray(&mut self, ctx: &egui::Context, _window: &Window) {
+        if forward_pending_tray_playback_actions(&self.tray_rx, &self.headless.tx) {
+            self.explicit_quit = true;
+        }
         let snap = self.audio.snapshot();
         if snap.has_track {
             self.persist_current_progress(
@@ -3769,6 +3772,35 @@ fn should_fetch_search_tab(active_query: &str, loaded_tab_query: &str) -> bool {
     !trimmed.is_empty() && trimmed != loaded_tab_query.trim()
 }
 
+/// Forwards any queued tray playback actions (`PlayPause`/`Next`/`Previous`) directly to
+/// `HeadlessController` when hiding to Tray arrives before the next UI redraw, so user
+/// tray clicks are executed immediately instead of sitting in `tray_rx` until next Show.
+/// Returns `true` if a `TrayAction::Quit` was observed while draining.
+fn forward_pending_tray_playback_actions(
+    tray_rx: &Receiver<TrayAction>,
+    headless_tx: &Sender<BgAction>,
+) -> bool {
+    let mut saw_quit = false;
+    while let Ok(action) = tray_rx.try_recv() {
+        match action {
+            TrayAction::PlayPause => {
+                let _ = headless_tx.send(BgAction::Toggle);
+            }
+            TrayAction::Next => {
+                let _ = headless_tx.send(BgAction::Next);
+            }
+            TrayAction::Previous => {
+                let _ = headless_tx.send(BgAction::Previous);
+            }
+            TrayAction::Quit => {
+                saw_quit = true;
+            }
+            TrayAction::ShowRequested => {}
+        }
+    }
+    saw_quit
+}
+
 #[derive(Debug, Clone, Copy)]
 struct FramePacingInput {
     window_focused: bool,
@@ -3970,5 +4002,27 @@ mod tests {
             synced_lyrics_active: false,
         });
         assert_eq!(plain_unfocused, Some(Duration::from_millis(1000)));
+    }
+
+    #[test]
+    fn hide_to_tray_forwards_queued_playback_actions_to_headless_and_tracks_quit() {
+        let (tray_tx, tray_rx) = crossbeam_channel::unbounded();
+        let (bg_tx, bg_rx) = crossbeam_channel::unbounded();
+
+        tray_tx.send(TrayAction::PlayPause).unwrap();
+        tray_tx.send(TrayAction::ShowRequested).unwrap();
+        tray_tx.send(TrayAction::Next).unwrap();
+        tray_tx.send(TrayAction::Previous).unwrap();
+
+        assert!(!forward_pending_tray_playback_actions(&tray_rx, &bg_tx));
+        assert!(matches!(bg_rx.try_recv(), Ok(BgAction::Toggle)));
+        assert!(matches!(bg_rx.try_recv(), Ok(BgAction::Next)));
+        assert!(matches!(bg_rx.try_recv(), Ok(BgAction::Previous)));
+        assert!(bg_rx.try_recv().is_err());
+        assert!(tray_rx.try_recv().is_err());
+
+        tray_tx.send(TrayAction::Quit).unwrap();
+        assert!(forward_pending_tray_playback_actions(&tray_rx, &bg_tx));
+        assert!(bg_rx.try_recv().is_err());
     }
 }

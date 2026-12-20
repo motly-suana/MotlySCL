@@ -479,6 +479,10 @@ pub struct AppConfig {
     pub web_discover_token: Option<String>,
     #[serde(skip)]
     persisted_secrets: Arc<Mutex<PersistedSecretsCache>>,
+    /// Set when `load_from` rejected an oversized/unreadable existing `config.json`
+    /// so later UI saves refuse to overwrite the original profile with defaults.
+    #[serde(skip)]
+    read_only_rejected_path: Option<PathBuf>,
     #[serde(default)]
     pub oauth_api_host: Option<String>,
     /// Optional user-configured self-hosted `motly-auth-api` HTTPS origin
@@ -724,6 +728,7 @@ impl Default for AppConfig {
             oauth_session_id: None,
             web_discover_token: None,
             persisted_secrets: Arc::new(Mutex::new(PersistedSecretsCache::default())),
+            read_only_rejected_path: None,
             oauth_api_host: None,
             custom_oauth_api_host: None,
             client_id: None,
@@ -1296,8 +1301,21 @@ impl AppConfig {
     }
 
     pub fn load_from(path: &Path) -> Self {
-        let Ok(raw) = read_file_to_string_bounded(path, MAX_SMALL_JSON_BYTES) else {
-            return Self::default();
+        let raw = match read_file_to_string_bounded(path, MAX_SMALL_JSON_BYTES) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                // Keep a recovery copy of an oversized or non-UTF-8 existing config and
+                // refuse to overwrite `path` with defaults on later saves.
+                let bad = path.with_extension("json.bad");
+                if !bad.exists() {
+                    let _ = copy_private_file_opts(path, &bad, false);
+                }
+                let mut fallback = Self::hydrate(Self::default(), path);
+                fallback.read_only_rejected_path = Some(path.to_path_buf());
+                return fallback;
+            }
+            Err(_) => return Self::default(),
         };
         // Strip a UTF-8 BOM: Notepad/manual edits add one and it made the
         // whole config parse-fail back to defaults.
@@ -1450,6 +1468,21 @@ impl AppConfig {
     }
 
     fn save_to_inner(&self, path: &Path, keep_backup: bool) -> Result<Option<String>, String> {
+        if self.read_only_rejected_path.as_deref() == Some(path) {
+            return Err(format!(
+                "Existing {} was rejected on load (exceeds {MAX_SMALL_JSON_BYTES}-byte safety cap or invalid UTF-8); preserving file without overwriting",
+                path.display()
+            ));
+        }
+        if let Some(existing_len) = fs::metadata(path)
+            .ok()
+            .map(|m| m.len())
+            .filter(|&len| len > MAX_SMALL_JSON_BYTES)
+        {
+            return Err(format!(
+                "Existing config.json ({existing_len} bytes) exceeds {MAX_SMALL_JSON_BYTES}-byte safety cap; preserving file without overwriting"
+            ));
+        }
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)
@@ -1493,6 +1526,12 @@ impl AppConfig {
 
         let json = serde_json::to_vec_pretty(&persisted)
             .map_err(|e| format!("Failed to serialize config: {e}"))?;
+        if (json.len() as u64) > MAX_SMALL_JSON_BYTES {
+            return Err(format!(
+                "Serialized config ({} bytes) exceeds {MAX_SMALL_JSON_BYTES}-byte safety cap",
+                json.len()
+            ));
+        }
 
         write_atomic_private(path, &json, keep_backup)?;
         if warnings.is_empty() {
@@ -2521,6 +2560,44 @@ mod tests {
         assert_eq!(read_file_to_string_bounded(&file, 10).unwrap(), "0123456789");
         let err = read_file_to_string_bounded(&file, 9).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_existing_config_is_backed_up_and_never_overwritten_with_defaults() {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "motly_oversized_cfg_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let bad_path = cfg_path.with_extension("json.bad");
+
+        let oversized_len = (MAX_SMALL_JSON_BYTES as usize) + 128;
+        let mut oversized_bytes = vec![b' '; oversized_len];
+        oversized_bytes[0] = b'{';
+        oversized_bytes[oversized_len - 1] = b'}';
+        fs::write(&cfg_path, &oversized_bytes).unwrap();
+
+        let mut loaded = AppConfig::load_from(&cfg_path);
+        assert!(
+            bad_path.exists(),
+            "oversized config.json must be backed up to config.json.bad"
+        );
+        assert_eq!(fs::metadata(&bad_path).unwrap().len(), oversized_len as u64);
+
+        // Routine UI save (e.g. dismissing changelog or changing volume) MUST refuse to
+        // overwrite the oversized config.json with defaults.
+        loaded.volume = 0.25;
+        assert!(loaded.save_to(&cfg_path).is_err());
+        assert_eq!(fs::metadata(&cfg_path).unwrap().len(), oversized_len as u64);
+
+        // Even a fresh AppConfig::default() must not clobber an existing oversized config.json.
+        assert!(AppConfig::default().save_to(&cfg_path).is_err());
+        assert_eq!(fs::metadata(&cfg_path).unwrap().len(), oversized_len as u64);
 
         let _ = fs::remove_dir_all(&dir);
     }
