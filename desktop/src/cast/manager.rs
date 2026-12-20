@@ -708,19 +708,23 @@ impl CastManager {
                                 if fin_cancel.load(Ordering::Acquire) {
                                     return None;
                                 }
-                                sink.finalize_to(&fin_path_clone).ok()?;
-                                let len = fs::metadata(&fin_path_clone).ok().map(|m| m.len());
-                                Some(len)
+                                sink.publish_to_keeping_part(&fin_path_clone).ok()
                             })
                             .await
                             .ok()
                             .flatten();
                             if let Some(final_len) = finalized {
-                                // Promote the relay entry immediately before running disk-cache
-                                // eviction so an active speaker GET/Range never hits a TOCTOU gap.
+                                // Publish the completed cache path to the relay BEFORE removing
+                                // `.part` or running cache eviction so speaker GET/Range requests
+                                // never see a missing-file window during finalization.
                                 if still_active() {
-                                    relay.promote_completed_path(gen, final_path, final_len);
+                                    relay.promote_completed_path(
+                                        gen,
+                                        final_path,
+                                        Some(final_len),
+                                    );
                                 }
+                                remove_part_with_retry(part_path).await;
                                 let evict_cache = dl_cache.clone();
                                 tokio::task::spawn_blocking(move || {
                                     evict_cache.write_quality(dl_track_id, quality);

@@ -828,4 +828,79 @@ mod tests {
             )));
         }
     }
+
+    #[tokio::test]
+    async fn relay_keeps_part_readable_through_publish_and_promotion_without_gap() {
+        use crate::api::stream::StreamSink as _;
+        use crate::audio::cache::DiskStreamSink;
+
+        let rt = tokio::runtime::Handle::current();
+        let server = CastRelayServer::start(&rt).expect("start relay");
+
+        let dir = std::env::temp_dir().join(format!("motly_relay_promote_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let part_path = dir.join("track_88.part");
+        let final_path = dir.join("track_88.audio");
+
+        let guard = register_live(88, part_path.clone());
+        let sink = DiskStreamSink::create(part_path.clone(), guard.live.clone()).expect("sink");
+
+        let mut payload = b"ID3".to_vec();
+        payload.extend((0..(16 * 1024 - 3)).map(|i| ((i * 7) % 251) as u8));
+        sink.on_start(payload.len() as u64);
+        sink.on_chunk(&payload).expect("write payload");
+        sink.flush_remaining().expect("flush");
+        guard.complete();
+
+        let rel_path = server.set_entry(RelayEntry {
+            gen: 21,
+            track_id: 88,
+            path: part_path.clone(),
+            live: Some(guard.live.clone()),
+            format: sniff_audio_format(&payload),
+            known_len: Some(payload.len() as u64),
+        });
+
+        // 1. Publish completed audio to `final_path` while keeping `.part` readable.
+        let published_len = sink
+            .publish_to_keeping_part(&final_path)
+            .expect("publish keeping part");
+        assert_eq!(published_len, payload.len() as u64);
+        assert!(part_path.exists(), ".part must stay readable until relay promotion");
+        assert!(final_path.exists(), "final cache file must already be published");
+
+        // 2. Speaker Range GET arriving BEFORE `promote_completed_path` still reads cleanly.
+        let url = format!("http://127.0.0.1:{}{}", server.port(), rel_path);
+        let client = reqwest::Client::new();
+        let pre_resp = client
+            .get(&url)
+            .header("Range", "bytes=0-1023")
+            .send()
+            .await
+            .expect("pre-promotion Range GET");
+        assert_eq!(pre_resp.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+        let pre_bytes = pre_resp.bytes().await.expect("pre-promotion bytes");
+        assert_eq!(&pre_bytes[..], &payload[..1024]);
+        assert!(server.first_fetch_seen());
+
+        // 3. Promote relay entry BEFORE removing `.part`, then verify post-removal Range GET.
+        server.promote_completed_path(21, final_path.clone(), Some(published_len));
+        drop(sink);
+        std::fs::remove_file(&part_path).expect("remove part after promotion");
+
+        let post_resp = client
+            .get(&url)
+            .header("Range", "bytes=4096-8191")
+            .send()
+            .await
+            .expect("post-promotion Range GET");
+        assert_eq!(post_resp.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+        let post_bytes = post_resp.bytes().await.expect("post-promotion bytes");
+        assert_eq!(&post_bytes[..], &payload[4096..8192]);
+        assert!(server.first_fetch_seen());
+
+        server.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

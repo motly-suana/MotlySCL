@@ -240,6 +240,7 @@ pub struct MotlyApp {
 
     playlists: Vec<Playlist>,
     imported_playlists: Vec<Playlist>,
+    imported_playlists_read_only: bool,
     selected_playlist_id: Option<u64>,
     pending_play_playlist_id: Option<u64>,
     pending_playlist_removed: Option<(u64, Vec<u64>)>,
@@ -402,7 +403,7 @@ impl MotlyApp {
         egui_ctx: &egui::Context,
         window: &Window,
         window_hidden: Arc<AtomicBool>,
-        wake_tray: Arc<dyn Fn() + Send + Sync>,
+        wake_tray: crate::platform::TrayWakeFn,
         sync_tray: crate::platform::TraySyncFn,
         rt: tokio::runtime::Handle,
         cfg_path: PathBuf,
@@ -582,7 +583,11 @@ impl MotlyApp {
         let initial_accent = resolve_accent(config.accent_mode, None);
         set_backdrop_effects_enabled(config.enable_backdrop_effects);
         glass_gl::set_shader_enabled(config.enable_liquid_glass_shader);
-        let imported_playlists = load_imported_playlists(&cfg_path);
+        let (imported_playlists, imported_playlists_read_only) =
+            match load_imported_playlists(&cfg_path) {
+                Ok(list) => (list, false),
+                Err(_) => (Vec::new(), true),
+            };
         let cached_library = if has_saved_token {
             load_library_cache(&cfg_path)
         } else {
@@ -715,6 +720,7 @@ impl MotlyApp {
             likes_error: None,
             playlists: initial_playlists,
             imported_playlists,
+            imported_playlists_read_only,
             selected_playlist_id: None,
             pending_play_playlist_id: None,
             pending_playlist_removed: None,
@@ -1768,9 +1774,7 @@ impl MotlyApp {
 
 impl NativeApp for MotlyApp {
     fn take_hide_request(&mut self) -> bool {
-        let ui_hide = std::mem::take(&mut self.hide_requested);
-        let tray_hide = self.tray.as_ref().is_some_and(|t| t.take_hide_requested());
-        ui_hide || tray_hide
+        std::mem::take(&mut self.hide_requested)
     }
 
     fn should_close_to_tray(&self) -> bool {
@@ -2849,20 +2853,30 @@ impl NativeApp for MotlyApp {
             }
         }
         if let Some(pid) = main_action.delete_imported_playlist {
-            self.imported_playlists.retain(|p| p.id != pid);
-            self.playlists.retain(|p| p.id != pid);
-            if self.selected_playlist_id == Some(pid) {
-                self.selected_playlist_id = None;
-            }
-            if let Err(e) = save_imported_playlists(&self.cfg_path, &self.imported_playlists) {
+            if self.imported_playlists_read_only {
                 let warn = format!(
-                    "{} ({e})",
+                    "{} (existing imported_playlists.json exceeds safety cap or could not be parsed; preserved on disk)",
                     tr(self.config.language).toast_import_save_failed
                 );
                 self.show_toast(ctx, ToastKind::Error, warn);
             } else {
-                let msg = tr(self.config.language).toast_playlist_deleted;
-                self.show_toast(ctx, ToastKind::Info, msg);
+                let prev_imported = self.imported_playlists.clone();
+                self.imported_playlists.retain(|p| p.id != pid);
+                if let Err(e) = save_imported_playlists(&self.cfg_path, &self.imported_playlists) {
+                    self.imported_playlists = prev_imported;
+                    let warn = format!(
+                        "{} ({e})",
+                        tr(self.config.language).toast_import_save_failed
+                    );
+                    self.show_toast(ctx, ToastKind::Error, warn);
+                } else {
+                    self.playlists.retain(|p| p.id != pid);
+                    if self.selected_playlist_id == Some(pid) {
+                        self.selected_playlist_id = None;
+                    }
+                    let msg = tr(self.config.language).toast_playlist_deleted;
+                    self.show_toast(ctx, ToastKind::Info, msg);
+                }
             }
         }
         if main_action.close_playlist {

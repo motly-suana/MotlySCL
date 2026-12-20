@@ -1370,6 +1370,13 @@ impl AudioEngine {
                 }
             }
 
+            // Recheck generation after any async output-init or cache-cleanup `.await`
+            // so an obsolete request never enters the streaming pipeline and clobbers a
+            // newer request's live registry entry.
+            if engine.load_gen.load(Ordering::Acquire) != generation {
+                return;
+            }
+
             // 2. Streaming download from `clean_start` with disk caching.
             engine
                 .stream_from_offset_pipeline(
@@ -1570,6 +1577,9 @@ impl AudioEngine {
         start_paused: bool,
         generation: u64,
     ) {
+        if self.load_gen.load(Ordering::Acquire) != generation {
+            return;
+        }
         let seeking_mid = start_offset_secs > 0.5;
         let part_path = if seeking_mid {
             self.cache.seek_part_path(track_id, generation)

@@ -47,18 +47,55 @@ use winit::platform::wayland::WindowAttributesExtWayland;
 #[cfg(target_os = "linux")]
 use winit::platform::x11::WindowAttributesExtX11;
 
+use crate::platform::tray::{TrayWakeFn, TrayWakeIntent};
 #[cfg(target_os = "windows")]
 use crate::platform::win_frameless;
 
 #[derive(Debug, Clone)]
 pub enum RunnerEvent {
     RequestRepaint(Instant),
-    WakeFromTray,
+    WakeFromTray(TrayWakeIntent),
     SyncTray {
         track: Option<(String, String)>,
         playing: bool,
     },
     ScheduleHiddenTrim(Duration),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrayWakeOutcome {
+    Quit,
+    HideToTray,
+    ShowWindow,
+    PumpVisibleUi,
+    Ignore,
+}
+
+fn classify_tray_wake(
+    intent: TrayWakeIntent,
+    explicit_quit: bool,
+    currently_hidden: bool,
+) -> TrayWakeOutcome {
+    if explicit_quit {
+        return TrayWakeOutcome::Quit;
+    }
+    match intent {
+        TrayWakeIntent::Hide => {
+            if currently_hidden {
+                TrayWakeOutcome::Ignore
+            } else {
+                TrayWakeOutcome::HideToTray
+            }
+        }
+        TrayWakeIntent::Show => TrayWakeOutcome::ShowWindow,
+        TrayWakeIntent::Action => {
+            if currently_hidden {
+                TrayWakeOutcome::Ignore
+            } else {
+                TrayWakeOutcome::PumpVisibleUi
+            }
+        }
+    }
 }
 
 pub struct NativeWindowConfig {
@@ -110,9 +147,8 @@ pub trait NativeApp {
 pub type TraySyncFn = Arc<dyn Fn(Option<(String, String)>, bool) + Send + Sync>;
 pub type HiddenTrimFn = Arc<dyn Fn(Duration) + Send + Sync>;
 
-pub type AppFactory = Box<
-    dyn FnOnce(&egui::Context, &Window, Arc<dyn Fn() + Send + Sync>, TraySyncFn) -> Box<dyn NativeApp>,
->;
+pub type AppFactory =
+    Box<dyn FnOnce(&egui::Context, &Window, TrayWakeFn, TraySyncFn) -> Box<dyn NativeApp>>;
 
 // Drop order matters: GL context & surface MUST be destroyed BEFORE the native Window!
 struct GlState {
@@ -1228,8 +1264,8 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
         });
 
         let tray_proxy = self.proxy.clone();
-        let wake_tray: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            let _ = tray_proxy.send_event(RunnerEvent::WakeFromTray);
+        let wake_tray: TrayWakeFn = Arc::new(move |intent| {
+            let _ = tray_proxy.send_event(RunnerEvent::WakeFromTray(intent));
         });
         let sync_proxy = self.proxy.clone();
         let sync_tray: TraySyncFn = Arc::new(move |track, playing| {
@@ -1364,17 +1400,31 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
                     _ => {}
                 }
             }
-            RunnerEvent::WakeFromTray => {
-                if st.app.explicit_quit_requested() {
-                    Self::shutdown_once(st);
-                    event_loop.exit();
-                    return;
+            RunnerEvent::WakeFromTray(intent) => {
+                let currently_hidden = self.window_hidden.load(Ordering::Acquire);
+                match classify_tray_wake(intent, st.app.explicit_quit_requested(), currently_hidden)
+                {
+                    TrayWakeOutcome::Quit => {
+                        Self::shutdown_once(st);
+                        event_loop.exit();
+                    }
+                    TrayWakeOutcome::HideToTray => {
+                        Self::enter_tray_mode(st, &self.window_hidden, event_loop);
+                    }
+                    TrayWakeOutcome::ShowWindow => {
+                        Self::activate_and_focus_window(st, &self.window_hidden);
+                    }
+                    TrayWakeOutcome::PumpVisibleUi => {
+                        let now = Instant::now();
+                        st.next_repaint = Some(now);
+                        if !Self::is_gpu_occluded(st) && !is_redraw_pending(st.redraw_queued_at, now)
+                        {
+                            st.redraw_queued_at = Some(now);
+                            st.gl_state.window.request_redraw();
+                        }
+                    }
+                    TrayWakeOutcome::Ignore => {}
                 }
-                if st.app.take_hide_request() {
-                    Self::enter_tray_mode(st, &self.window_hidden, event_loop);
-                    return;
-                }
-                Self::activate_and_focus_window(st, &self.window_hidden);
             }
             RunnerEvent::SyncTray { track, playing } => {
                 let meta = track.as_ref().map(|(t, a)| (t.as_str(), a.as_str()));
@@ -1686,7 +1736,7 @@ pub fn run_native_app(
     if let Some(slot) = activate_slot {
         let act_proxy = proxy.clone();
         slot.attach(Arc::new(move || {
-            let _ = act_proxy.send_event(RunnerEvent::WakeFromTray);
+            let _ = act_proxy.send_event(RunnerEvent::WakeFromTray(TrayWakeIntent::Show));
         }));
     }
 
@@ -1842,5 +1892,55 @@ mod tests {
         // Waking window clears all pending hidden deadlines immediately.
         sched.clear();
         assert_eq!(sched.next_deadline(), None);
+    }
+
+    #[test]
+    fn tray_wake_intent_preserves_hide_show_and_action_across_queued_events() {
+        // Two queued Hide events while visible: first hides, second is ignored (never restores!).
+        assert_eq!(
+            classify_tray_wake(TrayWakeIntent::Hide, false, false),
+            TrayWakeOutcome::HideToTray
+        );
+        assert_eq!(
+            classify_tray_wake(TrayWakeIntent::Hide, false, true),
+            TrayWakeOutcome::Ignore
+        );
+
+        // Action (e.g. PlayPause while visible) followed by Hide: Action pumps UI without
+        // stealing Hide intent, then Hide transitions cleanly to Tray.
+        assert_eq!(
+            classify_tray_wake(TrayWakeIntent::Action, false, false),
+            TrayWakeOutcome::PumpVisibleUi
+        );
+        assert_eq!(
+            classify_tray_wake(TrayWakeIntent::Hide, false, false),
+            TrayWakeOutcome::HideToTray
+        );
+
+        // Stale Action arriving after window is already hidden never flashes/restores window.
+        assert_eq!(
+            classify_tray_wake(TrayWakeIntent::Action, false, true),
+            TrayWakeOutcome::Ignore
+        );
+
+        // Explicit Show always restores/focuses.
+        assert_eq!(
+            classify_tray_wake(TrayWakeIntent::Show, false, true),
+            TrayWakeOutcome::ShowWindow
+        );
+        assert_eq!(
+            classify_tray_wake(TrayWakeIntent::Show, false, false),
+            TrayWakeOutcome::ShowWindow
+        );
+
+        // Explicit quit always wins regardless of intent or hidden state.
+        assert_eq!(
+            classify_tray_wake(TrayWakeIntent::Action, true, true),
+            TrayWakeOutcome::Quit
+        );
+        assert_eq!(
+            classify_tray_wake(TrayWakeIntent::Hide, true, false),
+            TrayWakeOutcome::Quit
+        );
     }
 }
