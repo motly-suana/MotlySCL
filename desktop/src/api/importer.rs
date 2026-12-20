@@ -79,14 +79,14 @@ pub fn save_imported_playlists(cfg_path: &Path, playlists: &[Playlist]) -> Resul
             MAX_IMPORTED_PLAYLISTS_BYTES
         ));
     }
-    if let Ok(meta) = std::fs::metadata(&path) {
-        if meta.len() > MAX_IMPORTED_PLAYLISTS_BYTES {
-            return Err(format!(
-                "Existing imported_playlists.json ({} bytes) exceeds {}-byte safety cap; preserving file without overwriting",
-                meta.len(),
-                MAX_IMPORTED_PLAYLISTS_BYTES
-            ));
-        }
+    if let Some(existing_len) = std::fs::metadata(&path)
+        .ok()
+        .map(|m| m.len())
+        .filter(|&len| len > MAX_IMPORTED_PLAYLISTS_BYTES)
+    {
+        return Err(format!(
+            "Existing imported_playlists.json ({existing_len} bytes) exceeds {MAX_IMPORTED_PLAYLISTS_BYTES}-byte safety cap; preserving file without overwriting"
+        ));
     }
     write_atomic_private(&path, &json, true)
 }

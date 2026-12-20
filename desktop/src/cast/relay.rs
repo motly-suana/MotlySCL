@@ -844,7 +844,8 @@ mod tests {
         let final_path = dir.join("track_88.audio");
 
         let guard = register_live(88, part_path.clone());
-        let sink = DiskStreamSink::create(part_path.clone(), guard.live.clone()).expect("sink");
+        let live = guard.live.clone();
+        let sink = DiskStreamSink::create(part_path.clone(), live.clone()).expect("sink");
 
         let mut payload = b"ID3".to_vec();
         payload.extend((0..(16 * 1024 - 3)).map(|i| ((i * 7) % 251) as u8));
@@ -857,7 +858,7 @@ mod tests {
             gen: 21,
             track_id: 88,
             path: part_path.clone(),
-            live: Some(guard.live.clone()),
+            live: Some(live),
             format: sniff_audio_format(&payload),
             known_len: Some(payload.len() as u64),
         });
