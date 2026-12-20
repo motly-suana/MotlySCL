@@ -719,6 +719,7 @@ impl AllpassLine {
         d - v * g
     }
 
+    #[cfg(test)]
     fn bytes(&self) -> usize {
         self.buf.capacity() * std::mem::size_of::<f32>()
     }
@@ -781,6 +782,7 @@ impl DelayLine {
         a + (b - a) * frac
     }
 
+    #[cfg(test)]
     fn bytes(&self) -> usize {
         self.buf.capacity() * std::mem::size_of::<f32>()
     }
