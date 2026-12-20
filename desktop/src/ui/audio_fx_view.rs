@@ -235,56 +235,120 @@ fn fx_labels(lang: Language) -> AudioFxLabels {
     }
 }
 
-/// Shared slider row keeping settings UI concise and visually uniform across all DSP controls.
-/// Returns `(changed_live, commit_to_disk)`.
-#[allow(clippy::too_many_arguments)]
-fn fx_slider_row(
-    ui: &mut Ui,
-    label: &str,
-    value_text: String,
-    value: &mut f32,
+#[derive(Clone, Copy)]
+enum SliderUnit {
+    Percent,
+    PercentNonZero,
+    Hz,
+    HzDec2,
+    KHz,
+    Secs,
+    Ms,
+    Mult,
+}
+
+impl SliderUnit {
+    fn format(self, v: f32) -> String {
+        match self {
+            Self::Percent | Self::PercentNonZero => format!("{:.0}%", v * 100.0),
+            Self::Hz => format!("{v:.0} Hz"),
+            Self::HzDec2 => format!("{v:.2} Hz"),
+            Self::KHz => format!("{:.1} kHz", v / 1000.0),
+            Self::Secs => format!("{v:.1} s"),
+            Self::Ms => format!("{v:.0} ms"),
+            Self::Mult => format!("{v:.2}×"),
+        }
+    }
+
+    fn is_highlighted(self, active: bool, v: f32) -> bool {
+        if !active {
+            return false;
+        }
+        match self {
+            Self::PercentNonZero => v > 0.005,
+            _ => true,
+        }
+    }
+}
+
+struct FxSlider<'a> {
+    label: &'static str,
+    value: &'a mut f32,
     range: RangeInclusive<f32>,
     step: f64,
-    active_tint: bool,
+    unit: SliderUnit,
+}
+
+/// Shared slider row keeping settings UI concise, borrow-safe, and free of repetition.
+fn render_fx_sliders<'a>(
+    ui: &mut Ui,
+    sliders: impl IntoIterator<Item = FxSlider<'a>>,
+    active: bool,
     accent: Color32,
-) -> (bool, bool) {
-    ui.horizontal(|ui| {
-        ui.label(
-            egui::RichText::new(label)
-                .font(regular(12.5))
-                .color(ui_text_primary()),
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    live: &mut bool,
+    commit: &mut bool,
+) {
+    for spec in sliders {
+        let val_snapshot = *spec.value;
+        let value_text = spec.unit.format(val_snapshot);
+        let highlighted = spec.unit.is_highlighted(active, val_snapshot);
+        ui.horizontal(|ui| {
             ui.label(
-                egui::RichText::new(value_text)
-                    .font(semibold(12.0))
-                    .color(if active_tint {
-                        accent
-                    } else {
-                        ui_text_secondary()
-                    }),
+                egui::RichText::new(spec.label)
+                    .font(regular(12.5))
+                    .color(ui_text_primary()),
             );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    egui::RichText::new(value_text)
+                        .font(semibold(12.0))
+                        .color(if highlighted {
+                            accent
+                        } else {
+                            ui_text_secondary()
+                        }),
+                );
+            });
         });
-    });
-    ui.style_mut().spacing.slider_width = (ui.available_width() - 8.0).max(160.0);
-    let resp = ui.add(
-        egui::Slider::new(value, range)
-            .step_by(step)
-            .show_value(false),
-    );
-    let changed = resp.changed();
-    let commit = resp.drag_stopped() || (changed && !resp.dragged());
-    ui.add_space(4.0);
-    (changed, commit)
+        ui.style_mut().spacing.slider_width = (ui.available_width() - 8.0).max(160.0);
+        let resp = ui.add(
+            egui::Slider::new(spec.value, spec.range)
+                .step_by(spec.step)
+                .show_value(false),
+        );
+        if resp.changed() {
+            *live = true;
+        }
+        if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
+            *commit = true;
+        }
+        ui.add_space(4.0);
+    }
+}
+
+fn slider<'a>(
+    label: &'static str,
+    value: &'a mut f32,
+    range: RangeInclusive<f32>,
+    step: f64,
+    unit: SliderUnit,
+) -> FxSlider<'a> {
+    FxSlider {
+        label,
+        value,
+        range,
+        step,
+        unit,
+    }
 }
 
 fn collapsible_advanced_toggle(
     ui: &mut Ui,
-    id_salt: &str,
+    state_key: &str,
     labels: &AudioFxLabels,
     accent: Color32,
 ) -> bool {
-    let id = Id::new(id_salt);
+    let id = Id::new(state_key);
     let mut open = ui
         .ctx()
         .data(|d| d.get_temp::<bool>(id))
@@ -344,78 +408,45 @@ pub fn render_bass_boost_card(
         let mut live = false;
         let mut commit = false;
 
-        let (c, k) = fx_slider_row(
+        let bb = &mut config.bass_boost;
+        render_fx_sliders(
             ui,
-            l.bass_intensity,
-            format!("{:.0}%", config.bass_boost.intensity * 100.0),
-            &mut config.bass_boost.intensity,
-            0.0..=1.0,
-            0.01,
-            active && config.bass_boost.intensity > 0.005,
+            [
+                slider(l.bass_intensity, &mut bb.intensity, 0.0..=1.0, 0.01, SliderUnit::PercentNonZero),
+                slider(l.bass_punch, &mut bb.punch, 0.0..=1.0, 0.01, SliderUnit::PercentNonZero),
+            ],
+            active,
             accent,
+            &mut live,
+            &mut commit,
         );
-        live |= c;
-        commit |= k;
-
-        let (c, k) = fx_slider_row(
-            ui,
-            l.bass_punch,
-            format!("{:.0}%", config.bass_boost.punch * 100.0),
-            &mut config.bass_boost.punch,
-            0.0..=1.0,
-            0.01,
-            active && config.bass_boost.punch > 0.005,
-            accent,
-        );
-        live |= c;
-        commit |= k;
 
         ui.add_space(4.0);
         if collapsible_advanced_toggle(ui, "motly_fx_bass_adv", &l, accent) {
             ui.add_space(8.0);
-            let (c, k) = fx_slider_row(
+            render_fx_sliders(
                 ui,
-                l.bass_freq,
-                format!("{:.0} Hz", config.bass_boost.freq_hz),
-                &mut config.bass_boost.freq_hz,
-                BASS_FREQ_MIN_HZ..=BASS_FREQ_MAX_HZ,
-                1.0,
+                [
+                    slider(
+                        l.bass_freq,
+                        &mut bb.freq_hz,
+                        BASS_FREQ_MIN_HZ..=BASS_FREQ_MAX_HZ,
+                        1.0,
+                        SliderUnit::Hz,
+                    ),
+                    slider(l.bass_warmth, &mut bb.warmth, 0.0..=1.0, 0.01, SliderUnit::PercentNonZero),
+                    slider(l.bass_mono, &mut bb.mono_bass, 0.0..=1.0, 0.01, SliderUnit::PercentNonZero),
+                ],
                 active,
                 accent,
+                &mut live,
+                &mut commit,
             );
-            live |= c;
-            commit |= k;
-
-            let (c, k) = fx_slider_row(
-                ui,
-                l.bass_warmth,
-                format!("{:.0}%", config.bass_boost.warmth * 100.0),
-                &mut config.bass_boost.warmth,
-                0.0..=1.0,
-                0.01,
-                active && config.bass_boost.warmth > 0.005,
-                accent,
-            );
-            live |= c;
-            commit |= k;
-
-            let (c, k) = fx_slider_row(
-                ui,
-                l.bass_mono,
-                format!("{:.0}%", config.bass_boost.mono_bass * 100.0),
-                &mut config.bass_boost.mono_bass,
-                0.0..=1.0,
-                0.01,
-                active && config.bass_boost.mono_bass > 0.005,
-                accent,
-            );
-            live |= c;
-            commit |= k;
         }
 
         if live {
-            if !config.bass_boost.enabled && config.bass_boost.intensity > 0.01 {
-                config.bass_boost.enabled = true;
+            if !bb.enabled && bb.intensity > 0.01 {
+                bb.enabled = true;
             }
             action.bass_boost_changed = true;
         }
@@ -482,195 +513,48 @@ pub fn render_space_reverb_card(
         let mut live = false;
         let mut commit = false;
 
-        let (c, k) = fx_slider_row(
+        let rv = &mut config.space_reverb;
+        render_fx_sliders(
             ui,
-            l.reverb_mix,
-            format!("{:.0}%", config.space_reverb.mix * 100.0),
-            &mut config.space_reverb.mix,
-            0.0..=1.0,
-            0.01,
-            active && config.space_reverb.mix > 0.005,
-            accent,
-        );
-        live |= c;
-        commit |= k;
-
-        let (c, k) = fx_slider_row(
-            ui,
-            l.reverb_decay,
-            format!("{:.1} s", config.space_reverb.decay_secs),
-            &mut config.space_reverb.decay_secs,
-            0.2..=20.0,
-            0.1,
+            [
+                slider(l.reverb_mix, &mut rv.mix, 0.0..=1.0, 0.01, SliderUnit::PercentNonZero),
+                slider(l.reverb_decay, &mut rv.decay_secs, 0.2..=20.0, 0.1, SliderUnit::Secs),
+                slider(l.reverb_size, &mut rv.size, 0.4..=2.0, 0.02, SliderUnit::Percent),
+                slider(l.reverb_duck, &mut rv.duck, 0.0..=1.0, 0.01, SliderUnit::PercentNonZero),
+            ],
             active,
             accent,
+            &mut live,
+            &mut commit,
         );
-        live |= c;
-        commit |= k;
-
-        let (c, k) = fx_slider_row(
-            ui,
-            l.reverb_size,
-            format!("{:.0}%", config.space_reverb.size * 100.0),
-            &mut config.space_reverb.size,
-            0.4..=2.0,
-            0.02,
-            active,
-            accent,
-        );
-        live |= c;
-        commit |= k;
-
-        let (c, k) = fx_slider_row(
-            ui,
-            l.reverb_duck,
-            format!("{:.0}%", config.space_reverb.duck * 100.0),
-            &mut config.space_reverb.duck,
-            0.0..=1.0,
-            0.01,
-            active && config.space_reverb.duck > 0.005,
-            accent,
-        );
-        live |= c;
-        commit |= k;
 
         ui.add_space(4.0);
         if collapsible_advanced_toggle(ui, "motly_fx_reverb_adv", &l, accent) {
             card_divider(ui);
-            let (c, k) = fx_slider_row(
+            render_fx_sliders(
                 ui,
-                l.reverb_predelay,
-                format!("{:.0} ms", config.space_reverb.pre_delay_ms),
-                &mut config.space_reverb.pre_delay_ms,
-                0.0..=250.0,
-                1.0,
+                [
+                    slider(l.reverb_predelay, &mut rv.pre_delay_ms, 0.0..=250.0, 1.0, SliderUnit::Ms),
+                    slider(l.reverb_er, &mut rv.er_level, 0.0..=1.0, 0.01, SliderUnit::Percent),
+                    slider(l.reverb_diffusion, &mut rv.diffusion, 0.0..=1.0, 0.01, SliderUnit::Percent),
+                    slider(l.reverb_bass_decay, &mut rv.bass_decay, 0.2..=2.0, 0.05, SliderUnit::Mult),
+                    slider(l.reverb_treble_decay, &mut rv.treble_decay, 0.2..=2.0, 0.05, SliderUnit::Mult),
+                    slider(l.reverb_low_cut, &mut rv.low_cut_hz, 20.0..=500.0, 5.0, SliderUnit::Hz),
+                    slider(l.reverb_high_cut, &mut rv.high_cut_hz, 1_500.0..=18_000.0, 100.0, SliderUnit::KHz),
+                    slider(l.reverb_mod_rate, &mut rv.mod_rate_hz, 0.05..=2.0, 0.05, SliderUnit::HzDec2),
+                    slider(l.reverb_mod_depth, &mut rv.mod_depth, 0.0..=1.0, 0.01, SliderUnit::Percent),
+                    slider(l.reverb_width, &mut rv.stereo_width, 0.0..=1.5, 0.02, SliderUnit::Percent),
+                ],
                 active,
                 accent,
+                &mut live,
+                &mut commit,
             );
-            live |= c;
-            commit |= k;
-
-            let (c, k) = fx_slider_row(
-                ui,
-                l.reverb_er,
-                format!("{:.0}%", config.space_reverb.er_level * 100.0),
-                &mut config.space_reverb.er_level,
-                0.0..=1.0,
-                0.01,
-                active,
-                accent,
-            );
-            live |= c;
-            commit |= k;
-
-            let (c, k) = fx_slider_row(
-                ui,
-                l.reverb_diffusion,
-                format!("{:.0}%", config.space_reverb.diffusion * 100.0),
-                &mut config.space_reverb.diffusion,
-                0.0..=1.0,
-                0.01,
-                active,
-                accent,
-            );
-            live |= c;
-            commit |= k;
-
-            let (c, k) = fx_slider_row(
-                ui,
-                l.reverb_bass_decay,
-                format!("{:.2}×", config.space_reverb.bass_decay),
-                &mut config.space_reverb.bass_decay,
-                0.2..=2.0,
-                0.05,
-                active,
-                accent,
-            );
-            live |= c;
-            commit |= k;
-
-            let (c, k) = fx_slider_row(
-                ui,
-                l.reverb_treble_decay,
-                format!("{:.2}×", config.space_reverb.treble_decay),
-                &mut config.space_reverb.treble_decay,
-                0.2..=2.0,
-                0.05,
-                active,
-                accent,
-            );
-            live |= c;
-            commit |= k;
-
-            let (c, k) = fx_slider_row(
-                ui,
-                l.reverb_low_cut,
-                format!("{:.0} Hz", config.space_reverb.low_cut_hz),
-                &mut config.space_reverb.low_cut_hz,
-                20.0..=500.0,
-                5.0,
-                active,
-                accent,
-            );
-            live |= c;
-            commit |= k;
-
-            let (c, k) = fx_slider_row(
-                ui,
-                l.reverb_high_cut,
-                format!("{:.1} kHz", config.space_reverb.high_cut_hz / 1000.0),
-                &mut config.space_reverb.high_cut_hz,
-                1_500.0..=18_000.0,
-                100.0,
-                active,
-                accent,
-            );
-            live |= c;
-            commit |= k;
-
-            let (c, k) = fx_slider_row(
-                ui,
-                l.reverb_mod_rate,
-                format!("{:.2} Hz", config.space_reverb.mod_rate_hz),
-                &mut config.space_reverb.mod_rate_hz,
-                0.05..=2.0,
-                0.05,
-                active,
-                accent,
-            );
-            live |= c;
-            commit |= k;
-
-            let (c, k) = fx_slider_row(
-                ui,
-                l.reverb_mod_depth,
-                format!("{:.0}%", config.space_reverb.mod_depth * 100.0),
-                &mut config.space_reverb.mod_depth,
-                0.0..=1.0,
-                0.01,
-                active,
-                accent,
-            );
-            live |= c;
-            commit |= k;
-
-            let (c, k) = fx_slider_row(
-                ui,
-                l.reverb_width,
-                format!("{:.0}%", config.space_reverb.stereo_width * 100.0),
-                &mut config.space_reverb.stereo_width,
-                0.0..=1.5,
-                0.02,
-                active,
-                accent,
-            );
-            live |= c;
-            commit |= k;
         }
 
         if live {
-            if !config.space_reverb.enabled && config.space_reverb.mix > 0.01 {
-                config.space_reverb.enabled = true;
+            if !rv.enabled && rv.mix > 0.01 {
+                rv.enabled = true;
             }
             action.space_reverb_changed = true;
         }
@@ -678,7 +562,7 @@ pub fn render_space_reverb_card(
             action.config_changed = true;
         }
 
-        if !config.space_reverb.enabled {
+        if !rv.enabled {
             ui.add_space(2.0);
             let hint = match lang {
                 Language::Vietnamese => "Khi tắt: 0 B RAM buffer · 0% CPU.",

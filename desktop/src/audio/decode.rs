@@ -543,7 +543,7 @@ mod tests {
         let mixer = test_mixer();
         let eq = Arc::new(EqParams::default());
         let tp = Arc::new(TimePitchParams::default());
-        let loud = Arc::new(LoudnessParams::default());
+        let loud = MasterFxHandles::default();
         let res = create_player_from_reader(
             Cursor::new(ftyp),
             0,
@@ -569,7 +569,7 @@ mod tests {
         let mixer = test_mixer();
         let eq = Arc::new(EqParams::default());
         let tp = Arc::new(TimePitchParams::default());
-        let loud = Arc::new(LoudnessParams::default());
+        let loud = MasterFxHandles::default();
         let junk = vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01, 0x02, 0x03];
         let res = create_player_from_reader(
             Cursor::new(junk),
@@ -600,7 +600,7 @@ mod tests {
         let mixer = test_mixer();
         let eq = Arc::new(EqParams::default());
         let tp = Arc::new(TimePitchParams::default());
-        let loud = Arc::new(LoudnessParams::default());
+        let loud = MasterFxHandles::default();
         let len = mp3.len() as u64;
         let (player, dur, applied_seek) = create_player_from_reader(
             Cursor::new(mp3),
@@ -633,7 +633,7 @@ mod tests {
         let mixer = test_mixer();
         let eq = Arc::new(EqParams::default());
         let tp = Arc::new(TimePitchParams::default());
-        let loud = Arc::new(LoudnessParams::default());
+        let loud = MasterFxHandles::default();
         let (player, _dur, applied_seek) = create_player_from_reader(
             Cursor::new(mp3),
             0,

@@ -31,7 +31,6 @@
 use std::f32::consts::{FRAC_PI_2, TAU};
 use std::f64::consts::{PI, SQRT_2};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
 
 use crossbeam_channel::{bounded, Receiver, Sender};
 use serde::{Deserialize, Serialize};
