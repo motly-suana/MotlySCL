@@ -119,7 +119,7 @@ impl MotlyApp {
                 &bg_painter,
                 screen,
                 palette,
-                self.bg_time,
+                ambient_motion_time,
                 dt,
                 now,
                 animated,

@@ -172,8 +172,10 @@ impl DynamicBackdrop {
             || (self.needs_upload && (now - self.last_upload_time >= 0.030))
             || due_anim
         {
-            let t = if animated { motion_time as f32 } else { 0.0 };
-            self.rasterize(t, brightness, boost, light_k);
+            // `motion_time` carries the exact phase (retained frozen clock when paused on
+            // animated styles, `0.0` on static styles), decoupled from `animated` scheduling
+            // so pausing during a palette crossfade never jumps the phase back to 0.
+            self.rasterize(motion_time as f32, brightness, boost, light_k);
             let img = ColorImage::new([TEX_W, TEX_H], self.pixels.clone());
             match self.tex.as_mut() {
                 Some(handle) => handle.set(img, TextureOptions::LINEAR),
@@ -328,5 +330,66 @@ mod tests {
 
         bd.release_texture();
         assert_eq!(bd.pixels.capacity(), 0);
+    }
+
+    #[test]
+    fn dynamic_backdrop_preserves_motion_phase_when_paused_during_crossfade() {
+        let ctx = Context::default();
+        let mut bd = DynamicBackdrop::new();
+        let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(640.0, 480.0));
+        let pal_a = ArtworkPalette {
+            dominant: Color32::from_rgb(220, 60, 40),
+            secondary: Color32::from_rgb(40, 140, 230),
+            tertiary: Color32::from_rgb(160, 70, 220),
+        };
+        let pal_b = ArtworkPalette {
+            dominant: Color32::from_rgb(30, 190, 130),
+            secondary: Color32::from_rgb(240, 180, 45),
+            tertiary: Color32::from_rgb(80, 95, 220),
+        };
+
+        // Advance while playing to a non-zero motion phase, then pause mid-crossfade.
+        let frozen_phase = 5.4_f64;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            let _ = bd.paint(
+                ctx,
+                &painter,
+                screen,
+                pal_a,
+                frozen_phase,
+                0.033,
+                1.0,
+                true,
+                false,
+                1.0,
+                1.0,
+                0.0,
+            );
+            // Switch palette and pause (`animated = false`) while keeping `frozen_phase`.
+            let _ = bd.paint(
+                ctx,
+                &painter,
+                screen,
+                pal_b,
+                frozen_phase,
+                0.033,
+                1.1,
+                false,
+                false,
+                1.0,
+                1.0,
+                0.0,
+            );
+        });
+        let paused_pixels = bd.pixels.clone();
+
+        // Compare against rasterizing the same blended palette at `frozen_phase` vs `0.0`:
+        // paused pixels must match `frozen_phase`, NOT reset to phase `0.0`.
+        bd.rasterize(frozen_phase as f32, 1.0, 1.0, 0.0);
+        assert_eq!(paused_pixels, bd.pixels);
+
+        bd.rasterize(0.0, 1.0, 1.0, 0.0);
+        assert_ne!(paused_pixels, bd.pixels);
     }
 }

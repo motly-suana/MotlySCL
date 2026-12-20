@@ -45,11 +45,16 @@ fn find_ascii_case_insensitive(haystack: &str, needle_lower: &[u8]) -> Option<us
         })
 }
 
-fn has_raw_parent_traversal(raw: &str) -> bool {
-    raw.contains("..")
-        || contains_ascii_case_insensitive(raw, b"%2e%2e")
-        || contains_ascii_case_insensitive(raw, b".%2e")
-        || contains_ascii_case_insensitive(raw, b"%2e.")
+/// Rejects literal and percent-encoded parent-directory traversal (`..`) strictly within
+/// the raw URL authority+path (before `?` or `#`) BEFORE `url::Url::parse`, so legitimate
+/// tracking query values or fragments containing `..` (e.g. `?utm_campaign=release..2026`)
+/// are not falsely blocked prior to canonicalization.
+fn has_raw_path_traversal(raw: &str) -> bool {
+    let before_query_or_frag = raw.split(['?', '#']).next().unwrap_or(raw);
+    before_query_or_frag.contains("..")
+        || contains_ascii_case_insensitive(before_query_or_frag, b"%2e%2e")
+        || contains_ascii_case_insensitive(before_query_or_frag, b".%2e")
+        || contains_ascii_case_insensitive(before_query_or_frag, b"%2e.")
 }
 
 fn is_allowed_soundcloud_host(host: Option<&str>) -> bool {
@@ -69,7 +74,7 @@ fn parse_validated_soundcloud_url(raw: &str, max_len: usize) -> Result<url::Url,
     if trimmed.is_empty()
         || trimmed.len() > max_len
         || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
-        || has_raw_parent_traversal(trimmed)
+        || has_raw_path_traversal(trimmed)
     {
         return Err("Not a supported https://soundcloud.com URL".to_string());
     }
@@ -142,7 +147,7 @@ fn resolve_short_link_hop(current: &url::Url, raw_location: &str) -> Result<url:
     if loc.is_empty()
         || loc.len() > MAX_SHORT_URL_LOCATION_LEN
         || loc.chars().any(|c| c.is_whitespace() || c.is_control())
-        || has_raw_parent_traversal(loc)
+        || has_raw_path_traversal(loc)
     {
         return Err("Short SoundCloud link redirected to an invalid location".to_string());
     }
@@ -1250,6 +1255,13 @@ mod tests {
         assert!(!is_soundcloud_url("https://soundcloud.com/artist/../secret"));
         assert!(!is_soundcloud_url("https://soundcloud.com/artist/%2e%2e/secret"));
         assert!(!is_soundcloud_url("not a url"));
+        // Tracking queries or fragments containing `..` must not be falsely rejected.
+        assert!(is_soundcloud_url(
+            "https://soundcloud.com/artist/track?utm_campaign=release..2026#part..2"
+        ));
+        assert!(is_soundcloud_url(
+            "https://on.soundcloud.com/4StF4uUVwjwwJevg7E?si=a..b"
+        ));
     }
 
     #[test]
@@ -1336,6 +1348,16 @@ mod tests {
 
         let ok_scheme_rel = resolve_short_link_hop(&base, "//m.soundcloud.com/artist/track").unwrap();
         assert_eq!(ok_scheme_rel.as_str(), "https://m.soundcloud.com/artist/track");
+
+        let ok_query_dots = resolve_short_link_hop(
+            &base,
+            "https://soundcloud.com/artist/track?utm_campaign=release..2026#ref..1",
+        )
+        .unwrap();
+        assert_eq!(
+            normalize_canonical_soundcloud_url(&ok_query_dots).unwrap(),
+            "https://soundcloud.com/artist/track"
+        );
 
         for blocked in [
             "https://evil.com/artist/track",
