@@ -43,7 +43,9 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::window::{Icon, UserAttentionType, Window, WindowAttributes, WindowId};
 
 #[cfg(target_os = "linux")]
-use winit::platform::x11::WindowAttributesExtX11 as _;
+use winit::platform::wayland::WindowAttributesExtWayland;
+#[cfg(target_os = "linux")]
+use winit::platform::x11::WindowAttributesExtX11;
 
 #[cfg(target_os = "windows")]
 use crate::platform::win_frameless;
@@ -145,7 +147,8 @@ impl GlState {
 
         #[cfg(target_os = "linux")]
         {
-            attrs = attrs.with_name("motly-scl", "motly-scl");
+            attrs = WindowAttributesExtX11::with_name(attrs, "motly-scl", "motly-scl");
+            attrs = WindowAttributesExtWayland::with_name(attrs, "motly-scl", "motly-scl");
         }
 
         if let Some((rgba, w, h)) = cfg.icon_rgba.take() {
@@ -460,13 +463,24 @@ impl HiddenTrimSchedule {
 /// expiring. Prevents a dropped/coalesced redraw during tray-restore, Task Manager close,
 /// or window-map transitions from ever permanently stalling UI repaints.
 const REDRAW_QUEUE_TIMEOUT: Duration = Duration::from_millis(120);
+/// Tighter redraw watchdog strictly while synced Lyrics playback is actively animating,
+/// healing dropped DWM/compositor frames after ~2 missed 60 Hz ticks without spinning
+/// at 125 Hz when VSync is already delivering frames normally.
+const SMOOTH_LYRICS_WATCHDOG: Duration = Duration::from_millis(32);
+/// Hysteresis (in frames) before releasing idle Liquid Glass FBOs so a single transient
+/// glass-free frame never causes destroy/recreate thrashing.
+const GLASS_FBO_IDLE_RELEASE_FRAMES: u64 = 8;
 /// Interval for checking whether a maximized/fullscreen foreground window still completely
 /// covers the Lyrics stage on Windows (low-power ~3 Hz check; 0% GPU while covered).
 #[cfg(target_os = "windows")]
 const COVER_RECHECK_INTERVAL: Duration = Duration::from_millis(300);
 
+fn is_redraw_pending_within(queued_at: Option<Instant>, now: Instant, timeout: Duration) -> bool {
+    queued_at.is_some_and(|t| now.saturating_duration_since(t) < timeout)
+}
+
 fn is_redraw_pending(queued_at: Option<Instant>, now: Instant) -> bool {
-    queued_at.is_some_and(|t| now.saturating_duration_since(t) < REDRAW_QUEUE_TIMEOUT)
+    is_redraw_pending_within(queued_at, now, REDRAW_QUEUE_TIMEOUT)
 }
 
 fn compute_wait_deadline(
@@ -1076,8 +1090,13 @@ impl MotlyRunner {
             st.painter.clear(dims, [0.03, 0.03, 0.05, 1.0]);
             st.painter
                 .paint_and_update_textures(dims, pixels_per_point, &clipped, &textures_delta);
-            let fbos_released = glass_frame_id
-                .is_some_and(|fid| crate::ui::glass_gl::release_unused_fbos(&st.gl_state.gl, fid, 1));
+            let fbos_released = glass_frame_id.is_some_and(|fid| {
+                crate::ui::glass_gl::release_unused_fbos(
+                    &st.gl_state.gl,
+                    fid,
+                    GLASS_FBO_IDLE_RELEASE_FRAMES,
+                )
+            });
             st.gl_state.swap_buffers();
             let want_trim = fbos_released || st.app.take_post_paint_trim_request();
             if want_trim && !st.app.wants_smooth_lyrics_pacing() {
@@ -1316,9 +1335,12 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
                     }
                 } else {
                     st.next_repaint = None;
-                    if st.app.wants_smooth_lyrics_pacing()
-                        || !is_redraw_pending(st.redraw_queued_at, now)
-                    {
+                    let timeout = if st.app.wants_smooth_lyrics_pacing() {
+                        SMOOTH_LYRICS_WATCHDOG
+                    } else {
+                        REDRAW_QUEUE_TIMEOUT
+                    };
+                    if !is_redraw_pending_within(st.redraw_queued_at, now, timeout) {
                         st.redraw_queued_at = Some(now);
                         st.gl_state.window.request_redraw();
                     }
@@ -1346,6 +1368,10 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
                 if st.app.explicit_quit_requested() {
                     Self::shutdown_once(st);
                     event_loop.exit();
+                    return;
+                }
+                if st.app.take_hide_request() {
+                    Self::enter_tray_mode(st, &self.window_hidden, event_loop);
                     return;
                 }
                 Self::activate_and_focus_window(st, &self.window_hidden);
@@ -1555,16 +1581,19 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             let _ = Self::refresh_windows_cover_state(st, now);
             if !Self::is_gpu_occluded(st) {
                 st.next_repaint = None;
-                if !is_redraw_pending(st.redraw_queued_at, now) {
+                if !is_redraw_pending_within(st.redraw_queued_at, now, SMOOTH_LYRICS_WATCHDOG) {
                     st.redraw_queued_at = Some(now);
                     st.gl_state.window.request_redraw();
                 }
                 if !event_loop.exiting() {
-                    // High-resolution watchdog timer (never `ControlFlow::Poll`) strictly while
-                    // visible Lyrics playback is active so Windows DWM / RDW_INTERNALPAINT
-                    // never throttles or drops VSync frames when the mouse stops or Task Manager closes.
+                    // Self-healing VSync watchdog (never `ControlFlow::Poll`) strictly while
+                    // visible synced Lyrics playback is active. When VSync delivers frames
+                    // normally (<32ms), the timer never fires, avoiding wasted 125 Hz wakeups.
+                    let watchdog = st
+                        .redraw_queued_at
+                        .map_or(now + SMOOTH_LYRICS_WATCHDOG, |t| t + SMOOTH_LYRICS_WATCHDOG);
                     event_loop.set_control_flow(ControlFlow::WaitUntil(
-                        now + Duration::from_millis(8),
+                        watchdog.max(now + Duration::from_millis(16)),
                     ));
                 }
                 return;
@@ -1728,6 +1757,22 @@ mod tests {
         assert!(!is_redraw_pending(
             Some(now),
             now + REDRAW_QUEUE_TIMEOUT + Duration::from_millis(1)
+        ));
+    }
+
+    #[test]
+    fn smooth_lyrics_watchdog_coalesces_duplicate_redraws_until_timeout() {
+        let now = Instant::now();
+        assert!(!is_redraw_pending_within(None, now, SMOOTH_LYRICS_WATCHDOG));
+        assert!(is_redraw_pending_within(
+            Some(now),
+            now + Duration::from_millis(16),
+            SMOOTH_LYRICS_WATCHDOG
+        ));
+        assert!(!is_redraw_pending_within(
+            Some(now),
+            now + SMOOTH_LYRICS_WATCHDOG + Duration::from_millis(1),
+            SMOOTH_LYRICS_WATCHDOG
         ));
     }
 

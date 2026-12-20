@@ -62,7 +62,6 @@ fn should_allow_hide_after_restore(last_restore_ms: u64, now_ms: u64) -> bool {
 #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
-    HideRequested,
     ShowRequested,
     PlayPause,
     Next,
@@ -93,6 +92,7 @@ mod win {
         hwnd: isize,
         hidden: Arc<AtomicBool>,
         minimized: Arc<AtomicBool>,
+        hide_flag: Arc<AtomicBool>,
         quit_flag: Arc<AtomicBool>,
         bg_tx: Arc<Mutex<Option<Sender<BgAction>>>>,
         last_tooltip: Mutex<String>,
@@ -148,6 +148,7 @@ mod win {
                 .ok()?;
 
             let minimized = Arc::new(AtomicBool::new(false));
+            let hide_flag = Arc::new(AtomicBool::new(false));
             let quit_flag = Arc::new(AtomicBool::new(false));
             let bg_tx: Arc<Mutex<Option<Sender<BgAction>>>> = Arc::new(Mutex::new(None));
             let debounce = RestoreDebounce::new();
@@ -160,6 +161,7 @@ mod win {
             //   or Windows dispatches `WM_PAINT` while `runner.rs` is still ignoring events.
             let hid_click = hidden.clone();
             let min_click = minimized.clone();
+            let hide_click = hide_flag.clone();
             let tx_click = action_tx.clone();
             let wake_click = wake_tray.clone();
             let deb_click = debounce.clone();
@@ -168,6 +170,7 @@ mod win {
                     button: MouseButton::Left,
                     ..
                 } => {
+                    hide_click.store(false, Ordering::Release);
                     deb_click.mark_restored();
                     let _ = tx_click.send(TrayAction::ShowRequested);
                     wake_click();
@@ -178,11 +181,12 @@ mod win {
                     ..
                 } => {
                     if hid_click.load(Ordering::Acquire) || min_click.load(Ordering::Acquire) {
+                        hide_click.store(false, Ordering::Release);
                         deb_click.mark_restored();
                         let _ = tx_click.send(TrayAction::ShowRequested);
                         wake_click();
                     } else if deb_click.can_hide_on_click() {
-                        let _ = tx_click.send(TrayAction::HideRequested);
+                        hide_click.store(true, Ordering::Release);
                         wake_click();
                     }
                 }
@@ -191,6 +195,7 @@ mod win {
 
             let hid_menu = hidden.clone();
             let min_menu = minimized.clone();
+            let hide_menu = hide_flag.clone();
             let quit_menu = quit_flag.clone();
             let bg_menu = bg_tx.clone();
             let wake_menu = wake_tray;
@@ -198,11 +203,12 @@ mod win {
             let _ = MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
                 if event.id == id_toggle {
                     if hid_menu.load(Ordering::Acquire) || min_menu.load(Ordering::Acquire) {
+                        hide_menu.store(false, Ordering::Release);
                         deb_menu.mark_restored();
                         let _ = action_tx.send(TrayAction::ShowRequested);
                         wake_menu();
                     } else {
-                        let _ = action_tx.send(TrayAction::HideRequested);
+                        hide_menu.store(true, Ordering::Release);
                         wake_menu();
                     }
                 } else if event.id == id_play {
@@ -233,6 +239,7 @@ mod win {
                         wake_menu();
                     }
                 } else if event.id == id_quit {
+                    hide_menu.store(false, Ordering::Release);
                     quit_menu.store(true, Ordering::Release);
                     let _ = action_tx.send(TrayAction::Quit);
                     hid_menu.store(false, Ordering::Release);
@@ -253,6 +260,7 @@ mod win {
                 hwnd,
                 hidden,
                 minimized,
+                hide_flag,
                 quit_flag,
                 bg_tx,
                 last_tooltip: Mutex::new("MotlySCL".to_string()),
@@ -300,12 +308,17 @@ mod win {
 
         pub fn mark_shown(&self) {
             self.minimized.store(false, Ordering::Release);
+            self.hide_flag.store(false, Ordering::Release);
             let lang = *self.lang.lock().unwrap_or_else(|e| e.into_inner());
             self.item_toggle.set_text(tr(lang).tray_hide);
         }
 
         pub fn quit_requested(&self) -> bool {
             self.quit_flag.load(Ordering::Acquire)
+        }
+
+        pub fn take_hide_requested(&self) -> bool {
+            self.hide_flag.swap(false, Ordering::AcqRel)
         }
 
         pub fn update_now_playing(&self, track: Option<(&str, &str)>, playing: bool) {
@@ -375,6 +388,7 @@ mod unix_tray {
         quit: MenuItem,
         hidden: Arc<AtomicBool>,
         minimized: Arc<AtomicBool>,
+        hide_flag: Arc<AtomicBool>,
         quit_flag: Arc<AtomicBool>,
         bg_tx: Arc<Mutex<Option<Sender<BgAction>>>>,
         lang: Mutex<Language>,
@@ -430,6 +444,7 @@ mod unix_tray {
 
             let bg_tx: Arc<Mutex<Option<Sender<BgAction>>>> = Arc::new(Mutex::new(None));
             let minimized = Arc::new(AtomicBool::new(false));
+            let hide_flag = Arc::new(AtomicBool::new(false));
             let quit_flag = Arc::new(AtomicBool::new(false));
             #[cfg(target_os = "linux")]
             let debounce = RestoreDebounce::new();
@@ -438,6 +453,7 @@ mod unix_tray {
             {
                 let hidden_click = hidden.clone();
                 let min_click = minimized.clone();
+                let hide_click = hide_flag.clone();
                 let tx_click = action_tx.clone();
                 let wake_click = wake.clone();
                 let deb_click = debounce.clone();
@@ -446,6 +462,7 @@ mod unix_tray {
                         button: MouseButton::Left,
                         ..
                     } => {
+                        hide_click.store(false, Ordering::Release);
                         deb_click.mark_restored();
                         let _ = tx_click.send(TrayAction::ShowRequested);
                         wake_click();
@@ -458,11 +475,12 @@ mod unix_tray {
                         if hidden_click.load(Ordering::Acquire)
                             || min_click.load(Ordering::Acquire)
                         {
+                            hide_click.store(false, Ordering::Release);
                             deb_click.mark_restored();
                             let _ = tx_click.send(TrayAction::ShowRequested);
                             wake_click();
                         } else if deb_click.can_hide_on_click() {
-                            let _ = tx_click.send(TrayAction::HideRequested);
+                            hide_click.store(true, Ordering::Release);
                             wake_click();
                         }
                     }
@@ -472,29 +490,34 @@ mod unix_tray {
 
             let menu_hidden = hidden.clone();
             let menu_min = minimized.clone();
+            let menu_hide = hide_flag.clone();
             let menu_bg = bg_tx.clone();
             let menu_quit = quit_flag.clone();
             let menu_wake = wake;
             #[cfg(target_os = "linux")]
             let deb_menu = debounce;
             let _ = MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
-                let action = if event.id == id_toggle {
-                    Some(
-                        if menu_hidden.load(Ordering::Acquire) || menu_min.load(Ordering::Acquire) {
-                            #[cfg(target_os = "linux")]
-                            deb_menu.mark_restored();
-                            TrayAction::ShowRequested
-                        } else {
-                            TrayAction::HideRequested
-                        },
-                    )
-                } else if event.id == id_play {
+                if event.id == id_toggle {
+                    if menu_hidden.load(Ordering::Acquire) || menu_min.load(Ordering::Acquire) {
+                        menu_hide.store(false, Ordering::Release);
+                        #[cfg(target_os = "linux")]
+                        deb_menu.mark_restored();
+                        let _ = action_tx.send(TrayAction::ShowRequested);
+                        menu_wake();
+                    } else {
+                        menu_hide.store(true, Ordering::Release);
+                        menu_wake();
+                    }
+                    return;
+                }
+                let action = if event.id == id_play {
                     Some(TrayAction::PlayPause)
                 } else if event.id == id_next {
                     Some(TrayAction::Next)
                 } else if event.id == id_previous {
                     Some(TrayAction::Previous)
                 } else if event.id == id_quit {
+                    menu_hide.store(false, Ordering::Release);
                     menu_quit.store(true, Ordering::Release);
                     Some(TrayAction::Quit)
                 } else {
@@ -513,10 +536,7 @@ mod unix_tray {
                     return;
                 }
                 let background = menu_hidden.load(Ordering::Acquire)
-                    && !matches!(
-                        action,
-                        TrayAction::ShowRequested | TrayAction::HideRequested
-                    );
+                    && !matches!(action, TrayAction::ShowRequested);
                 if background {
                     if let Some(tx) = menu_bg.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                         let bg = match action {
@@ -544,6 +564,7 @@ mod unix_tray {
                 quit,
                 hidden,
                 minimized,
+                hide_flag,
                 quit_flag,
                 bg_tx,
                 lang: Mutex::new(Language::English),
@@ -593,6 +614,7 @@ mod unix_tray {
 
         pub fn mark_shown(&self) {
             self.minimized.store(false, Ordering::Release);
+            self.hide_flag.store(false, Ordering::Release);
             #[cfg(target_os = "macos")]
             crate::platform::macos_app::set_dock_icon_visible(true);
             let lang = *self.lang.lock().unwrap_or_else(|e| e.into_inner());
@@ -601,6 +623,10 @@ mod unix_tray {
 
         pub fn quit_requested(&self) -> bool {
             self.quit_flag.load(Ordering::Acquire)
+        }
+
+        pub fn take_hide_requested(&self) -> bool {
+            self.hide_flag.swap(false, Ordering::AcqRel)
         }
 
         pub fn update_now_playing(&self, track: Option<(&str, &str)>, playing: bool) {
@@ -663,6 +689,10 @@ mod stub {
 
         pub fn quit_requested(&self) -> bool {
             self.quit_flag.load(Ordering::Acquire)
+        }
+
+        pub fn take_hide_requested(&self) -> bool {
+            false
         }
 
         pub fn update_now_playing(&self, _track: Option<(&str, &str)>, _playing: bool) {}

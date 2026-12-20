@@ -978,6 +978,12 @@ impl MotlyApp {
 
     pub(super) fn cleanup_on_tab_leave(&mut self, prev_tab: NavTab, next_tab: NavTab) -> bool {
         let mut freed_heavy = false;
+        if prev_tab != next_tab {
+            // Bound `egui::AnimationManager` growth across scrolled virtualized track lists
+            // without ever clearing animations mid-frame (which would jitter hover transitions).
+            // Deliberately preserves `search_results` across short-term tab switches.
+            self.egui_ctx.clear_animations();
+        }
         if prev_tab == NavTab::Discover && next_tab != NavTab::Discover {
             self.clear_discover_state();
             freed_heavy = true;
@@ -1128,6 +1134,7 @@ impl MotlyApp {
         lyrics_view::clear_lyrics_cache(ctx);
         ctx.clear_animations();
         reset_fonts_for_sleep(ctx, &mut self.loaded_script_fonts);
+        crate::platform::secrets::release_cached_store();
         if !self.profile_view_open {
             self.clear_profile_state();
         }
@@ -1761,7 +1768,9 @@ impl MotlyApp {
 
 impl NativeApp for MotlyApp {
     fn take_hide_request(&mut self) -> bool {
-        std::mem::take(&mut self.hide_requested)
+        let ui_hide = std::mem::take(&mut self.hide_requested);
+        let tray_hide = self.tray.as_ref().is_some_and(|t| t.take_hide_requested());
+        ui_hide || tray_hide
     }
 
     fn should_close_to_tray(&self) -> bool {
@@ -1972,13 +1981,15 @@ impl NativeApp for MotlyApp {
         // Windows/Linux, Command on macOS. Using it keeps the Windows/Linux bindings
         // byte-for-byte identical while making every shortcut a ⌘-shortcut on macOS.
         set_active_theme(self.config.theme_preset);
-        sync_egui_theme(
-            ctx,
-            if self.now_playing_open || self.miniplayer_mode {
-                crate::config::ThemePreset::AppleMusicDark
-            } else {
-                self.config.theme_preset
-            },
+        let effective_theme = if self.now_playing_open || self.miniplayer_mode {
+            crate::config::ThemePreset::AppleMusicDark
+        } else {
+            self.config.theme_preset
+        };
+        sync_egui_theme(ctx, effective_theme);
+        #[cfg(target_os = "macos")]
+        crate::platform::macos_app::set_light_appearance(
+            effective_theme == crate::config::ThemePreset::ApplePearlLight,
         );
         set_backdrop_effects_enabled(self.config.enable_backdrop_effects);
         glass_gl::set_shader_enabled(self.config.enable_liquid_glass_shader);
@@ -2185,15 +2196,6 @@ impl NativeApp for MotlyApp {
         );
         let now_playing_t = np_raw.clamp(0.0, 1.0);
         let sheet_animating = now_playing_t > 0.01 && now_playing_t < 0.99;
-
-        // Keep native VSync cadence strictly while the visible Lyrics tab is playing so
-        // animations never stutter when the mouse stops or another window (e.g. Task Manager)
-        // opens/closes without returning focus. `runner.rs` automatically pauses GPU work when
-        // minimized, hidden in System Tray, or fully covered by a maximized/fullscreen window.
-        self.lyrics_smooth_pacing = self.now_playing_open
-            && self.show_lyrics
-            && self.config.enable_lyrics
-            && snap.is_playing;
 
         // ── 1. Moving Cover-Color Backdrop (64×48 CPU plasma, zero GLSL bloat) ─
         let crossfading = self.paint_backdrop(
@@ -3573,6 +3575,8 @@ impl NativeApp for MotlyApp {
             .and_then(|t| t.artwork_url.as_deref().or(t.artist_avatar_url.as_deref()));
         let lyrics_active =
             self.now_playing_open && self.show_lyrics && self.config.enable_lyrics;
+        let synced_lyrics_active =
+            lyrics_active && self.lyrics.as_ref().is_some_and(|l| !l.synced.is_empty());
         if lyrics_active {
             self.lyrics_session_rendered = true;
         } else if !self.now_playing_open && now_playing_t <= 0.01 {
@@ -3604,7 +3608,8 @@ impl NativeApp for MotlyApp {
 
         // ── 6. Ultra-Low-CPU Frame Pacing ────────────────────────────────────
         // Never uses ControlFlow::Poll; idles at 0.0% CPU when paused or in System Tray.
-        self.lyrics_smooth_pacing = lyrics_active && snap.is_playing;
+        // Only engage native VSync smooth pacing when synced lyrics lines actually exist.
+        self.lyrics_smooth_pacing = synced_lyrics_active && snap.is_playing;
         let visible_spinner = self.any_visible_spinner();
         let animating_ui = crossfading || accent_shifting || sheet_animating;
         if let Some(delay) = compute_repaint_delay(FramePacingInput {
@@ -3615,8 +3620,8 @@ impl NativeApp for MotlyApp {
             animating_ui,
             kawarp_backdrop: self.config.enable_backdrop_effects
                 && self.config.backdrop_style == BackdropStyle::Kawarp,
-            now_playing_active: self.now_playing_open && !lyrics_active,
-            synced_lyrics_active: lyrics_active,
+            now_playing_active: self.now_playing_open && !synced_lyrics_active,
+            synced_lyrics_active,
         }) {
             ctx.request_repaint_after(delay);
         }
@@ -3909,5 +3914,47 @@ mod tests {
             synced_lyrics_active: false,
         });
         assert_eq!(library_unfocused, Some(Duration::from_millis(1000)));
+    }
+
+    #[test]
+    fn frame_pacing_throttles_plain_or_missing_lyrics_instead_of_vsync_loop() {
+        // When Lyrics tab is open without synced timestamps, `synced_lyrics_active` is false
+        // and `now_playing_active` stays true -> ~30fps focused (or 500ms without Kawarp),
+        // and 1 Hz unfocused, never `Duration::ZERO`.
+        let plain_focused_kawarp = compute_repaint_delay(FramePacingInput {
+            window_focused: true,
+            is_playing: true,
+            toast_active: false,
+            visible_spinner: false,
+            animating_ui: false,
+            kawarp_backdrop: true,
+            now_playing_active: true,
+            synced_lyrics_active: false,
+        });
+        assert_eq!(plain_focused_kawarp, Some(Duration::from_millis(33)));
+
+        let plain_focused_static = compute_repaint_delay(FramePacingInput {
+            window_focused: true,
+            is_playing: true,
+            toast_active: false,
+            visible_spinner: false,
+            animating_ui: false,
+            kawarp_backdrop: false,
+            now_playing_active: true,
+            synced_lyrics_active: false,
+        });
+        assert_eq!(plain_focused_static, Some(Duration::from_millis(500)));
+
+        let plain_unfocused = compute_repaint_delay(FramePacingInput {
+            window_focused: false,
+            is_playing: true,
+            toast_active: false,
+            visible_spinner: false,
+            animating_ui: false,
+            kawarp_backdrop: true,
+            now_playing_active: true,
+            synced_lyrics_active: false,
+        });
+        assert_eq!(plain_unfocused, Some(Duration::from_millis(1000)));
     }
 }

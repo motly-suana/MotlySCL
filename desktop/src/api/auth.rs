@@ -143,41 +143,44 @@ async fn scrape_client_id_inner(client: &Client) -> Result<String, String> {
         return Ok(cid);
     }
 
-    // Fetch up to 6 candidate JS bundles concurrently, stopping immediately on the first match
-    // (dropping `FuturesUnordered` cancels remaining downloads) and capping each bundle at 4 MiB.
     let scripts = extract_asset_script_urls(&html);
-    let mut fetches: FuturesUnordered<_> = scripts
-        .into_iter()
-        .rev()
-        .take(6)
-        .map(|script_url| {
-            let client = client.clone();
-            async move {
-                let resp = tokio::time::timeout(
-                    std::time::Duration::from_secs(10),
-                    client.get(&script_url).send(),
-                )
-                .await
-                .ok()?
-                .ok()?;
-                if !resp.status().is_success() {
-                    return None;
-                }
-                let buf = tokio::time::timeout(
-                    std::time::Duration::from_secs(10),
-                    super::read_bounded_bytes(resp, MAX_JS_BUNDLE_BYTES),
-                )
-                .await
-                .ok()?
-                .ok()?;
-                let js = String::from_utf8_lossy(&buf);
-                extract_client_id_from_js(&js)
-            }
-        })
-        .collect();
+    // Fetch up to 6 candidate JS bundles with concurrency capped at 2 (bounding transient
+    // peak RAM to <= 8 MiB instead of 24 MiB), stopping immediately on the first match.
+    const MAX_CONCURRENT_JS_FETCHES: usize = 2;
+    let mut script_iter = scripts.into_iter().rev().take(6);
+    let mut fetches = FuturesUnordered::new();
+    let spawn_fetch = |script_url: String, client: Client| async move {
+        let resp = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            client.get(&script_url).send(),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let buf = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            super::read_bounded_bytes(resp, MAX_JS_BUNDLE_BYTES),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        let js = String::from_utf8_lossy(&buf);
+        extract_client_id_from_js(&js)
+    };
+    for _ in 0..MAX_CONCURRENT_JS_FETCHES {
+        if let Some(url) = script_iter.next() {
+            fetches.push(spawn_fetch(url, client.clone()));
+        }
+    }
     while let Some(found) = fetches.next().await {
         if let Some(cid) = found {
             return Ok(cid);
+        }
+        if let Some(url) = script_iter.next() {
+            fetches.push(spawn_fetch(url, client.clone()));
         }
     }
 

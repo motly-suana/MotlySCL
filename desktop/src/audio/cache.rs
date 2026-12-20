@@ -135,6 +135,7 @@ pub struct LiveDownload {
     is_preview: AtomicBool,
     lock: Mutex<()>,
     cv: Condvar,
+    async_notify: tokio::sync::Notify,
 }
 
 impl LiveDownload {
@@ -234,9 +235,14 @@ impl LiveDownload {
         self.wake();
     }
 
+    pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.async_notify.notified()
+    }
+
     fn wake(&self) {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         self.cv.notify_all();
+        self.async_notify.notify_waiters();
     }
 }
 
@@ -293,6 +299,7 @@ pub fn register_live(track_id: u64, part_path: PathBuf) -> LiveGuard {
         is_preview: AtomicBool::new(false),
         lock: Mutex::new(()),
         cv: Condvar::new(),
+        async_notify: tokio::sync::Notify::new(),
     });
     live_registry()
         .lock()

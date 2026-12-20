@@ -1245,11 +1245,6 @@ impl MotlyApp {
 
         while let Ok(action) = self.tray_rx.try_recv() {
             match action {
-                TrayAction::HideRequested => {
-                    if self.tray.is_some() {
-                        self.hide_requested = true;
-                    }
-                }
                 TrayAction::ShowRequested => {
                     self.hide_requested = false;
                     if let Some(ref tray) = self.tray {

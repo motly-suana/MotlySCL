@@ -532,15 +532,33 @@ Connection: close\r\n",
         }
     };
 
-    // If start_offset is ahead of written live bytes, wait briefly for disk flush.
+    // If start_offset is ahead of written live bytes, await LiveDownload notifications
+    // instead of busy-sleeping at 40 Hz.
     if start_offset > 0 {
         if let Some(live) = live_ref {
             let wait_start = Instant::now();
             while live.written() < start_offset {
-                if *shutdown_rx.borrow() || !live.is_running() || wait_start.elapsed() >= LIVE_STALL_TIMEOUT {
+                if *shutdown_rx.borrow()
+                    || !live.is_running()
+                    || wait_start.elapsed() >= LIVE_STALL_TIMEOUT
+                {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(25)).await;
+                let notified = live.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if live.written() >= start_offset || !live.is_running() {
+                    break;
+                }
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = &mut notified => {}
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                }
             }
         }
         if file.seek(SeekFrom::Start(start_offset)).await.is_err() {
@@ -596,7 +614,10 @@ Connection: close\r\n",
         }
 
         // n == 0: check whether live writer is still producing bytes.
-        let keep_waiting = live_ref.is_some_and(|live| live.is_running() || pos < live.written());
+        let Some(live) = live_ref else {
+            break;
+        };
+        let keep_waiting = live.is_running() || pos < live.written();
         if !keep_waiting {
             break;
         }
@@ -604,13 +625,20 @@ Connection: close\r\n",
         if stalled_at.elapsed() >= LIVE_STALL_TIMEOUT {
             break;
         }
+        let notified = live.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if pos < live.written() || !live.is_running() {
+            continue;
+        }
         tokio::select! {
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
                     break;
                 }
             }
-            _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+            _ = &mut notified => {}
+            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
         }
     }
 

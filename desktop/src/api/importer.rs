@@ -54,7 +54,10 @@ pub fn imported_playlists_path(cfg_path: &Path) -> PathBuf {
 
 pub fn load_imported_playlists(cfg_path: &Path) -> Vec<Playlist> {
     let path = imported_playlists_path(cfg_path);
-    let Ok(raw) = std::fs::read_to_string(&path) else {
+    let Ok(raw) = crate::config::read_file_to_string_bounded(
+        &path,
+        crate::config::MAX_LARGE_JSON_BYTES,
+    ) else {
         return Vec::new();
     };
     serde_json::from_str(&raw).unwrap_or_default()
