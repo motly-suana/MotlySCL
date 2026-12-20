@@ -300,25 +300,22 @@ pub fn render_quick_audio_popover(
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if chip_toggle(
-                                            ui,
-                                            "❄ Freeze",
-                                            props.config.space_reverb.freeze,
-                                            props.accent,
-                                        )
-                                        .clicked()
-                                        {
-                                            if !props.config.space_reverb.enabled {
-                                                props.config.space_reverb =
-                                                    SpaceReverbPreset::Dreamy.default_config();
-                                                props.config.space_reverb.freeze = true;
-                                                act.config_changed = true;
-                                            } else {
+                                        let can_freeze =
+                                            props.config.space_reverb.is_effectively_active();
+                                        ui.add_enabled_ui(can_freeze, |ui| {
+                                            if chip_toggle(
+                                                ui,
+                                                "❄ Freeze",
+                                                props.config.space_reverb.freeze,
+                                                props.accent,
+                                            )
+                                            .clicked()
+                                            {
                                                 props.config.space_reverb.freeze =
                                                     !props.config.space_reverb.freeze;
+                                                act.space_reverb_changed = true;
                                             }
-                                            act.space_reverb_changed = true;
-                                        }
+                                        });
                                     },
                                 );
                             });

@@ -193,6 +193,7 @@ pub fn render_bass_boost_card(
         let mut commit = false;
 
         let bb = &mut config.bass_boost;
+        let intensity_before = bb.intensity;
         render_fx_sliders(
             ui,
             [
@@ -253,7 +254,7 @@ pub fn render_bass_boost_card(
         }
 
         if live {
-            if !bb.enabled && bb.intensity > 0.01 {
+            if !bb.enabled && bb.intensity > 0.01 && bb.intensity != intensity_before {
                 bb.enabled = true;
             }
             action.bass_boost_changed = true;
@@ -305,16 +306,14 @@ pub fn render_space_reverb_card(
                     action.config_changed = true;
                 }
             }
-            if chip_toggle(ui, s.fx_reverb_freeze, config.space_reverb.freeze, accent).clicked() {
-                if !config.space_reverb.enabled {
-                    config.space_reverb = SpaceReverbPreset::Dreamy.default_config();
-                    config.space_reverb.freeze = true;
-                    action.config_changed = true;
-                } else {
+            let can_freeze = config.space_reverb.is_effectively_active();
+            ui.add_enabled_ui(can_freeze, |ui| {
+                if chip_toggle(ui, s.fx_reverb_freeze, config.space_reverb.freeze, accent).clicked()
+                {
                     config.space_reverb.freeze = !config.space_reverb.freeze;
+                    action.space_reverb_changed = true;
                 }
-                action.space_reverb_changed = true;
-            }
+            });
         });
 
         ui.add_space(10.0);
@@ -323,6 +322,7 @@ pub fn render_space_reverb_card(
         let mut commit = false;
 
         let rv = &mut config.space_reverb;
+        let mix_before = rv.mix;
         render_fx_sliders(
             ui,
             [
@@ -446,8 +446,11 @@ pub fn render_space_reverb_card(
         }
 
         if live {
-            if !rv.enabled && rv.mix > 0.01 {
+            if !rv.enabled && rv.mix > 0.01 && rv.mix != mix_before {
                 rv.enabled = true;
+            }
+            if !rv.is_effectively_active() {
+                rv.freeze = false;
             }
             action.space_reverb_changed = true;
         }

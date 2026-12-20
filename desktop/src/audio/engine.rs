@@ -1256,7 +1256,7 @@ impl AudioEngine {
                 && self.has_track.load(Ordering::Acquire)
             {
                 let is_crossfading = lock_unpoisoned(&self.fading_out).is_some();
-                let sr = self.fx.max_live_sample_rate(is_crossfading);
+                let sr = self.fx.max_live_sample_rate();
                 let count = if is_crossfading { 2 } else { 1 };
                 self.fx.reverb_exchange.preallocate_for_rate(sr, count);
             }
@@ -1286,7 +1286,7 @@ impl AudioEngine {
                 && self.has_track.load(Ordering::Acquire)
             {
                 let is_crossfading = lock_unpoisoned(&self.fading_out).is_some();
-                let sr = self.fx.max_live_sample_rate(is_crossfading);
+                let sr = self.fx.max_live_sample_rate();
                 let count = if is_crossfading { 2 } else { 1 };
                 self.fx.reverb_exchange.preallocate_for_rate(sr, count);
             }
@@ -1308,7 +1308,6 @@ impl AudioEngine {
             drop(old);
         }
         self.fx.crossfade_active.store(false, Ordering::Release);
-        self.fx.prev_sample_rate.store(0, Ordering::Release);
         self.fx.reverb_needs_supply.store(false, Ordering::Release);
         self.fx.reverb_exchange.drain_unused_supply();
         self.fx.prune_dead_reverb_slots();
@@ -2407,7 +2406,6 @@ impl AudioEngine {
                 self.remove_part_file_with_retry(part);
             }
         }
-        self.fx.prev_sample_rate.store(0, Ordering::Release);
         self.fx.prune_dead_reverb_slots();
         self.fx.reverb_exchange.drain_reclaimed();
     }

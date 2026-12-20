@@ -10,7 +10,7 @@
 
 use std::f64::consts::PI;
 use std::num::NonZero;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -43,9 +43,11 @@ pub struct MasterFxHandles {
     pub reverb_exchange: Arc<ReverbBufferExchange>,
     pub reverb_needs_supply: Arc<AtomicBool>,
     pub crossfade_active: Arc<AtomicBool>,
-    pub active_sample_rate: Arc<AtomicU32>,
-    pub prev_sample_rate: Arc<AtomicU32>,
-    live_reverb_slots: Arc<Mutex<Vec<ReverbSlot>>>,
+    /// Co-owned `(sample_rate, ReverbSlot)` entries for currently alive `<= 2ch` sources.
+    /// Touched strictly off the audio thread so `Drop` never calls `free()` on RT threads,
+    /// paused players can release reverb buffers immediately, and buffer pre-allocation always
+    /// sizes for the highest sample rate among genuinely alive players.
+    live_reverb_slots: Arc<Mutex<Vec<(u32, ReverbSlot)>>>,
 }
 
 impl Default for MasterFxHandles {
@@ -57,32 +59,30 @@ impl Default for MasterFxHandles {
             reverb_exchange: Arc::new(ReverbBufferExchange::new()),
             reverb_needs_supply: Arc::new(AtomicBool::new(false)),
             crossfade_active: Arc::new(AtomicBool::new(false)),
-            active_sample_rate: Arc::new(AtomicU32::new(48_000)),
-            prev_sample_rate: Arc::new(AtomicU32::new(0)),
             live_reverb_slots: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
 
 impl MasterFxHandles {
-    /// Returns the highest sample rate among currently live players so pre-allocated
-    /// reverb buffers satisfy both incoming and outgoing crossfade players even when
-    /// crossing between 44.1 kHz and 48 kHz tracks.
-    pub fn max_live_sample_rate(&self, crossfading: bool) -> u32 {
-        let cur = self.active_sample_rate.load(Ordering::Acquire).max(8_000);
-        if crossfading {
-            cur.max(self.prev_sample_rate.load(Ordering::Acquire))
+    /// Returns the highest sample rate among currently alive `<= 2ch` players so pre-allocated
+    /// reverb buffers satisfy every live player (including 44.1 kHz <-> 48 kHz crossfades)
+    /// without being clobbered by canceled pre-handoff candidates.
+    pub fn max_live_sample_rate(&self) -> u32 {
+        if let Ok(mut slots) = self.live_reverb_slots.lock() {
+            slots.retain(|(_, s)| Arc::strong_count(s) > 1);
+            slots.iter().map(|(sr, _)| *sr).max().unwrap_or(48_000)
         } else {
-            cur
+            48_000
         }
     }
 
     /// Off-thread: registers a freshly constructed `MasterFxSource`'s reverb slot and
     /// drops any slots whose owning source was already dropped on the audio thread.
-    fn register_reverb_slot(&self, slot: ReverbSlot) {
+    fn register_reverb_slot(&self, sample_rate: u32, slot: ReverbSlot) {
         if let Ok(mut slots) = self.live_reverb_slots.lock() {
-            slots.retain(|s| Arc::strong_count(s) > 1);
-            slots.push(slot);
+            slots.retain(|(_, s)| Arc::strong_count(s) > 1);
+            slots.push((sample_rate, slot));
         }
     }
 
@@ -92,7 +92,7 @@ impl MasterFxHandles {
         let mut dropped = 0usize;
         if let Ok(mut slots) = self.live_reverb_slots.lock() {
             let before = slots.len();
-            slots.retain(|s| Arc::strong_count(s) > 1);
+            slots.retain(|(_, s)| Arc::strong_count(s) > 1);
             dropped = before.saturating_sub(slots.len());
         }
         dropped
@@ -105,8 +105,8 @@ impl MasterFxHandles {
     pub fn retire_paused_reverb_buffers(&self) -> usize {
         let mut freed = 0usize;
         if let Ok(mut slots) = self.live_reverb_slots.lock() {
-            slots.retain(|s| Arc::strong_count(s) > 1);
-            for slot in slots.iter() {
+            slots.retain(|(_, s)| Arc::strong_count(s) > 1);
+            for (_, slot) in slots.iter() {
                 if let Ok(mut guard) = slot.try_lock() {
                     if guard.take().is_some() {
                         freed += 1;
@@ -258,16 +258,13 @@ impl<S: Source> MasterFxSource<S> {
     pub fn new(inner: S, handles: MasterFxHandles) -> Self {
         let channels = inner.channels().get().max(1) as usize;
         let sample_rate = inner.sample_rate().get().max(8_000);
-        let prev_sr = handles
-            .active_sample_rate
-            .swap(sample_rate, Ordering::AcqRel);
-        handles.prev_sample_rate.store(prev_sr, Ordering::Release);
+        let supports_stereo_fx = channels <= 2;
 
         let loudness_enabled = handles.loudness.is_enabled();
         let bass_enabled_hint = handles.bass_boost.is_active();
         let bass = PunchyBassProcessor::new(handles.bass_boost.clone(), sample_rate);
         let (reverb_seen_ver, reverb_target) = handles.space_reverb.read_snapshot();
-        let initial_reverb = if reverb_target.is_effectively_active() {
+        let initial_reverb = if supports_stereo_fx && reverb_target.is_effectively_active() {
             let mut st = handles
                 .reverb_exchange
                 .try_take_for_rt(sample_rate)
@@ -279,7 +276,9 @@ impl<S: Source> MasterFxSource<S> {
         };
         let reverb_attached = initial_reverb.is_some();
         let reverb_slot = Arc::new(Mutex::new(initial_reverb));
-        handles.register_reverb_slot(Arc::clone(&reverb_slot));
+        if supports_stereo_fx {
+            handles.register_reverb_slot(sample_rate, Arc::clone(&reverb_slot));
+        }
 
         let mut limiter = StereoSoftLimiter::new(sample_rate);
         limiter.set_crossfade_headroom(handles.crossfade_active.load(Ordering::Acquire));
@@ -745,7 +744,8 @@ mod tests {
             .space_reverb
             .set(&SpaceReverbPreset::Room.default_config());
 
-        // Crossfade 48 kHz -> 44.1 kHz tracks highest live rate for buffer supply.
+        // Crossfade 48 kHz -> 44.1 kHz tracks highest live rate across alive players even if
+        // a canceled candidate is dropped or pre-handoff cleanup runs before retiring outgoing.
         let data_48 = vec![0.1_f32; 512];
         let src_48 = MasterFxSource::new(
             SamplesBuffer::new(nz!(2), nz!(48_000), data_48),
@@ -756,10 +756,18 @@ mod tests {
             SamplesBuffer::new(nz!(2), nz!(44_100), data_44),
             handles.clone(),
         );
-        assert_eq!(handles.max_live_sample_rate(true), 48_000);
-        assert_eq!(handles.max_live_sample_rate(false), 44_100);
+        assert_eq!(handles.max_live_sample_rate(), 48_000);
         assert!(src_48.has_reverb_buffer());
         assert!(src_44.has_reverb_buffer());
+
+        // A >2ch source must NOT allocate or register an unused reverb buffer.
+        let src_6ch = MasterFxSource::new(
+            SamplesBuffer::new(nz!(6), nz!(96_000), vec![0.1_f32; 60]),
+            handles.clone(),
+        );
+        assert!(!src_6ch.has_reverb_buffer());
+        assert_eq!(handles.max_live_sample_rate(), 48_000);
+        drop(src_6ch);
 
         // Disable while paused (never polling `next()`): off-thread retirement frees both buffers immediately.
         handles.space_reverb.set_disabled();
@@ -771,10 +779,14 @@ mod tests {
         let s = src_44.next().unwrap();
         assert_eq!(s.to_bits(), 0.1_f32.to_bits());
 
-        // Dropping sources leaves slot cleanup to off-thread `prune_dead_reverb_slots()`.
+        // Dropping outgoing 48 kHz leaves only 44.1 kHz alive.
         drop(src_48);
+        assert_eq!(handles.max_live_sample_rate(), 44_100);
+        assert_eq!(handles.prune_dead_reverb_slots(), 0);
+
+        // Dropping the remaining source leaves slot cleanup to off-thread `prune_dead_reverb_slots()`.
         drop(src_44);
-        assert_eq!(handles.prune_dead_reverb_slots(), 2);
+        assert_eq!(handles.prune_dead_reverb_slots(), 1);
         assert_eq!(handles.prune_dead_reverb_slots(), 0);
     }
 }
