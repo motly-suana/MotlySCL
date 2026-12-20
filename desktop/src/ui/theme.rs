@@ -125,7 +125,7 @@ pub const TEXT_MUTED: Color32 = rgba(184, 190, 208, 128);
 /// Higher-contrast secondary & muted inks strictly for Now Playing / Lyrics over the
 /// livelier Hybrid Living Mesh backdrop (keeps timestamps & labels >= 4.5:1 WCAG AA legible).
 pub const NP_TEXT_SECONDARY: Color32 = rgba(236, 240, 248, 222);
-pub const NP_TEXT_MUTED: Color32 = rgba(220, 226, 240, 198);
+pub const NP_TEXT_MUTED: Color32 = rgba(224, 230, 244, 206);
 
 pub const GREEN_GO: Color32 = Color32::from_rgb(52, 211, 153);
 pub const AMBER_PREVIEW: Color32 = Color32::from_rgb(251, 191, 36);
@@ -1086,8 +1086,14 @@ mod tests {
         // Representative bright Living Mesh peak (RGB 95, 70, 110) and lower scrubber zone (80, 62, 95).
         let peak_bg = [95, 70, 110];
         let scrubber_bg = [80, 62, 95];
-        assert!(contrast_premul_over_bg(NP_TEXT_SECONDARY, peak_bg) >= 4.5);
-        assert!(contrast_premul_over_bg(NP_TEXT_MUTED, peak_bg) >= 4.5);
-        assert!(contrast_premul_over_bg(NP_TEXT_MUTED, scrubber_bg) >= 4.5);
+        let sec_peak = contrast_premul_over_bg(NP_TEXT_SECONDARY, peak_bg);
+        let muted_peak = contrast_premul_over_bg(NP_TEXT_MUTED, peak_bg);
+        let muted_scrubber = contrast_premul_over_bg(NP_TEXT_MUTED, scrubber_bg);
+        assert!(sec_peak >= 4.5, "NP_TEXT_SECONDARY peak contrast {sec_peak:.3} < 4.5");
+        assert!(muted_peak >= 4.5, "NP_TEXT_MUTED peak contrast {muted_peak:.3} < 4.5");
+        assert!(
+            muted_scrubber >= 4.5,
+            "NP_TEXT_MUTED scrubber contrast {muted_scrubber:.3} < 4.5"
+        );
     }
 }
