@@ -19,11 +19,13 @@
 
 use std::f64::consts::PI;
 use std::num::NonZero;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use rodio::source::SeekError;
 use rodio::Source;
+
+use crate::audio::fx_chain::PlayerGainControl;
 
 const TAPS: usize = 32;
 const HALF_TAPS: usize = TAPS / 2;
@@ -32,9 +34,10 @@ const PHASES: usize = 128;
 const KAISER_BETA: f64 = 7.2;
 
 const CUTOFF_UPSAMPLE: f64 = 0.455;
-const CUTOFF_MILD_DOWN: f64 = 0.415;
-const CUTOFF_HALF_DOWN: f64 = 0.225;
+const MIN_DOWNSAMPLE_CUTOFF: f64 = 0.05;
+const MAX_CACHED_DOWN_TABLES: usize = 12;
 
+const RESUME_FADE_MS: f32 = 6.0;
 const ISP_KNEE: f32 = 0.97;
 const ISP_HARD_CAP: f32 = 0.995;
 
@@ -99,18 +102,52 @@ fn build_sinc_table(cutoff: f64) -> SincTable {
     SincTable { rows }
 }
 
-fn table_for_rates(src_rate: u32, dst_rate: u32) -> &'static SincTable {
-    static UP_TBL: OnceLock<SincTable> = OnceLock::new();
-    static MILD_DOWN_TBL: OnceLock<SincTable> = OnceLock::new();
-    static HALF_DOWN_TBL: OnceLock<SincTable> = OnceLock::new();
+/// Computes the ratio-appropriate normalized lowpass cutoff (in `src_rate` cycles/sample)
+/// placing the Kaiser `beta = 7.2`, 32-tap transition band cleanly below destination Nyquist.
+fn cutoff_for_rates(src_rate: u32, dst_rate: u32) -> f64 {
+    if dst_rate >= src_rate {
+        CUTOFF_UPSAMPLE
+    } else {
+        let ratio = dst_rate as f64 / src_rate.max(1) as f64;
+        (0.5 * ratio - 0.045).clamp(MIN_DOWNSAMPLE_CUTOFF, CUTOFF_UPSAMPLE)
+    }
+}
+
+/// Returns a shared off-thread-cached `Arc<SincTable>` for `(src_rate, dst_rate)`.
+///
+/// Every returned `Arc` remains co-owned by the process-static table cache (`strong_count >= 2`
+/// permanently, bounded to `MAX_CACHED_DOWN_TABLES`), so dropping `SincResamplerSource` on the
+/// CPAL real-time audio callback thread only decrements an atomic refcount (`0` RT `free()`).
+fn table_for_rates(src_rate: u32, dst_rate: u32) -> Arc<SincTable> {
+    static UP_TBL: OnceLock<Arc<SincTable>> = OnceLock::new();
+    static DOWN_TABLES: OnceLock<Mutex<Vec<(u16, Arc<SincTable>)>>> = OnceLock::new();
 
     if dst_rate >= src_rate {
-        UP_TBL.get_or_init(|| build_sinc_table(CUTOFF_UPSAMPLE))
-    } else if (dst_rate as u64) * 100 >= (src_rate as u64) * 75 {
-        MILD_DOWN_TBL.get_or_init(|| build_sinc_table(CUTOFF_MILD_DOWN))
-    } else {
-        HALF_DOWN_TBL.get_or_init(|| build_sinc_table(CUTOFF_HALF_DOWN))
+        return Arc::clone(UP_TBL.get_or_init(|| Arc::new(build_sinc_table(CUTOFF_UPSAMPLE))));
     }
+
+    let cutoff = cutoff_for_rates(src_rate, dst_rate);
+    // Quantize in 0.005 steps (`0..=91`) so common pairs (48->44.1, 48->32, 96->48, 48->16)
+    // each get exact ratio-matched anti-aliasing with a strict upper bound on cache RAM.
+    let key = (cutoff * 200.0).round() as u16;
+    let cache = DOWN_TABLES.get_or_init(|| Mutex::new(Vec::new()));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, existing)) = guard.iter().find(|(k, _)| *k == key) {
+        return Arc::clone(existing);
+    }
+    if guard.len() < MAX_CACHED_DOWN_TABLES {
+        let tbl = Arc::new(build_sinc_table(key as f64 / 200.0));
+        guard.push((key, Arc::clone(&tbl)));
+        return tbl;
+    }
+    // Fallback if >12 exotic downsampling ratios ever occur in one session: pick closest cached.
+    guard
+        .iter()
+        .min_by_key(|(k, _)| k.abs_diff(key))
+        .map(|(_, t)| Arc::clone(t))
+        .unwrap_or_else(|| {
+            Arc::clone(UP_TBL.get_or_init(|| Arc::new(build_sinc_table(CUTOFF_UPSAMPLE))))
+        })
 }
 
 #[inline]
@@ -143,28 +180,48 @@ fn soft_isp_cap(x: f32) -> f32 {
 
 /// Streaming Kaiser-windowed sinc resampler wrapping any `rodio::Source`.
 ///
-/// Owns zero heap allocations (only a 256-byte inline circular frame buffer and a shared
-/// `&'static SincTable` reference), so dropping on a real-time audio callback thread never
-/// invokes `free()`.
+/// Uses a 256-byte inline circular frame buffer and a process-cached `Arc<SincTable>`
+/// (`strong_count >= 2`), so dropping on a real-time audio callback thread never calls
+/// `free()`. Also applies the per-player 6 ms resume micro fade-in at the final post-resampler
+/// output boundary so retained buffered frames (and `>2ch` streams) fade cleanly from `0.0`.
 pub struct SincResamplerSource<S: Source> {
     inner: S,
     channels: usize,
     src_rate: u32,
     dst_rate: u32,
     bypass: bool,
-    table: Option<&'static SincTable>,
+    table: Option<Arc<SincTable>>,
     ring: [[f32; 2]; TAPS],
     next_read_idx: u64,
     total_in_frames: Option<u64>,
     out_frame: u64,
     pending_right: Option<f32>,
+    resume_ctrl: Option<Arc<PlayerGainControl>>,
+    seen_resume_gen: u32,
+    resume_fade_remaining: u32,
+    resume_fade_total: u32,
+    bypass_ch_idx: usize,
+    bypass_frame_ramp: f32,
 }
 
 impl<S: Source> SincResamplerSource<S> {
-    /// Creates a resampler targeting `target_sample_rate`.
-    /// Must be constructed off the real-time audio thread so first-time `OnceLock` LUT
-    /// initialization happens on `spawn_blocking`.
+    /// Creates a resampler targeting `target_sample_rate` without resume-fade tracking.
+    #[cfg(test)]
     pub fn new(inner: S, target_sample_rate: u32) -> Self {
+        Self::with_resume_control(inner, target_sample_rate, None)
+    }
+
+    /// Creates a resampler targeting `target_sample_rate`, optionally observing `resume_ctrl`
+    /// to apply a click-free 6 ms micro fade-in on resumed output frames (including retained
+    /// resampler ring samples and `>2ch` passthrough streams).
+    ///
+    /// Must be constructed off the real-time audio thread so first-time LUT initialization
+    /// happens on `spawn_blocking`.
+    pub fn with_resume_control(
+        inner: S,
+        target_sample_rate: u32,
+        resume_ctrl: Option<Arc<PlayerGainControl>>,
+    ) -> Self {
         let channels = inner.channels().get().max(1) as usize;
         let src_rate = inner.sample_rate().get().max(8_000);
         let dst_rate = if target_sample_rate >= 8_000 {
@@ -178,6 +235,10 @@ impl<S: Source> SincResamplerSource<S> {
         } else {
             Some(table_for_rates(src_rate, dst_rate))
         };
+        let effective_out_rate = if bypass { src_rate } else { dst_rate };
+        let resume_fade_total =
+            ((RESUME_FADE_MS * 0.001 * effective_out_rate as f32).round() as u32).max(16);
+        let seen_resume_gen = resume_ctrl.as_ref().map_or(0, |c| c.resume_gen());
 
         Self {
             inner,
@@ -191,6 +252,33 @@ impl<S: Source> SincResamplerSource<S> {
             total_in_frames: None,
             out_frame: 0,
             pending_right: None,
+            resume_ctrl,
+            seen_resume_gen,
+            resume_fade_remaining: 0,
+            resume_fade_total,
+            bypass_ch_idx: 0,
+            bypass_frame_ramp: 1.0,
+        }
+    }
+
+    #[inline]
+    fn poll_resume_ramp(&mut self) -> Option<f32> {
+        if let Some(ref ctrl) = self.resume_ctrl {
+            let rgen = ctrl.resume_gen();
+            if rgen != self.seen_resume_gen {
+                self.seen_resume_gen = rgen;
+                self.resume_fade_remaining = self.resume_fade_total;
+            }
+        }
+        if self.resume_fade_remaining > 0 {
+            let done = self
+                .resume_fade_total
+                .saturating_sub(self.resume_fade_remaining);
+            let ramp = (done as f32 / self.resume_fade_total as f32).clamp(0.0, 1.0);
+            self.resume_fade_remaining -= 1;
+            Some(ramp)
+        } else {
+            None
         }
     }
 
@@ -201,6 +289,8 @@ impl<S: Source> SincResamplerSource<S> {
         self.total_in_frames = None;
         self.out_frame = 0;
         self.pending_right = None;
+        self.bypass_ch_idx = 0;
+        self.bypass_frame_ramp = 1.0;
     }
 
     #[inline]
@@ -232,7 +322,6 @@ impl<S: Source> SincResamplerSource<S> {
 
     #[inline]
     fn next_resampled_frame(&mut self) -> Option<(f32, f32)> {
-        let table = self.table?;
         let pos = (self.out_frame as f64) * (self.src_rate as f64) / (self.dst_rate as f64);
         if let Some(total) = self.total_in_frames {
             if pos >= total as f64 {
@@ -255,30 +344,41 @@ impl<S: Source> SincResamplerSource<S> {
         let pf = frac * PHASES as f64;
         let pi = (pf.floor() as usize).min(PHASES - 1);
         let alpha = (pf - pi as f64) as f32;
-        let r0 = &table.rows[pi];
-        let r1 = &table.rows[pi + 1];
 
         let base_slot = (i0.wrapping_sub((HALF_TAPS - 1) as u64) as usize) & RING_MASK;
         let mut acc_l = 0.0_f32;
         let mut acc_r = 0.0_f32;
-
-        if self.channels == 2 {
-            for (k, (&c0, &c1)) in r0.iter().zip(r1.iter()).enumerate() {
-                let c = c0 + (c1 - c0) * alpha;
-                let frame = self.ring[(base_slot + k) & RING_MASK];
-                acc_l += frame[0] * c;
-                acc_r += frame[1] * c;
+        {
+            let table = self.table.as_deref()?;
+            let r0 = &table.rows[pi];
+            let r1 = &table.rows[pi + 1];
+            if self.channels == 2 {
+                for (k, (&c0, &c1)) in r0.iter().zip(r1.iter()).enumerate() {
+                    let c = c0 + (c1 - c0) * alpha;
+                    let frame = self.ring[(base_slot + k) & RING_MASK];
+                    acc_l += frame[0] * c;
+                    acc_r += frame[1] * c;
+                }
+            } else {
+                for (k, (&c0, &c1)) in r0.iter().zip(r1.iter()).enumerate() {
+                    let c = c0 + (c1 - c0) * alpha;
+                    acc_l += self.ring[(base_slot + k) & RING_MASK][0] * c;
+                }
             }
-            self.out_frame += 1;
-            Some((soft_isp_cap(acc_l), soft_isp_cap(acc_r)))
-        } else {
-            for (k, (&c0, &c1)) in r0.iter().zip(r1.iter()).enumerate() {
-                let c = c0 + (c1 - c0) * alpha;
-                acc_l += self.ring[(base_slot + k) & RING_MASK][0] * c;
-            }
-            self.out_frame += 1;
-            Some((soft_isp_cap(acc_l), 0.0))
         }
+
+        self.out_frame += 1;
+        let mut out_l = soft_isp_cap(acc_l);
+        let mut out_r = if self.channels == 2 {
+            soft_isp_cap(acc_r)
+        } else {
+            0.0
+        };
+        if let Some(ramp) = self.poll_resume_ramp() {
+            out_l *= ramp;
+            out_r *= ramp;
+        }
+        Some((out_l, out_r))
     }
 }
 
@@ -288,7 +388,19 @@ impl<S: Source> Iterator for SincResamplerSource<S> {
     #[inline]
     fn next(&mut self) -> Option<f32> {
         if self.bypass {
-            return self.inner.next();
+            let s = self.inner.next()?;
+            if self.bypass_ch_idx == 0 {
+                self.bypass_frame_ramp = self.poll_resume_ramp().unwrap_or(1.0);
+            }
+            self.bypass_ch_idx += 1;
+            if self.bypass_ch_idx >= self.channels {
+                self.bypass_ch_idx = 0;
+            }
+            return if self.bypass_frame_ramp < 1.0 {
+                Some(s * self.bypass_frame_ramp)
+            } else {
+                Some(s)
+            };
         }
         if self.channels == 2 {
             if let Some(r) = self.pending_right.take() {
@@ -509,6 +621,7 @@ mod tests {
 
     #[test]
     fn mono_nan_and_try_seek_reset_cleanly() {
+        // 100 ms of 0.4 + injected NaN, followed by 100 ms of silence (200 ms total @ 44.1 kHz).
         let mut data = vec![0.4_f32; 4_410];
         data[100] = f32::NAN;
         data.extend(std::iter::repeat_n(0.0_f32, 4_410));
@@ -521,16 +634,117 @@ mod tests {
             let s = src.next().unwrap();
             assert!(s.is_finite());
         }
-        src.try_seek(Duration::from_millis(1200)).unwrap();
+        // Seek into the silent 100..200 ms region (120 ms) and prove post-seek samples are
+        // actually produced with zero stale pre-seek ring bleed.
+        src.try_seek(Duration::from_millis(120)).unwrap();
+        let mut pulled = 0usize;
         let mut max_after_seek = 0.0_f32;
         for _ in 0..1_024 {
             if let Some(s) = src.next() {
+                pulled += 1;
                 max_after_seek = max_after_seek.max(s.abs());
             }
         }
+        assert_eq!(pulled, 1_024, "post-seek loop must actually read silent samples");
         assert!(
             max_after_seek < 1e-6,
             "try_seek must flush resampler ring cleanly: max={max_after_seek}"
         );
+    }
+
+    #[test]
+    fn downsample_32k_and_16k_match_actual_rate_ratio() {
+        let amp = 0.5_f32;
+        // 48 -> 32 kHz (Nyquist 16 kHz): 13 kHz passband retained; 17.5 kHz stopband rejected.
+        let p32: Vec<f32> = SincResamplerSource::new(
+            SamplesBuffer::new(nz!(2), nz!(48_000), stereo_tone(13_000.0, amp, 48_000, 4_800)),
+            32_000,
+        )
+        .step_by(2)
+        .collect();
+        let p32_db = 20.0 * (dft_amplitude(&p32, 32_000.0, 13_000.0) / amp as f64).log10();
+        assert!(
+            p32_db > -3.5,
+            "48->32k over-attenuated 13 kHz passband: {p32_db:+.2} dB"
+        );
+
+        let s32: Vec<f32> = SincResamplerSource::new(
+            SamplesBuffer::new(nz!(2), nz!(48_000), stereo_tone(17_500.0, amp, 48_000, 4_800)),
+            32_000,
+        )
+        .step_by(2)
+        .collect();
+        let s32_db = 20.0 * (dft_amplitude(&s32, 32_000.0, 14_500.0) / amp as f64).max(1e-12).log10();
+        assert!(
+            s32_db < -65.0,
+            "48->32k leaked 17.5 kHz alias at 14.5 kHz: {s32_db:+.1} dB"
+        );
+
+        // 48 -> 16 kHz (Nyquist 8 kHz): 9 kHz aliases to 7 kHz unless ratio-matched cutoff runs.
+        let s16: Vec<f32> = SincResamplerSource::new(
+            SamplesBuffer::new(nz!(2), nz!(48_000), stereo_tone(9_000.0, amp, 48_000, 4_800)),
+            16_000,
+        )
+        .step_by(2)
+        .collect();
+        let s16_db = 20.0 * (dft_amplitude(&s16, 16_000.0, 7_000.0) / amp as f64).max(1e-12).log10();
+        assert!(
+            s16_db < -45.0,
+            "48->16k leaked 9 kHz alias at 7 kHz: {s16_db:+.1} dB"
+        );
+    }
+
+    #[test]
+    fn post_resampler_resume_fade_covers_retained_ring_frames_and_multichannel() {
+        // Case A: 44.1 -> 48 kHz active resampling with 16 full-amplitude frames already in ring.
+        let ctrl = Arc::new(PlayerGainControl::new(1.0));
+        let data = vec![0.8_f32; 4_410 * 2];
+        let mut src = SincResamplerSource::with_resume_control(
+            SamplesBuffer::new(nz!(2), nz!(44_100), data),
+            48_000,
+            Some(ctrl.clone()),
+        );
+        for _ in 0..160 {
+            let _ = src.next().unwrap();
+            let _ = src.next().unwrap();
+        }
+        ctrl.trigger_resume_fade();
+        let first_l = src.next().unwrap();
+        let first_r = src.next().unwrap();
+        assert!(
+            first_l.abs() < 1e-5 && first_r.abs() < 1e-5,
+            "first resumed 44.1->48k frame must start at 0.0 despite retained ring frames: ({first_l}, {first_r})"
+        );
+        let mut prev = first_l;
+        let mut max_step = 0.0_f32;
+        for _ in 0..400 {
+            let l = src.next().unwrap();
+            let _ = src.next().unwrap();
+            max_step = max_step.max((l - prev).abs());
+            prev = l;
+        }
+        assert!(max_step < 0.01, "resumed ramp clicked: max_step={max_step:.4}");
+        assert!((prev - 0.8).abs() < 0.02);
+
+        // Case B: 4-channel (>2ch bypass) stream also gets frame-aligned 6 ms resume fade.
+        let ctrl4 = Arc::new(PlayerGainControl::new(1.0));
+        let data4 = vec![0.75_f32; 2_000 * 4];
+        let mut src4 = SincResamplerSource::with_resume_control(
+            SamplesBuffer::new(nz!(4), nz!(48_000), data4),
+            48_000,
+            Some(ctrl4.clone()),
+        );
+        for _ in 0..16 {
+            assert!((src4.next().unwrap() - 0.75).abs() < 1e-6);
+        }
+        ctrl4.trigger_resume_fade();
+        for ch in 0..4 {
+            let s = src4.next().unwrap();
+            assert!(s.abs() < 1e-5, "4ch resumed frame 0 ch={ch} must be 0.0, got {s}");
+        }
+        for _ in 0..(400 * 4) {
+            let _ = src4.next().unwrap();
+        }
+        assert!((src4.next().unwrap() - 0.75).abs() < 1e-5);
     }
 }

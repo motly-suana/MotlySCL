@@ -1105,7 +1105,12 @@ impl SpaceReverbState {
 
         for i in 0..8 {
             let max_d = (self.fdn[i].buf.len() as f32 - self.mod_swing_samples - 4.0).max(16.0);
-            let d = (FDN_BASE_MS[i] * size * 0.001 * sr).clamp(16.0, max_d);
+            // Round base FDN delay to exact integer samples so `read_cubic(d + 0.0)` equals
+            // `read_int(d)` identically, eliminating any base-delay step when `mod_depth`
+            // crosses between `0.0` (integer reader) and nonzero (cubic modulated reader).
+            let d = (FDN_BASE_MS[i] * size * 0.001 * sr)
+                .round()
+                .clamp(16.0, max_d);
             self.fdn_delays[i] = d;
             self.g_mid[i] = 10.0_f32
                 .powf(-3.0 * d / (sr * rt_mid))
@@ -1671,5 +1676,53 @@ mod tests {
                 "{label} lost too much 8 kHz treble tail: {tail_ratio_db:+.1} dB"
             );
         }
+    }
+
+    #[test]
+    fn toggling_mod_depth_between_zero_and_nonzero_stays_click_free() {
+        let mut cfg = SpaceReverbPreset::Plate.default_config();
+        cfg.mix = 1.0;
+        cfg.duck = 0.0;
+        cfg.pre_delay_ms = 0.0;
+        cfg.mod_depth = 0.32;
+
+        let mut st = SpaceReverbState::new(48_000);
+        st.apply_config_immediate(&cfg);
+
+        // Excite lush 440 Hz tail for 0.35s and measure natural tail slope right before toggle.
+        let mut prev = 0.0_f32;
+        let mut baseline_step = 0.0_f32;
+        for k in 0..19_200 {
+            let s = if k < 16_800 {
+                (TAU * 440.0 * k as f32 / 48_000.0).sin() * 0.45
+            } else {
+                0.0
+            };
+            let ((l, _), _) = st.process_stereo(s, s, &cfg, true);
+            if k >= 17_200 {
+                baseline_step = baseline_step.max((l - prev).abs());
+            }
+            prev = l;
+        }
+        assert!(baseline_step > 1e-4, "reverb tail should be active");
+
+        // Toggle Mod Depth 0.32 -> 0.0 -> 0.32 during active tail and verify no step click.
+        let mut max_step = 0.0_f32;
+        cfg.mod_depth = 0.0;
+        for _ in 0..12_000 {
+            let ((l, _), _) = st.process_stereo(0.0, 0.0, &cfg, true);
+            max_step = max_step.max((l - prev).abs());
+            prev = l;
+        }
+        cfg.mod_depth = 0.32;
+        for _ in 0..12_000 {
+            let ((l, _), _) = st.process_stereo(0.0, 0.0, &cfg, true);
+            max_step = max_step.max((l - prev).abs());
+            prev = l;
+        }
+        assert!(
+            max_step <= baseline_step * 1.6,
+            "mod_depth 0 <-> nonzero reader switch clicked: max_step={max_step:.4} (baseline={baseline_step:.4})"
+        );
     }
 }

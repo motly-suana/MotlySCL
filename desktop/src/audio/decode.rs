@@ -464,7 +464,8 @@ where
         None => TimePitchSource::new(eq_src, time_pitch),
     };
     let fx_src = MasterFxSource::with_gain_control(pitch_src, fx_handles, gain.clone());
-    let resampled = SincResamplerSource::new(fx_src, output_sample_rate);
+    let resampled =
+        SincResamplerSource::with_resume_control(fx_src, output_sample_rate, Some(gain.clone()));
     player.append(resampled);
     ManagedPlayer { player, gain }
 }

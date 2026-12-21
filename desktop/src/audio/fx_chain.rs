@@ -28,6 +28,7 @@ const BLOCK_FRAMES: u32 = 64;
 const SEEK_FADE_MS: f32 = 6.0;
 const GAIN_SMOOTH_SECS: f64 = 0.004;
 const CEILING_GLIDE_SECS: f64 = 0.012;
+const LIMITER_EXIT_FADE_SECS: f32 = 0.015;
 const NORMAL_CEILING: f32 = 0.96;
 const CROSSFADE_CEILING: f32 = 0.84;
 const HARD_CAP: f32 = 0.995;
@@ -84,7 +85,7 @@ impl PlayerGainControl {
     }
 
     #[inline]
-    fn resume_gen(&self) -> u32 {
+    pub(crate) fn resume_gen(&self) -> u32 {
         self.resume_fade_gen.load(Ordering::Acquire)
     }
 }
@@ -323,6 +324,8 @@ pub struct MasterFxSource<S: Source> {
     crossfade_active_cached: bool,
     eq_unclamped_cached: bool,
     limiter_active: bool,
+    limiter_mix: f32,
+    limiter_mix_step: f32,
     bass: PunchyBassProcessor,
     reverb_slot: ReverbSlot,
     reverb_attached: bool,
@@ -334,10 +337,11 @@ pub struct MasterFxSource<S: Source> {
     cur_gain: f32,
     target_gain: f32,
     gain_alpha: f32,
-    seen_resume_gen: u32,
     pending_right: Option<f32>,
     fade_in_remaining: u32,
     fade_in_total: u32,
+    multi_ch_idx: usize,
+    multi_frame_ramp: f32,
     block_counter: u32,
 }
 
@@ -389,11 +393,13 @@ impl<S: Source> MasterFxSource<S> {
             || reverb_attached
             || crossfade_active_cached
             || eq_unclamped_cached;
+        let limiter_mix = if limiter_active { 1.0 } else { 0.0 };
+        let limiter_mix_step =
+            (1.0 / (LIMITER_EXIT_FADE_SECS * sample_rate as f32)).clamp(1e-5, 0.05);
 
         let initial_gain = gain_ctrl.gain();
         let gain_alpha =
             (1.0 - (-1.0 / (GAIN_SMOOTH_SECS * sample_rate as f64)).exp()).clamp(1e-5, 1.0) as f32;
-        let seen_resume_gen = gain_ctrl.resume_gen();
         let fade_in_total = ((SEEK_FADE_MS * 0.001 * sample_rate as f32).round() as u32).max(16);
 
         Self {
@@ -410,6 +416,8 @@ impl<S: Source> MasterFxSource<S> {
             crossfade_active_cached,
             eq_unclamped_cached,
             limiter_active,
+            limiter_mix,
+            limiter_mix_step,
             bass,
             reverb_slot,
             reverb_attached,
@@ -421,10 +429,11 @@ impl<S: Source> MasterFxSource<S> {
             cur_gain: initial_gain,
             target_gain: initial_gain,
             gain_alpha,
-            seen_resume_gen,
             pending_right: None,
             fade_in_remaining: 0,
             fade_in_total,
+            multi_ch_idx: 0,
+            multi_frame_ramp: 1.0,
             block_counter: 0,
         }
     }
@@ -508,13 +517,6 @@ impl<S: Source> MasterFxSource<S> {
         }
         self.block_counter = self.block_counter.wrapping_add(1);
 
-        // Detect resume micro fade-in on frame 0 (never wait up to 64 frames for `sync_block`).
-        let rgen = self.gain_ctrl.resume_gen();
-        if rgen != self.seen_resume_gen {
-            self.seen_resume_gen = rgen;
-            self.fade_in_remaining = self.fade_in_total;
-        }
-
         if !in_l.is_finite() || !in_r.is_finite() {
             self.bass.reset();
             self.limiter.reset();
@@ -536,7 +538,13 @@ impl<S: Source> MasterFxSource<S> {
         let want_limiter =
             any_stage_fx || self.crossfade_active_cached || self.eq_unclamped_cached;
         if want_limiter {
-            self.limiter_active = true;
+            if !self.limiter_active {
+                self.limiter.reset();
+                self.limiter_active = true;
+                self.limiter_mix = 1.0;
+            } else if self.limiter_mix < 1.0 {
+                self.limiter_mix = (self.limiter_mix + self.limiter_mix_step).min(1.0);
+            }
         }
         let gain_active =
             (self.cur_gain - 1.0).abs() > 1e-6 || (self.target_gain - 1.0).abs() > 1e-6;
@@ -599,6 +607,7 @@ impl<S: Source> MasterFxSource<S> {
                     {
                         self.limiter.reset();
                         self.limiter_active = false;
+                        self.limiter_mix = 0.0;
                         return (in_l, in_r);
                     }
                 }
@@ -606,12 +615,26 @@ impl<S: Source> MasterFxSource<S> {
         }
 
         // Stage 4: Master DC Blocker + Stereo-Linked Soft Limiter (protects EQ + Bass + Reverb
-        // and Crossfade headroom; glides cleanly back to NORMAL_CEILING before returning to bypass).
+        // and Crossfade headroom). Before re-entering bypass, glides ceiling/GR back to unity
+        // AND crossfades the DC-blocked output smoothly into dry audio over 15 ms so even
+        // sustained 20 Hz sub-bass never clicks on exit.
         if self.limiter_active {
-            (l, r) = self.limiter.process_stereo(l, r);
+            let (dry_l, dry_r) = (l, r);
+            let (lim_l, lim_r) = self.limiter.process_stereo(dry_l, dry_r);
             if !want_limiter && !self.limiter.is_settling() {
-                self.limiter.reset();
-                self.limiter_active = false;
+                self.limiter_mix = (self.limiter_mix - self.limiter_mix_step).max(0.0);
+            }
+            if self.limiter_mix >= 0.9999 {
+                l = lim_l;
+                r = lim_r;
+            } else {
+                let m = self.limiter_mix;
+                l = dry_l + (lim_l - dry_l) * m;
+                r = dry_r + (lim_r - dry_r) * m;
+                if !want_limiter && m <= 0.0 {
+                    self.limiter.reset();
+                    self.limiter_active = false;
+                }
             }
         }
 
@@ -625,7 +648,7 @@ impl<S: Source> MasterFxSource<S> {
             r *= self.cur_gain;
         }
 
-        // Stage 6: 6 ms click-free linear micro fade-in after seeks and resumes.
+        // Stage 6: 6 ms click-free linear micro fade-in after seeks.
         if self.fade_in_remaining > 0 {
             let done = self.fade_in_total.saturating_sub(self.fade_in_remaining);
             let ramp = (done as f32 / self.fade_in_total as f32).clamp(0.0, 1.0);
@@ -675,14 +698,27 @@ impl<S: Source> Iterator for MasterFxSource<S> {
             let (out_l, _) = self.process_stereo_frame(s, s, true);
             Some(out_l)
         } else {
-            // Rare >2ch fallback: sanitize + optional loudness AGC + smoothed post-limiter gain.
+            // Rare >2ch fallback: sanitize + optional loudness AGC + smoothed gain + seek fade-in.
             let mut s = self.inner.next()?;
-            if self.block_counter.is_multiple_of(BLOCK_FRAMES) {
-                self.loudness_agc
-                    .set_enabled(self.handles.loudness.is_enabled());
-                self.target_gain = self.gain_ctrl.gain();
+            if self.multi_ch_idx == 0 {
+                if self.block_counter.is_multiple_of(BLOCK_FRAMES) {
+                    self.loudness_agc
+                        .set_enabled(self.handles.loudness.is_enabled());
+                    self.target_gain = self.gain_ctrl.gain();
+                }
+                self.block_counter = self.block_counter.wrapping_add(1);
+                self.multi_frame_ramp = if self.fade_in_remaining > 0 {
+                    let done = self.fade_in_total.saturating_sub(self.fade_in_remaining);
+                    self.fade_in_remaining -= 1;
+                    (done as f32 / self.fade_in_total as f32).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
             }
-            self.block_counter = self.block_counter.wrapping_add(1);
+            self.multi_ch_idx += 1;
+            if self.multi_ch_idx >= self.channels {
+                self.multi_ch_idx = 0;
+            }
             if !s.is_finite() {
                 return Some(0.0);
             }
@@ -695,6 +731,9 @@ impl<S: Source> Iterator for MasterFxSource<S> {
                     self.cur_gain = self.target_gain;
                 }
                 s *= self.cur_gain;
+            }
+            if self.multi_frame_ramp < 1.0 {
+                s *= self.multi_frame_ramp;
             }
             Some(s)
         }
@@ -738,6 +777,8 @@ impl<S: Source> Source for MasterFxSource<S> {
             self.cur_gain = g;
             self.target_gain = g;
             self.fade_in_remaining = self.fade_in_total;
+            self.multi_ch_idx = 0;
+            self.multi_frame_ramp = 1.0;
         }
         res
     }
@@ -1058,13 +1099,48 @@ mod tests {
     }
 
     #[test]
-    fn smoothed_gain_and_resume_fade_eliminate_zipper_and_clicks() {
+    fn crossfade_exit_blends_dc_blocker_smoothly_on_20hz_sub_bass() {
+        let handles = MasterFxHandles::default();
+        handles.crossfade_active.store(true, Ordering::Release);
+
+        // Sustained 20 Hz sub-bass below ceiling (0.70): DC blocker introduces ~26.6 deg phase shift.
+        let data = stereo_sine(20.0, 0.70, 48_000);
+        let mut src = MasterFxSource::new(
+            SamplesBuffer::new(nz!(2), nz!(48_000), data.clone()),
+            handles.clone(),
+        );
+        let mut prev = 0.0_f32;
+        for _ in 0..12_000 {
+            prev = src.next().unwrap();
+            let _ = src.next().unwrap();
+        }
+
+        // End crossfade: DC blocker must blend smoothly into dry over ~15 ms without a ~0.3 jump.
+        handles.crossfade_active.store(false, Ordering::Release);
+        let mut max_step = 0.0_f32;
+        for _ in 0..8_000 {
+            let l = src.next().unwrap();
+            let _ = src.next().unwrap();
+            max_step = max_step.max((l - prev).abs());
+            prev = l;
+        }
+        assert!(
+            max_step < 0.015,
+            "DC blocker exit clicked on 20 Hz sub-bass: max_step={max_step:.4}"
+        );
+        // After blend completes, output returns to bit-exact dry passthrough.
+        let steady = src.next().unwrap();
+        assert_eq!(steady.to_bits(), data[20_000 * 2].to_bits());
+    }
+
+    #[test]
+    fn smoothed_gain_and_multichannel_seek_fade_eliminate_clicks() {
         let handles = MasterFxHandles::default();
         let gain_ctrl = Arc::new(PlayerGainControl::new(0.2));
         let data = vec![0.8_f32; 8_000 * 2];
         let mut src = MasterFxSource::with_gain_control(
             SamplesBuffer::new(nz!(2), nz!(48_000), data),
-            handles,
+            handles.clone(),
             gain_ctrl.clone(),
         );
 
@@ -1087,27 +1163,21 @@ mod tests {
         );
         assert!((prev - 0.72).abs() < 0.01);
 
-        // Trigger resume micro fade-in: immediate next frame must start at 0.0 and ramp cleanly.
-        gain_ctrl.trigger_resume_fade();
-        let first_resumed = src.next().unwrap();
-        let _ = src.next().unwrap();
-        assert!(
-            first_resumed.abs() < 1e-5,
-            "resume fade must start at 0.0 on frame 0, got {first_resumed}"
+        // Rare >2ch fallback applies frame-aligned 6 ms fade-in on seek.
+        let data4 = vec![0.6_f32; 4_800 * 4];
+        let mut src4 = MasterFxSource::new(
+            SamplesBuffer::new(nz!(4), nz!(48_000), data4),
+            handles,
         );
-        let mut last = first_resumed;
-        let mut max_resume_step = 0.0_f32;
-        for _ in 0..600 {
-            let l = src.next().unwrap();
-            let _ = src.next().unwrap();
-            max_resume_step = max_resume_step.max((l - last).abs());
-            last = l;
+        src4.try_seek(Duration::from_millis(20)).unwrap();
+        for ch in 0..4 {
+            let s = src4.next().unwrap();
+            assert!(s.abs() < 1e-5, "4ch seek frame 0 ch={ch} must be 0.0, got {s}");
         }
-        assert!(
-            max_resume_step < 0.01,
-            "resume fade-in stepped too abruptly: max_step={max_resume_step:.4}"
-        );
-        assert!((last - 0.72).abs() < 0.01);
+        for _ in 0..(400 * 4) {
+            let _ = src4.next().unwrap();
+        }
+        assert!((src4.next().unwrap() - 0.6).abs() < 1e-5);
     }
 
     #[test]
