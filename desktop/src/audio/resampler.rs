@@ -113,6 +113,8 @@ fn cutoff_for_rates(src_rate: u32, dst_rate: u32) -> f64 {
     }
 }
 
+type DownTableCache = Mutex<Vec<(u16, Arc<SincTable>)>>;
+
 /// Returns a shared off-thread-cached `Arc<SincTable>` for `(src_rate, dst_rate)`.
 ///
 /// Every returned `Arc` remains co-owned by the process-static table cache (`strong_count >= 2`
@@ -120,7 +122,7 @@ fn cutoff_for_rates(src_rate: u32, dst_rate: u32) -> f64 {
 /// CPAL real-time audio callback thread only decrements an atomic refcount (`0` RT `free()`).
 fn table_for_rates(src_rate: u32, dst_rate: u32) -> Arc<SincTable> {
     static UP_TBL: OnceLock<Arc<SincTable>> = OnceLock::new();
-    static DOWN_TABLES: OnceLock<Mutex<Vec<(u16, Arc<SincTable>)>>> = OnceLock::new();
+    static DOWN_TABLES: OnceLock<DownTableCache> = OnceLock::new();
 
     if dst_rate >= src_rate {
         return Arc::clone(UP_TBL.get_or_init(|| Arc::new(build_sinc_table(CUTOFF_UPSAMPLE))));
