@@ -223,10 +223,14 @@ impl StereoSoftLimiter {
         }
     }
 
-    fn reset(&mut self) {
+    fn reset_filters(&mut self) {
         self.dc_x = [0.0; 2];
         self.dc_y = [0.0; 2];
         self.env = 0.0;
+    }
+
+    fn reset(&mut self) {
+        self.reset_filters();
         self.ceiling = self.target_ceiling;
     }
 
@@ -539,7 +543,7 @@ impl<S: Source> MasterFxSource<S> {
             any_stage_fx || self.crossfade_active_cached || self.eq_unclamped_cached;
         if want_limiter {
             if !self.limiter_active {
-                self.limiter.reset();
+                self.limiter.reset_filters();
                 self.limiter_active = true;
                 self.limiter_mix = 1.0;
             } else if self.limiter_mix < 1.0 {
@@ -629,8 +633,8 @@ impl<S: Source> MasterFxSource<S> {
                 r = lim_r;
             } else {
                 let m = self.limiter_mix;
-                l = dry_l + (lim_l - dry_l) * m;
-                r = dry_r + (lim_r - dry_r) * m;
+                l = (dry_l + (lim_l - dry_l) * m).clamp(-HARD_CAP, HARD_CAP);
+                r = (dry_r + (lim_r - dry_r) * m).clamp(-HARD_CAP, HARD_CAP);
                 if !want_limiter && m <= 0.0 {
                     self.limiter.reset();
                     self.limiter_active = false;
@@ -1061,6 +1065,62 @@ mod tests {
         assert!(
             max_step <= ideal_step * 2.5,
             "crossfade exit produced a step click: max_step={max_step:.4} (ideal={ideal_step:.4})"
+        );
+
+        // Activating crossfade on an all-FX-off player must glide ceiling from NORMAL_CEILING
+        // instead of snapping straight to CROSSFADE_CEILING (0.84) on frame 0.
+        let handles2 = MasterFxHandles::default();
+        let mut src2 = MasterFxSource::new(
+            SamplesBuffer::new(nz!(2), nz!(48_000), vec![0.95_f32; 2_048 * 2]),
+            handles2.clone(),
+        );
+        for _ in 0..64 {
+            assert!((src2.next().unwrap() - 0.95).abs() < 1e-6);
+            let _ = src2.next().unwrap();
+        }
+        handles2.crossfade_active.store(true, Ordering::Release);
+        let first_after_enable = src2.next().unwrap();
+        let _ = src2.next().unwrap();
+        assert!(
+            first_after_enable > 0.94,
+            "limiter activation snapped ceiling instead of gliding: first={first_after_enable:.4}"
+        );
+
+        // Re-engaging during the 15 ms exit blend with an over-scale (>1.0) dry input must stay
+        // bounded by HARD_CAP.
+        let handles3 = MasterFxHandles::default();
+        handles3.crossfade_active.store(true, Ordering::Release);
+        let mut hot = vec![0.5_f32; 3_264 * 2];
+        hot.extend(std::iter::repeat_n(1.3_f32, 1_536 * 2));
+        let mut src3 = MasterFxSource::new(
+            SamplesBuffer::new(nz!(2), nz!(48_000), hot),
+            handles3.clone(),
+        );
+        for _ in 0..128 {
+            let _ = src3.next().unwrap();
+            let _ = src3.next().unwrap();
+        }
+        handles3.crossfade_active.store(false, Ordering::Release);
+        // Settle ceiling back to NORMAL_CEILING (~2759 frames) and reach ~50% of the 15 ms blend.
+        for _ in 0..3_136 {
+            let _ = src3.next().unwrap();
+            let _ = src3.next().unwrap();
+        }
+        assert!(
+            src3.limiter_active && src3.limiter_mix > 0.2 && src3.limiter_mix < 0.8,
+            "expected mid-exit blend state, got active={} mix={:.3}",
+            src3.limiter_active,
+            src3.limiter_mix
+        );
+        handles3.crossfade_active.store(true, Ordering::Release);
+        let mut peak = 0.0_f32;
+        for _ in 0..1_200 {
+            peak = peak.max(src3.next().unwrap().abs());
+            peak = peak.max(src3.next().unwrap().abs());
+        }
+        assert!(
+            peak <= HARD_CAP + 1e-6,
+            "exit-blend re-activation exceeded HARD_CAP: peak={peak:.4}"
         );
     }
 

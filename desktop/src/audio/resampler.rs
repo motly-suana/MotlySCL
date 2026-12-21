@@ -19,7 +19,7 @@
 
 use std::f64::consts::PI;
 use std::num::NonZero;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use rodio::source::SeekError;
@@ -34,8 +34,8 @@ const PHASES: usize = 128;
 const KAISER_BETA: f64 = 7.2;
 
 const CUTOFF_UPSAMPLE: f64 = 0.455;
-const MIN_DOWNSAMPLE_CUTOFF: f64 = 0.05;
-const MAX_CACHED_DOWN_TABLES: usize = 12;
+const MIN_DOWNSAMPLE_CUTOFF: f64 = 0.002;
+const MAX_DOWN_KEY: usize = 91;
 
 const RESUME_FADE_MS: f32 = 6.0;
 const ISP_KNEE: f32 = 0.97;
@@ -103,53 +103,50 @@ fn build_sinc_table(cutoff: f64) -> SincTable {
 }
 
 /// Computes the ratio-appropriate normalized lowpass cutoff (in `src_rate` cycles/sample)
-/// placing the Kaiser `beta = 7.2`, 32-tap transition band cleanly below destination Nyquist.
+/// placing the Kaiser `beta = 7.2`, 32-tap transition band cleanly below destination Nyquist,
+/// including at extreme downsampling ratios (`dst_rate / src_rate < 0.10`).
 fn cutoff_for_rates(src_rate: u32, dst_rate: u32) -> f64 {
     if dst_rate >= src_rate {
         CUTOFF_UPSAMPLE
     } else {
-        let ratio = dst_rate as f64 / src_rate.max(1) as f64;
-        (0.5 * ratio - 0.045).clamp(MIN_DOWNSAMPLE_CUTOFF, CUTOFF_UPSAMPLE)
+        let nyq = 0.5 * (dst_rate as f64 / src_rate.max(1) as f64);
+        (nyq - 0.045)
+            .max(nyq * 0.55)
+            .min(nyq * 0.92)
+            .min(CUTOFF_UPSAMPLE)
     }
 }
 
-type DownTableCache = Mutex<Vec<(u16, Arc<SincTable>)>>;
-
 /// Returns a shared off-thread-cached `Arc<SincTable>` for `(src_rate, dst_rate)`.
 ///
-/// Every returned `Arc` remains co-owned by the process-static table cache (`strong_count >= 2`
-/// permanently, bounded to `MAX_CACHED_DOWN_TABLES`), so dropping `SincResamplerSource` on the
-/// CPAL real-time audio callback thread only decrements an atomic refcount (`0` RT `free()`).
+/// Every returned `Arc` remains co-owned by the process-static quantized table slots
+/// (`strong_count >= 2` permanently, lock-free `OnceLock` per quantized cutoff bucket),
+/// so dropping `SincResamplerSource` on the CPAL real-time audio callback thread only
+/// decrements an atomic refcount (`0` RT `free()`) and prior playback ratios can never
+/// substitute a mismatched cutoff.
 fn table_for_rates(src_rate: u32, dst_rate: u32) -> Arc<SincTable> {
     static UP_TBL: OnceLock<Arc<SincTable>> = OnceLock::new();
-    static DOWN_TABLES: OnceLock<DownTableCache> = OnceLock::new();
+    static DOWN_TABLES: [OnceLock<Arc<SincTable>>; MAX_DOWN_KEY + 1] =
+        [const { OnceLock::new() }; MAX_DOWN_KEY + 1];
 
     if dst_rate >= src_rate {
         return Arc::clone(UP_TBL.get_or_init(|| Arc::new(build_sinc_table(CUTOFF_UPSAMPLE))));
     }
 
     let cutoff = cutoff_for_rates(src_rate, dst_rate);
-    // Quantize in 0.005 steps (`0..=91`) so common pairs (48->44.1, 48->32, 96->48, 48->16)
-    // each get exact ratio-matched anti-aliasing with a strict upper bound on cache RAM.
-    let key = (cutoff * 200.0).round() as u16;
-    let cache = DOWN_TABLES.get_or_init(|| Mutex::new(Vec::new()));
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, existing)) = guard.iter().find(|(k, _)| *k == key) {
-        return Arc::clone(existing);
-    }
-    if guard.len() < MAX_CACHED_DOWN_TABLES {
-        let tbl = Arc::new(build_sinc_table(key as f64 / 200.0));
-        guard.push((key, Arc::clone(&tbl)));
-        return tbl;
-    }
-    // Fallback if >12 exotic downsampling ratios ever occur in one session: pick closest cached.
-    guard
-        .iter()
-        .min_by_key(|(k, _)| k.abs_diff(key))
-        .map(|(_, t)| Arc::clone(t))
-        .unwrap_or_else(|| {
-            Arc::clone(UP_TBL.get_or_init(|| Arc::new(build_sinc_table(CUTOFF_UPSAMPLE))))
-        })
+    let nyq = 0.5 * (dst_rate as f64 / src_rate.max(1) as f64);
+    let max_safe_key = (nyq * 0.92 * 200.0).floor() as usize;
+    // Quantize in 0.005 steps across the finite `0..=91` key space while keeping the
+    // selected bucket strictly below destination Nyquist (`<= 0.92 * nyq`).
+    let key = ((cutoff * 200.0).round() as usize)
+        .min(max_safe_key)
+        .min(MAX_DOWN_KEY);
+    let bucket_cutoff = if key == 0 {
+        MIN_DOWNSAMPLE_CUTOFF
+    } else {
+        key as f64 / 200.0
+    };
+    Arc::clone(DOWN_TABLES[key].get_or_init(|| Arc::new(build_sinc_table(bucket_cutoff))))
 }
 
 #[inline]
@@ -264,14 +261,21 @@ impl<S: Source> SincResamplerSource<S> {
     }
 
     #[inline]
-    fn poll_resume_ramp(&mut self) -> Option<f32> {
+    fn check_resume_trigger(&mut self) -> bool {
         if let Some(ref ctrl) = self.resume_ctrl {
             let rgen = ctrl.resume_gen();
             if rgen != self.seen_resume_gen {
                 self.seen_resume_gen = rgen;
                 self.resume_fade_remaining = self.resume_fade_total;
+                return true;
             }
         }
+        false
+    }
+
+    #[inline]
+    fn poll_resume_ramp(&mut self) -> Option<f32> {
+        self.check_resume_trigger();
         if self.resume_fade_remaining > 0 {
             let done = self
                 .resume_fade_total
@@ -393,6 +397,8 @@ impl<S: Source> Iterator for SincResamplerSource<S> {
             let s = self.inner.next()?;
             if self.bypass_ch_idx == 0 {
                 self.bypass_frame_ramp = self.poll_resume_ramp().unwrap_or(1.0);
+            } else if self.check_resume_trigger() {
+                self.bypass_frame_ramp = 0.0;
             }
             self.bypass_ch_idx += 1;
             if self.bypass_ch_idx >= self.channels {
@@ -406,6 +412,9 @@ impl<S: Source> Iterator for SincResamplerSource<S> {
         }
         if self.channels == 2 {
             if let Some(r) = self.pending_right.take() {
+                if self.check_resume_trigger() {
+                    return Some(0.0);
+                }
                 return Some(r);
             }
             let (l, r) = self.next_resampled_frame()?;
@@ -694,6 +703,18 @@ mod tests {
             s16_db < -45.0,
             "48->16k leaked 9 kHz alias at 7 kHz: {s16_db:+.1} dB"
         );
+
+        // Extreme ratios (< 1/10) must stay strictly below destination Nyquist (`0.5 * ratio`),
+        // and populating >12 distinct ratios must never evict/substitute a different cutoff table.
+        assert!(cutoff_for_rates(192_000, 16_000) < 0.5 * (16_000.0 / 192_000.0));
+        assert!(cutoff_for_rates(192_000, 8_000) < 0.5 * (8_000.0 / 192_000.0));
+        for dst in (10_000..=38_000).step_by(2_000) {
+            let _ = table_for_rates(48_000, dst);
+        }
+        assert!(!Arc::ptr_eq(
+            &table_for_rates(48_000, 38_000),
+            &table_for_rates(48_000, 41_000),
+        ));
     }
 
     #[test]
@@ -748,5 +769,37 @@ mod tests {
             let _ = src4.next().unwrap();
         }
         assert!((src4.next().unwrap() - 0.75).abs() < 1e-5);
+
+        // Case C: pause split between L and R samples must also start the resumed R sample at 0.0
+        // on both the resampled path (`pending_right`) and the same-rate bypass path.
+        let ctrl_split = Arc::new(PlayerGainControl::new(1.0));
+        let mut src_rs = SincResamplerSource::with_resume_control(
+            SamplesBuffer::new(nz!(2), nz!(44_100), vec![0.8_f32; 512 * 2]),
+            48_000,
+            Some(ctrl_split.clone()),
+        );
+        for _ in 0..32 {
+            let _ = src_rs.next().unwrap();
+            let _ = src_rs.next().unwrap();
+        }
+        let _left_before_pause = src_rs.next().unwrap();
+        ctrl_split.trigger_resume_fade();
+        assert!(
+            src_rs.next().unwrap().abs() < 1e-5,
+            "split-frame pending_right after resume must be muted to 0.0"
+        );
+
+        let ctrl_bp = Arc::new(PlayerGainControl::new(1.0));
+        let mut src_bp = SincResamplerSource::with_resume_control(
+            SamplesBuffer::new(nz!(2), nz!(48_000), vec![0.8_f32; 512 * 2]),
+            48_000,
+            Some(ctrl_bp.clone()),
+        );
+        let _left_bp = src_bp.next().unwrap();
+        ctrl_bp.trigger_resume_fade();
+        assert!(
+            src_bp.next().unwrap().abs() < 1e-5,
+            "split-frame bypass ch 1 after resume must be muted to 0.0"
+        );
     }
 }
