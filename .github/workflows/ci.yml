@@ -191,6 +191,9 @@ jobs:
           for ($i = 0; $i -lt 30 -and (Test-Path -LiteralPath $unins); $i++) {
             Start-Sleep -Milliseconds 500
           }
+          if (Test-Path -LiteralPath $unins) {
+            throw "Inno Setup Phase-2 uninstaller stub did not remove '$unins' within 15s"
+          }
           if (-not (Test-Path -LiteralPath $sentinelCfg)) {
             throw "Silent uninstall without /PURGEDATA unexpectedly deleted '$sentinelCfg'"
           }

@@ -188,6 +188,12 @@ where
             let Some(val) = iter.next().filter(|v| !v.is_empty()) else {
                 return Err("--data-dir requires a non-empty directory path".to_string());
             };
+            if val.to_str().is_some_and(|s| s.starts_with('-')) {
+                return Err(format!(
+                    "--data-dir expects a directory path, not option '{}' (use --data-dir=<PATH> for paths starting with '-')",
+                    val.to_string_lossy()
+                ));
+            }
             out.data_dir = Some(PathBuf::from(val));
             continue;
         }
@@ -288,9 +294,15 @@ pub fn is_managed_install_dir(
             || norm.contains("/winget/links");
     }
     if is_macos {
+        let is_user_applications = norm
+            .strip_prefix("/users/")
+            .and_then(|rest| rest.strip_suffix("/applications"))
+            .is_some_and(|user| !user.is_empty() && !user.contains('/'));
         return norm == "/applications"
             || norm.starts_with("/applications/")
-            || norm.ends_with("/applications");
+            || norm == "/system/applications"
+            || norm.starts_with("/system/applications/")
+            || is_user_applications;
     }
     norm == "/usr/bin"
         || norm.starts_with("/usr/bin/")
@@ -1381,6 +1393,25 @@ mod tests {
             false,
             true
         ));
+        assert!(is_managed_install_dir(
+            Path::new("/Users/alice/Applications"),
+            false,
+            false,
+            true
+        ));
+        assert!(!is_managed_install_dir(
+            Path::new("/Volumes/USB/Applications"),
+            false,
+            false,
+            true
+        ));
+        assert!(parse_startup_overrides_from(["--data-dir", "--portable"], None).is_err());
+        assert_eq!(
+            parse_startup_overrides_from(["--data-dir=--dash-dir"], None)
+                .expect("equals syntax accepts dash prefix")
+                .data_dir,
+            Some(PathBuf::from("--dash-dir"))
+        );
         assert!(is_managed_install_dir(
             Path::new("/usr/bin"),
             false,

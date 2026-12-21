@@ -136,14 +136,14 @@ impl MotlyApp {
         self.last_media_playing = Some(true);
 
         if self.config.enable_playback_progress && !self.migration_failed_read_only {
+            self.data_purged_clean = false;
+            self.progress_saver.resume_writes();
             let bytes = {
                 let mut store = self.progress.lock().unwrap_or_else(|e| e.into_inner());
                 store.set_last_session(Some(track.clone()), start_offset_secs);
                 store.serialize_bytes().ok()
             };
             if let Some(bytes) = bytes {
-                self.data_purged_clean = false;
-                self.progress_saver.resume_writes();
                 self.progress_saver
                     .schedule(&self.rt, self.cfg_path.clone(), bytes, false);
             }
@@ -1020,6 +1020,9 @@ impl MotlyApp {
         self.confirmed_like_rev = self.confirmed_like_rev.wrapping_add(1);
         self.likes_rev = self.likes_rev.wrapping_add(1);
         self.likes_filtered_cache = None;
+        if !self.migration_failed_read_only {
+            self.data_purged_clean = false;
+        }
         self.persist_library_cache();
         if history_touched && !self.migration_failed_read_only {
             let _ = save_recent_history(&self.cfg_path, &self.recent_history);

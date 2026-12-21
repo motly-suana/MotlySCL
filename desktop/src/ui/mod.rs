@@ -1396,6 +1396,7 @@ impl MotlyApp {
             .import_tracklist(track_id, raw, duration_secs);
         if count > 0 {
             if !self.migration_failed_read_only {
+                self.data_purged_clean = false;
                 let _ = self.bookmarks.save(&self.cfg_path);
             }
             let msg = bookmarks_imported_toast(self.config.language, count);
@@ -3629,6 +3630,7 @@ impl NativeApp for MotlyApp {
                             .add_or_update(track.id, start_s, end_s, &raw_label, dur_opt)
                         {
                             if !self.migration_failed_read_only {
+                                self.data_purged_clean = false;
                                 let _ = self.bookmarks.save(&self.cfg_path);
                             }
                             self.bookmarks_ui.label_input.clear();
@@ -3665,6 +3667,7 @@ impl NativeApp for MotlyApp {
                 if self.bookmarks.rename_by_time(track.id, time_ms, &new_label)
                     && !self.migration_failed_read_only
                 {
+                    self.data_purged_clean = false;
                     let _ = self.bookmarks.save(&self.cfg_path);
                 }
             }
@@ -3672,11 +3675,13 @@ impl NativeApp for MotlyApp {
                 if self.bookmarks.remove_by_time(track.id, time_ms)
                     && !self.migration_failed_read_only
                 {
+                    self.data_purged_clean = false;
                     let _ = self.bookmarks.save(&self.cfg_path);
                 }
             }
             if bm_act.clear_all && self.bookmarks.clear_track(track.id) {
                 if !self.migration_failed_read_only {
+                    self.data_purged_clean = false;
                     let _ = self.bookmarks.save(&self.cfg_path);
                 }
                 let msg = tr(self.config.language).bookmarks_toast_cleared;
@@ -3891,16 +3896,18 @@ impl MotlyApp {
         //      new playback load right after the initial stop;
         //    - quiesce + drain `ProgressDiskSaver` so stale progress snapshots are dropped;
         //    - bump `wrapped_write_epoch` under `wrapped_io_lock()` so stale wrapped tasks abort.
-        self.headless.quiesce_and_wait();
+        let headless_quiesced = self.headless.quiesce_and_wait();
         self.audio.stop();
-        self.progress_saver.begin_quiesce_and_drain();
+        let progress_drained = self.progress_saver.begin_quiesce_and_drain();
         crate::wrapped::quiesce_and_drain_wrapped_writes(&self.wrapped_write_epoch);
 
-        // 3. Cancel all background fetches, invalidate stale generations, and strip live client
+        // 3. Cancel all background fetches, invalidate stale generations (including `active_load_gen`
+        //    so in-flight track loads/crossfades cannot repopulate state), and strip live client
         //    tokens BEFORE wiping keyrings/disk so no in-flight task retains credentials.
         self.oauth_cancel.store(true, Ordering::Release);
         self.oauth_flow_gen = self.oauth_flow_gen.wrapping_add(1);
         self.auth_session_gen = self.auth_session_gen.wrapping_add(1);
+        self.active_load_gen = self.active_load_gen.wrapping_add(1);
         self.web_boost_gen = self.web_boost_gen.wrapping_add(1);
         self.profile_load_gen = self.profile_load_gen.wrapping_add(1);
         self.search_gen = self.search_gen.wrapping_add(1);
@@ -3913,6 +3920,9 @@ impl MotlyApp {
         self.url_resolve_gen = self.url_resolve_gen.wrapping_add(1);
         self.cast_scan_cancel.store(true, Ordering::Release);
         self.cast_scan_gen = self.cast_scan_gen.wrapping_add(1);
+        self.cast_scan_busy = false;
+        self.cast_devices.clear();
+        self.cast_devices.shrink_to_fit();
 
         let client = self.client.clone();
         self.rt.block_on(async {
@@ -4108,7 +4118,11 @@ impl MotlyApp {
         self.data_purged_clean = true;
 
         let s = tr(toast_lang);
-        if report.errors.is_empty() && secret_errors.is_empty() {
+        if report.errors.is_empty()
+            && secret_errors.is_empty()
+            && headless_quiesced
+            && progress_drained
+        {
             self.show_toast(ctx, ToastKind::Success, s.toast_reset_done);
         } else {
             self.show_toast(ctx, ToastKind::Error, s.toast_reset_partial);

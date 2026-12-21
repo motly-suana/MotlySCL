@@ -430,6 +430,13 @@ struct PersistedSecretsCache {
     oauth_token: Option<([u8; 32], String)>,
     oauth_session_id: Option<([u8; 32], String)>,
     web_discover_token: Option<([u8; 32], String)>,
+    /// Protected credential envelopes that could not be decrypted in this session
+    /// (e.g. DPAPI Portable USB opened on another PC, or temporarily locked Linux keyring).
+    /// Re-emitted on unrelated config saves so original credentials are not destroyed;
+    /// cleared on explicit logout (`clear_all`) or when a new credential is written.
+    preserved_oauth_token: Option<String>,
+    preserved_oauth_session_id: Option<String>,
+    preserved_web_discover_token: Option<String>,
 }
 
 impl PersistedSecretsCache {
@@ -437,9 +444,7 @@ impl PersistedSecretsCache {
         let target = dir.map(Path::to_path_buf);
         if self.cfg_dir != target {
             self.cfg_dir = target;
-            self.oauth_token = None;
-            self.oauth_session_id = None;
-            self.web_discover_token = None;
+            self.clear_all();
         }
     }
 
@@ -452,10 +457,31 @@ impl PersistedSecretsCache {
         }
     }
 
+    fn preserved_slot(&self, slot: &str) -> Option<&str> {
+        match slot {
+            "oauth_token" => self.preserved_oauth_token.as_deref(),
+            "oauth_session_id" => self.preserved_oauth_session_id.as_deref(),
+            "web_discover_token" => self.preserved_web_discover_token.as_deref(),
+            _ => None,
+        }
+    }
+
+    fn preserved_slot_mut(&mut self, slot: &str) -> Option<&mut Option<String>> {
+        match slot {
+            "oauth_token" => Some(&mut self.preserved_oauth_token),
+            "oauth_session_id" => Some(&mut self.preserved_oauth_session_id),
+            "web_discover_token" => Some(&mut self.preserved_web_discover_token),
+            _ => None,
+        }
+    }
+
     fn clear_all(&mut self) {
         self.oauth_token = None;
         self.oauth_session_id = None;
         self.web_discover_token = None;
+        self.preserved_oauth_token = None;
+        self.preserved_oauth_session_id = None;
+        self.preserved_web_discover_token = None;
     }
 }
 
@@ -1034,6 +1060,11 @@ where
         let Ok(plain) = crate::platform::secrets::unprotect_secret_for(mode, trimmed, cfg_dir)
         else {
             *unreadable_secrets = true;
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            guard.reset_for_dir(cfg_dir);
+            if let Some(preserved) = guard.preserved_slot_mut(slot) {
+                *preserved = Some(trimmed.to_string());
+            }
             return None;
         };
         let normalized = normalize(&plain)?;
@@ -1041,6 +1072,9 @@ where
         guard.reset_for_dir(cfg_dir);
         if let Some(entry) = guard.slot_mut(slot) {
             *entry = Some((secret_sha256(&normalized), trimmed.to_string()));
+        }
+        if let Some(preserved) = guard.preserved_slot_mut(slot) {
+            *preserved = None;
         }
         Some(normalized)
     } else {
@@ -1098,6 +1132,9 @@ fn protect_optional_secret(
                             *entry = None;
                         }
                     }
+                    if let Some(preserved) = guard.preserved_slot_mut(slot) {
+                        *preserved = None;
+                    }
                     *val = Some(envelope);
                     return Ok(None);
                 }
@@ -1117,6 +1154,13 @@ fn protect_optional_secret(
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(entry) = guard.slot_mut(slot) {
         *entry = None;
+    }
+    if guard.cfg_dir.as_deref() == cfg_dir {
+        if let Some(preserved) = guard.preserved_slot(slot) {
+            if crate::platform::secrets::is_protected_secret(preserved) {
+                *val = Some(preserved.to_string());
+            }
+        }
     }
     Ok(None)
 }
@@ -1215,7 +1259,17 @@ impl AppConfig {
                 .as_ref()
                 .is_some_and(|(_, env)| env.starts_with("secret-service:v1:"))
         };
-        is_ss(&g.oauth_token) || is_ss(&g.oauth_session_id) || is_ss(&g.web_discover_token)
+        let is_preserved_ss = |entry: &Option<String>| {
+            entry
+                .as_deref()
+                .is_some_and(|env| env.starts_with("secret-service:v1:"))
+        };
+        is_ss(&g.oauth_token)
+            || is_ss(&g.oauth_session_id)
+            || is_ss(&g.web_discover_token)
+            || is_preserved_ss(&g.preserved_oauth_token)
+            || is_preserved_ss(&g.preserved_oauth_session_id)
+            || is_preserved_ss(&g.preserved_web_discover_token)
     }
 
     /// Forces the next `save_to()` call to re-protect every non-empty credential slot.
@@ -2607,17 +2661,47 @@ mod tests {
         assert_eq!(reloaded.language, Language::Vietnamese);
 
         // 2. Foreign/corrupt protected envelope (e.g. DPAPI token moved to another Windows PC)
-        //    sets `unreadable_secrets = true` while keeping all non-secret preferences intact.
+        //    sets `unreadable_secrets = true`, preserves the original envelope across unrelated
+        //    saves (e.g. volume / window geometry on exit), and removes it only on explicit logout.
         fs::write(
             &cfg_path,
             r#"{"volume":0.33,"language":"german","oauth_token":"dpapi:v1:!!!not-valid-on-this-pc!!!"}"#,
         )
         .unwrap();
-        let foreign = AppConfig::load_from_with_mode(&cfg_path, StorageMode::Portable);
+        let mut foreign = AppConfig::load_from_with_mode(&cfg_path, StorageMode::Portable);
         assert!(foreign.unreadable_secrets);
         assert!(foreign.oauth_token.is_none());
         assert!((foreign.volume - 0.33).abs() < 1e-4);
         assert_eq!(foreign.language, Language::German);
+
+        foreign.volume = 0.77;
+        foreign
+            .save_to_with_mode(&cfg_path, StorageMode::Portable)
+            .expect("save unrelated settings");
+        let after_save = fs::read_to_string(&cfg_path).unwrap();
+        assert!(
+            after_save.contains("dpapi:v1:!!!not-valid-on-this-pc!!!"),
+            "unrelated save must preserve unreadable protected envelope"
+        );
+        assert!(after_save.contains("0.77"));
+
+        // Explicit logout clears preserved envelopes cleanly.
+        foreign.invalidate_secrets_cache();
+        foreign
+            .save_to_with_mode(&cfg_path, StorageMode::Portable)
+            .expect("save after logout");
+        let after_logout = fs::read_to_string(&cfg_path).unwrap();
+        assert!(!after_logout.contains("dpapi:v1:!!!not-valid-on-this-pc!!!"));
+
+        // Unreadable `secret-service:v1:` envelope is also detected by reset check.
+        fs::write(
+            &cfg_path,
+            r#"{"volume":0.5,"oauth_token":"secret-service:v1:oauth_token"}"#,
+        )
+        .unwrap();
+        let locked_ss = AppConfig::load_from_with_mode(&cfg_path, StorageMode::Portable);
+        assert!(locked_ss.unreadable_secrets);
+        assert!(locked_ss.any_persisted_secret_uses_secret_service());
 
         let _ = fs::remove_dir_all(&dir);
     }

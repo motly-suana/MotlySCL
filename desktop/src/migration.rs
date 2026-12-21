@@ -193,7 +193,23 @@ pub fn migrate_windows_legacy_dirs(
     }
 
     if target.config_path.exists() {
-        write_marker_quiet(&marker_path, b"skipped_target_exists\n");
+        // Even when the destination `config.json` already exists (e.g. a crash right between
+        // publishing `config.json` and writing `.migrated_v2`), perform the idempotent legacy
+        // plaintext scrub and optional O(1) audio-cache rename so credentials are never stranded.
+        let scrub_pending = legacy_cfg.is_file()
+            && scrub_plaintext_credentials_if_unprotected(&legacy_cfg).is_err();
+        if legacy_audio.is_dir() && !target.audio_cache_dir.exists() {
+            let _ = fs::create_dir_all(&target.cache_dir);
+            let _ = fs::rename(&legacy_audio, &target.audio_cache_dir);
+        }
+        write_marker_quiet(
+            &marker_path,
+            if scrub_pending {
+                MARKER_SCRUB_PENDING_BYTES
+            } else {
+                b"skipped_target_exists\n"
+            },
+        );
         return MigrationOutcome::SkippedTargetExists;
     }
 
@@ -651,7 +667,15 @@ pub(crate) fn run_macos_migration(legacy_cfg: &Path, paths: &AppPaths) -> Migrat
     }
 
     if paths.config_path.exists() {
-        write_marker_quiet(&marker_path, b"skipped_target_exists\n");
+        let scrub_pending = scrub_plaintext_credentials_if_unprotected(legacy_cfg).is_err();
+        write_marker_quiet(
+            &marker_path,
+            if scrub_pending {
+                MARKER_SCRUB_PENDING_BYTES
+            } else {
+                b"skipped_target_exists\n"
+            },
+        );
         return MigrationOutcome::SkippedTargetExists;
     }
 
@@ -784,7 +808,14 @@ mod tests {
         fs::write(legacy_cfg_dir.join("config.json"), r#"{"volume":0.2}"#).expect("old cfg");
         fs::write(legacy_cfg_dir.join("bookmarks.json"), r#"{"old":true}"#).expect("old bm");
 
-        // Case A: target `config.json` already exists -> skip without overwriting.
+        // Case A: target `config.json` already exists -> skip without overwriting target,
+        // while still scrubbing any lingering plaintext credentials in the legacy config
+        // (covers crash right between committing `config.json` and writing `.migrated_v2`).
+        fs::write(
+            legacy_cfg_dir.join("config.json"),
+            r#"{"volume":0.2,"oauth_token":"2-999-888-plain-leak"}"#,
+        )
+        .expect("old cfg with plain token");
         let target_a =
             AppPaths::unified_root(StorageMode::Installed, false, target_root.clone(), true);
         fs::create_dir_all(&target_a.data_dir).expect("mkdir target");
@@ -794,6 +825,11 @@ mod tests {
         assert!(fs::read_to_string(&target_a.config_path)
             .expect("read")
             .contains("0.9"));
+        let scrubbed_legacy = fs::read_to_string(legacy_cfg_dir.join("config.json")).expect("read");
+        assert!(
+            !scrubbed_legacy.contains("2-999-888-plain-leak"),
+            "SkippedTargetExists must still scrub lingering legacy plaintext credentials"
+        );
 
         // Case B: simulated mid-migration crash (bookmarks copied, config.json not yet copied, no marker).
         let target_b_root = base.join("partial_root");

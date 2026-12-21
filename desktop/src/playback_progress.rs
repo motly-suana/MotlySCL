@@ -361,16 +361,31 @@ pub struct ProgressDiskSaver {
 
 impl ProgressDiskSaver {
     /// Enters quiesced mode (dropping any new `schedule` calls), discards queued unstarted
-    /// snapshots, and waits for any in-flight write to finish so Factory Reset / read-only
-    /// recovery cannot race with stale background saves.
-    pub fn begin_quiesce_and_drain(&self) {
+    /// snapshots, and waits (bounded to 3s so a stalled volume can never freeze the UI) for any
+    /// in-flight write to finish. Returns `true` if no write remained in flight.
+    pub fn begin_quiesce_and_drain(&self) -> bool {
         let (lock, cvar) = &*self.inner;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
         g.quiesced = true;
         g.pending = None;
         while g.in_flight {
-            g = cvar.wait(g).unwrap_or_else(|e| e.into_inner());
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now())
+            else {
+                return false;
+            };
+            if remaining.is_zero() {
+                return false;
+            }
+            let (guard, timeout) = cvar
+                .wait_timeout(g, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            g = guard;
+            if timeout.timed_out() && g.in_flight {
+                return false;
+            }
         }
+        true
     }
 
     /// Re-enables background progress persistence after a clean Reset once new playback begins.

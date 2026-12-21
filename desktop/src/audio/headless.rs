@@ -244,10 +244,27 @@ impl HeadlessController {
 
     /// Synchronously fences the headless background playback thread so every already-queued
     /// background action finishes and mirrored queue/progress state is cleared before a Reset purge.
-    pub fn quiesce_and_wait(&self) {
+    /// Immediately disables `progress_enabled` and clears mirrored state under the shared lock
+    /// BEFORE waiting so even a busy worker that exceeds the 2s barrier cannot write stale
+    /// progress after Reset; returns `true` when the worker acknowledged the barrier in time.
+    pub fn quiesce_and_wait(&self) -> bool {
+        {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.queue.clear();
+            g.queue.shrink_to_fit();
+            g.queue_index = None;
+            g.active_load_gen = g.active_load_gen.wrapping_add(1);
+            g.is_buffering = false;
+            g.quality = None;
+            g.load_error = None;
+            g.progress_enabled = false;
+            g.dirty = false;
+        }
         let (ack_tx, ack_rx) = crossbeam_channel::bounded(1);
         if self.tx.send(BgAction::Quiesce(ack_tx)).is_ok() {
-            let _ = ack_rx.recv_timeout(std::time::Duration::from_secs(2));
+            ack_rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok()
+        } else {
+            true
         }
     }
 
@@ -808,6 +825,10 @@ fn quiesce_shared_state(state: &Arc<Mutex<SharedInner>>, ack: Sender<()>) {
         g.queue.clear();
         g.queue.shrink_to_fit();
         g.queue_index = None;
+        g.active_load_gen = g.active_load_gen.wrapping_add(1);
+        g.is_buffering = false;
+        g.quality = None;
+        g.load_error = None;
         g.progress_enabled = false;
         g.dirty = false;
     }
