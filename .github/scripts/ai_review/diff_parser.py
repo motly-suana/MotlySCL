@@ -270,8 +270,16 @@ def _slice_context_windows(
     """Extracts merged numbered line windows around diff hunks within `max_bytes`."""
     total = len(lines)
     if not hunks:
-        head_lines = [f"{idx}: {ln}" for idx, ln in enumerate(lines[:300], start=1)]
-        return "\n".join(head_lines)
+        out_lines: list[str] = []
+        used = 0
+        for idx, ln in enumerate(lines[:300], start=1):
+            entry = f"{idx}: {ln}"
+            entry_bytes = len(entry.encode("utf-8")) + 1
+            if used + entry_bytes > max_bytes and out_lines:
+                break
+            out_lines.append(entry)
+            used += entry_bytes
+        return "\n".join(out_lines)
 
     raw_ranges = [
         (max(1, h.start_line - pad), min(total, h.end_line + pad)) for h in hunks

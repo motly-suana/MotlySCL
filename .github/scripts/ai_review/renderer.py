@@ -84,13 +84,18 @@ def _sanitize_code_fence(text: str) -> str:
     return text.replace("```", "`\u200b``")
 
 
+def _sanitize_details_body(text: str) -> str:
+    """Prevents untrusted finding text from prematurely closing a Markdown `<details>` block."""
+    return re.sub(r"</\s*details\s*>", "&lt;/details&gt;", text, flags=re.IGNORECASE)
+
+
 def render_inline_comment_body(finding: dict[str, object], fingerprint: str) -> str:
     """Renders a single CodeRabbit-style GitHub inline review comment with optional suggestion."""
     sev = normalize_severity(finding.get("severity"))
     badge = SEVERITY_BADGES[sev]
     category = str(finding.get("category") or "Correctness").strip()
     title = str(finding.get("title") or "Potential issue").strip()
-    body = str(finding.get("body") or "").strip()
+    body = _sanitize_code_fence(str(finding.get("body") or "").strip())
     suggestion = finding.get("suggestion")
 
     lines = [
@@ -252,11 +257,12 @@ def render_review_body(
     ]
 
     if warnings:
+        safe_warnings = [" ".join(str(w).splitlines()).strip() for w in warnings]
         lines.extend(
             [
                 "> [!WARNING]",
                 "> Some review chunks completed with warnings (results below may be incomplete):",
-                *[f"> - {w}" for w in warnings],
+                *[f"> - {w}" for w in safe_warnings if w],
                 "",
             ]
         )
@@ -285,7 +291,7 @@ def render_review_body(
         for item in arch_findings:
             sev = SEVERITY_BADGES[normalize_severity(item.get("severity"))]
             title = str(item.get("title") or "Architecture finding").strip()
-            body = str(item.get("body") or "").strip()
+            body = _sanitize_details_body(str(item.get("body") or "").strip())
             files_list = item.get("files") if isinstance(item.get("files"), list) else []
             files_md = ", ".join(f"`{f}`" for f in files_list)
             lines.extend(
@@ -308,7 +314,7 @@ def render_review_body(
             line = item.get("line")
             loc = f"`{path}:{line}`" if line else f"`{path}`"
             title = str(item.get("title") or "Finding").strip()
-            body = str(item.get("body") or "").strip()
+            body = _sanitize_details_body(str(item.get("body") or "").strip())
             lines.extend(
                 [
                     "<details>",

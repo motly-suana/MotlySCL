@@ -27,9 +27,10 @@ class GitHubClient:
     """Minimal zero-dependency HTTPS client locked strictly to api.github.com."""
 
     def __init__(self, token: str, repo: str, timeout_secs: int = 30) -> None:
-        if "/" not in repo:
+        parts = [p for p in repo.split("/") if p]
+        if len(parts) != 2 or repo.count("/") != 1:
             raise ValueError(f"Repository must be in 'owner/name' form, got: {repo!r}")
-        owner, name = repo.split("/", 1)
+        owner, name = parts
         self.owner = urllib.parse.quote(owner, safe="")
         self.name = urllib.parse.quote(name, safe="")
         self.repo = f"{owner}/{name}"

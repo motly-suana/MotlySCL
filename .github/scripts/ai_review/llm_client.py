@@ -7,7 +7,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 import http.client
 import json
-import re
 import ssl
 import time
 import urllib.parse
@@ -15,7 +14,6 @@ import urllib.parse
 from . import ALLOWED_API_HOSTS, PROGRESS_INTERVAL_SECS
 
 RETRYABLE_STATUS_CODES = frozenset({429, 502, 503, 504})
-FENCED_JSON_RE = re.compile(r"```(?:json)?\s*\n(.*?)\n```", re.DOTALL | re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -235,8 +233,8 @@ def stream_chat_completion(
             if "application/json" in ctype and "text/event-stream" not in ctype:
                 return _parse_json_body(resp.read(), started)
             return parse_sse_lines(_iter_response_lines(resp), label, started, log_fn=log_fn)
-        except (OSError, http.client.HTTPException) as exc:
-            last_error = f"{label} network/timeout error: {exc}"
+        except (OSError, http.client.HTTPException, json.JSONDecodeError) as exc:
+            last_error = f"{label} network/parse/timeout error: {exc}"
             if attempt < max_attempts:
                 time.sleep(2.0 * attempt)
                 continue
@@ -245,6 +243,23 @@ def stream_chat_completion(
             conn.close()
 
     raise RuntimeError(last_error)
+
+
+def _iter_fenced_blocks(text: str):
+    """Linear-time fence extractor avoiding regex catastrophic backtracking (Sonar S8786)."""
+    cursor = 0
+    while True:
+        start = text.find("```", cursor)
+        if start < 0:
+            break
+        nl = text.find("\n", start + 3)
+        if nl < 0:
+            break
+        end = text.find("\n```", nl + 1)
+        if end < 0:
+            break
+        yield text[nl + 1 : end]
+        cursor = end + 4
 
 
 def extract_json_object(text: str) -> dict[str, object] | None:
@@ -260,8 +275,8 @@ def extract_json_object(text: str) -> dict[str, object] | None:
     except json.JSONDecodeError:
         pass
 
-    for match in FENCED_JSON_RE.finditer(cleaned):
-        candidate = match.group(1).strip()
+    for block in _iter_fenced_blocks(cleaned):
+        candidate = block.strip()
         try:
             parsed = json.loads(candidate)
             if isinstance(parsed, dict):

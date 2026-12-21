@@ -285,6 +285,32 @@ class VerifierAndRendererTests(unittest.TestCase):
         self.assertIn("Prompt to fix all issues", review_md)
         self.assertIn("Additional Findings (Outside Diff Hunks)", review_md)
 
+    def test_markdown_sanitization_and_repo_validation(self) -> None:
+        from ai_review.github_api import GitHubClient
+
+        with self.assertRaises(ValueError):
+            GitHubClient("tok", "owner/repo/extra")
+        with self.assertRaises(ValueError):
+            GitHubClient("tok", "/repo")
+
+        body_md = render_review_body(
+            head_sha="abcdef1234567890",
+            review_mode="incremental",
+            reviewer_model="deepseek",
+            verifier_model="glm",
+            verifier_status="verified",
+            inline_posted_count=0,
+            skipped_duplicate_count=0,
+            outside_diff_findings=[],
+            arch_findings=[{"severity": "minor", "title": "t", "body": "x </details> y", "files": []}],
+            posted_inline_findings=[],
+            counts={"critical": 0, "major": 0, "minor": 1},
+            dropped_by_verifier=0,
+            chunk_warnings=["line1\nline2"],
+        )
+        self.assertIn("&lt;/details&gt;", body_md)
+        self.assertIn("> - line1 line2", body_md)
+
     def test_post_review_422_fallback_downgrades_inline_comments(self) -> None:
         calls: list[tuple[str, int]] = []
 
