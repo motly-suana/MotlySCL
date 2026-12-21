@@ -1011,6 +1011,7 @@ pub fn secret_key_path() -> PathBuf {
     paths.data_dir.join("secrets.key")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn unprotect_optional_secret<F>(
     mode: StorageMode,
     slot: &str,
