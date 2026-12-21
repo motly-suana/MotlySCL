@@ -246,9 +246,13 @@ impl MotlyApp {
         let _ = crate::platform::secrets::delete_secret_for(self.paths.mode, "oauth_token");
         let _ = crate::platform::secrets::delete_secret_for(self.paths.mode, "oauth_session_id");
         let _ = crate::platform::secrets::delete_secret_for(self.paths.mode, "web_discover_token");
-        clear_library_cache_at(&self.paths.library_cache_path, &self.paths.config_path);
+        if !self.migration_failed_read_only {
+            clear_library_cache_at(&self.paths.library_cache_path, &self.paths.config_path);
+        }
         self.save_config();
-        let _ = std::fs::remove_file(self.cfg_path.with_extension("json.bak"));
+        if !self.migration_failed_read_only {
+            let _ = std::fs::remove_file(self.cfg_path.with_extension("json.bak"));
+        }
         self.likes_tracks.clear();
         self.likes_tracks.shrink_to_fit();
         self.likes_rev = self.likes_rev.wrapping_add(1);

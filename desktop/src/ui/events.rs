@@ -1303,7 +1303,9 @@ impl MotlyApp {
             {
                 self.selected_playlist_id = None;
             }
-            clear_library_cache_at(&self.paths.library_cache_path, &self.paths.config_path);
+            if !self.migration_failed_read_only {
+                clear_library_cache_at(&self.paths.library_cache_path, &self.paths.config_path);
+            }
         }
         self.user = Some(user);
         self.persist_library_cache();

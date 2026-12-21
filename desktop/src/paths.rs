@@ -600,15 +600,54 @@ fn fnv1a_hex(bytes: &[u8]) -> String {
     format!("{hash:016x}")
 }
 
+/// Canonicalizes the nearest existing ancestor of `path` on disk and re-attaches any
+/// not-yet-created trailing path components so symlinked/junctioned parent directories
+/// produce the exact same single-instance lock key both before and after `mkdir`.
+fn canonicalize_with_existing_ancestor(path: &Path) -> PathBuf {
+    if !path.is_absolute() {
+        return path.to_path_buf();
+    }
+    let mut missing_tail: Vec<OsString> = Vec::new();
+    let mut cursor = path;
+    loop {
+        if cursor.as_os_str().is_empty() {
+            return path.to_path_buf();
+        }
+        if let Ok(mut canon) = fs::canonicalize(cursor) {
+            for seg in missing_tail.into_iter().rev() {
+                canon.push(seg);
+            }
+            return canon;
+        }
+        let Some(name) = cursor.file_name() else {
+            return path.to_path_buf();
+        };
+        missing_tail.push(name.to_os_string());
+        match cursor.parent() {
+            Some(parent) => cursor = parent,
+            None => return path.to_path_buf(),
+        }
+    }
+}
+
 /// Computes a stable 64-bit FNV-1a hex scope key purely from the normalized effective `data_dir`
 /// (independent of how the profile was selected, so auto-detected Portable and `--data-dir`
-/// pointing to the same folder always share one single-instance lock).
+/// pointing to the same folder—even through symlinked/junctioned ancestors—always share one
+/// single-instance lock).
 pub fn compute_scope_key(data_dir: &Path, is_windows: bool) -> String {
     #[cfg(unix)]
     if !is_windows {
         use std::os::unix::ffi::OsStrExt;
         let norm = lexical_normalize_native_unix(data_dir);
-        return fnv1a_hex(norm.as_os_str().as_bytes());
+        let resolved = canonicalize_with_existing_ancestor(&norm);
+        return fnv1a_hex(resolved.as_os_str().as_bytes());
+    }
+    #[cfg(target_os = "windows")]
+    if is_windows {
+        let norm = lexical_normalize_path(data_dir, true);
+        let resolved = canonicalize_with_existing_ancestor(&norm);
+        let norm_str = normalize_scope_path(&resolved, true);
+        return fnv1a_hex(norm_str.as_bytes());
     }
     let norm = normalize_scope_path(data_dir, is_windows);
     fnv1a_hex(norm.as_bytes())
@@ -879,12 +918,20 @@ pub fn resolve_default_app_paths() -> AppPaths {
     })
 }
 
-/// Inspects `path` without following symlinks: returns `Ok(true)` if it is a real directory,
-/// `Ok(false)` if missing or a symlink/non-directory (never traversed), or records an error on
+/// Inspects `path` without following symlinks: returns `true` if it is a real directory,
+/// `false` if missing, and records an explicit error if `path` is a symlink (never traversed,
+/// preventing silent false-success resets on symlinked data/cache/logs/exports roots) or on
 /// unexpected metadata failures.
 fn inspect_real_dir(path: &Path, report: &mut PurgeReport) -> bool {
     match fs::symlink_metadata(path) {
-        Ok(m) => m.is_dir() && !m.file_type().is_symlink(),
+        Ok(m) if m.file_type().is_symlink() => {
+            report.errors.push(format!(
+                "Refusing to purge symbolic link '{}'",
+                path.display()
+            ));
+            false
+        }
+        Ok(m) => m.is_dir(),
         Err(e) if e.kind() == ErrorKind::NotFound => false,
         Err(e) => {
             report
@@ -949,19 +996,41 @@ fn is_owned_temp_file(name: &str) -> bool {
     false
 }
 
-/// Removes only MotlySCL audio cache artifacts inside `audio_dir`, leaving any foreign files intact,
-/// never traversing symlinked directories, and recording all enumeration errors honestly.
-fn purge_audio_cache_dir(audio_dir: &Path, report: &mut PurgeReport) {
-    if !inspect_real_dir(audio_dir, report) {
-        return;
-    }
-    let entries = match fs::read_dir(audio_dir) {
+/// Matches strictly MotlySCL-generated Wrapped PNG filenames (`MotlySCL-Wrapped-<digits>[-<n>].png`)
+/// so Portable Reset clears exported Wrapped cards inside `<data_dir>/exports/` without ever
+/// deleting unrelated user images.
+fn is_motly_wrapped_png(name: &str) -> bool {
+    let Some(rest) = name
+        .strip_prefix("MotlySCL-Wrapped-")
+        .and_then(|s| s.strip_suffix(".png"))
+    else {
+        return false;
+    };
+    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+}
+
+fn is_motly_audio_cache_file(name: &str) -> bool {
+    name.starts_with("track_")
+        && (name.ends_with(".audio")
+            || name.ends_with(".q")
+            || name.ends_with(".part")
+            || name.ends_with(".tmp"))
+}
+
+/// Scans an already-verified non-symlink directory, removes only files whose UTF-8 basename
+/// satisfies `should_remove`, and records every enumeration/removal error into `report`.
+fn purge_matching_files_in_dir(
+    dir: &Path,
+    should_remove: fn(&str) -> bool,
+    report: &mut PurgeReport,
+) {
+    let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == ErrorKind::NotFound => return,
         Err(e) => {
             report
                 .errors
-                .push(format!("Failed to enumerate {}: {e}", audio_dir.display()));
+                .push(format!("Failed to enumerate {}: {e}", dir.display()));
             return;
         }
     };
@@ -971,24 +1040,37 @@ fn purge_audio_cache_dir(audio_dir: &Path, report: &mut PurgeReport) {
             Err(e) => {
                 report.errors.push(format!(
                     "Failed to read directory entry in {}: {e}",
-                    audio_dir.display()
+                    dir.display()
                 ));
                 continue;
             }
         };
         let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let is_motly_audio_file = name.starts_with("track_")
-            && (name.ends_with(".audio")
-                || name.ends_with(".q")
-                || name.ends_with(".part")
-                || name.ends_with(".tmp"));
-        if is_motly_audio_file {
-            remove_file_if_exists(&path, report);
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            if should_remove(name) {
+                remove_file_if_exists(&path, report);
+            }
         }
     }
+}
+
+/// Removes only MotlySCL Wrapped PNG exports inside `<data_dir>/exports/` during Portable Reset,
+/// preserving unrelated files, refusing symlinks, and recording all scan/delete errors.
+fn purge_portable_exports_dir(exports_dir: &Path, report: &mut PurgeReport) {
+    if !inspect_real_dir(exports_dir, report) {
+        return;
+    }
+    purge_matching_files_in_dir(exports_dir, is_motly_wrapped_png, report);
+    let _ = fs::remove_dir(exports_dir);
+}
+
+/// Removes only MotlySCL audio cache artifacts inside `audio_dir`, leaving any foreign files intact,
+/// never traversing symlinked directories, and recording all enumeration errors honestly.
+fn purge_audio_cache_dir(audio_dir: &Path, report: &mut PurgeReport) {
+    if !inspect_real_dir(audio_dir, report) {
+        return;
+    }
+    purge_matching_files_in_dir(audio_dir, is_motly_audio_cache_file, report);
     let _ = fs::remove_dir(audio_dir);
 }
 
@@ -1002,15 +1084,17 @@ fn purge_audio_cache_dir(audio_dir: &Path, report: &mut PurgeReport) {
 /// - On legacy unmarked Portable profiles (detected solely via `<exe_dir>/config.json`), creates
 ///   an empty `portable.flag` beside the executable so restarting remains Portable cleanly.
 pub fn purge_all_app_data(paths: &AppPaths) -> PurgeReport {
-    purge_all_app_data_with_marker_policy(
+    purge_all_app_data_with_policy(
         paths,
         cfg!(any(target_os = "windows", target_os = "macos")),
+        paths.targets_installed_data_dir(),
     )
 }
 
-fn purge_all_app_data_with_marker_policy(
+fn purge_all_app_data_with_policy(
     paths: &AppPaths,
     preserve_legacy_migration_marker: bool,
+    targets_installed_dir: bool,
 ) -> PurgeReport {
     let mut report = PurgeReport::default();
 
@@ -1034,48 +1118,36 @@ fn purge_all_app_data_with_marker_policy(
         "library_cache.json.bak",
         "crash.log",
     ];
+    let data_dir_is_symlink =
+        fs::symlink_metadata(&paths.data_dir).is_ok_and(|m| m.file_type().is_symlink());
     if inspect_real_dir(&paths.data_dir, &mut report) {
         for name in DATA_FILES {
             remove_file_if_exists(&paths.data_dir.join(name), &mut report);
         }
 
         // Clear only MotlySCL-owned atomic temp/probe files left by a past crash; record all scan errors.
-        match fs::read_dir(&paths.data_dir) {
-            Ok(entries) => {
-                for entry_res in entries {
-                    let entry = match entry_res {
-                        Ok(e) => e,
-                        Err(e) => {
-                            report.errors.push(format!(
-                                "Failed to read directory entry in {}: {e}",
-                                paths.data_dir.display()
-                            ));
-                            continue;
-                        }
-                    };
-                    let p = entry.path();
-                    if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                        if is_owned_temp_file(name) {
-                            remove_file_if_exists(&p, &mut report);
-                        }
-                    }
-                }
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => report.errors.push(format!(
-                "Failed to enumerate {}: {e}",
-                paths.data_dir.display()
-            )),
+        purge_matching_files_in_dir(&paths.data_dir, is_owned_temp_file, &mut report);
+
+        // In Portable / custom `--data-dir` mode, also clean MotlySCL-owned Wrapped PNG exports
+        // inside `<data_dir>/exports/` (preserving unrelated files and refusing symlinks).
+        if paths.is_portable() {
+            purge_portable_exports_dir(&paths.data_dir.join("exports"), &mut report);
         }
     }
 
-    // 2. Cache directory: `library_cache.json` + audio cache files + remove empty dirs.
-    if inspect_real_dir(&paths.cache_dir, &mut report) {
+    // 2. Cache directory: `library_cache.json` + owned temp snapshots + audio cache files + remove empty dirs.
+    //    Never follow an intermediate symlink when `cache_dir` lives beneath a symlinked `data_dir`.
+    if !(data_dir_is_symlink && paths.cache_dir.starts_with(&paths.data_dir))
+        && inspect_real_dir(&paths.cache_dir, &mut report)
+    {
         remove_file_if_exists(&paths.library_cache_path, &mut report);
         remove_file_if_exists(
             &paths.library_cache_path.with_extension("json.bak"),
             &mut report,
         );
+        if paths.cache_dir != paths.data_dir {
+            purge_matching_files_in_dir(&paths.cache_dir, is_owned_temp_file, &mut report);
+        }
         purge_audio_cache_dir(&paths.audio_cache_dir, &mut report);
         if paths.cache_dir != paths.data_dir {
             let _ = fs::remove_dir(&paths.cache_dir);
@@ -1083,7 +1155,9 @@ fn purge_all_app_data_with_marker_policy(
     }
 
     // 3. Logs directory: `crash.log` + `migration.log` + remove empty logs dir.
-    if inspect_real_dir(&paths.logs_dir, &mut report) {
+    if !(data_dir_is_symlink && paths.logs_dir.starts_with(&paths.data_dir))
+        && inspect_real_dir(&paths.logs_dir, &mut report)
+    {
         remove_file_if_exists(&paths.crash_log_path, &mut report);
         remove_file_if_exists(&paths.migration_log_path(), &mut report);
         if paths.logs_dir != paths.data_dir {
@@ -1091,12 +1165,10 @@ fn purge_all_app_data_with_marker_policy(
         }
     }
 
-    // 4. Preserve `.migrated_v2` in Installed mode (Windows/macOS legacy guard) without following
-    //    symlinks so a factory reset never resurrects legacy profiles on next launch.
-    if preserve_legacy_migration_marker
-        && paths.mode == StorageMode::Installed
-        && !paths.custom_override
-    {
+    // 4. Preserve `.migrated_v2` whenever resetting the Installed data directory (including via
+    //    `--data-dir` targeting the exact Installed folder) without following symlinks so a
+    //    factory reset never resurrects legacy profiles on next launch.
+    if preserve_legacy_migration_marker && targets_installed_dir && !data_dir_is_symlink {
         let marker = paths.migration_marker_path();
         match fs::symlink_metadata(&marker) {
             Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {}
@@ -1124,7 +1196,7 @@ fn purge_all_app_data_with_marker_policy(
     // 5. Preserve Portable identity for legacy unmarked Portable installs (which only had
     //    `config.json` beside the exe): now that `config.json` is deleted, drop an empty
     //    `portable.flag` beside the exe so restarting stays cleanly Portable.
-    if paths.legacy_unmarked_portable {
+    if paths.legacy_unmarked_portable && !data_dir_is_symlink {
         let flag = paths.data_dir.join(PORTABLE_FLAG_NAME);
         match fs::symlink_metadata(&flag) {
             Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {}
@@ -1489,6 +1561,25 @@ mod tests {
                 compute_scope_key(&resolved, false),
                 compute_scope_key(Path::new(OsStr::from_bytes(other_bytes)), false)
             );
+
+            // Symlinked ancestor MUST produce the exact same `scope_key` as the real directory
+            // both BEFORE and AFTER the leaf profile directory exists on disk.
+            let sym_base = unique_temp_dir("scope_symlink_ancestor");
+            let real_parent = sym_base.join("real_parent");
+            let alias_parent = sym_base.join("alias_parent");
+            fs::create_dir_all(&real_parent).expect("mkdir real_parent");
+            std::os::unix::fs::symlink(&real_parent, &alias_parent).expect("symlink parent");
+
+            let real_leaf = real_parent.join("not_created_yet").join("data");
+            let alias_leaf = alias_parent.join("not_created_yet").join("data");
+            let key_before_real = compute_scope_key(&real_leaf, false);
+            let key_before_alias = compute_scope_key(&alias_leaf, false);
+            assert_eq!(key_before_real, key_before_alias);
+
+            fs::create_dir_all(&real_leaf).expect("mkdir leaf");
+            assert_eq!(compute_scope_key(&real_leaf, false), key_before_real);
+            assert_eq!(compute_scope_key(&alias_leaf, false), key_before_real);
+            let _ = fs::remove_dir_all(&sym_base);
         }
     }
 
@@ -1533,7 +1624,8 @@ mod tests {
         fs::create_dir_all(&paths.audio_cache_dir).expect("mkdir audio");
         fs::create_dir_all(&paths.logs_dir).expect("mkdir logs");
 
-        // MotlySCL-owned files + owned temp files that MUST be removed.
+        // MotlySCL-owned files + owned temp files (in both data_dir and cache_dir) + Portable
+        // Wrapped PNG exports that MUST be removed.
         fs::write(&paths.config_path, b"{}").expect("cfg");
         fs::write(root.join("config.json.bak"), b"{}").expect("bak");
         fs::write(root.join("config.json.tmp.999.0"), b"{}").expect("cfg tmp");
@@ -1546,6 +1638,8 @@ mod tests {
         fs::write(root.join("listening_stats.json"), b"{}").expect("stats");
         fs::write(root.join("imported_playlists.json"), b"[]").expect("imp");
         fs::write(&paths.library_cache_path, b"{}").expect("libcache");
+        fs::write(paths.cache_dir.join("library_cache.json.tmp.999.3"), b"{}").expect("lib tmp");
+        fs::write(paths.cache_dir.join("foreign_cache.json.tmp.keep"), b"x").expect("foreign tmp");
         fs::write(paths.audio_cache_dir.join("track_42.audio"), b"audio").expect("track");
         fs::write(paths.audio_cache_dir.join("track_42.q"), b"hq256").expect("q");
         fs::write(&paths.crash_log_path, b"panic").expect("crash");
@@ -1555,17 +1649,19 @@ mod tests {
         let foreign_file = root.join("my_important_notes.txt");
         let foreign_json_tmp = root.join("notes.json.tmp.backup");
         let portable_flag = root.join(PORTABLE_FLAG_NAME);
-        let foreign_subdir = root.join("exports");
-        let foreign_png = foreign_subdir.join("MotlySCL-Wrapped-1.png");
+        let exports_subdir = root.join("exports");
+        let wrapped_png = exports_subdir.join("MotlySCL-Wrapped-1734567890-1.png");
+        let foreign_png = exports_subdir.join("my_vacation_photo.png");
         fs::write(&foreign_file, b"keep me").expect("foreign");
         fs::write(&foreign_json_tmp, b"keep foreign json tmp").expect("foreign json tmp");
         fs::write(&portable_flag, b"").expect("portable flag");
-        fs::create_dir_all(&foreign_subdir).expect("exports");
-        fs::write(&foreign_png, b"png").expect("png");
+        fs::create_dir_all(&exports_subdir).expect("exports");
+        fs::write(&wrapped_png, b"wrapped png").expect("wrapped png");
+        fs::write(&foreign_png, b"foreign png").expect("foreign png");
 
         let report = purge_all_app_data(&paths);
         assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
-        assert!(report.removed_files >= 16);
+        assert!(report.removed_files >= 18);
 
         assert!(!paths.config_path.exists());
         assert!(!root.join("config.json.tmp.999.0").exists());
@@ -1574,25 +1670,50 @@ mod tests {
         assert!(!root.join("secrets.key").exists());
         assert!(!root.join("bookmarks.json").exists());
         assert!(!paths.library_cache_path.exists());
+        assert!(!paths
+            .cache_dir
+            .join("library_cache.json.tmp.999.3")
+            .exists());
         assert!(!paths.audio_cache_dir.join("track_42.audio").exists());
         assert!(!paths.crash_log_path.exists());
         assert!(!paths.migration_log_path().exists());
+        assert!(
+            !wrapped_png.exists(),
+            "Portable Reset must delete MotlySCL Wrapped PNGs"
+        );
 
-        // Foreign files (including `notes.json.tmp.backup`) & portable marker remain untouched!
+        // Foreign files (including `notes.json.tmp.backup`, foreign cache tmp, foreign export PNG)
+        // & portable marker remain untouched!
         assert!(foreign_file.exists());
         assert!(foreign_json_tmp.exists());
+        assert!(paths.cache_dir.join("foreign_cache.json.tmp.keep").exists());
         assert!(portable_flag.exists());
         assert!(foreign_png.exists());
 
-        // Windows/macOS Setup reset preserves/writes `.migrated_v2` so legacy profiles never resurrect.
+        // Windows/macOS Setup reset (including `--data-dir` targeting Installed root) preserves/writes
+        // `.migrated_v2` so legacy profiles never resurrect.
         let win_root = unique_temp_dir("purge_win_marker");
         let win_paths =
             AppPaths::unified_root(StorageMode::Installed, false, win_root.clone(), true);
         fs::write(&win_paths.config_path, b"{}").expect("win cfg");
-        let win_report = purge_all_app_data_with_marker_policy(&win_paths, true);
+        let win_report = purge_all_app_data_with_policy(&win_paths, true, true);
         assert!(win_report.errors.is_empty());
         assert!(!win_paths.config_path.exists());
         assert!(win_paths.migration_marker_path().is_file());
+
+        let custom_installed_root = unique_temp_dir("purge_custom_installed_marker");
+        let custom_installed_paths = AppPaths::unified_root(
+            StorageMode::Portable,
+            true,
+            custom_installed_root.clone(),
+            true,
+        );
+        fs::write(&custom_installed_paths.config_path, b"{}").expect("custom installed cfg");
+        let custom_installed_report =
+            purge_all_app_data_with_policy(&custom_installed_paths, true, true);
+        assert!(custom_installed_report.errors.is_empty());
+        assert!(custom_installed_paths.migration_marker_path().is_file());
+        let _ = fs::remove_dir_all(&custom_installed_root);
 
         // Legacy unmarked Portable (only `config.json` beside exe) drops `portable.flag` on Reset
         // so the next launch stays Portable cleanly instead of reverting to Installed.
@@ -1661,11 +1782,53 @@ mod tests {
                 AppPaths::unified_root(StorageMode::Portable, false, sym_root.clone(), false);
             std::os::unix::fs::symlink(&outside, &sym_paths.logs_dir).expect("symlink logs");
 
-            let _ = purge_all_app_data(&sym_paths);
+            let sym_report = purge_all_app_data(&sym_paths);
             assert!(
                 victim.exists(),
                 "purge must never traverse symlinked logs dir"
             );
+            assert!(
+                !sym_report.errors.is_empty(),
+                "symlinked directory must be reported as an explicit error in PurgeReport.errors"
+            );
+
+            // Symlinked `data_dir` itself must also refuse traversal (including subdirs `cache/`
+            // and `logs/` accessed through the symlinked parent) AND report an error so Reset
+            // never reports false success while leaving the real profile intact.
+            let real_profile = unique_temp_dir("purge_symlink_data_target");
+            let real_cfg = real_profile.join("config.json");
+            let real_cache = real_profile.join("cache").join("library_cache.json");
+            let real_log = real_profile.join("logs").join("crash.log");
+            fs::create_dir_all(real_cache.parent().unwrap()).expect("mkdir real cache");
+            fs::create_dir_all(real_log.parent().unwrap()).expect("mkdir real logs");
+            fs::write(&real_cfg, b"{}").expect("real cfg");
+            fs::write(&real_cache, b"{}").expect("real cache");
+            fs::write(&real_log, b"log").expect("real log");
+            let alias_holder = unique_temp_dir("purge_symlink_data_alias");
+            let alias_data_dir = alias_holder.join("data_link");
+            std::os::unix::fs::symlink(&real_profile, &alias_data_dir).expect("symlink data_dir");
+            let alias_paths =
+                AppPaths::unified_root(StorageMode::Portable, true, alias_data_dir, false);
+            let alias_report = purge_all_app_data(&alias_paths);
+            assert!(
+                real_cfg.exists(),
+                "purge must not traverse symlinked data_dir"
+            );
+            assert!(
+                real_cache.exists(),
+                "purge must not follow intermediate symlinked data_dir into cache/"
+            );
+            assert!(
+                real_log.exists(),
+                "purge must not follow intermediate symlinked data_dir into logs/"
+            );
+            assert!(
+                !alias_report.errors.is_empty(),
+                "symlinked data_dir must record an explicit error"
+            );
+            let _ = fs::remove_dir_all(&alias_holder);
+            let _ = fs::remove_dir_all(&real_profile);
+
             let _ = fs::remove_dir_all(&sym_root);
             let _ = fs::remove_dir_all(&outside);
 

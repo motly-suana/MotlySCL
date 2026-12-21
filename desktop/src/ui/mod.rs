@@ -353,6 +353,9 @@ pub struct MotlyApp {
     /// Set when startup legacy migration failed: keeps the recovery session read-only so
     /// default settings/geometry saves never overwrite the destination and block future retries.
     migration_failed_read_only: bool,
+    /// Set when a prior Factory Reset failed to delete credentials from Linux Secret Service so
+    /// retrying Reset keeps requiring backend deletion even after `config.json` was removed.
+    pending_secret_service_reset: bool,
     /// Monotonic epoch bumped under `wrapped_io_lock()` during Factory Reset to fence any
     /// already-queued `listening_stats.json` background writes.
     wrapped_write_epoch: Arc<AtomicU64>,
@@ -849,6 +852,7 @@ impl MotlyApp {
             reset_modal_open: false,
             data_purged_clean: false,
             migration_failed_read_only,
+            pending_secret_service_reset: false,
             wrapped_write_epoch: Arc::new(AtomicU64::new(0)),
             url_resolve_busy: false,
             url_resolve_gen: 0,
@@ -3883,9 +3887,12 @@ impl MotlyApp {
 
         // 2. Quiesce and fence ALL asynchronous disk writers BEFORE deleting files:
         //    - FIFO barrier on headless `bg-playback` thread so no pending action schedules writes;
+        //    - stop audio again AFTER the barrier in case a pre-barrier headless action started a
+        //      new playback load right after the initial stop;
         //    - quiesce + drain `ProgressDiskSaver` so stale progress snapshots are dropped;
         //    - bump `wrapped_write_epoch` under `wrapped_io_lock()` so stale wrapped tasks abort.
         self.headless.quiesce_and_wait();
+        self.audio.stop();
         self.progress_saver.begin_quiesce_and_drain();
         crate::wrapped::quiesce_and_drain_wrapped_writes(&self.wrapped_write_epoch);
 
@@ -3915,27 +3922,30 @@ impl MotlyApp {
             client.set_web_discover_token(None).await;
         });
 
-        // 4. Delete stored credentials strictly honoring StorageMode (Portable & `--data-dir`
-        //    profiles never touch the host OS keyring) and capture any Secret Service backend
-        //    delete failures so Reset never reports false success (while avoiding false errors
-        //    on minimal Linux setups that never stored `secret-service:v1:` credentials).
-        let expect_secret_service = self.config.any_persisted_secret_uses_secret_service()
+        // 4. Delete stored credentials whenever resetting the Installed data directory (including
+        //    when launched via `--data-dir` targeting the exact Installed folder) while keeping
+        //    unrelated Portable / `--data-dir` profiles completely isolated from the host OS
+        //    keyring. Capture every Secret Service backend failure so Reset never reports false
+        //    success (and retain `pending_secret_service_reset` across retries).
+        let expect_secret_service = self.pending_secret_service_reset
+            || self.config.any_persisted_secret_uses_secret_service()
             || crate::config::read_file_to_string_bounded(
                 &self.cfg_path,
                 crate::config::MAX_SMALL_JSON_BYTES,
             )
             .is_ok_and(|raw| raw.contains("secret-service:v1:"));
         let mut secret_errors: Vec<String> = Vec::new();
-        if !self.paths.is_portable() && !self.paths.custom_override {
+        if self.paths.targets_installed_data_dir() {
             for slot in ["oauth_token", "oauth_session_id", "web_discover_token"] {
                 if let Err(err) = crate::platform::secrets::delete_secret_for_reset(
-                    self.paths.mode,
+                    crate::paths::StorageMode::Installed,
                     slot,
                     expect_secret_service,
                 ) {
                     secret_errors.push(err);
                 }
             }
+            self.pending_secret_service_reset = !secret_errors.is_empty();
         }
 
         // 5. Delete strictly allowlisted MotlySCL data files, caches, and logs (never traverses

@@ -1095,7 +1095,7 @@ pub fn render_reset_data_modal(
         "motly_reset_data_scrim",
         "motly_reset_data_modal",
         500.0,
-        368.0,
+        408.0,
         dominant_tint,
         open_t,
         |ui| {
@@ -1150,15 +1150,28 @@ pub fn render_reset_data_modal(
                 });
 
             ui.add_space(8.0);
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(format!("{mode_lbl} · {data_dir}"))
-                        .font(regular(11.0))
-                        .color(ui_text_muted()),
-                )
-                .truncate(),
-            );
-            ui.add_space(4.0);
+            egui::Frame::NONE
+                .fill(with_alpha(ui_text_primary(), 0.05))
+                .stroke(Stroke::new(1.0_f32, with_alpha(ui_text_primary(), 0.14)))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        egui::RichText::new(mode_lbl)
+                            .font(bold(11.0))
+                            .color(ui_text_secondary()),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(data_dir)
+                                .font(regular(11.5))
+                                .color(ui_text_primary()),
+                        )
+                        .wrap(),
+                    );
+                });
+            ui.add_space(6.0);
             ui.add(
                 egui::Label::new(
                     egui::RichText::new(s.reset_modal_keep_note)
