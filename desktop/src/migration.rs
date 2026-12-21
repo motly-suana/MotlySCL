@@ -14,11 +14,28 @@
 //!   carries over `secrets.key` before `config.json` and sidecars cleanly.
 
 use std::fs;
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::config::{MAX_LARGE_JSON_BYTES, MAX_SMALL_JSON_BYTES};
 use crate::paths::{AppPaths, StorageMode};
+
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", test)),
+    allow(dead_code)
+)]
+const MARKER_DONE: &[u8] = b"migrated_v2\n";
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", test)),
+    allow(dead_code)
+)]
+const MARKER_SCRUB_PENDING_PREFIX: &str = "migrated_v2_scrub_pending";
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", test)),
+    allow(dead_code)
+)]
+const MARKER_SCRUB_PENDING_BYTES: &[u8] = b"migrated_v2_scrub_pending\n";
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,26 +73,71 @@ pub fn run_if_needed(paths: &AppPaths) -> MigrationOutcome {
 
     #[cfg(target_os = "macos")]
     {
-        let marker_path = paths.migration_marker_path();
-        if !marker_path.exists() {
-            if !paths.config_path.exists() {
-                if let Some(legacy_proj) =
-                    directories::ProjectDirs::from("com", "MotlySCL", "MotlySCL")
-                {
-                    let legacy_cfg = legacy_proj.config_dir().join("config.json");
-                    if legacy_cfg.exists() {
-                        migrate_macos_legacy_config(&legacy_cfg, &paths.config_path);
-                    }
-                }
-            }
-            write_marker_quiet(&marker_path, b"migrated_v2\n");
+        if let Some(legacy_proj) = directories::ProjectDirs::from("com", "MotlySCL", "MotlySCL") {
+            let legacy_cfg = legacy_proj.config_dir().join("config.json");
+            run_macos_migration(&legacy_cfg, paths)
+        } else {
+            MigrationOutcome::NotNeeded
         }
-        MigrationOutcome::NotNeeded
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         MigrationOutcome::NotNeeded
+    }
+}
+
+/// Reads up to `max_bytes` from `path`, checking file size before allocating so corrupt
+/// or oversized legacy files never trigger unbounded memory allocations.
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", test)),
+    allow(dead_code)
+)]
+fn read_bounded_bytes(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    let meta = fs::metadata(path)?;
+    if meta.len() > max_bytes {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "file exceeds {max_bytes}-byte safety limit ({} bytes)",
+                meta.len()
+            ),
+        ));
+    }
+    let file = fs::File::open(path)?;
+    let mut buf = Vec::with_capacity(meta.len().min(max_bytes) as usize);
+    file.take(max_bytes.saturating_add(1)).read_to_end(&mut buf)?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!("file exceeds {max_bytes}-byte safety limit"),
+        ));
+    }
+    Ok(buf)
+}
+
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", test)),
+    allow(dead_code)
+)]
+fn marker_is_scrub_pending(marker_path: &Path) -> bool {
+    read_bounded_bytes(marker_path, 128)
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .is_some_and(|s| s.trim().starts_with(MARKER_SCRUB_PENDING_PREFIX))
+}
+
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", test)),
+    allow(dead_code)
+)]
+fn retry_pending_plaintext_scrub(legacy_cfg: &Path, marker_path: &Path) {
+    // Only update marker if it is a real regular file (never follow a symlink).
+    if (!legacy_cfg.is_file() || scrub_plaintext_credentials_if_unprotected(legacy_cfg).is_ok())
+        && fs::symlink_metadata(marker_path)
+            .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+    {
+        let _ = crate::config::write_atomic_private_opts(marker_path, MARKER_DONE, false, true);
     }
 }
 
@@ -87,11 +149,14 @@ pub fn migrate_windows_legacy_dirs(
     target: &AppPaths,
 ) -> MigrationOutcome {
     let marker_path = target.migration_marker_path();
+    let legacy_cfg = legacy_cfg_dir.join("config.json");
     if marker_path.exists() {
+        if marker_is_scrub_pending(&marker_path) {
+            retry_pending_plaintext_scrub(&legacy_cfg, &marker_path);
+        }
         return MigrationOutcome::NotNeeded;
     }
 
-    let legacy_cfg = legacy_cfg_dir.join("config.json");
     let legacy_audio = legacy_cache_dir.join("audio");
     const USER_SIDECARS: &[&str] = &[
         "recent_history.json",
@@ -142,12 +207,13 @@ pub fn migrate_windows_legacy_dirs(
 
     let mut copied_files = 0usize;
 
-    // Step 1: Copy sidecar user files first (`create_new` semantics: never clobber existing).
+    // Step 1: Copy sidecar user files first (`create_new` semantics: never clobber existing,
+    // bounded to MAX_SMALL_JSON_BYTES so oversized corrupt files fail clearly without OOM).
     for name in USER_SIDECARS {
         let src = legacy_cfg_dir.join(name);
         let dst = target.data_dir.join(name);
         if src.is_file() && !dst.exists() {
-            match copy_file_new_atomic(&src, &dst) {
+            match copy_file_new_atomic(&src, &dst, MAX_SMALL_JSON_BYTES) {
                 Ok(true) => {
                     copied_files += 1;
                     log_lines.push(format!("copied: {name}"));
@@ -172,7 +238,7 @@ pub fn migrate_windows_legacy_dirs(
     // Step 2: Copy rebuildable `library_cache.json` into `<cache_dir>` and `crash.log` into `<logs_dir>`.
     let legacy_lib_cache = legacy_cfg_dir.join("library_cache.json");
     if legacy_lib_cache.is_file() && !target.library_cache_path.exists() {
-        match copy_file_new_atomic(&legacy_lib_cache, &target.library_cache_path) {
+        match copy_file_new_atomic(&legacy_lib_cache, &target.library_cache_path, MAX_LARGE_JSON_BYTES) {
             Ok(true) => {
                 copied_files += 1;
                 log_lines.push("copied: library_cache.json -> cache/".to_string());
@@ -183,7 +249,7 @@ pub fn migrate_windows_legacy_dirs(
     }
     let legacy_crash = legacy_cfg_dir.join("crash.log");
     if legacy_crash.is_file() && !target.crash_log_path.exists() {
-        match copy_file_new_atomic(&legacy_crash, &target.crash_log_path) {
+        match copy_file_new_atomic(&legacy_crash, &target.crash_log_path, MAX_LARGE_JSON_BYTES) {
             Ok(true) => {
                 copied_files += 1;
                 log_lines.push("copied: crash.log -> logs/".to_string());
@@ -195,12 +261,16 @@ pub fn migrate_windows_legacy_dirs(
 
     // Step 3: Commit `config.json` LAST as the atomic migration commit point so a crash
     // before this step retries cleanly on the next launch.
+    let mut scrub_pending = false;
     if legacy_cfg.is_file() {
-        match copy_file_new_atomic(&legacy_cfg, &target.config_path) {
+        match copy_file_new_atomic(&legacy_cfg, &target.config_path, MAX_SMALL_JSON_BYTES) {
             Ok(true) => {
                 copied_files += 1;
                 log_lines.push("copied: config.json (commit point)".to_string());
-                scrub_plaintext_credentials_if_unprotected(&legacy_cfg);
+                if let Err(err) = scrub_plaintext_credentials_if_unprotected(&legacy_cfg) {
+                    scrub_pending = true;
+                    log_lines.push(format!("WARN: legacy plaintext scrub deferred for retry: {err}"));
+                }
             }
             Ok(false) => {}
             Err(err) => {
@@ -242,8 +312,17 @@ pub fn migrate_windows_legacy_dirs(
         }
     }
 
-    write_marker_quiet(&marker_path, b"migrated_v2\n");
-    log_lines.push("status=OK".to_string());
+    let marker_bytes = if scrub_pending {
+        MARKER_SCRUB_PENDING_BYTES
+    } else {
+        MARKER_DONE
+    };
+    write_marker_quiet(&marker_path, marker_bytes);
+    log_lines.push(if scrub_pending {
+        "status=OK_SCRUB_PENDING".to_string()
+    } else {
+        "status=OK".to_string()
+    });
     write_migration_log(&target.migration_log_path(), &log_lines);
 
     MigrationOutcome::Migrated {
@@ -252,11 +331,12 @@ pub fn migrate_windows_legacy_dirs(
     }
 }
 
-/// Copies `src` to `dst` atomically via a private staging file without ever overwriting `dst`.
+/// Copies `src` to `dst` atomically via a private staging file without ever overwriting `dst`,
+/// enforcing `max_bytes` before allocating memory.
 /// Returns `Ok(true)` if created, `Ok(false)` if `dst` already existed.
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
-fn copy_file_new_atomic(src: &Path, dst: &Path) -> std::io::Result<bool> {
-    let bytes = fs::read(src)?;
+fn copy_file_new_atomic(src: &Path, dst: &Path, max_bytes: u64) -> std::io::Result<bool> {
+    let bytes = read_bounded_bytes(src, max_bytes)?;
     match write_new_private_file(dst, &bytes) {
         Ok(()) => Ok(true),
         Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(false),
@@ -278,11 +358,12 @@ pub(crate) fn write_new_private_file(path: &Path, bytes: &[u8]) -> std::io::Resu
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("file");
+    let clean_name = file_name.strip_prefix('.').unwrap_or(file_name);
 
     let mut staged = None;
     for _ in 0..MAX_STAGING_ATTEMPTS {
         let seq = NEW_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_name = format!(".{file_name}.tmp.{}.{seq}", std::process::id());
+        let tmp_name = format!(".{clean_name}.tmp.{}.{seq}", std::process::id());
         let tmp_path = match parent {
             Some(dir) => dir.join(tmp_name),
             None => PathBuf::from(tmp_name),
@@ -320,14 +401,64 @@ pub(crate) fn write_new_private_file(path: &Path, bytes: &[u8]) -> std::io::Resu
 
     #[cfg(unix)]
     {
+        use std::os::unix::fs::OpenOptionsExt;
+
         let link_res = fs::hard_link(&tmp_path, path);
         let _ = fs::remove_file(&tmp_path);
-        link_res
+        match link_res {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => Err(err),
+            Err(_) => {
+                // Fallback for filesystems without hard links (e.g. exFAT/FAT32 USB drives):
+                // `create_new(true)` still guarantees non-overwrite and no symlink following.
+                let mut direct = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(path)?;
+                let res = direct.write_all(bytes).and_then(|()| direct.sync_all());
+                drop(direct);
+                if res.is_err() {
+                    let _ = fs::remove_file(path);
+                }
+                res
+            }
+        }
     }
 
-    #[cfg(not(unix))]
+    #[cfg(target_os = "windows")]
     {
-        if path.exists() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::{
+            GetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS,
+        };
+        use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+        let mut src_w: Vec<u16> = tmp_path.as_os_str().encode_wide().collect();
+        src_w.push(0);
+        let mut dst_w: Vec<u16> = path.as_os_str().encode_wide().collect();
+        dst_w.push(0);
+
+        // Flags = 0 (no MOVEFILE_REPLACE_EXISTING): atomic non-overwrite publish that refuses
+        // to clobber existing files or dangling symlinks/reparse points and works on NTFS + exFAT.
+        let ok = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), 0) };
+        if ok != 0 {
+            return Ok(());
+        }
+        let code = unsafe { GetLastError() };
+        let _ = fs::remove_file(&tmp_path);
+        if code == ERROR_ALREADY_EXISTS || code == ERROR_FILE_EXISTS {
+            return Err(std::io::Error::new(
+                ErrorKind::AlreadyExists,
+                "destination already exists",
+            ));
+        }
+        Err(std::io::Error::from_raw_os_error(code as i32))
+    }
+
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        if fs::symlink_metadata(path).is_ok() {
             let _ = fs::remove_file(&tmp_path);
             return Err(std::io::Error::new(
                 ErrorKind::AlreadyExists,
@@ -345,20 +476,24 @@ pub(crate) fn write_new_private_file(path: &Path, bytes: &[u8]) -> std::io::Resu
 /// Blanks any legacy **plaintext** `oauth_token` / `oauth_session_id` / `web_discover_token`
 /// in a superseded config (CWE-312) while leaving already-encrypted (`dpapi:v1:` / `local:v1:` /
 /// `secret-service:v1:`) envelopes untouched so rollback stays safe.
+/// Enforces [`MAX_SMALL_JSON_BYTES`] before allocating and returns `Err` on I/O failures so
+/// callers can retry scrubbing independently on the next launch.
 #[cfg_attr(
     not(any(target_os = "windows", target_os = "macos", test)),
     allow(dead_code)
 )]
-fn scrub_plaintext_credentials_if_unprotected(path: &Path) {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return;
-    };
+fn scrub_plaintext_credentials_if_unprotected(path: &Path) -> Result<bool, String> {
+    let bytes = read_bounded_bytes(path, MAX_SMALL_JSON_BYTES)
+        .map_err(|e| format!("read {} for scrub failed: {e}", path.display()))?;
+    let raw = String::from_utf8(bytes)
+        .map_err(|e| format!("legacy {} is not valid UTF-8: {e}", path.display()))?;
     let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
     let Ok(mut value) = serde_json::from_str::<serde_json::Value>(raw) else {
-        return;
+        // Non-JSON legacy file holds no structured credentials to scrub.
+        return Ok(false);
     };
     let Some(object) = value.as_object_mut() else {
-        return;
+        return Ok(false);
     };
     let mut touched = false;
     for field in ["oauth_token", "oauth_session_id", "web_discover_token"] {
@@ -373,10 +508,12 @@ fn scrub_plaintext_credentials_if_unprotected(path: &Path) {
         }
     }
     if touched {
-        if let Ok(bytes) = serde_json::to_vec_pretty(&value) {
-            let _ = crate::config::write_atomic_private(path, &bytes, false);
-        }
+        let out_bytes = serde_json::to_vec_pretty(&value)
+            .map_err(|e| format!("serialize scrubbed {}: {e}", path.display()))?;
+        crate::config::write_atomic_private(path, &out_bytes, false)?;
+        return Ok(true);
     }
+    Ok(false)
 }
 
 #[cfg_attr(
@@ -389,7 +526,10 @@ fn write_marker_quiet(marker_path: &Path, content: &[u8]) {
     }
 }
 
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", test)),
+    allow(dead_code)
+)]
 fn write_migration_log(log_path: &Path, lines: &[String]) {
     if let Some(parent) = log_path.parent() {
         let _ = fs::create_dir_all(parent);
@@ -398,7 +538,7 @@ fn write_migration_log(log_path: &Path, lines: &[String]) {
     let _ = crate::config::write_atomic_private_opts(log_path, body.as_bytes(), false, false);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 fn zeroize_secret_bytes(buf: &mut [u8]) {
     use std::sync::atomic::compiler_fence;
     for byte in buf.iter_mut() {
@@ -408,27 +548,38 @@ fn zeroize_secret_bytes(buf: &mut [u8]) {
     compiler_fence(Ordering::SeqCst);
 }
 
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MacMigrationResult {
+    Migrated { scrub_pending: bool },
+    TargetAlreadyExists,
+}
+
 /// Carries a pre-rename macOS config directory (`com.MotlySCL.MotlySCL`) over to
-/// `org.motlysuana.MotlySCL`, copying `secrets.key` before `config.json`.
-#[cfg(target_os = "macos")]
-pub(crate) fn migrate_macos_legacy_config(legacy_cfg: &Path, new_cfg: &Path) {
-    let Ok(raw) = fs::read(legacy_cfg) else {
-        return;
-    };
+/// `org.motlysuana.MotlySCL`, copying `secrets.key` and sidecars BEFORE committing `config.json`.
+/// Returns `Err(reason)` on failure so the caller leaves `.migrated_v2` absent for retry.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn migrate_macos_legacy_config(
+    legacy_cfg: &Path,
+    new_cfg: &Path,
+) -> Result<MacMigrationResult, String> {
+    let raw = read_bounded_bytes(legacy_cfg, MAX_SMALL_JSON_BYTES)
+        .map_err(|e| format!("read legacy config.json failed: {e}"))?;
     let (Some(legacy_dir), Some(new_dir)) = (legacy_cfg.parent(), new_cfg.parent()) else {
-        return;
+        return Err("invalid legacy or target config path".to_string());
     };
 
     let legacy_key = legacy_dir.join("secrets.key");
     let new_key = new_dir.join("secrets.key");
     if legacy_key.exists() && !new_key.exists() {
-        let Ok(mut key) = fs::read(&legacy_key) else {
-            return;
-        };
+        let mut key = read_bounded_bytes(&legacy_key, 64)
+            .map_err(|e| format!("read legacy secrets.key failed: {e}"))?;
         let copy_res = write_new_private_file(&new_key, &key);
         zeroize_secret_bytes(&mut key);
-        if matches!(&copy_res, Err(err) if err.kind() != ErrorKind::AlreadyExists) {
-            return;
+        if let Err(err) = copy_res {
+            if err.kind() != ErrorKind::AlreadyExists {
+                return Err(format!("copy secrets.key failed: {err}"));
+            }
         }
     }
 
@@ -443,17 +594,89 @@ pub(crate) fn migrate_macos_legacy_config(legacy_cfg: &Path, new_cfg: &Path) {
     ] {
         let src = legacy_dir.join(sidecar);
         let dst = new_dir.join(sidecar);
-        if src.exists() && !dst.exists() {
-            if let Ok(bytes) = fs::read(&src) {
-                let _ = write_new_private_file(&dst, &bytes);
+        if src.is_file() && !dst.exists() {
+            let bytes = read_bounded_bytes(&src, MAX_SMALL_JSON_BYTES)
+                .map_err(|e| format!("read legacy {sidecar} failed: {e}"))?;
+            if let Err(err) = write_new_private_file(&dst, &bytes) {
+                if err.kind() != ErrorKind::AlreadyExists {
+                    return Err(format!("copy {sidecar} failed: {err}"));
+                }
             }
         }
     }
 
-    if write_new_private_file(new_cfg, &raw).is_err() {
-        return;
+    match write_new_private_file(new_cfg, &raw) {
+        Ok(()) => {}
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+            return Ok(MacMigrationResult::TargetAlreadyExists);
+        }
+        Err(err) => return Err(format!("commit config.json failed: {err}")),
     }
-    scrub_plaintext_credentials_if_unprotected(legacy_cfg);
+
+    let scrub_pending = scrub_plaintext_credentials_if_unprotected(legacy_cfg).is_err();
+    Ok(MacMigrationResult::Migrated { scrub_pending })
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn run_macos_migration(legacy_cfg: &Path, paths: &AppPaths) -> MigrationOutcome {
+    let marker_path = paths.migration_marker_path();
+    if marker_path.exists() {
+        if marker_is_scrub_pending(&marker_path) {
+            retry_pending_plaintext_scrub(legacy_cfg, &marker_path);
+        }
+        return MigrationOutcome::NotNeeded;
+    }
+
+    if !legacy_cfg.is_file() {
+        write_marker_quiet(&marker_path, b"fresh\n");
+        return MigrationOutcome::NotNeeded;
+    }
+
+    if paths.config_path.exists() {
+        write_marker_quiet(&marker_path, b"skipped_target_exists\n");
+        return MigrationOutcome::SkippedTargetExists;
+    }
+
+    match migrate_macos_legacy_config(legacy_cfg, &paths.config_path) {
+        Ok(MacMigrationResult::Migrated { scrub_pending }) => {
+            write_marker_quiet(
+                &marker_path,
+                if scrub_pending {
+                    MARKER_SCRUB_PENDING_BYTES
+                } else {
+                    MARKER_DONE
+                },
+            );
+            MigrationOutcome::Migrated {
+                copied_files: 1,
+                moved_audio_cache: false,
+            }
+        }
+        Ok(MacMigrationResult::TargetAlreadyExists) => {
+            write_marker_quiet(&marker_path, b"skipped_target_exists\n");
+            MigrationOutcome::SkippedTargetExists
+        }
+        Err(reason) => {
+            let log_path = paths.migration_log_path();
+            write_migration_log(
+                &log_path,
+                &[
+                    format!("legacy_cfg={}", legacy_cfg.display()),
+                    format!("target_cfg={}", paths.config_path.display()),
+                    format!("ERROR: {reason}"),
+                ],
+            );
+            MigrationOutcome::Failed {
+                legacy_dir: legacy_cfg
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_default(),
+                new_dir: paths.data_dir.clone(),
+                log_path,
+                reason,
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -558,6 +781,101 @@ mod tests {
         assert!(fs::read_to_string(target_b.data_dir.join("bookmarks.json"))
             .expect("bm")
             .contains("already"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn windows_migration_rejects_oversized_legacy_json_and_preserves_source() {
+        let base = temp_root("oversized");
+        let legacy_cfg_dir = base.join("legacy_cfg");
+        let legacy_cache_dir = base.join("legacy_cache");
+        let target_root = base.join("new_root");
+        fs::create_dir_all(&legacy_cfg_dir).expect("mkdir");
+
+        let oversized_len = (MAX_SMALL_JSON_BYTES as usize) + 128;
+        let mut big = vec![b' '; oversized_len];
+        big[0] = b'{';
+        big[oversized_len - 1] = b'}';
+        let legacy_cfg = legacy_cfg_dir.join("config.json");
+        fs::write(&legacy_cfg, &big).expect("write oversized legacy cfg");
+
+        let target = AppPaths::unified_root(StorageMode::Installed, false, target_root, true);
+        let out = migrate_windows_legacy_dirs(&legacy_cfg_dir, &legacy_cache_dir, &target);
+        assert!(matches!(out, MigrationOutcome::Failed { .. }));
+        assert!(!target.config_path.exists());
+        assert!(!target.migration_marker_path().exists());
+        assert_eq!(fs::metadata(&legacy_cfg).unwrap().len(), oversized_len as u64);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pending_plaintext_scrub_retries_independently_on_next_launch() {
+        let base = temp_root("scrub_retry");
+        let legacy_cfg_dir = base.join("legacy_cfg");
+        let legacy_cache_dir = base.join("legacy_cache");
+        let target_root = base.join("new_root");
+        fs::create_dir_all(&legacy_cfg_dir).expect("mkdir legacy");
+        fs::create_dir_all(&target_root).expect("mkdir target");
+
+        let legacy_cfg = legacy_cfg_dir.join("config.json");
+        fs::write(
+            &legacy_cfg,
+            r#"{"volume":0.5,"oauth_token":"2-pending-scrub-token"}"#,
+        )
+        .expect("write legacy");
+
+        let target = AppPaths::unified_root(StorageMode::Installed, false, target_root, true);
+        fs::write(&target.config_path, r#"{"volume":0.5}"#).expect("write target");
+        // Simulate a prior migration whose config.json committed but plaintext scrub failed.
+        fs::write(target.migration_marker_path(), MARKER_SCRUB_PENDING_BYTES).expect("marker");
+
+        let out = migrate_windows_legacy_dirs(&legacy_cfg_dir, &legacy_cache_dir, &target);
+        assert_eq!(out, MigrationOutcome::NotNeeded);
+
+        let scrubbed = fs::read_to_string(&legacy_cfg).expect("read scrubbed");
+        assert!(!scrubbed.contains("2-pending-scrub-token"));
+        let marker_after = fs::read_to_string(target.migration_marker_path()).expect("marker");
+        assert_eq!(marker_after.trim(), "migrated_v2");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn macos_migration_only_writes_marker_on_success_and_retries_after_failure() {
+        let base = temp_root("macos_retry");
+        let legacy_dir = base.join("com.MotlySCL.MotlySCL");
+        let new_dir = base.join("org.motlysuana.MotlySCL");
+        fs::create_dir_all(&legacy_dir).expect("mkdir legacy");
+        let legacy_cfg = legacy_dir.join("config.json");
+        let legacy_key = legacy_dir.join("secrets.key");
+        fs::write(&legacy_cfg, r#"{"volume":0.7,"oauth_token":"2-mac-plain"}"#).expect("cfg");
+        // Oversized secrets.key (> 64 bytes) forces a deterministic cross-platform failure.
+        fs::write(&legacy_key, [0x55u8; 128]).expect("oversized key");
+
+        let target = AppPaths::split_roots(
+            new_dir.clone(),
+            base.join("caches"),
+            base.join("logs"),
+            false,
+        );
+
+        let failed = run_macos_migration(&legacy_cfg, &target);
+        assert!(matches!(failed, MigrationOutcome::Failed { .. }));
+        assert!(!target.migration_marker_path().exists());
+        assert!(!target.config_path.exists());
+
+        // Fix the legacy key and retry: migration must succeed and now write `.migrated_v2`.
+        fs::write(&legacy_key, [0x33u8; 32]).expect("valid key");
+        let ok = run_macos_migration(&legacy_cfg, &target);
+        assert!(matches!(ok, MigrationOutcome::Migrated { .. }));
+        assert!(target.migration_marker_path().is_file());
+        assert!(target.config_path.is_file());
+        assert_eq!(fs::read(new_dir.join("secrets.key")).unwrap(), vec![0x33u8; 32]);
+        assert!(!fs::read_to_string(&legacy_cfg)
+            .unwrap()
+            .contains("2-mac-plain"));
 
         let _ = fs::remove_dir_all(&base);
     }

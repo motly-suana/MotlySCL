@@ -349,6 +349,7 @@ pub fn save_bytes_atomic(cfg_path: &Path, bytes: &[u8], durable_fsync: bool) -> 
 struct SaverState {
     pending: Option<(PathBuf, Vec<u8>, bool)>,
     in_flight: bool,
+    quiesced: bool,
 }
 
 /// Coalesced background disk writer: at most one blocking write task runs at any time,
@@ -359,15 +360,24 @@ pub struct ProgressDiskSaver {
 }
 
 impl ProgressDiskSaver {
-    /// Discards any queued unstarted progress write and waits for an in-flight write (if any)
-    /// to finish, ensuring a factory reset never races with a stale background save.
-    pub fn cancel_and_drain(&self) {
+    /// Enters quiesced mode (dropping any new `schedule` calls), discards queued unstarted
+    /// snapshots, and waits for any in-flight write to finish so Factory Reset / read-only
+    /// recovery cannot race with stale background saves.
+    pub fn begin_quiesce_and_drain(&self) {
         let (lock, cvar) = &*self.inner;
         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.quiesced = true;
         g.pending = None;
         while g.in_flight {
             g = cvar.wait(g).unwrap_or_else(|e| e.into_inner());
         }
+    }
+
+    /// Re-enables background progress persistence after a clean Reset once new playback begins.
+    pub fn resume_writes(&self) {
+        let (lock, _) = &*self.inner;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.quiesced = false;
     }
 
     pub fn schedule(
@@ -380,6 +390,9 @@ impl ProgressDiskSaver {
         let should_spawn = {
             let (lock, _) = &*self.inner;
             let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if g.quiesced {
+                return;
+            }
             let merged_fsync = g
                 .pending
                 .as_ref()
@@ -527,7 +540,7 @@ mod tests {
     }
 
     #[test]
-    fn progress_disk_saver_cancel_and_drain_finishes_cleanly() {
+    fn progress_disk_saver_quiesce_and_drain_blocks_stale_writes_until_resumed() {
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
             "motly_progress_drain_{}_{}",
@@ -541,10 +554,18 @@ mod tests {
             .expect("tokio runtime");
         let saver = ProgressDiskSaver::default();
         saver.schedule(rt.handle(), cfg_path.clone(), b"{}".to_vec(), false);
-        saver.cancel_and_drain();
-        // After draining, removing the directory must leave no late writer recreating files.
+        saver.begin_quiesce_and_drain();
+        // After quiescing + purging, any late stale schedule MUST be dropped without recreating files.
         let _ = std::fs::remove_dir_all(&dir);
+        saver.schedule(rt.handle(), cfg_path.clone(), b"{}".to_vec(), true);
         std::thread::sleep(std::time::Duration::from_millis(25));
         assert!(!progress_path(&cfg_path).exists());
+
+        // Once explicitly resumed, new writes persist normally again.
+        saver.resume_writes();
+        saver.schedule(rt.handle(), cfg_path.clone(), b"{}".to_vec(), true);
+        saver.begin_quiesce_and_drain();
+        assert!(progress_path(&cfg_path).exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

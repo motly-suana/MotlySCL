@@ -1000,7 +1000,7 @@ pub fn resolve_app_paths() -> (PathBuf, PathBuf) {
 
 #[cfg(all(test, target_os = "macos"))]
 fn migrate_legacy_config(legacy_cfg: &Path, new_cfg: &Path) {
-    crate::migration::migrate_macos_legacy_config(legacy_cfg, new_cfg);
+    let _ = crate::migration::migrate_macos_legacy_config(legacy_cfg, new_cfg);
 }
 
 /// Path of the per-user key that protects credentials at rest on macOS (and on Linux
@@ -1194,6 +1194,26 @@ impl AppConfig {
                 Self::hydrate(Self::default(), path, mode)
             }
         }
+    }
+
+    /// Locks `path` as read-only for this session (used when startup migration fails so
+    /// defaults/window-geometry saves never overwrite the destination and block future retries).
+    pub fn lock_read_only(&mut self, path: PathBuf) {
+        self.read_only_rejected_path = Some(path);
+    }
+
+    /// Returns `true` if any cached persisted credential envelope uses Linux Secret Service
+    /// (`secret-service:v1:`), helping Factory Reset distinguish an unused/absent daemon
+    /// (minimal WM fallback to `local:v1:`) from a genuine Secret Service cleanup failure.
+    pub fn any_persisted_secret_uses_secret_service(&self) -> bool {
+        let g = self
+            .persisted_secrets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        [&g.oauth_token, &g.oauth_session_id, &g.web_discover_token]
+            .into_iter()
+            .flatten()
+            .any(|(_, env)| env.starts_with("secret-service:v1:"))
     }
 
     /// Forces the next `save_to()` call to re-protect every non-empty credential slot.

@@ -307,6 +307,12 @@ mod imp {
             thread,
         }))
     }
+
+    pub struct InstalledAppMutexGuard;
+
+    pub fn acquire_installed_app_mutex() -> Option<InstalledAppMutexGuard> {
+        Some(InstalledAppMutexGuard)
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -441,6 +447,33 @@ mod imp {
             }
         }
         false
+    }
+
+    pub struct InstalledAppMutexGuard {
+        handle: HANDLE,
+    }
+
+    impl Drop for InstalledAppMutexGuard {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                unsafe {
+                    let _ = CloseHandle(self.handle);
+                }
+            }
+        }
+    }
+
+    /// Holds the fixed per-user named mutex `Local\MotlySCL_Setup_Running` while running in
+    /// Installed mode (including Scoop) so Inno Setup's `AppMutex=MotlySCL_Setup_Running`
+    /// detects the running app before uninstalling or purging `%LOCALAPPDATA%\MotlySCL`.
+    pub fn acquire_installed_app_mutex() -> Option<InstalledAppMutexGuard> {
+        let mutex_w = to_wide_z("Local\\MotlySCL_Setup_Running");
+        let handle = unsafe { CreateMutexW(ptr::null(), 0, mutex_w.as_ptr()) };
+        if handle.is_null() {
+            None
+        } else {
+            Some(InstalledAppMutexGuard { handle })
+        }
     }
 
     #[allow(dead_code)]
@@ -591,11 +624,17 @@ mod imp {
     ) -> Result<InstanceOutcome, String> {
         Ok(InstanceOutcome::Primary(InstanceGuard))
     }
+
+    pub struct InstalledAppMutexGuard;
+
+    pub fn acquire_installed_app_mutex() -> Option<InstalledAppMutexGuard> {
+        Some(InstalledAppMutexGuard)
+    }
 }
 
 #[allow(unused_imports)]
-pub use imp::acquire_or_activate;
-pub use imp::{acquire_or_activate_with_key, InstanceGuard};
+pub use imp::{acquire_or_activate, InstalledAppMutexGuard};
+pub use imp::{acquire_installed_app_mutex, acquire_or_activate_with_key, InstanceGuard};
 
 #[cfg(test)]
 mod tests {
@@ -716,5 +755,14 @@ mod tests {
         assert!(wrong_uid_err.contains("owned by wrong uid"));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn installed_app_mutex_acquires_and_releases_cleanly() {
+        {
+            let guard = acquire_installed_app_mutex();
+            assert!(guard.is_some());
+        }
+        assert!(acquire_installed_app_mutex().is_some());
     }
 }

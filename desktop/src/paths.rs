@@ -51,6 +51,10 @@ pub struct StartupPathOverrides {
 pub struct AppPaths {
     pub mode: StorageMode,
     pub custom_override: bool,
+    /// True when Portable mode was detected solely via a legacy `<exe_dir>/config.json`
+    /// without `portable.flag`, `.portable`, or a `data/` directory. Factory Reset creates
+    /// an empty `portable.flag` beside the executable so restarting stays Portable cleanly.
+    pub legacy_unmarked_portable: bool,
     pub data_dir: PathBuf,
     pub config_path: PathBuf,
     pub cache_dir: PathBuf,
@@ -64,7 +68,7 @@ pub struct AppPaths {
 #[derive(Debug, Clone, Default)]
 pub struct PurgeReport {
     pub removed_files: usize,
-    pub warnings: Vec<String>,
+    pub errors: Vec<String>,
 }
 
 impl AppPaths {
@@ -76,16 +80,28 @@ impl AppPaths {
         data_dir: PathBuf,
         is_windows: bool,
     ) -> Self {
+        Self::unified_root_opts(mode, custom_override, false, data_dir, is_windows)
+    }
+
+    pub fn unified_root_opts(
+        mode: StorageMode,
+        custom_override: bool,
+        legacy_unmarked_portable: bool,
+        data_dir: PathBuf,
+        is_windows: bool,
+    ) -> Self {
+        let data_dir = lexical_normalize_path(&data_dir, is_windows);
         let config_path = data_dir.join("config.json");
         let cache_dir = data_dir.join("cache");
         let audio_cache_dir = cache_dir.join("audio");
         let library_cache_path = cache_dir.join("library_cache.json");
         let logs_dir = data_dir.join("logs");
         let crash_log_path = logs_dir.join("crash.log");
-        let scope_key = compute_scope_key(mode, custom_override, &data_dir, is_windows);
+        let scope_key = compute_scope_key(&data_dir, is_windows);
         Self {
             mode,
             custom_override,
+            legacy_unmarked_portable,
             data_dir,
             config_path,
             cache_dir,
@@ -105,14 +121,16 @@ impl AppPaths {
         logs_dir: PathBuf,
         is_windows: bool,
     ) -> Self {
+        let data_dir = lexical_normalize_path(&data_dir, is_windows);
         let config_path = data_dir.join("config.json");
         let audio_cache_dir = cache_dir.join("audio");
         let library_cache_path = cache_dir.join("library_cache.json");
         let crash_log_path = logs_dir.join("crash.log");
-        let scope_key = compute_scope_key(StorageMode::Installed, false, &data_dir, is_windows);
+        let scope_key = compute_scope_key(&data_dir, is_windows);
         Self {
             mode: StorageMode::Installed,
             custom_override: false,
+            legacy_unmarked_portable: false,
             data_dir,
             config_path,
             cache_dir,
@@ -282,10 +300,22 @@ fn normalize_slashes_lower(p: &Path) -> String {
     stripped.trim_end_matches('/').to_ascii_lowercase()
 }
 
-/// Pure, filesystem-independent path normalization for deterministic single-instance scope keys
-/// before `data_dir` has even been created on disk.
-pub fn normalize_scope_path(path: &Path, is_windows: bool) -> String {
-    let raw = path.to_string_lossy();
+fn is_absolute_for_os(raw: &str, is_windows: bool) -> bool {
+    if is_windows {
+        let bytes = raw.as_bytes();
+        let has_drive_root = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/');
+        has_drive_root || raw.starts_with(r"\\") || raw.starts_with("//")
+    } else {
+        raw.starts_with('/')
+    }
+}
+
+/// Lexically normalizes `.` and `..` path segments without touching the filesystem so
+/// relative and absolute paths produce an identical path both before and after `mkdir`.
+fn lexical_normalize_str(raw: &str, is_windows: bool) -> String {
     if is_windows {
         let mut s = raw.replace('/', "\\");
         if let Some(rest) = s
@@ -296,71 +326,148 @@ pub fn normalize_scope_path(path: &Path, is_windows: bool) -> String {
         } else if let Some(rest) = s.strip_prefix(r"\\?\") {
             s = rest.to_string();
         }
-        let is_unc = s.starts_with(r"\\");
-        let mut collapsed = String::with_capacity(s.len());
-        let mut prev_sep = false;
-        for (idx, ch) in s.chars().enumerate() {
-            if ch == '\\' {
-                if is_unc && idx < 2 {
-                    collapsed.push('\\');
-                    continue;
+
+        let (prefix, is_rooted, rest) = if let Some(unc_rest) = s.strip_prefix(r"\\") {
+            let mut parts = unc_rest.split('\\').filter(|p| !p.is_empty());
+            match (parts.next(), parts.next()) {
+                (Some(server), Some(share)) => {
+                    let prefix_str = format!(r"\\{server}\{share}");
+                    let tail: Vec<&str> = parts.collect();
+                    (prefix_str, true, tail.join("\\"))
                 }
-                if !prev_sep {
-                    collapsed.push('\\');
+                _ => (r"\\".to_string(), true, unc_rest.to_string()),
+            }
+        } else {
+            let b = s.as_bytes();
+            if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+                let drive = &s[..2];
+                let after = &s[2..];
+                if let Some(stripped) = after.strip_prefix('\\') {
+                    (drive.to_string(), true, stripped.to_string())
+                } else {
+                    (drive.to_string(), false, after.to_string())
                 }
-                prev_sep = true;
+            } else if let Some(stripped) = s.strip_prefix('\\') {
+                (String::new(), true, stripped.to_string())
             } else {
-                collapsed.push(ch);
-                prev_sep = false;
+                (String::new(), false, s)
+            }
+        };
+
+        let mut stack: Vec<&str> = Vec::new();
+        for seg in rest.split('\\') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                if let Some(&top) = stack.last() {
+                    if top != ".." {
+                        stack.pop();
+                        continue;
+                    }
+                }
+                if !is_rooted {
+                    stack.push("..");
+                }
+            } else {
+                stack.push(seg);
             }
         }
-        while collapsed.len() > 1
-            && collapsed.ends_with('\\')
-            && !(collapsed.len() == 3 && collapsed.as_bytes()[1] == b':')
+
+        let mut out = prefix;
+        if is_rooted {
+            if !out.ends_with('\\') {
+                out.push('\\');
+            }
+            out.push_str(&stack.join("\\"));
+        } else if stack.is_empty() {
+            if out.is_empty() {
+                out.push('.');
+            }
+        } else {
+            out.push_str(&stack.join("\\"));
+        }
+        while out.len() > 1
+            && out.ends_with('\\')
+            && !(out.len() == 3 && out.as_bytes()[1] == b':')
+            && !(out.starts_with(r"\\") && out.matches('\\').count() <= 3)
         {
-            collapsed.pop();
+            out.pop();
         }
-        collapsed.to_ascii_lowercase()
+        out
     } else {
-        let mut collapsed = String::with_capacity(raw.len());
-        let mut prev_sep = false;
-        for ch in raw.chars() {
-            if ch == '/' {
-                if !prev_sep {
-                    collapsed.push('/');
+        let is_rooted = raw.starts_with('/');
+        let mut stack: Vec<&str> = Vec::new();
+        for seg in raw.split('/') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                if let Some(&top) = stack.last() {
+                    if top != ".." {
+                        stack.pop();
+                        continue;
+                    }
                 }
-                prev_sep = true;
+                if !is_rooted {
+                    stack.push("..");
+                }
             } else {
-                collapsed.push(ch);
-                prev_sep = false;
+                stack.push(seg);
             }
         }
-        while collapsed.len() > 1 && collapsed.ends_with('/') {
-            collapsed.pop();
+        if is_rooted {
+            format!("/{}", stack.join("/"))
+        } else if stack.is_empty() {
+            ".".to_string()
+        } else {
+            stack.join("/")
         }
-        collapsed
     }
 }
 
-/// Computes a stable 64-bit FNV-1a hex scope key purely from normalized `(mode, data_dir)`.
-pub fn compute_scope_key(
-    mode: StorageMode,
-    custom_override: bool,
-    data_dir: &Path,
-    is_windows: bool,
-) -> String {
-    let prefix = if custom_override {
-        "custom"
-    } else {
-        match mode {
-            StorageMode::Installed => "installed",
-            StorageMode::Portable => "portable",
+pub fn lexical_normalize_path(path: &Path, is_windows: bool) -> PathBuf {
+    PathBuf::from(lexical_normalize_str(&path.to_string_lossy(), is_windows))
+}
+
+/// Resolves relative `--data-dir` / `MOTLY_DATA_DIR` values against `cwd` and lexically
+/// normalizes `.` / `..` components before constructing `AppPaths` or deriving `scope_key`.
+pub fn resolve_effective_data_dir(raw: &Path, cwd: Option<&Path>, is_windows: bool) -> PathBuf {
+    let raw_str = raw.to_string_lossy();
+    let combined = if is_absolute_for_os(&raw_str, is_windows) {
+        raw_str.into_owned()
+    } else if let Some(base) = cwd {
+        let base_str = base.to_string_lossy();
+        let sep = if is_windows { '\\' } else { '/' };
+        if base_str.ends_with('/') || base_str.ends_with('\\') {
+            format!("{base_str}{raw_str}")
+        } else {
+            format!("{base_str}{sep}{raw_str}")
         }
+    } else {
+        raw_str.into_owned()
     };
+    PathBuf::from(lexical_normalize_str(&combined, is_windows))
+}
+
+/// Pure, filesystem-independent path normalization for deterministic single-instance scope keys
+/// before `data_dir` has even been created on disk.
+pub fn normalize_scope_path(path: &Path, is_windows: bool) -> String {
+    let normalized = lexical_normalize_str(&path.to_string_lossy(), is_windows);
+    if is_windows {
+        normalized.to_ascii_lowercase()
+    } else {
+        normalized
+    }
+}
+
+/// Computes a stable 64-bit FNV-1a hex scope key purely from the normalized effective `data_dir`
+/// (independent of how the profile was selected, so auto-detected Portable and `--data-dir`
+/// pointing to the same folder always share one single-instance lock).
+pub fn compute_scope_key(data_dir: &Path, is_windows: bool) -> String {
     let norm = normalize_scope_path(data_dir, is_windows);
-    let combined = format!("{prefix}:{norm}");
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in combined.as_bytes() {
+    for b in norm.as_bytes() {
         hash ^= u64::from(*b);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
@@ -435,20 +542,46 @@ pub fn resolve_app_paths_with(
     is_windows: bool,
     is_macos: bool,
 ) -> Result<AppPaths, String> {
+    let cwd = std::env::current_dir().ok();
+    resolve_app_paths_with_cwd(
+        overrides,
+        cwd.as_deref(),
+        exe_path,
+        appimage_env,
+        has_inno_uninstaller,
+        is_windows,
+        is_macos,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_app_paths_with_cwd(
+    overrides: &StartupPathOverrides,
+    cwd: Option<&Path>,
+    exe_path: Option<&Path>,
+    appimage_env: Option<&OsStr>,
+    has_inno_uninstaller: bool,
+    is_windows: bool,
+    is_macos: bool,
+) -> Result<AppPaths, String> {
     // 1. Explicit CLI / env override (`--data-dir` / `MOTLY_DATA_DIR`).
+    //    Resolve relative paths against `cwd` and normalize before constructing `AppPaths` so
+    //    `scope_key` matches absolute spellings and differs across distinct working directories.
     //    Always runs with `StorageMode::Portable` isolation so custom data directories use
     //    their own local `secrets.key` / `exports/` and never collide with or wipe the host
     //    Installed OS keyring.
     if let Some(ref custom_dir) = overrides.data_dir {
+        let effective_dir = resolve_effective_data_dir(custom_dir, cwd, is_windows);
         return Ok(AppPaths::unified_root(
             StorageMode::Portable,
             true,
-            custom_dir.clone(),
+            effective_dir,
             is_windows,
         ));
     }
 
-    let anchor = resolve_anchor_dir(exe_path, appimage_env, is_macos);
+    let anchor = resolve_anchor_dir(exe_path, appimage_env, is_macos)
+        .map(|p| resolve_effective_data_dir(&p, cwd, is_windows));
 
     // 2. Explicit `--portable` flag always uses `<anchor>/data` (unless anchor is unavailable).
     if overrides.force_portable {
@@ -473,7 +606,7 @@ pub fn resolve_app_paths_with(
                 || anchor_dir.join(ALT_PORTABLE_FLAG_NAME).is_file();
             let data_subdir = anchor_dir.join("data");
             let has_data_dir = data_subdir.is_dir();
-            if has_flag || has_data_dir {
+            if has_data_dir {
                 return Ok(AppPaths::unified_root(
                     StorageMode::Portable,
                     false,
@@ -482,11 +615,24 @@ pub fn resolve_app_paths_with(
                 ));
             }
             // Backward compatibility for legacy v1.8.x portable layout (`config.json` next to exe).
+            // Checked BEFORE `has_flag` so if a legacy portable user resets and immediately saves
+            // new settings in the same session (recreating `<anchor>/config.json` alongside the
+            // newly dropped `portable.flag`), the next launch keeps the same `<anchor>` root and
+            // `scope_key` instead of switching to `<anchor>/data` and stranding their new profile.
             if anchor_dir.join("config.json").is_file() {
+                return Ok(AppPaths::unified_root_opts(
+                    StorageMode::Portable,
+                    false,
+                    !has_flag,
+                    anchor_dir.clone(),
+                    is_windows,
+                ));
+            }
+            if has_flag {
                 return Ok(AppPaths::unified_root(
                     StorageMode::Portable,
                     false,
-                    anchor_dir.clone(),
+                    data_subdir,
                     is_windows,
                 ));
             }
@@ -595,8 +741,20 @@ pub fn resolve_default_app_paths() -> AppPaths {
     })
 }
 
-fn is_real_dir(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+/// Inspects `path` without following symlinks: returns `Ok(true)` if it is a real directory,
+/// `Ok(false)` if missing or a symlink/non-directory (never traversed), or records an error on
+/// unexpected metadata failures.
+fn inspect_real_dir(path: &Path, report: &mut PurgeReport) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(m) => m.is_dir() && !m.file_type().is_symlink(),
+        Err(e) if e.kind() == ErrorKind::NotFound => false,
+        Err(e) => {
+            report
+                .errors
+                .push(format!("Failed to inspect {}: {e}", path.display()));
+            false
+        }
+    }
 }
 
 fn remove_file_if_exists(path: &Path, report: &mut PurgeReport) {
@@ -609,27 +767,77 @@ fn remove_file_if_exists(path: &Path, report: &mut PurgeReport) {
                 Ok(()) => report.removed_files += 1,
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
                 Err(e) => report
-                    .warnings
+                    .errors
                     .push(format!("Failed to remove {}: {e}", path.display())),
             }
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => report
-            .warnings
+            .errors
             .push(format!("Failed to inspect {}: {e}", path.display())),
     }
 }
 
-/// Removes only MotlySCL audio cache artifacts inside `audio_dir`, leaving any foreign files intact
-/// and never traversing symlinked/reparse directories.
+/// Matches ONLY MotlySCL-owned atomic temp/probe basenames so unrelated files such as
+/// `notes.json.tmp.backup` inside a user-chosen `--data-dir` are never touched.
+fn is_owned_temp_file(name: &str) -> bool {
+    const OWNED_JSON_BASENAMES: &[&str] = &[
+        "config.json",
+        "recent_history.json",
+        "bookmarks.json",
+        "playback_progress.json",
+        "listening_stats.json",
+        "imported_playlists.json",
+        "library_cache.json",
+    ];
+
+    if name.starts_with(".secrets.key.tmp.")
+        || name.starts_with(".motly_write_probe.")
+        || name.starts_with(".migrated_v2.tmp.")
+        || name.starts_with(".migrated_v2.json.tmp.")
+        || name.starts_with(".portable.flag.tmp.")
+    {
+        return true;
+    }
+
+    let candidate = name.strip_prefix('.').unwrap_or(name);
+    for base in OWNED_JSON_BASENAMES {
+        if let Some(rest) = candidate.strip_prefix(base) {
+            if rest == ".tmp" || rest.starts_with(".tmp.") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Removes only MotlySCL audio cache artifacts inside `audio_dir`, leaving any foreign files intact,
+/// never traversing symlinked directories, and recording all enumeration errors honestly.
 fn purge_audio_cache_dir(audio_dir: &Path, report: &mut PurgeReport) {
-    if !is_real_dir(audio_dir) {
+    if !inspect_real_dir(audio_dir, report) {
         return;
     }
-    let Ok(entries) = fs::read_dir(audio_dir) else {
-        return;
+    let entries = match fs::read_dir(audio_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return,
+        Err(e) => {
+            report
+                .errors
+                .push(format!("Failed to enumerate {}: {e}", audio_dir.display()));
+            return;
+        }
     };
-    for entry in entries.flatten() {
+    for entry_res in entries {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(e) => {
+                report.errors.push(format!(
+                    "Failed to read directory entry in {}: {e}",
+                    audio_dir.display()
+                ));
+                continue;
+            }
+        };
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
@@ -650,9 +858,11 @@ fn purge_audio_cache_dir(audio_dir: &Path, report: &mut PurgeReport) {
 /// blind `remove_dir_all` on `data_dir` (so unrelated files in a user-chosen `--data-dir` or
 /// legacy portable folder are never touched).
 ///
-/// On Windows and macOS Setup (`Installed` without custom override), preserves/writes
-/// `.migrated_v2` (without following symlinks) so restarting after a factory reset does not
-/// resurrect legacy `%APPDATA%` or `com.MotlySCL.MotlySCL` state.
+/// - On Windows and macOS Setup (`Installed` without custom override), preserves/writes
+///   `.migrated_v2` (without following symlinks) and reports write failures in `PurgeReport.errors`
+///   so restarting after a factory reset does not resurrect legacy profiles.
+/// - On legacy unmarked Portable profiles (detected solely via `<exe_dir>/config.json`), creates
+///   an empty `portable.flag` beside the executable so restarting remains Portable cleanly.
 pub fn purge_all_app_data(paths: &AppPaths) -> PurgeReport {
     purge_all_app_data_with_marker_policy(
         paths,
@@ -686,29 +896,43 @@ fn purge_all_app_data_with_marker_policy(
         "library_cache.json.bak",
         "crash.log",
     ];
-    if is_real_dir(&paths.data_dir) {
+    if inspect_real_dir(&paths.data_dir, &mut report) {
         for name in DATA_FILES {
             remove_file_if_exists(&paths.data_dir.join(name), &mut report);
         }
 
-        // Also clear any stray MotlySCL atomic temp files (`.tmp.<pid>.<seq>`) left by a past crash.
-        if let Ok(entries) = fs::read_dir(&paths.data_dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                    let is_stray_tmp = name.contains(".json.tmp.")
-                        || name.starts_with(".secrets.key.tmp.")
-                        || name.starts_with(".motly_write_probe.");
-                    if is_stray_tmp {
-                        remove_file_if_exists(&p, &mut report);
+        // Clear only MotlySCL-owned atomic temp/probe files left by a past crash; record all scan errors.
+        match fs::read_dir(&paths.data_dir) {
+            Ok(entries) => {
+                for entry_res in entries {
+                    let entry = match entry_res {
+                        Ok(e) => e,
+                        Err(e) => {
+                            report.errors.push(format!(
+                                "Failed to read directory entry in {}: {e}",
+                                paths.data_dir.display()
+                            ));
+                            continue;
+                        }
+                    };
+                    let p = entry.path();
+                    if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                        if is_owned_temp_file(name) {
+                            remove_file_if_exists(&p, &mut report);
+                        }
                     }
                 }
             }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => report.errors.push(format!(
+                "Failed to enumerate {}: {e}",
+                paths.data_dir.display()
+            )),
         }
     }
 
     // 2. Cache directory: `library_cache.json` + audio cache files + remove empty dirs.
-    if is_real_dir(&paths.cache_dir) {
+    if inspect_real_dir(&paths.cache_dir, &mut report) {
         remove_file_if_exists(&paths.library_cache_path, &mut report);
         remove_file_if_exists(
             &paths.library_cache_path.with_extension("json.bak"),
@@ -721,7 +945,7 @@ fn purge_all_app_data_with_marker_policy(
     }
 
     // 3. Logs directory: `crash.log` + `migration.log` + remove empty logs dir.
-    if is_real_dir(&paths.logs_dir) {
+    if inspect_real_dir(&paths.logs_dir, &mut report) {
         remove_file_if_exists(&paths.crash_log_path, &mut report);
         remove_file_if_exists(&paths.migration_log_path(), &mut report);
         if paths.logs_dir != paths.data_dir {
@@ -736,8 +960,54 @@ fn purge_all_app_data_with_marker_policy(
         && !paths.custom_override
     {
         let marker = paths.migration_marker_path();
-        if matches!(fs::symlink_metadata(&marker), Err(e) if e.kind() == ErrorKind::NotFound) {
-            let _ = crate::migration::write_new_private_file(&marker, b"reset\n");
+        match fs::symlink_metadata(&marker) {
+            Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {}
+            Ok(_) => report.errors.push(format!(
+                "Migration marker path '{}' is a symlink or directory",
+                marker.display()
+            )),
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                if let Err(err) = crate::migration::write_new_private_file(&marker, b"reset\n") {
+                    if err.kind() != ErrorKind::AlreadyExists {
+                        report.errors.push(format!(
+                            "Failed to persist migration marker '{}': {err}",
+                            marker.display()
+                        ));
+                    }
+                }
+            }
+            Err(e) => report.errors.push(format!(
+                "Failed to inspect migration marker '{}': {e}",
+                marker.display()
+            )),
+        }
+    }
+
+    // 5. Preserve Portable identity for legacy unmarked Portable installs (which only had
+    //    `config.json` beside the exe): now that `config.json` is deleted, drop an empty
+    //    `portable.flag` beside the exe so restarting stays cleanly Portable.
+    if paths.legacy_unmarked_portable {
+        let flag = paths.data_dir.join(PORTABLE_FLAG_NAME);
+        match fs::symlink_metadata(&flag) {
+            Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {}
+            Ok(_) => report.errors.push(format!(
+                "Portable flag path '{}' is a symlink or directory",
+                flag.display()
+            )),
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                if let Err(err) = crate::migration::write_new_private_file(&flag, b"") {
+                    if err.kind() != ErrorKind::AlreadyExists {
+                        report.errors.push(format!(
+                            "Failed to write portable.flag '{}': {err}",
+                            flag.display()
+                        ));
+                    }
+                }
+            }
+            Err(e) => report.errors.push(format!(
+                "Failed to inspect portable.flag '{}': {e}",
+                flag.display()
+            )),
         }
     }
 
@@ -947,30 +1217,74 @@ mod tests {
 
     #[test]
     fn scope_key_is_pure_normalized_and_stable_before_and_after_mkdir() {
-        let k1 = compute_scope_key(
-            StorageMode::Portable,
-            false,
-            Path::new(r"C:\Portable\MotlySCL\data"),
-            true,
-        );
-        let k2 = compute_scope_key(
-            StorageMode::Portable,
-            false,
-            Path::new(r"\\?\c:/portable//motlyscl/data\"),
-            true,
-        );
+        let k1 = compute_scope_key(Path::new(r"C:\Portable\MotlySCL\data"), true);
+        let k2 = compute_scope_key(Path::new(r"\\?\c:/portable//motlyscl/sub/../data\"), true);
         assert_eq!(k1, k2);
         assert_eq!(k1.len(), 16);
 
-        let setup_k = compute_scope_key(
-            StorageMode::Installed,
+        // Auto-detected Portable and `--data-dir` targeting the exact same folder MUST share one lock.
+        let auto_portable = AppPaths::unified_root(
+            StorageMode::Portable,
             false,
-            Path::new(r"C:\Portable\MotlySCL\data"),
+            PathBuf::from(r"C:\Portable\MotlySCL\data"),
             true,
         );
-        assert_ne!(k1, setup_k);
+        let custom_same = AppPaths::unified_root(
+            StorageMode::Portable,
+            true,
+            PathBuf::from(r"c:/portable/motlyscl/./data/"),
+            true,
+        );
+        assert_eq!(auto_portable.scope_key, custom_same.scope_key);
+
+        // Distinct directories MUST stay independent.
+        let other = compute_scope_key(Path::new(r"C:\Users\Alice\AppData\Local\MotlySCL"), true);
+        assert_ne!(k1, other);
         assert_eq!(normalize_scope_path(Path::new(r"C:\"), true), r"c:\");
         assert_eq!(normalize_scope_path(Path::new(r"foo\"), true), "foo");
+
+        // Relative `--data-dir data` resolves against CWD so distinct CWDs get distinct keys
+        // while relative & absolute spellings of the same directory share one key.
+        let rel_override = StartupPathOverrides {
+            data_dir: Some(PathBuf::from("data")),
+            force_portable: false,
+        };
+        let cwd_a = resolve_app_paths_with_cwd(
+            &rel_override,
+            Some(Path::new("/work/profile_a")),
+            Some(Path::new("/usr/bin/motly-scl")),
+            None,
+            false,
+            false,
+            false,
+        )
+        .expect("cwd_a");
+        let cwd_b = resolve_app_paths_with_cwd(
+            &rel_override,
+            Some(Path::new("/work/profile_b")),
+            Some(Path::new("/usr/bin/motly-scl")),
+            None,
+            false,
+            false,
+            false,
+        )
+        .expect("cwd_b");
+        let abs_a = resolve_app_paths_with_cwd(
+            &StartupPathOverrides {
+                data_dir: Some(PathBuf::from("/work/profile_a/./nested/../data/")),
+                force_portable: false,
+            },
+            Some(Path::new("/tmp")),
+            Some(Path::new("/usr/bin/motly-scl")),
+            None,
+            false,
+            false,
+            false,
+        )
+        .expect("abs_a");
+        assert_eq!(cwd_a.data_dir, PathBuf::from("/work/profile_a/data"));
+        assert_eq!(cwd_a.scope_key, abs_a.scope_key);
+        assert_ne!(cwd_a.scope_key, cwd_b.scope_key);
     }
 
     #[test]
@@ -1014,9 +1328,12 @@ mod tests {
         fs::create_dir_all(&paths.audio_cache_dir).expect("mkdir audio");
         fs::create_dir_all(&paths.logs_dir).expect("mkdir logs");
 
-        // MotlySCL-owned files that MUST be removed.
+        // MotlySCL-owned files + owned temp files that MUST be removed.
         fs::write(&paths.config_path, b"{}").expect("cfg");
         fs::write(root.join("config.json.bak"), b"{}").expect("bak");
+        fs::write(root.join("config.json.tmp.999.0"), b"{}").expect("cfg tmp");
+        fs::write(root.join(".bookmarks.json.tmp.999.1"), b"{}").expect("bm tmp");
+        fs::write(root.join("listening_stats.json.tmp.999.2"), b"{}").expect("stats tmp");
         fs::write(root.join("secrets.key"), [7u8; 32]).expect("key");
         fs::write(root.join("bookmarks.json"), b"{}").expect("bm");
         fs::write(root.join("recent_history.json"), b"[]").expect("hist");
@@ -1029,21 +1346,26 @@ mod tests {
         fs::write(&paths.crash_log_path, b"panic").expect("crash");
         fs::write(paths.migration_log_path(), b"migrated").expect("miglog");
 
-        // Foreign user files & portable marker MUST NOT be deleted.
+        // Foreign user files (including foreign `.json.tmp.*`!) & portable marker MUST NOT be deleted.
         let foreign_file = root.join("my_important_notes.txt");
+        let foreign_json_tmp = root.join("notes.json.tmp.backup");
         let portable_flag = root.join(PORTABLE_FLAG_NAME);
         let foreign_subdir = root.join("exports");
         let foreign_png = foreign_subdir.join("MotlySCL-Wrapped-1.png");
         fs::write(&foreign_file, b"keep me").expect("foreign");
+        fs::write(&foreign_json_tmp, b"keep foreign json tmp").expect("foreign json tmp");
         fs::write(&portable_flag, b"").expect("portable flag");
         fs::create_dir_all(&foreign_subdir).expect("exports");
         fs::write(&foreign_png, b"png").expect("png");
 
         let report = purge_all_app_data(&paths);
-        assert!(report.warnings.is_empty(), "warnings: {:?}", report.warnings);
-        assert!(report.removed_files >= 13);
+        assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+        assert!(report.removed_files >= 16);
 
         assert!(!paths.config_path.exists());
+        assert!(!root.join("config.json.tmp.999.0").exists());
+        assert!(!root.join(".bookmarks.json.tmp.999.1").exists());
+        assert!(!root.join("listening_stats.json.tmp.999.2").exists());
         assert!(!root.join("secrets.key").exists());
         assert!(!root.join("bookmarks.json").exists());
         assert!(!paths.library_cache_path.exists());
@@ -1051,8 +1373,9 @@ mod tests {
         assert!(!paths.crash_log_path.exists());
         assert!(!paths.migration_log_path().exists());
 
-        // Foreign files & portable marker remain untouched!
+        // Foreign files (including `notes.json.tmp.backup`) & portable marker remain untouched!
         assert!(foreign_file.exists());
+        assert!(foreign_json_tmp.exists());
         assert!(portable_flag.exists());
         assert!(foreign_png.exists());
 
@@ -1062,13 +1385,64 @@ mod tests {
             AppPaths::unified_root(StorageMode::Installed, false, win_root.clone(), true);
         fs::write(&win_paths.config_path, b"{}").expect("win cfg");
         let win_report = purge_all_app_data_with_marker_policy(&win_paths, true);
-        assert!(win_report.warnings.is_empty());
+        assert!(win_report.errors.is_empty());
         assert!(!win_paths.config_path.exists());
         assert!(win_paths.migration_marker_path().is_file());
 
-        // Symlinked cache/logs directories must NEVER be traversed during purge.
+        // Legacy unmarked Portable (only `config.json` beside exe) drops `portable.flag` on Reset
+        // so the next launch stays Portable cleanly instead of reverting to Installed.
+        let legacy_usb = unique_temp_dir("purge_legacy_portable");
+        fs::write(legacy_usb.join("config.json"), b"{}").expect("legacy cfg");
+        let legacy_paths = resolve_app_paths_with(
+            &StartupPathOverrides::default(),
+            Some(&legacy_usb.join("motly-scl.exe")),
+            None,
+            false,
+            true,
+            false,
+        )
+        .expect("resolve legacy portable");
+        assert!(legacy_paths.legacy_unmarked_portable);
+        let legacy_report = purge_all_app_data(&legacy_paths);
+        assert!(legacy_report.errors.is_empty(), "errors: {:?}", legacy_report.errors);
+        assert!(!legacy_usb.join("config.json").exists());
+        assert!(legacy_usb.join(PORTABLE_FLAG_NAME).is_file());
+        let next_launch = resolve_app_paths_with(
+            &StartupPathOverrides::default(),
+            Some(&legacy_usb.join("motly-scl.exe")),
+            None,
+            false,
+            true,
+            false,
+        )
+        .expect("re-resolve after reset");
+        assert_eq!(next_launch.mode, StorageMode::Portable);
+        assert_eq!(next_launch.data_dir, legacy_usb.join("data"));
+
+        // If the legacy portable user instead saves new settings in the SAME session before exit
+        // (recreating `<anchor>/config.json` beside `portable.flag`), next launch must keep
+        // the exact same `<anchor>` root and `scope_key` so post-reset data is never stranded.
+        fs::write(legacy_usb.join("config.json"), b"{\"volume\":0.8}").expect("same-session save");
+        let same_session_next = resolve_app_paths_with(
+            &StartupPathOverrides::default(),
+            Some(&legacy_usb.join("motly-scl.exe")),
+            None,
+            false,
+            true,
+            false,
+        )
+        .expect("re-resolve after same-session save");
+        assert_eq!(same_session_next.mode, StorageMode::Portable);
+        assert_eq!(same_session_next.data_dir, legacy_paths.data_dir);
+        assert_eq!(same_session_next.scope_key, legacy_paths.scope_key);
+        let _ = fs::remove_dir_all(&legacy_usb);
+
+        // Symlinked cache/logs directories must NEVER be traversed during purge, and unreadable
+        // directories MUST record errors into `PurgeReport.errors`.
         #[cfg(unix)]
         {
+            use std::os::unix::fs::PermissionsExt;
+
             let outside = unique_temp_dir("purge_symlink_target");
             let victim = outside.join("crash.log");
             fs::write(&victim, b"do not delete outside file").expect("victim");
@@ -1082,6 +1456,32 @@ mod tests {
             assert!(victim.exists(), "purge must never traverse symlinked logs dir");
             let _ = fs::remove_dir_all(&sym_root);
             let _ = fs::remove_dir_all(&outside);
+
+            let is_root = fs::metadata("/proc/self")
+                .ok()
+                .map(|m| {
+                    use std::os::unix::fs::MetadataExt;
+                    m.uid() == 0
+                })
+                .unwrap_or(false);
+            if !is_root {
+                let err_root = unique_temp_dir("purge_enum_err");
+                let err_paths =
+                    AppPaths::unified_root(StorageMode::Portable, false, err_root.clone(), false);
+                fs::create_dir_all(&err_paths.audio_cache_dir).expect("mkdir audio");
+                fs::set_permissions(&err_paths.audio_cache_dir, fs::Permissions::from_mode(0o000))
+                    .expect("chmod 000");
+                let err_report = purge_all_app_data(&err_paths);
+                assert!(
+                    !err_report.errors.is_empty(),
+                    "enumeration error must be reported in PurgeReport.errors"
+                );
+                let _ = fs::set_permissions(
+                    &err_paths.audio_cache_dir,
+                    fs::Permissions::from_mode(0o700),
+                );
+                let _ = fs::remove_dir_all(&err_root);
+            }
         }
 
         let _ = fs::remove_dir_all(&win_root);

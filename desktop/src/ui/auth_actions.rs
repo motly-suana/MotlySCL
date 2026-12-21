@@ -107,7 +107,7 @@ impl MotlyApp {
         self.web_boost_gen = self.web_boost_gen.wrapping_add(1);
         self.web_boost_busy = false;
         self.web_boost_error = None;
-        crate::platform::secrets::delete_secret_for(self.paths.mode, "web_discover_token");
+        let _ = crate::platform::secrets::delete_secret_for(self.paths.mode, "web_discover_token");
         // Do NOT persist yet: an unverified token on disk would dead-loop
         // auto-login on next start. AuthVerified persists, AuthFailed
         // reverts.
@@ -197,7 +197,7 @@ impl MotlyApp {
         self.web_boost_input.shrink_to_fit();
         self.config.web_discover_token = None;
         self.config.invalidate_secrets_cache();
-        crate::platform::secrets::delete_secret_for(self.paths.mode, "web_discover_token");
+        let _ = crate::platform::secrets::delete_secret_for(self.paths.mode, "web_discover_token");
         self.save_config();
         let client = self.client.clone();
         self.rt.block_on(async {
@@ -243,9 +243,9 @@ impl MotlyApp {
         self.web_boost_error = None;
         self.web_boost_input.clear();
         self.web_boost_input.shrink_to_fit();
-        crate::platform::secrets::delete_secret_for(self.paths.mode, "oauth_token");
-        crate::platform::secrets::delete_secret_for(self.paths.mode, "oauth_session_id");
-        crate::platform::secrets::delete_secret_for(self.paths.mode, "web_discover_token");
+        let _ = crate::platform::secrets::delete_secret_for(self.paths.mode, "oauth_token");
+        let _ = crate::platform::secrets::delete_secret_for(self.paths.mode, "oauth_session_id");
+        let _ = crate::platform::secrets::delete_secret_for(self.paths.mode, "web_discover_token");
         clear_library_cache_at(&self.paths.library_cache_path, &self.paths.config_path);
         self.save_config();
         let _ = std::fs::remove_file(self.cfg_path.with_extension("json.bak"));

@@ -288,9 +288,26 @@ fn main() -> Result<(), String> {
         }
     };
 
+    let _installed_app_mutex = if !demo_capture_active
+        && paths.mode == paths::StorageMode::Installed
+        && !paths.custom_override
+    {
+        platform::acquire_installed_app_mutex()
+    } else {
+        None
+    };
+
     install_panic_logger(paths.crash_log_path.clone());
     let migration_outcome = migration::run_if_needed(&paths);
-    let cfg = config::AppConfig::load_from_with_mode(&paths.config_path, paths.mode);
+    let cfg = if matches!(migration_outcome, migration::MigrationOutcome::Failed { .. }) {
+        // Keep failed-migration sessions strictly read-only on `paths.config_path` so defaults
+        // or window geometry are never persisted over the destination before migration retries.
+        let mut fallback = config::AppConfig::default();
+        fallback.lock_read_only(paths.config_path.clone());
+        fallback
+    } else {
+        config::AppConfig::load_from_with_mode(&paths.config_path, paths.mode)
+    };
 
     // Compact Tokio pool (1 async worker + up to 4 short-lived blocking threads with 5s
     // keep-alive and 512 KB stacks) avoids blocking-pool starvation on disk/IPC/decode ops

@@ -133,8 +133,11 @@ impl MotlyApp {
                         self.token_pending_persist = false;
                         self.config.oauth_token = None;
                         self.config.web_discover_token = None;
-                        crate::platform::secrets::delete_secret_for(self.paths.mode, "oauth_token");
-                        crate::platform::secrets::delete_secret_for(
+                        let _ = crate::platform::secrets::delete_secret_for(
+                            self.paths.mode,
+                            "oauth_token",
+                        );
+                        let _ = crate::platform::secrets::delete_secret_for(
                             self.paths.mode,
                             "web_discover_token",
                         );
@@ -552,7 +555,9 @@ impl MotlyApp {
                     self.scan_tracks_scripts(&synced);
                     if merge_remote_history(&mut self.recent_history, synced) {
                         self.recent_history_rev = self.recent_history_rev.wrapping_add(1);
-                        let _ = save_recent_history(&self.cfg_path, &self.recent_history);
+                        if !self.migration_failed_read_only {
+                            let _ = save_recent_history(&self.cfg_path, &self.recent_history);
+                        }
                     }
                 }
                 AppEvent::LikesFailed { auth_gen, error } => {

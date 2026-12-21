@@ -36,7 +36,7 @@ pub mod widgets;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -350,6 +350,12 @@ pub struct MotlyApp {
     /// `config.json` or `playback_progress.json` on disk. Cleared as soon as the user saves
     /// new settings or plays a track.
     data_purged_clean: bool,
+    /// Set when startup legacy migration failed: keeps the recovery session read-only so
+    /// default settings/geometry saves never overwrite the destination and block future retries.
+    migration_failed_read_only: bool,
+    /// Monotonic epoch bumped under `wrapped_io_lock()` during Factory Reset to fence any
+    /// already-queued `listening_stats.json` background writes.
+    wrapped_write_epoch: Arc<AtomicU64>,
     url_resolve_busy: bool,
     url_resolve_gen: u64,
     wrapped_export_busy: bool,
@@ -424,12 +430,16 @@ impl MotlyApp {
         rt: tokio::runtime::Handle,
         paths: AppPaths,
         migration_outcome: MigrationOutcome,
-        config: AppConfig,
+        mut config: AppConfig,
     ) -> Self {
         apply_theme(egui_ctx);
         let cfg_path = paths.config_path.clone();
         let cache_dir = paths.audio_cache_dir.clone();
         let crash_log_path = paths.crash_log_path.clone();
+        let migration_failed_read_only = matches!(migration_outcome, MigrationOutcome::Failed { .. });
+        if migration_failed_read_only {
+            config.lock_read_only(cfg_path.clone());
+        }
 
         let (event_tx, event_rx) = crossbeam_channel::unbounded();
         let (media_tx, media_rx) = crossbeam_channel::unbounded();
@@ -571,6 +581,9 @@ impl MotlyApp {
         }
         let progress = Arc::new(Mutex::new(initial_progress));
         let progress_saver = ProgressDiskSaver::default();
+        if migration_failed_read_only {
+            progress_saver.begin_quiesce_and_drain();
+        }
 
         let headless = HeadlessController::spawn(
             rt.clone(),
@@ -611,11 +624,14 @@ impl MotlyApp {
         let initial_accent = resolve_accent(config.accent_mode, None);
         set_backdrop_effects_enabled(config.enable_backdrop_effects);
         glass_gl::set_shader_enabled(config.enable_liquid_glass_shader);
-        let (imported_playlists, imported_playlists_read_only) =
+        let (imported_playlists, imported_playlists_read_only) = if migration_failed_read_only {
+            (Vec::new(), true)
+        } else {
             match load_imported_playlists(&cfg_path) {
                 Ok(list) => (list, false),
                 Err(_) => (Vec::new(), true),
-            };
+            }
+        };
         let cached_library = if has_saved_token {
             load_library_cache_at(&paths.library_cache_path, &cfg_path)
         } else {
@@ -832,6 +848,8 @@ impl MotlyApp {
             changelog_state: changelog_modal::ChangelogModalState::default(),
             reset_modal_open: false,
             data_purged_clean: false,
+            migration_failed_read_only,
+            wrapped_write_epoch: Arc::new(AtomicU64::new(0)),
             url_resolve_busy: false,
             url_resolve_gen: 0,
             wrapped_export_busy: false,
@@ -1136,6 +1154,9 @@ impl MotlyApp {
             self.remember_removed_history_id(t.id);
         }
         self.recent_history_rev = self.recent_history_rev.wrapping_add(1);
+        if self.migration_failed_read_only {
+            return;
+        }
         let _ = save_recent_history(&self.cfg_path, &self.recent_history);
         let cfg_path = self.cfg_path.clone();
         self.rt.spawn_blocking(move || {
@@ -1249,6 +1270,12 @@ impl MotlyApp {
     }
 
     fn save_config(&mut self) {
+        if self.migration_failed_read_only {
+            let ctx = self.egui_ctx.clone();
+            let msg = tr(self.config.language).toast_migration_failed;
+            self.show_toast(&ctx, ToastKind::Error, msg);
+            return;
+        }
         self.data_purged_clean = false;
         let ctx = self.egui_ctx.clone();
         let signed_in = self.config.oauth_token.is_some() || self.config.oauth_session_id.is_some();
@@ -1364,7 +1391,9 @@ impl MotlyApp {
             .bookmarks
             .import_tracklist(track_id, raw, duration_secs);
         if count > 0 {
-            let _ = self.bookmarks.save(&self.cfg_path);
+            if !self.migration_failed_read_only {
+                let _ = self.bookmarks.save(&self.cfg_path);
+            }
             let msg = bookmarks_imported_toast(self.config.language, count);
             self.show_toast(ctx, ToastKind::Success, msg);
         } else {
@@ -1443,7 +1472,11 @@ impl MotlyApp {
             }
         };
         if let Some(bytes) = bytes_to_save {
+            if self.migration_failed_read_only {
+                return;
+            }
             self.data_purged_clean = false;
+            self.progress_saver.resume_writes();
             self.progress_saver
                 .schedule(&self.rt, self.cfg_path.clone(), bytes, durable_fsync);
         }
@@ -1469,7 +1502,10 @@ impl MotlyApp {
     }
 
     fn flush_progress_sync_on_exit(&mut self) {
-        if self.data_purged_clean || !self.config.enable_playback_progress {
+        if self.data_purged_clean
+            || self.migration_failed_read_only
+            || !self.config.enable_playback_progress
+        {
             return;
         }
         let snap = self.audio.snapshot();
@@ -1927,7 +1963,7 @@ impl NativeApp for MotlyApp {
     }
 
     fn on_exit(&mut self, window: &Window) {
-        if !self.data_purged_clean {
+        if !self.data_purged_clean && !self.migration_failed_read_only {
             self.persist_window_geometry_on_exit(window);
             self.flush_progress_sync_on_exit();
         }
@@ -3588,7 +3624,9 @@ impl NativeApp for MotlyApp {
                             .bookmarks
                             .add_or_update(track.id, start_s, end_s, &raw_label, dur_opt)
                         {
-                            let _ = self.bookmarks.save(&self.cfg_path);
+                            if !self.migration_failed_read_only {
+                                let _ = self.bookmarks.save(&self.cfg_path);
+                            }
                             self.bookmarks_ui.label_input.clear();
                             let msg = tr(self.config.language).bookmarks_toast_saved;
                             self.show_toast(ctx, ToastKind::Success, msg);
@@ -3620,17 +3658,23 @@ impl NativeApp for MotlyApp {
                 }
             }
             if let Some((time_ms, new_label)) = bm_act.rename {
-                if self.bookmarks.rename_by_time(track.id, time_ms, &new_label) {
+                if self.bookmarks.rename_by_time(track.id, time_ms, &new_label)
+                    && !self.migration_failed_read_only
+                {
                     let _ = self.bookmarks.save(&self.cfg_path);
                 }
             }
             if let Some(time_ms) = bm_act.remove_time_ms {
-                if self.bookmarks.remove_by_time(track.id, time_ms) {
+                if self.bookmarks.remove_by_time(track.id, time_ms)
+                    && !self.migration_failed_read_only
+                {
                     let _ = self.bookmarks.save(&self.cfg_path);
                 }
             }
             if bm_act.clear_all && self.bookmarks.clear_track(track.id) {
-                let _ = self.bookmarks.save(&self.cfg_path);
+                if !self.migration_failed_read_only {
+                    let _ = self.bookmarks.save(&self.cfg_path);
+                }
                 let msg = tr(self.config.language).bookmarks_toast_cleared;
                 self.show_toast(ctx, ToastKind::Info, msg);
             }
@@ -3829,15 +3873,21 @@ impl MotlyApp {
     fn reset_all_app_data(&mut self, ctx: &egui::Context, window: &Window) {
         let toast_lang = self.config.language;
 
-        // 1. Stop playback, casting, timers, and release every cached audio file handle first.
+        // 1. Stop playback, casting, and timers to release every active audio file handle
+        //    WITHOUT calling `AudioCache::clear()` (which has no symlink guard and removes wider
+        //    patterns); `purge_all_app_data()` below performs the allowlisted, no-symlink cleanup.
         self.audio.disconnect_cast(None, None);
         self.audio.stop();
         self.audio.clear_sleep_timer();
         self.audio.clear_ab_loop();
-        let _ = self.audio.clear_cache();
 
-        // 2. Cancel and drain any in-flight asynchronous progress writer before touching disk.
-        self.progress_saver.cancel_and_drain();
+        // 2. Quiesce and fence ALL asynchronous disk writers BEFORE deleting files:
+        //    - FIFO barrier on headless `bg-playback` thread so no pending action schedules writes;
+        //    - quiesce + drain `ProgressDiskSaver` so stale progress snapshots are dropped;
+        //    - bump `wrapped_write_epoch` under `wrapped_io_lock()` so stale wrapped tasks abort.
+        self.headless.quiesce_and_wait();
+        self.progress_saver.begin_quiesce_and_drain();
+        crate::wrapped::quiesce_and_drain_wrapped_writes(&self.wrapped_write_epoch);
 
         // 3. Cancel all background fetches, invalidate stale generations, and strip live client
         //    tokens BEFORE wiping keyrings/disk so no in-flight task retains credentials.
@@ -3866,17 +3916,33 @@ impl MotlyApp {
         });
 
         // 4. Delete stored credentials strictly honoring StorageMode (Portable & `--data-dir`
-        //    profiles never touch the host OS keyring).
+        //    profiles never touch the host OS keyring) and capture any Secret Service backend
+        //    delete failures so Reset never reports false success (while avoiding false errors
+        //    on minimal Linux setups that never stored `secret-service:v1:` credentials).
+        let expect_secret_service = self.config.any_persisted_secret_uses_secret_service()
+            || crate::config::read_file_to_string_bounded(
+                &self.cfg_path,
+                crate::config::MAX_SMALL_JSON_BYTES,
+            )
+            .is_ok_and(|raw| raw.contains("secret-service:v1:"));
+        let mut secret_errors: Vec<String> = Vec::new();
         if !self.paths.is_portable() && !self.paths.custom_override {
-            crate::platform::secrets::delete_secret_for(self.paths.mode, "oauth_token");
-            crate::platform::secrets::delete_secret_for(self.paths.mode, "oauth_session_id");
-            crate::platform::secrets::delete_secret_for(self.paths.mode, "web_discover_token");
+            for slot in ["oauth_token", "oauth_session_id", "web_discover_token"] {
+                if let Err(err) = crate::platform::secrets::delete_secret_for_reset(
+                    self.paths.mode,
+                    slot,
+                    expect_secret_service,
+                ) {
+                    secret_errors.push(err);
+                }
+            }
         }
 
-        // 5. Delete strictly allowlisted MotlySCL data files, caches, and logs (preserves foreign
-        //    files in `--data-dir` and writes `.migrated_v2` on Windows/macOS Setup so legacy
-        //    directories never resurrect on next launch).
+        // 5. Delete strictly allowlisted MotlySCL data files, caches, and logs (never traverses
+        //    symlinks, preserves foreign files in `--data-dir`, writes `.migrated_v2` on
+        //    Windows/macOS Setup, and drops `portable.flag` for legacy unmarked Portable).
         let report = crate::paths::purge_all_app_data(&self.paths);
+        self.audio.reset_cache_stats();
 
         // 6. Reset in-memory configuration & app state cleanly to factory defaults.
         self.config = AppConfig::default();
@@ -4026,11 +4092,13 @@ impl MotlyApp {
         self.active_tab = NavTab::Search;
         self.settings_tab = SettingsTab::Audio;
         self.return_page = None;
-        // Keep `data_purged_clean = true` so exiting right after Reset leaves zero files written back.
+        self.migration_failed_read_only = false;
+        // Keep `data_purged_clean = true` (and `progress_saver` quiesced) so exiting right after
+        // Reset leaves zero files written back to disk.
         self.data_purged_clean = true;
 
         let s = tr(toast_lang);
-        if report.warnings.is_empty() {
+        if report.errors.is_empty() && secret_errors.is_empty() {
             self.show_toast(ctx, ToastKind::Success, s.toast_reset_done);
         } else {
             self.show_toast(ctx, ToastKind::Error, s.toast_reset_partial);

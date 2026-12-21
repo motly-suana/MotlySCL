@@ -46,6 +46,7 @@ LicenseFile=..\..\LICENSE
 SetupIconFile=..\..\desktop\assets\icon.ico
 UninstallDisplayIcon={app}\{#AppExeName}
 UninstallDisplayName={#AppName}
+AppMutex=MotlySCL_Setup_Running
 CloseApplications=yes
 CloseApplicationsFilter={#AppExeName}
 RestartApplications=no
@@ -92,8 +93,8 @@ end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
-  LocalDataDir, LegacyRoamingDir: String;
-  ShouldDelete: Boolean;
+  LocalDataDir, LegacyRoamingDir, FailedPaths: String;
+  ShouldDelete, DeletedOk: Boolean;
 begin
   if CurUninstallStep = usUninstall then
   begin
@@ -119,12 +120,42 @@ begin
 
       if ShouldDelete then
       begin
+        FailedPaths := '';
         if DirExists(LocalDataDir) then
-          DelTree(LocalDataDir, True, True, True);
+        begin
+          DeletedOk := DelTree(LocalDataDir, True, True, True);
+          if DeletedOk then
+            Log('Deleted local MotlySCL data directory: ' + LocalDataDir)
+          else
+          begin
+            Log('WARNING: Failed to completely delete local MotlySCL data directory: ' + LocalDataDir);
+            FailedPaths := FailedPaths + #13#10 + LocalDataDir;
+          end;
+        end;
         if DirExists(LegacyRoamingDir) then
         begin
-          DelTree(LegacyRoamingDir, True, True, True);
-          RemoveDir(ExpandConstant('{userappdata}\MotlySCL'));
+          DeletedOk := DelTree(LegacyRoamingDir, True, True, True);
+          if DeletedOk then
+          begin
+            Log('Deleted legacy MotlySCL roaming directory: ' + LegacyRoamingDir);
+            RemoveDir(ExpandConstant('{userappdata}\MotlySCL'));
+          end
+          else
+          begin
+            Log('WARNING: Failed to completely delete legacy MotlySCL roaming directory: ' + LegacyRoamingDir);
+            FailedPaths := FailedPaths + #13#10 + LegacyRoamingDir;
+          end;
+        end;
+
+        if (FailedPaths <> '') and (not UninstallSilent()) then
+        begin
+          MsgBox(
+            'Some MotlySCL data files could not be deleted (files may still be open or locked):' + #13#10 +
+            FailedPaths + #13#10#13#10 +
+            'Please close any running instances and remove the remaining folder(s) manually.',
+            mbError,
+            MB_OK
+          );
         end;
       end;
     end;

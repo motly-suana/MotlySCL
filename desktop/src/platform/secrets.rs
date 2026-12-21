@@ -421,31 +421,66 @@ mod imp {
         unprotect_secret_at(stored, None)
     }
 
-    pub fn delete_secret_for(mode: crate::paths::StorageMode, slot: &str) {
+    pub fn delete_secret_for_reset(
+        mode: crate::paths::StorageMode,
+        slot: &str,
+        expect_secret_service: bool,
+    ) -> Result<(), String> {
         if mode == crate::paths::StorageMode::Portable {
             // Portable secrets live exclusively inside `<data_dir>/secrets.key` + `config.json`.
-            return;
+            return Ok(());
         }
-        delete_secret(slot);
+        delete_secret_checked(slot, expect_secret_service)
     }
 
-    pub fn delete_secret(slot: &str) {
+    pub fn delete_secret_for(mode: crate::paths::StorageMode, slot: &str) -> Result<(), String> {
+        delete_secret_for_reset(mode, slot, false)
+    }
+
+    pub fn delete_secret_checked(slot: &str, expect_secret_service: bool) -> Result<(), String> {
         #[cfg(test)]
         {
-            TEST_STORE
+            if slot == "test_delete_backend_fail" {
+                return Err("simulated Secret Service delete failure".to_string());
+            }
+            if slot == "test_delete_daemon_unavailable" {
+                return if expect_secret_service {
+                    Err("Secret Service unavailable (simulated)".to_string())
+                } else {
+                    Ok(())
+                };
+            }
+            let _ = TEST_STORE
                 .get_or_init(|| Mutex::new(HashMap::new()))
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(slot);
+            Ok(())
         }
         #[cfg(not(test))]
         {
-            if let Ok(backend) = get_store() {
-                if let Ok(entry) = backend.build("org.motlysuana.MotlySCL", slot, None) {
-                    let _ = entry.delete_credential();
+            let res = (|| -> Result<(), String> {
+                let backend = match get_store() {
+                    Ok(store) => store,
+                    Err(err) => {
+                        // On minimal Linux setups without `org.freedesktop.secrets`, MotlySCL
+                        // falls back to `local:v1:` (`secrets.key`). Do not report a false reset
+                        // failure when no `secret-service:v1:` credential was ever stored.
+                        return if expect_secret_service { Err(err) } else { Ok(()) };
+                    }
+                };
+                let entry = backend
+                    .build("org.motlysuana.MotlySCL", slot, None)
+                    .map_err(|e| format!("Secret Service unavailable for '{slot}': {e}"))?;
+                match entry.delete_credential() {
+                    Ok(()) | Err(keyring_core::Error::NoEntry) => Ok(()),
+                    Err(e) => Err(format!(
+                        "Could not delete credential '{slot}' from Secret Service: {e}"
+                    )),
                 }
-            }
+            })();
             release_cached_store();
+            res
         }
     }
 
@@ -543,6 +578,41 @@ mod local_keystore {
         }
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum KeyPublishOutcome {
+        Published,
+        AlreadyExists,
+    }
+
+    /// Fallback for writable filesystems that do not support POSIX hard links (e.g. exFAT / FAT32
+    /// USB drives): creates `path` exclusively (`create_new(true)`, mode `0o600`) without ever
+    /// overwriting an existing key.
+    pub(super) fn create_new_key_direct(
+        path: &Path,
+        key: &[u8; KEY_LEN],
+    ) -> Result<KeyPublishOutcome, String> {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true).mode(0o600);
+        let mut file = match opts.open(path) {
+            Ok(f) => f,
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                return Ok(KeyPublishOutcome::AlreadyExists);
+            }
+            Err(err) => {
+                return Err(format!("Failed to create {}: {err}", path.display()));
+            }
+        };
+        let write_res = file.write_all(key).and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(path);
+            return Err(format!("Failed to write {}: {err}", path.display()));
+        }
+        Ok(KeyPublishOutcome::Published)
+    }
+
     fn load_or_create_key(path: &Path) -> Result<[u8; KEY_LEN], String> {
         use std::os::unix::fs::OpenOptionsExt;
 
@@ -591,9 +661,20 @@ mod local_keystore {
                         zeroize_bytes(&mut key);
                         load_key(path)
                     }
-                    Err(err) => {
-                        zeroize_bytes(&mut key);
-                        Err(format!("Failed to publish {}: {err}", path.display()))
+                    Err(_) => {
+                        // Filesystems without hard-link support (e.g. exFAT/FAT32 portable USBs)
+                        // reject `hard_link`; fall back to atomic `create_new(true)` publication.
+                        match create_new_key_direct(path, &key) {
+                            Ok(KeyPublishOutcome::Published) => Ok(key),
+                            Ok(KeyPublishOutcome::AlreadyExists) => {
+                                zeroize_bytes(&mut key);
+                                load_key(path)
+                            }
+                            Err(err) => {
+                                zeroize_bytes(&mut key);
+                                Err(err)
+                            }
+                        }
                     }
                 }
             }
@@ -731,14 +812,37 @@ pub fn release_cached_store() {
     imp::release_cached_store();
 }
 
+/// Deletes a credential slot during Factory Reset, distinguishing an absent Secret Service
+/// daemon (when `expect_secret_service` is `false`, e.g. minimal Linux WMs using `local:v1:`)
+/// from genuine backend lock/delete errors.
+pub fn delete_secret_for_reset(
+    mode: crate::paths::StorageMode,
+    slot: &str,
+    expect_secret_service: bool,
+) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        imp::delete_secret_for_reset(mode, slot, expect_secret_service)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (mode, slot, expect_secret_service);
+        Ok(())
+    }
+}
+
 /// Deletes any stored credential slot on the platform credential store, respecting
 /// [`crate::paths::StorageMode`] so Portable mode never touches host OS keyrings.
-pub fn delete_secret_for(mode: crate::paths::StorageMode, slot: &str) {
+/// Returns `Ok(())` when deleted or absent (`NoEntry`), and `Err` on backend failures.
+pub fn delete_secret_for(mode: crate::paths::StorageMode, slot: &str) -> Result<(), String> {
     #[cfg(target_os = "linux")]
-    imp::delete_secret_for(mode, slot);
+    {
+        imp::delete_secret_for(mode, slot)
+    }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (mode, slot);
+        Ok(())
     }
 }
 
@@ -746,7 +850,7 @@ pub fn delete_secret_for(mode: crate::paths::StorageMode, slot: &str) {
 /// (no-op on DPAPI-only targets, where the ciphertext lives in the config file).
 #[allow(dead_code)]
 pub fn delete_secret(slot: &str) {
-    delete_secret_for(crate::paths::StorageMode::Installed, slot);
+    let _ = delete_secret_for(crate::paths::StorageMode::Installed, slot);
 }
 
 /// Encrypts `plaintext` for local persistence (`dpapi:v1:<base64>` on Windows,
@@ -993,14 +1097,73 @@ mod tests {
         assert!(unprotect_secret_for(StorageMode::Portable, &installed_ref, Some(&dir)).is_err());
 
         // Portable delete MUST NOT remove the host Installed credential.
-        delete_secret_for(StorageMode::Portable, "portable_iso_slot");
+        assert!(delete_secret_for(StorageMode::Portable, "portable_iso_slot").is_ok());
         assert_eq!(
             unprotect_secret_for(StorageMode::Installed, &installed_ref, None).as_deref(),
             Ok("host-secret")
         );
 
         // Clean up host test slot and temp dir.
-        delete_secret_for(StorageMode::Installed, "portable_iso_slot");
+        assert!(delete_secret_for(StorageMode::Installed, "portable_iso_slot").is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_delete_secret_for_distinguishes_missing_slot_from_backend_failure() {
+        use crate::paths::StorageMode;
+
+        // Deleting an already-absent slot (NoEntry) succeeds cleanly.
+        assert!(delete_secret_for(StorageMode::Installed, "nonexistent_reset_slot").is_ok());
+        // Backend failure propagates as Err in Installed mode so Reset reports partial failure.
+        assert!(delete_secret_for(StorageMode::Installed, "test_delete_backend_fail").is_err());
+        // Absent Secret Service daemon does not cause false Reset failure when no secret-service
+        // reference was stored, but MUST fail when a secret-service reference existed.
+        assert!(delete_secret_for_reset(
+            StorageMode::Installed,
+            "test_delete_daemon_unavailable",
+            false
+        )
+        .is_ok());
+        assert!(delete_secret_for_reset(
+            StorageMode::Installed,
+            "test_delete_daemon_unavailable",
+            true
+        )
+        .is_err());
+        // Portable mode never touches the host Secret Service backend.
+        assert!(delete_secret_for(StorageMode::Portable, "test_delete_backend_fail").is_ok());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn local_keystore_direct_create_fallback_preserves_existing_key_on_no_hardlink_fs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("motly_direct_key_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let key_path = dir.join("secrets.key");
+
+        let key_a = [0x11u8; 32];
+        let key_b = [0x22u8; 32];
+        assert_eq!(
+            local_keystore::create_new_key_direct(&key_path, &key_a).unwrap(),
+            local_keystore::KeyPublishOutcome::Published
+        );
+        assert_eq!(std::fs::read(&key_path).unwrap(), key_a);
+        assert_eq!(
+            std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Attempting to publish a second key MUST NOT overwrite the existing key.
+        assert_eq!(
+            local_keystore::create_new_key_direct(&key_path, &key_b).unwrap(),
+            local_keystore::KeyPublishOutcome::AlreadyExists
+        );
+        assert_eq!(std::fs::read(&key_path).unwrap(), key_a);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
