@@ -133,8 +133,11 @@ impl MotlyApp {
                         self.token_pending_persist = false;
                         self.config.oauth_token = None;
                         self.config.web_discover_token = None;
-                        crate::platform::secrets::delete_secret("oauth_token");
-                        crate::platform::secrets::delete_secret("web_discover_token");
+                        crate::platform::secrets::delete_secret_for(self.paths.mode, "oauth_token");
+                        crate::platform::secrets::delete_secret_for(
+                            self.paths.mode,
+                            "web_discover_token",
+                        );
                         self.config.oauth_session_id = Some(session_id.clone());
                         self.config.oauth_api_host = Some(api_host.clone());
                         self.save_config();
@@ -1293,7 +1296,7 @@ impl MotlyApp {
             {
                 self.selected_playlist_id = None;
             }
-            clear_library_cache(&self.cfg_path);
+            clear_library_cache_at(&self.paths.library_cache_path, &self.paths.config_path);
         }
         self.user = Some(user);
         self.persist_library_cache();

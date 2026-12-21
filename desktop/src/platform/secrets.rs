@@ -349,13 +349,20 @@ mod imp {
             .map_err(|e| format!("Could not read credential from Secret Service: {e}"))
     }
 
-    pub fn protect_secret_at(
+    pub fn protect_secret_for(
+        mode: crate::paths::StorageMode,
         slot: &str,
         plaintext: &str,
         cfg_dir: Option<&Path>,
     ) -> Result<String, String> {
         if plaintext.is_empty() || super::is_protected_secret(plaintext) {
             return Ok(plaintext.to_string());
+        }
+        if mode == crate::paths::StorageMode::Portable {
+            // Portable mode on Linux MUST stay 100% self-contained inside `<data_dir>/secrets.key`
+            // and never read/write the host OS Secret Service keyring (prevents leaking tokens
+            // to the host or colliding with an installed instance's keyring slots).
+            return local_keystore::protect_secret_at(slot, plaintext, cfg_dir);
         }
         match store(slot, plaintext) {
             Ok(()) => Ok(format!("{SECRET_SERVICE_PREFIX}{slot}")),
@@ -370,8 +377,25 @@ mod imp {
         }
     }
 
-    pub fn unprotect_secret_at(stored: &str, cfg_dir: Option<&Path>) -> Result<String, String> {
+    pub fn protect_secret_at(
+        slot: &str,
+        plaintext: &str,
+        cfg_dir: Option<&Path>,
+    ) -> Result<String, String> {
+        protect_secret_for(crate::paths::StorageMode::Installed, slot, plaintext, cfg_dir)
+    }
+
+    pub fn unprotect_secret_for(
+        mode: crate::paths::StorageMode,
+        stored: &str,
+        cfg_dir: Option<&Path>,
+    ) -> Result<String, String> {
         if let Some(name) = stored.strip_prefix(SECRET_SERVICE_PREFIX) {
+            if mode == crate::paths::StorageMode::Portable {
+                return Err(
+                    "Host Secret Service credentials are isolated from Portable mode".to_string(),
+                );
+            }
             return load(name);
         }
         if stored.starts_with(LOCAL_PREFIX) {
@@ -383,12 +407,26 @@ mod imp {
         Ok(stored.to_string())
     }
 
+    pub fn unprotect_secret_at(stored: &str, cfg_dir: Option<&Path>) -> Result<String, String> {
+        unprotect_secret_for(crate::paths::StorageMode::Installed, stored, cfg_dir)
+    }
+
+    #[allow(dead_code)]
     pub fn protect_secret(slot: &str, plaintext: &str) -> Result<String, String> {
         protect_secret_at(slot, plaintext, None)
     }
 
+    #[allow(dead_code)]
     pub fn unprotect_secret(stored: &str) -> Result<String, String> {
         unprotect_secret_at(stored, None)
+    }
+
+    pub fn delete_secret_for(mode: crate::paths::StorageMode, slot: &str) {
+        if mode == crate::paths::StorageMode::Portable {
+            // Portable secrets live exclusively inside `<data_dir>/secrets.key` + `config.json`.
+            return;
+        }
+        delete_secret(slot);
     }
 
     pub fn delete_secret(slot: &str) {
@@ -693,38 +731,62 @@ pub fn release_cached_store() {
     imp::release_cached_store();
 }
 
+/// Deletes any stored credential slot on the platform credential store, respecting
+/// [`crate::paths::StorageMode`] so Portable mode never touches host OS keyrings.
+pub fn delete_secret_for(mode: crate::paths::StorageMode, slot: &str) {
+    #[cfg(target_os = "linux")]
+    imp::delete_secret_for(mode, slot);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (mode, slot);
+    }
+}
+
 /// Deletes any stored credential slot on the platform credential store
 /// (no-op on DPAPI-only targets, where the ciphertext lives in the config file).
 #[allow(dead_code)]
 pub fn delete_secret(slot: &str) {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    imp::delete_secret(slot);
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let _ = slot;
+    delete_secret_for(crate::paths::StorageMode::Installed, slot);
 }
 
 /// Encrypts `plaintext` for local persistence (`dpapi:v1:<base64>` on Windows,
-/// `secret-service:v1:<slot>` on Linux, `local:v1:<base64>` on macOS).
+/// `secret-service:v1:<slot>` on Linux Installed, `local:v1:<base64>` on macOS & Linux Portable).
 #[allow(dead_code)]
 pub fn protect_secret(slot: &str, plaintext: &str) -> Result<String, String> {
     imp::protect_secret(slot, plaintext)
 }
 
+/// Encrypts `plaintext` using the storage-mode-appropriate backend rooted beside `cfg_dir`.
+pub fn protect_secret_for(
+    mode: crate::paths::StorageMode,
+    slot: &str,
+    plaintext: &str,
+    cfg_dir: Option<&std::path::Path>,
+) -> Result<String, String> {
+    #[cfg(target_os = "linux")]
+    {
+        imp::protect_secret_for(mode, slot, plaintext, cfg_dir)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = mode;
+        imp::protect_secret_at(slot, plaintext, cfg_dir)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (mode, cfg_dir);
+        imp::protect_secret(slot, plaintext)
+    }
+}
+
 /// Encrypts `plaintext` using a keystore rooted beside `cfg_dir` when applicable (macOS/Linux).
+#[allow(dead_code)]
 pub fn protect_secret_at(
     slot: &str,
     plaintext: &str,
     cfg_dir: Option<&std::path::Path>,
 ) -> Result<String, String> {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    {
-        imp::protect_secret_at(slot, plaintext, cfg_dir)
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = cfg_dir;
-        imp::protect_secret(slot, plaintext)
-    }
+    protect_secret_for(crate::paths::StorageMode::Installed, slot, plaintext, cfg_dir)
 }
 
 /// Decrypts a persisted secret or returns legacy plaintext as-is.
@@ -733,20 +795,35 @@ pub fn unprotect_secret(stored: &str) -> Result<String, String> {
     imp::unprotect_secret(stored)
 }
 
-/// Decrypts a persisted secret using a keystore rooted beside `cfg_dir` when applicable (macOS/Linux).
-pub fn unprotect_secret_at(
+/// Decrypts a persisted secret using the storage-mode-appropriate backend rooted beside `cfg_dir`.
+pub fn unprotect_secret_for(
+    mode: crate::paths::StorageMode,
     stored: &str,
     cfg_dir: Option<&std::path::Path>,
 ) -> Result<String, String> {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(target_os = "linux")]
     {
+        imp::unprotect_secret_for(mode, stored, cfg_dir)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = mode;
         imp::unprotect_secret_at(stored, cfg_dir)
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = cfg_dir;
+        let _ = (mode, cfg_dir);
         imp::unprotect_secret(stored)
     }
+}
+
+/// Decrypts a persisted secret using a keystore rooted beside `cfg_dir` when applicable (macOS/Linux).
+#[allow(dead_code)]
+pub fn unprotect_secret_at(
+    stored: &str,
+    cfg_dir: Option<&std::path::Path>,
+) -> Result<String, String> {
+    unprotect_secret_for(crate::paths::StorageMode::Installed, stored, cfg_dir)
 }
 
 #[cfg(test)]
@@ -880,6 +957,50 @@ mod tests {
             "2-secret-service-fallback-test"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_portable_mode_strictly_isolates_credentials_from_host_secret_service() {
+        use crate::paths::StorageMode;
+
+        let dir = std::env::temp_dir().join(format!("motly_linux_portable_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Seed host Secret Service with an Installed credential in the same slot.
+        let installed_ref =
+            protect_secret_for(StorageMode::Installed, "portable_iso_slot", "host-secret", None)
+                .expect("installed secret");
+        assert_eq!(installed_ref, "secret-service:v1:portable_iso_slot");
+
+        // Portable mode MUST encrypt with local keystore inside `dir`, never touching host keyring.
+        let portable_env = protect_secret_for(
+            StorageMode::Portable,
+            "portable_iso_slot",
+            "usb-portable-secret",
+            Some(&dir),
+        )
+        .expect("portable secret");
+        assert!(portable_env.starts_with("local:v1:"));
+        assert!(dir.join("secrets.key").is_file());
+        assert_eq!(
+            unprotect_secret_for(StorageMode::Portable, &portable_env, Some(&dir)).as_deref(),
+            Ok("usb-portable-secret")
+        );
+
+        // Portable mode MUST refuse to read host `secret-service:v1:` references.
+        assert!(unprotect_secret_for(StorageMode::Portable, &installed_ref, Some(&dir)).is_err());
+
+        // Portable delete MUST NOT remove the host Installed credential.
+        delete_secret_for(StorageMode::Portable, "portable_iso_slot");
+        assert_eq!(
+            unprotect_secret_for(StorageMode::Installed, &installed_ref, None).as_deref(),
+            Ok("host-secret")
+        );
+
+        // Clean up host test slot and temp dir.
+        delete_secret_for(StorageMode::Installed, "portable_iso_slot");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

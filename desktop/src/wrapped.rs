@@ -559,8 +559,15 @@ pub fn render_wrapped_png(summary: &WrappedSummary) -> Result<Vec<u8>, String> {
     Ok(png_bytes)
 }
 
-/// Resolves the output directory for exported Wrapped PNG cards (Pictures/MotlySCL -> Downloads -> config/exports).
-pub fn wrapped_export_dir(cfg_path: &Path) -> PathBuf {
+/// Resolves the output directory for exported Wrapped PNG cards.
+/// In Portable mode, defaults strictly to `<data_dir>/exports` (never touches host Pictures/Downloads).
+pub fn wrapped_export_dir_for(mode: crate::paths::StorageMode, cfg_path: &Path) -> PathBuf {
+    if mode == crate::paths::StorageMode::Portable {
+        return cfg_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("exports");
+    }
     if let Some(dirs) = directories::UserDirs::new() {
         if let Some(pics) = dirs.picture_dir() {
             return pics.join("MotlySCL");
@@ -576,6 +583,12 @@ pub fn wrapped_export_dir(cfg_path: &Path) -> PathBuf {
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .join("exports")
+}
+
+/// Resolves the output directory for exported Wrapped PNG cards (Setup default).
+#[allow(dead_code)]
+pub fn wrapped_export_dir(cfg_path: &Path) -> PathBuf {
+    wrapped_export_dir_for(crate::paths::StorageMode::Installed, cfg_path)
 }
 
 fn write_unique_png(out_dir: &Path, stamp: u64, png: &[u8]) -> Result<PathBuf, String> {
@@ -605,8 +618,9 @@ fn write_unique_png(out_dir: &Path, stamp: u64, png: &[u8]) -> Result<PathBuf, S
     Err("Failed to allocate unique Wrapped PNG filename".to_string())
 }
 
-/// Generates and writes a local Motly Wrapped PNG card to disk, returning the saved path.
-pub fn export_wrapped_png(
+/// Generates and writes a local Motly Wrapped PNG card to disk, respecting [`crate::paths::StorageMode`].
+pub fn export_wrapped_png_for(
+    mode: crate::paths::StorageMode,
     cfg_path: &Path,
     recent_history: &[Track],
     username: Option<&str>,
@@ -614,8 +628,23 @@ pub fn export_wrapped_png(
     let stats = load_wrapped_stats(cfg_path);
     let summary = summarize_wrapped(&stats, recent_history, username);
     let png = render_wrapped_png(&summary)?;
-    let out_dir = wrapped_export_dir(cfg_path);
+    let out_dir = wrapped_export_dir_for(mode, cfg_path);
     write_unique_png(&out_dir, now_epoch_secs(), &png)
+}
+
+/// Generates and writes a local Motly Wrapped PNG card to disk, returning the saved path.
+#[allow(dead_code)]
+pub fn export_wrapped_png(
+    cfg_path: &Path,
+    recent_history: &[Track],
+    username: Option<&str>,
+) -> Result<PathBuf, String> {
+    export_wrapped_png_for(
+        crate::paths::StorageMode::Installed,
+        cfg_path,
+        recent_history,
+        username,
+    )
 }
 
 // ── Minimal Pure-Rust Raster Primitives & 5x7 Pixel Font ────────────────────
@@ -872,5 +901,13 @@ mod tests {
         clear_wrapped_stats(&cfg_path);
         assert!(!stats_path.exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wrapped_export_dir_for_portable_stays_inside_data_dir() {
+        let portable_cfg = PathBuf::from("/media/usb/MotlySCL/data/config.json");
+        let export_dir =
+            wrapped_export_dir_for(crate::paths::StorageMode::Portable, &portable_cfg);
+        assert_eq!(export_dir, PathBuf::from("/media/usb/MotlySCL/data/exports"));
     }
 }

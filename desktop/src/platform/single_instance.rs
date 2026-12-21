@@ -57,38 +57,18 @@ pub enum InstanceOutcome {
     ActivatedExisting,
 }
 
-/// Computes a stable 64-bit hex scope key from `cfg_path` so standard installs share
-/// one lock while independent portable directories remain isolated.
+/// Computes a stable 64-bit hex scope key from `cfg_path` using pure string normalization
+/// (no filesystem `canonicalize()` dependency), so first-launch locking before `mkdir`/migration
+/// matches subsequent launches identically while independent portable profiles stay isolated.
+#[allow(dead_code)]
 pub fn instance_scope_key(cfg_path: &Path) -> String {
-    let canonical = canonical_scope_bytes(cfg_path);
+    let norm = crate::paths::normalize_scope_path(cfg_path, cfg!(target_os = "windows"));
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in canonical {
-        hash ^= u64::from(b);
+    for b in norm.as_bytes() {
+        hash ^= u64::from(*b);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     format!("{hash:016x}")
-}
-
-fn canonical_scope_bytes(cfg_path: &Path) -> Vec<u8> {
-    let norm = std::fs::canonicalize(cfg_path).unwrap_or_else(|_| {
-        if let Some(parent) = cfg_path.parent().and_then(|p| std::fs::canonicalize(p).ok()) {
-            match cfg_path.file_name() {
-                Some(name) => parent.join(name),
-                None => cfg_path.to_path_buf(),
-            }
-        } else {
-            cfg_path.to_path_buf()
-        }
-    });
-    let s = norm.to_string_lossy();
-    #[cfg(target_os = "windows")]
-    {
-        s.to_ascii_lowercase().into_bytes()
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        s.into_owned().into_bytes()
-    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -239,14 +219,23 @@ mod imp {
         false
     }
 
+    #[allow(dead_code)]
     pub fn acquire_or_activate(
         cfg_path: &Path,
         activate: ActivateSlot,
     ) -> Result<InstanceOutcome, String> {
         let key = instance_scope_key(cfg_path);
+        acquire_or_activate_with_key(&key, cfg_path, activate)
+    }
+
+    pub fn acquire_or_activate_with_key(
+        key: &str,
+        cfg_path: &Path,
+        activate: ActivateSlot,
+    ) -> Result<InstanceOutcome, String> {
         #[cfg(target_os = "macos")]
         let (dir, lock_name, sock_name) = (
-            resolve_runtime_dir(cfg_path, &key)?,
+            resolve_runtime_dir(cfg_path, key)?,
             format!("m-{key}.lock"),
             format!("m-{key}.sock"),
         );
@@ -454,11 +443,20 @@ mod imp {
         false
     }
 
+    #[allow(dead_code)]
     pub fn acquire_or_activate(
         cfg_path: &Path,
         activate: ActivateSlot,
     ) -> Result<InstanceOutcome, String> {
         let key = instance_scope_key(cfg_path);
+        acquire_or_activate_with_key(&key, cfg_path, activate)
+    }
+
+    pub fn acquire_or_activate_with_key(
+        key: &str,
+        _cfg_path: &Path,
+        activate: ActivateSlot,
+    ) -> Result<InstanceOutcome, String> {
         let mutex_w = to_wide_z(&format!("Local\\MotlySCL-SingleInstance-{key}"));
         let pipe_w = to_wide_z(&format!("\\\\.\\pipe\\MotlySCL-IPC-{key}"));
 
@@ -578,7 +576,16 @@ mod imp {
 
     pub struct InstanceGuard;
 
+    #[allow(dead_code)]
     pub fn acquire_or_activate(
+        _cfg_path: &Path,
+        _activate: ActivateSlot,
+    ) -> Result<InstanceOutcome, String> {
+        Ok(InstanceOutcome::Primary(InstanceGuard))
+    }
+
+    pub fn acquire_or_activate_with_key(
+        _key: &str,
         _cfg_path: &Path,
         _activate: ActivateSlot,
     ) -> Result<InstanceOutcome, String> {
@@ -586,7 +593,9 @@ mod imp {
     }
 }
 
-pub use imp::{acquire_or_activate, InstanceGuard};
+#[allow(unused_imports)]
+pub use imp::acquire_or_activate;
+pub use imp::{acquire_or_activate_with_key, InstanceGuard};
 
 #[cfg(test)]
 mod tests {

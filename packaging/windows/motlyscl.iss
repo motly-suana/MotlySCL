@@ -73,3 +73,60 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: deskto
 
 [Run]
 Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(AppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+
+[Code]
+function HasCmdSwitch(const SwitchName: String): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+  begin
+    if CompareText(ParamStr(I), SwitchName) = 0 then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  LocalDataDir, LegacyRoamingDir: String;
+  ShouldDelete: Boolean;
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    LocalDataDir := ExpandConstant('{localappdata}\MotlySCL');
+    LegacyRoamingDir := ExpandConstant('{userappdata}\MotlySCL\MotlySCL');
+    if DirExists(LocalDataDir) or DirExists(LegacyRoamingDir) then
+    begin
+      ShouldDelete := False;
+      if UninstallSilent() then
+      begin
+        ShouldDelete := HasCmdSwitch('/PURGEDATA');
+      end
+      else
+      begin
+        ShouldDelete := MsgBox(
+          'Do you also want to delete all local MotlySCL data (settings, login tokens, history, bookmarks, cache, and logs) from:' + #13#10 +
+          LocalDataDir + #13#10#13#10 +
+          'Choose No to keep your data for future reinstallation.',
+          mbConfirmation,
+          MB_YESNO or MB_DEFBUTTON2
+        ) = IDYES;
+      end;
+
+      if ShouldDelete then
+      begin
+        if DirExists(LocalDataDir) then
+          DelTree(LocalDataDir, True, True, True);
+        if DirExists(LegacyRoamingDir) then
+        begin
+          DelTree(LegacyRoamingDir, True, True, True);
+          RemoveDir(ExpandConstant('{userappdata}\MotlySCL'));
+        end;
+      end;
+    end;
+  end;
+end;

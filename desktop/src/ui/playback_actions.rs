@@ -194,6 +194,7 @@ impl MotlyApp {
         let wrapped_track = should_log_wrapped.then(|| track.clone());
         record_recent_track(&mut self.recent_history, track);
         self.recent_history_rev = self.recent_history_rev.wrapping_add(1);
+        self.data_purged_clean = false;
         let _ = save_recent_history(&self.cfg_path, &self.recent_history);
         if let Some(wrapped_track) = wrapped_track {
             let cfg_path = self.cfg_path.clone();
@@ -215,8 +216,8 @@ impl MotlyApp {
             .iter()
             .filter(|pl| !self.imported_playlists.iter().any(|ip| ip.id == pl.id))
             .collect();
-        let _ = save_library_cache_refs(
-            &self.cfg_path,
+        let _ = save_library_cache_refs_at(
+            &self.paths.library_cache_path,
             self.user.as_ref(),
             &self.likes_tracks,
             &sc_playlists,
@@ -380,6 +381,9 @@ impl MotlyApp {
     }
 
     pub(super) fn persist_window_geometry_on_exit(&mut self, window: &Window) {
+        if self.data_purged_clean {
+            return;
+        }
         let (final_size, final_max) = if self.miniplayer_mode {
             (self.prev_window_size, self.prev_window_maximized)
         } else {
