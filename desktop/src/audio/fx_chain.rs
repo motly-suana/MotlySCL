@@ -310,8 +310,8 @@ impl StereoSoftLimiter {
     }
 }
 
-/// Single post-pitch `rodio::Source` executing Loudness AGC + Punchy Bass Boost + Space Reverb
-/// + Stereo-Linked Soft Limiter + Smoothed Post-Limiter Gain inside one stereo frame loop
+/// Single post-pitch `rodio::Source` executing Loudness AGC, Punchy Bass Boost, Space Reverb,
+/// Stereo-Linked Soft Limiter, and Smoothed Post-Limiter Gain inside one stereo frame loop
 /// with zero audio-thread allocations.
 pub struct MasterFxSource<S: Source> {
     inner: S,
@@ -342,9 +342,8 @@ pub struct MasterFxSource<S: Source> {
 }
 
 impl<S: Source> MasterFxSource<S> {
-    /// Creates a new `MasterFxSource` with unity gain (`1.0`). Must be called off the real-time
-    /// audio thread (e.g. on `spawn_blocking`): if Space Reverb is already enabled, its ~300 KiB
-    /// buffer is allocated here immediately; if Off, `reverb` stays `None` (`0 B` heap).
+    /// Creates a new `MasterFxSource` with unity gain (`1.0`) for unit tests.
+    #[cfg(test)]
     pub fn new(inner: S, handles: MasterFxHandles) -> Self {
         Self::with_gain_control(inner, handles, Arc::new(PlayerGainControl::default()))
     }

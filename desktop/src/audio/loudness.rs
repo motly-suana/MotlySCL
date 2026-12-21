@@ -61,6 +61,7 @@ pub(crate) struct LoudnessAgc {
 }
 
 impl LoudnessAgc {
+    #[cfg(test)]
     pub(crate) fn new(sample_rate: u32, channels: usize) -> Self {
         Self::with_initial_enabled(sample_rate, channels, true)
     }
