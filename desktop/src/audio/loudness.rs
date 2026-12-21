@@ -22,6 +22,8 @@ use rodio::Source;
 const TARGET_RMS: f32 = 0.20;
 const MIN_SIGNAL_RMS: f32 = 0.008;
 const HOLD_GATE_RMS: f32 = 0.022;
+const MIN_SIGNAL_RMS_SQ: f32 = MIN_SIGNAL_RMS * MIN_SIGNAL_RMS;
+const HOLD_GATE_RMS_SQ: f32 = HOLD_GATE_RMS * HOLD_GATE_RMS;
 const MIN_GAIN: f32 = 0.45;
 const MAX_GAIN: f32 = 1.85;
 const TOGGLE_RAMP_SECS: f32 = 0.025;
@@ -47,8 +49,10 @@ impl LoudnessParams {
 /// and the unified `MasterFxSource` pipeline.
 pub(crate) struct LoudnessAgc {
     rms_sq: f32,
+    fast_rms_sq: f32,
     gain: f32,
     env_alpha: f32,
+    fast_env_alpha: f32,
     attack_alpha: f32,
     release_alpha: f32,
     mix: f32,
@@ -63,16 +67,20 @@ impl LoudnessAgc {
 
     pub(crate) fn with_initial_enabled(sample_rate: u32, channels: usize, enabled: bool) -> Self {
         let rate_samples = (sample_rate.max(8_000) as usize * channels.max(1)) as f32;
-        // ~300 ms RMS integration window, ~40 ms attack (duck fast), ~1200 ms release (gentle boost)
+        // ~300 ms loudness RMS window, ~25 ms fast gate detector (catches loud->quiet drops
+        // before the slow RMS tail decays), ~40 ms attack (duck fast), ~1200 ms release.
         let env_alpha = (1.0 / (0.30 * rate_samples)).clamp(1e-5, 0.01);
+        let fast_env_alpha = (1.0 / (0.025 * rate_samples)).clamp(1e-5, 0.05);
         let attack_alpha = (1.0 / (0.04 * rate_samples)).clamp(1e-5, 0.02);
         let release_alpha = (1.0 / (1.20 * rate_samples)).clamp(1e-6, 0.005);
         let mix_step = (1.0 / (TOGGLE_RAMP_SECS * rate_samples)).clamp(1e-6, 0.05);
         let init_mix = if enabled { 1.0 } else { 0.0 };
         Self {
             rms_sq: TARGET_RMS * TARGET_RMS,
+            fast_rms_sq: TARGET_RMS * TARGET_RMS,
             gain: 1.0,
             env_alpha,
+            fast_env_alpha,
             attack_alpha,
             release_alpha,
             mix: init_mix,
@@ -92,6 +100,7 @@ impl LoudnessAgc {
 
     pub(crate) fn reset(&mut self) {
         self.rms_sq = TARGET_RMS * TARGET_RMS;
+        self.fast_rms_sq = TARGET_RMS * TARGET_RMS;
         self.gain = 1.0;
     }
 
@@ -103,18 +112,22 @@ impl LoudnessAgc {
             self.mix = (self.mix - self.mix_step).max(self.target_mix);
         }
 
-        self.rms_sq += self.env_alpha * (s * s - self.rms_sq);
-        let rms = self.rms_sq.max(0.0).sqrt();
+        let s2 = s * s;
+        self.rms_sq += self.env_alpha * (s2 - self.rms_sq);
+        self.fast_rms_sq += self.fast_env_alpha * (s2 - self.fast_rms_sq);
 
-        let target_gain = if rms >= HOLD_GATE_RMS {
-            (TARGET_RMS / rms).clamp(MIN_GAIN, MAX_GAIN)
-        } else if rms >= MIN_SIGNAL_RMS {
-            // Quiet intro/outro hold gate: freeze current gain to prevent noise-floor pumping.
-            self.gain
-        } else {
-            // Silence floor: never boost silence; gently drift any residual boost back toward 1.0.
-            self.gain.min(1.0)
-        };
+        let target_gain =
+            if self.fast_rms_sq >= HOLD_GATE_RMS_SQ && self.rms_sq >= HOLD_GATE_RMS_SQ {
+                let rms = self.rms_sq.max(0.0).sqrt();
+                (TARGET_RMS / rms).clamp(MIN_GAIN, MAX_GAIN)
+            } else if self.fast_rms_sq >= MIN_SIGNAL_RMS_SQ || self.rms_sq >= MIN_SIGNAL_RMS_SQ {
+                // Quiet intro/outro hold gate: freeze current gain immediately via fast RMS
+                // detector so sudden loud->quiet drops never pump noise floor toward MAX_GAIN.
+                self.gain
+            } else {
+                // Silence floor: never boost silence; gently drift any residual boost back toward 1.0.
+                self.gain.min(1.0)
+            };
 
         let alpha = if target_gain < self.gain {
             self.attack_alpha
