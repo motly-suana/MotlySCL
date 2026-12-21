@@ -1210,11 +1210,12 @@ impl AppConfig {
             .persisted_secrets
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let found = [&g.oauth_token, &g.oauth_session_id, &g.web_discover_token]
-            .into_iter()
-            .flatten()
-            .any(|(_, env)| env.starts_with("secret-service:v1:"));
-        found
+        let is_ss = |entry: &Option<([u8; 32], String)>| {
+            entry
+                .as_ref()
+                .is_some_and(|(_, env)| env.starts_with("secret-service:v1:"))
+        };
+        is_ss(&g.oauth_token) || is_ss(&g.oauth_session_id) || is_ss(&g.web_discover_token)
     }
 
     /// Forces the next `save_to()` call to re-protect every non-empty credential slot.
