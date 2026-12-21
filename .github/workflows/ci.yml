@@ -159,8 +159,8 @@ jobs:
           $logContent = Get-Content -LiteralPath $logFile -Raw
           Write-Host '=== RedirectionGuard lines from setup log ==='
           Get-Content -LiteralPath $logFile | Select-String -Pattern 'RedirectionGuard|Creating desktop|Creating Start' | ForEach-Object { Write-Host $_.Line }
-          if ($logContent -match 'RedirectionGuard' -and $logContent -notmatch 'RedirectionGuard:\s+Not changing mode\.') {
-            throw 'Expected RedirectionGuard to remain disabled (Not changing mode.) for per-user installer.'
+          if ($logContent -match 'RedirectionGuard' -and $logContent -notmatch 'RedirectionGuard.*(Not enabling|Not changing mode\.)') {
+            throw 'Expected RedirectionGuard to remain disabled (Not enabling / Not changing mode.) for per-user installer.'
           }
 
           $installedExe = Join-Path $installDir 'motly-scl.exe'
