@@ -10,7 +10,7 @@
 
 use std::f64::consts::PI;
 use std::num::NonZero;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,6 +18,7 @@ use rodio::source::SeekError;
 use rodio::Source;
 
 use crate::audio::bass_boost::{BassBoostParams, PunchyBassProcessor};
+use crate::audio::eq::EqParams;
 use crate::audio::loudness::{LoudnessAgc, LoudnessParams};
 use crate::audio::space_reverb::{
     ReverbBufferExchange, SpaceReverbConfig, SpaceReverbParams, SpaceReverbState,
@@ -25,9 +26,68 @@ use crate::audio::space_reverb::{
 
 const BLOCK_FRAMES: u32 = 64;
 const SEEK_FADE_MS: f32 = 6.0;
+const GAIN_SMOOTH_SECS: f64 = 0.004;
+const CEILING_GLIDE_SECS: f64 = 0.012;
 const NORMAL_CEILING: f32 = 0.96;
 const CROSSFADE_CEILING: f32 = 0.84;
 const HARD_CAP: f32 = 0.995;
+
+/// Per-player lock-free post-limiter gain & resume fade-in control.
+///
+/// Driving volume, crossfade, and sleep-timer ramps through this per-player handle
+/// instead of `rodio::Player::set_volume` eliminates 5 ms / 30 ms / 150 ms stepped
+/// `Amplify` zipper noise and clicks on resume while leaving `rodio::Player::is_paused()`,
+/// `get_pos()`, Idle Suspend, and SMTC/MPRIS semantics completely untouched.
+pub struct PlayerGainControl {
+    target_gain_bits: AtomicU32,
+    resume_fade_gen: AtomicU32,
+}
+
+impl Default for PlayerGainControl {
+    fn default() -> Self {
+        Self::new(1.0)
+    }
+}
+
+impl PlayerGainControl {
+    pub fn new(initial_gain: f32) -> Self {
+        let g = if initial_gain.is_finite() {
+            initial_gain.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        Self {
+            target_gain_bits: AtomicU32::new(g.to_bits()),
+            resume_fade_gen: AtomicU32::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn set_gain(&self, gain: f32) {
+        let g = if gain.is_finite() {
+            gain.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.target_gain_bits.store(g.to_bits(), Ordering::Release);
+    }
+
+    #[inline]
+    pub fn gain(&self) -> f32 {
+        f32::from_bits(self.target_gain_bits.load(Ordering::Acquire)).clamp(0.0, 1.0)
+    }
+
+    /// Triggers a click-free 6 ms micro fade-in on the next frame emitted after `Player::play()`.
+    #[inline]
+    pub fn trigger_resume_fade(&self) {
+        self.resume_fade_gen.fetch_add(1, Ordering::Release);
+    }
+
+    #[inline]
+    fn resume_gen(&self) -> u32 {
+        self.resume_fade_gen.load(Ordering::Acquire)
+    }
+}
 
 /// Per-source reverb buffer slot shared with `AudioEngine` strictly for off-thread
 /// drop ownership and instant memory reclamation when Space Reverb is disabled while paused.
@@ -37,6 +97,7 @@ type ReverbSlot = Arc<Mutex<Option<Box<SpaceReverbState>>>>;
 /// Shared lock-free handles passed from `AudioEngine` into every `MasterFxSource` player.
 #[derive(Clone)]
 pub struct MasterFxHandles {
+    pub eq_params: Arc<EqParams>,
     pub loudness: Arc<LoudnessParams>,
     pub bass_boost: Arc<BassBoostParams>,
     pub space_reverb: Arc<SpaceReverbParams>,
@@ -53,6 +114,7 @@ pub struct MasterFxHandles {
 impl Default for MasterFxHandles {
     fn default() -> Self {
         Self {
+            eq_params: Arc::new(EqParams::default()),
             loudness: Arc::new(LoudnessParams::default()),
             bass_boost: Arc::new(BassBoostParams::default()),
             space_reverb: Arc::new(SpaceReverbParams::default()),
@@ -127,6 +189,7 @@ struct StereoSoftLimiter {
     env: f32,
     attack_a: f32,
     release_a: f32,
+    ceiling_a: f32,
     ceiling: f32,
     target_ceiling: f32,
 }
@@ -138,6 +201,7 @@ impl StereoSoftLimiter {
         // 0.5 ms fast attack catches kick transients; 65 ms smooth release avoids pumping.
         let attack_a = (1.0 - (-1.0 / (0.0005 * sr)).exp()) as f32;
         let release_a = (1.0 - (-1.0 / (0.065 * sr)).exp()) as f32;
+        let ceiling_a = (1.0 - (-1.0 / (CEILING_GLIDE_SECS * sr)).exp()) as f32;
         Self {
             dc_r,
             dc_x: [0.0; 2],
@@ -145,6 +209,7 @@ impl StereoSoftLimiter {
             env: 0.0,
             attack_a,
             release_a,
+            ceiling_a,
             ceiling: NORMAL_CEILING,
             target_ceiling: NORMAL_CEILING,
         }
@@ -163,6 +228,13 @@ impl StereoSoftLimiter {
         } else {
             NORMAL_CEILING
         };
+    }
+
+    /// Returns `true` while ceiling is still gliding back to `NORMAL_CEILING` or gain reduction
+    /// has not finished releasing to unity, preventing an audible step jump when entering bypass.
+    #[inline]
+    fn is_settling(&self) -> bool {
+        (self.ceiling - NORMAL_CEILING).abs() > 0.001 || self.env > self.ceiling
     }
 
     fn flush_denormals(&mut self) {
@@ -200,8 +272,11 @@ impl StereoSoftLimiter {
         self.dc_x[1] = r;
         self.dc_y[1] = dr;
 
-        // Smooth ceiling glide between normal (0.96) and crossfade (-1.5 dB => 0.84).
-        self.ceiling += (self.target_ceiling - self.ceiling) * 0.002;
+        // Smooth sample-rate-independent ceiling glide between normal (0.96) and crossfade (0.84).
+        self.ceiling += (self.target_ceiling - self.ceiling) * self.ceiling_a;
+        if (self.target_ceiling - self.ceiling).abs() < 1e-4 {
+            self.ceiling = self.target_ceiling;
+        }
         let ceil = self.ceiling;
 
         let peak = dl.abs().max(dr.abs());
@@ -229,15 +304,18 @@ impl StereoSoftLimiter {
 }
 
 /// Single post-pitch `rodio::Source` executing Loudness AGC + Punchy Bass Boost + Space Reverb
-/// + Stereo-Linked Soft Limiter inside one stereo frame loop with zero audio-thread allocations.
+/// + Stereo-Linked Soft Limiter + Smoothed Post-Limiter Gain inside one stereo frame loop
+/// with zero audio-thread allocations.
 pub struct MasterFxSource<S: Source> {
     inner: S,
     channels: usize,
     sample_rate: u32,
     handles: MasterFxHandles,
     loudness_agc: LoudnessAgc,
-    loudness_enabled: bool,
     bass_enabled_hint: bool,
+    crossfade_active_cached: bool,
+    eq_unclamped_cached: bool,
+    limiter_active: bool,
     bass: PunchyBassProcessor,
     reverb_slot: ReverbSlot,
     reverb_attached: bool,
@@ -245,6 +323,11 @@ pub struct MasterFxSource<S: Source> {
     reverb_seen_ver: u32,
     reverb_target: SpaceReverbConfig,
     limiter: StereoSoftLimiter,
+    gain_ctrl: Arc<PlayerGainControl>,
+    cur_gain: f32,
+    target_gain: f32,
+    gain_alpha: f32,
+    seen_resume_gen: u32,
     pending_right: Option<f32>,
     fade_in_remaining: u32,
     fade_in_total: u32,
@@ -252,16 +335,28 @@ pub struct MasterFxSource<S: Source> {
 }
 
 impl<S: Source> MasterFxSource<S> {
-    /// Creates a new `MasterFxSource`. Must be called off the real-time audio thread (e.g. on
-    /// `spawn_blocking`): if Space Reverb is already enabled, its ~300 KiB buffer is allocated
-    /// here immediately; if Off, `reverb` stays `None` (`0 B` heap).
+    /// Creates a new `MasterFxSource` with unity gain (`1.0`). Must be called off the real-time
+    /// audio thread (e.g. on `spawn_blocking`): if Space Reverb is already enabled, its ~300 KiB
+    /// buffer is allocated here immediately; if Off, `reverb` stays `None` (`0 B` heap).
     pub fn new(inner: S, handles: MasterFxHandles) -> Self {
+        Self::with_gain_control(inner, handles, Arc::new(PlayerGainControl::default()))
+    }
+
+    /// Creates a new `MasterFxSource` bound to a per-player `PlayerGainControl` for click-free
+    /// smoothed volume/crossfade transitions and 6 ms resume micro fade-ins.
+    pub fn with_gain_control(
+        inner: S,
+        handles: MasterFxHandles,
+        gain_ctrl: Arc<PlayerGainControl>,
+    ) -> Self {
         let channels = inner.channels().get().max(1) as usize;
         let sample_rate = inner.sample_rate().get().max(8_000);
         let supports_stereo_fx = channels <= 2;
 
         let loudness_enabled = handles.loudness.is_enabled();
         let bass_enabled_hint = handles.bass_boost.is_active();
+        let crossfade_active_cached = handles.crossfade_active.load(Ordering::Acquire);
+        let eq_unclamped_cached = handles.eq_params.has_unclamped_boost();
         let bass = PunchyBassProcessor::new(handles.bass_boost.clone(), sample_rate);
         let (reverb_seen_ver, reverb_target) = handles.space_reverb.read_snapshot();
         let initial_reverb = if supports_stereo_fx && reverb_target.is_effectively_active() {
@@ -281,7 +376,18 @@ impl<S: Source> MasterFxSource<S> {
         }
 
         let mut limiter = StereoSoftLimiter::new(sample_rate);
-        limiter.set_crossfade_headroom(handles.crossfade_active.load(Ordering::Acquire));
+        limiter.set_crossfade_headroom(crossfade_active_cached);
+        limiter.reset();
+        let limiter_active = loudness_enabled
+            || bass_enabled_hint
+            || reverb_attached
+            || crossfade_active_cached
+            || eq_unclamped_cached;
+
+        let initial_gain = gain_ctrl.gain();
+        let gain_alpha =
+            (1.0 - (-1.0 / (GAIN_SMOOTH_SECS * sample_rate as f64)).exp()).clamp(1e-5, 1.0) as f32;
+        let seen_resume_gen = gain_ctrl.resume_gen();
         let fade_in_total = ((SEEK_FADE_MS * 0.001 * sample_rate as f32).round() as u32).max(16);
 
         Self {
@@ -289,9 +395,15 @@ impl<S: Source> MasterFxSource<S> {
             channels,
             sample_rate,
             handles,
-            loudness_agc: LoudnessAgc::new(sample_rate, channels),
-            loudness_enabled,
+            loudness_agc: LoudnessAgc::with_initial_enabled(
+                sample_rate,
+                channels,
+                loudness_enabled,
+            ),
             bass_enabled_hint,
+            crossfade_active_cached,
+            eq_unclamped_cached,
+            limiter_active,
             bass,
             reverb_slot,
             reverb_attached,
@@ -299,6 +411,11 @@ impl<S: Source> MasterFxSource<S> {
             reverb_seen_ver,
             reverb_target,
             limiter,
+            gain_ctrl,
+            cur_gain: initial_gain,
+            target_gain: initial_gain,
+            gain_alpha,
+            seen_resume_gen,
             pending_right: None,
             fade_in_remaining: 0,
             fade_in_total,
@@ -326,11 +443,15 @@ impl<S: Source> MasterFxSource<S> {
     }
 
     fn sync_block(&mut self) {
-        self.loudness_enabled = self.handles.loudness.is_enabled();
+        self.loudness_agc
+            .set_enabled(self.handles.loudness.is_enabled());
         self.bass_enabled_hint = self.handles.bass_boost.is_active();
+        self.crossfade_active_cached = self.handles.crossfade_active.load(Ordering::Acquire);
+        self.eq_unclamped_cached = self.handles.eq_params.has_unclamped_boost();
         self.limiter
-            .set_crossfade_headroom(self.handles.crossfade_active.load(Ordering::Relaxed));
+            .set_crossfade_headroom(self.crossfade_active_cached);
         self.limiter.flush_denormals();
+        self.target_gain = self.gain_ctrl.gain();
 
         let rev_ver = self.handles.space_reverb.version();
         if rev_ver != self.reverb_seen_ver {
@@ -381,6 +502,13 @@ impl<S: Source> MasterFxSource<S> {
         }
         self.block_counter = self.block_counter.wrapping_add(1);
 
+        // Detect resume micro fade-in on frame 0 (never wait up to 64 frames for `sync_block`).
+        let rgen = self.gain_ctrl.resume_gen();
+        if rgen != self.seen_resume_gen {
+            self.seen_resume_gen = rgen;
+            self.fade_in_remaining = self.fade_in_total;
+        }
+
         if !in_l.is_finite() || !in_r.is_finite() {
             self.bass.reset();
             self.limiter.reset();
@@ -396,19 +524,27 @@ impl<S: Source> MasterFxSource<S> {
             return (0.0, 0.0);
         }
 
+        let loudness_running = self.loudness_agc.is_active();
         let bass_might_run = self.bass.is_active() || self.bass_enabled_hint;
-        let any_fx = self.loudness_enabled || bass_might_run || self.reverb_attached;
+        let any_stage_fx = loudness_running || bass_might_run || self.reverb_attached;
+        let want_limiter =
+            any_stage_fx || self.crossfade_active_cached || self.eq_unclamped_cached;
+        if want_limiter {
+            self.limiter_active = true;
+        }
+        let gain_active =
+            (self.cur_gain - 1.0).abs() > 1e-6 || (self.target_gain - 1.0).abs() > 1e-6;
 
-        if !any_fx && self.fade_in_remaining == 0 {
+        if !any_stage_fx && !self.limiter_active && !gain_active && self.fade_in_remaining == 0 {
             // Zero-cost bit-exact passthrough (0 B heap, 0 DSP math).
             return (in_l, in_r);
         }
 
         let (mut l, mut r) = (in_l, in_r);
 
-        // Stage 1: Smart Volume Normalization AGC (keeps Bass warmth & Reverb Duck consistent).
+        // Stage 1: Smart Volume Normalization AGC with 25 ms click-free toggle ramp & hold gate.
         // For mono sources, advance AGC strictly once per input sample to match its 1-ch time constants.
-        if self.loudness_enabled {
+        if loudness_running {
             if mono_agc {
                 let s = self.loudness_agc.process_sample(l);
                 l = s;
@@ -446,19 +582,44 @@ impl<S: Source> MasterFxSource<S> {
                 } else {
                     // Reverb buffer was retired off-thread while the player was paused.
                     self.reverb_attached = false;
-                    if !self.loudness_enabled && !bass_might_run && self.fade_in_remaining == 0 {
+                    let still_want_limiter = loudness_running
+                        || bass_might_run
+                        || self.crossfade_active_cached
+                        || self.eq_unclamped_cached;
+                    if !still_want_limiter
+                        && !self.limiter.is_settling()
+                        && !gain_active
+                        && self.fade_in_remaining == 0
+                    {
+                        self.limiter.reset();
+                        self.limiter_active = false;
                         return (in_l, in_r);
                     }
                 }
             }
         }
 
-        // Stage 4: Master DC Blocker + Stereo-Linked Soft Limiter (protects EQ + Bass + Reverb).
-        if any_fx {
+        // Stage 4: Master DC Blocker + Stereo-Linked Soft Limiter (protects EQ + Bass + Reverb
+        // and Crossfade headroom; glides cleanly back to NORMAL_CEILING before returning to bypass).
+        if self.limiter_active {
             (l, r) = self.limiter.process_stereo(l, r);
+            if !want_limiter && !self.limiter.is_settling() {
+                self.limiter.reset();
+                self.limiter_active = false;
+            }
         }
 
-        // Stage 5: 6 ms click-free linear micro fade-in after seeks.
+        // Stage 5: Post-limiter smoothed per-player gain (eliminates volume/crossfade zippering).
+        if gain_active {
+            self.cur_gain += (self.target_gain - self.cur_gain) * self.gain_alpha;
+            if (self.target_gain - self.cur_gain).abs() < 1e-5 {
+                self.cur_gain = self.target_gain;
+            }
+            l *= self.cur_gain;
+            r *= self.cur_gain;
+        }
+
+        // Stage 6: 6 ms click-free linear micro fade-in after seeks and resumes.
         if self.fade_in_remaining > 0 {
             let done = self.fade_in_total.saturating_sub(self.fade_in_remaining);
             let ramp = (done as f32 / self.fade_in_total as f32).clamp(0.0, 1.0);
@@ -508,19 +669,28 @@ impl<S: Source> Iterator for MasterFxSource<S> {
             let (out_l, _) = self.process_stereo_frame(s, s, true);
             Some(out_l)
         } else {
-            // Rare >2ch fallback: sanitize + optional loudness AGC without stereo assumptions.
-            let s = self.inner.next()?;
+            // Rare >2ch fallback: sanitize + optional loudness AGC + smoothed post-limiter gain.
+            let mut s = self.inner.next()?;
             if self.block_counter.is_multiple_of(BLOCK_FRAMES) {
-                self.loudness_enabled = self.handles.loudness.is_enabled();
+                self.loudness_agc
+                    .set_enabled(self.handles.loudness.is_enabled());
+                self.target_gain = self.gain_ctrl.gain();
             }
             self.block_counter = self.block_counter.wrapping_add(1);
             if !s.is_finite() {
                 return Some(0.0);
             }
-            if !self.loudness_enabled {
-                return Some(s);
+            if self.loudness_agc.is_active() {
+                s = LoudnessAgc::soft_limit(self.loudness_agc.process_sample(s));
             }
-            Some(LoudnessAgc::soft_limit(self.loudness_agc.process_sample(s)))
+            if (self.cur_gain - 1.0).abs() > 1e-6 || (self.target_gain - 1.0).abs() > 1e-6 {
+                self.cur_gain += (self.target_gain - self.cur_gain) * self.gain_alpha;
+                if (self.target_gain - self.cur_gain).abs() < 1e-5 {
+                    self.cur_gain = self.target_gain;
+                }
+                s *= self.cur_gain;
+            }
+            Some(s)
         }
     }
 }
@@ -558,6 +728,9 @@ impl<S: Source> Source for MasterFxSource<S> {
                 }
             }
             self.limiter.reset();
+            let g = self.gain_ctrl.gain();
+            self.cur_gain = g;
+            self.target_gain = g;
             self.fade_in_remaining = self.fade_in_total;
         }
         res
@@ -788,5 +961,188 @@ mod tests {
         drop(src_44);
         assert_eq!(handles.prune_dead_reverb_slots(), 1);
         assert_eq!(handles.prune_dead_reverb_slots(), 0);
+    }
+
+    fn stereo_sine(freq_hz: f32, amp: f32, frames: usize) -> Vec<f32> {
+        let mut data = Vec::with_capacity(frames * 2);
+        for k in 0..frames {
+            let s = (TAU * freq_hz * k as f32 / 48_000.0).sin() * amp;
+            data.push(s);
+            data.push(s);
+        }
+        data
+    }
+
+    #[test]
+    fn crossfade_active_engages_limiter_when_fx_off_and_releases_smoothly() {
+        let handles = MasterFxHandles::default();
+        handles.crossfade_active.store(true, Ordering::Release);
+
+        // Hot 0.98 stereo sine wave while all 3 FX (Loudness/Bass/Reverb) are OFF.
+        let data = stereo_sine(440.0, 0.98, 48_000);
+        let mut src = MasterFxSource::new(
+            SamplesBuffer::new(nz!(2), nz!(48_000), data),
+            handles.clone(),
+        );
+
+        // During crossfade, peak must be reduced toward CROSSFADE_CEILING (0.84), not left at 0.98.
+        let mut mid_peak = 0.0_f32;
+        for k in 0..12_000 {
+            let l = src.next().unwrap();
+            let _ = src.next().unwrap();
+            if k > 2_400 {
+                mid_peak = mid_peak.max(l.abs());
+            }
+        }
+        assert!(
+            mid_peak <= CROSSFADE_CEILING + 0.03,
+            "crossfade_active with FX off must engage limiter ceiling (~0.84): got {mid_peak}"
+        );
+
+        // Turn crossfade off mid-stream: ceiling must glide smoothly back to normal without a click.
+        handles.crossfade_active.store(false, Ordering::Release);
+        let mut prev = src.next().unwrap();
+        let _ = src.next().unwrap();
+        let mut max_step = 0.0_f32;
+        for _ in 0..12_000 {
+            let l = src.next().unwrap();
+            let _ = src.next().unwrap();
+            max_step = max_step.max((l - prev).abs());
+            prev = l;
+        }
+        let ideal_step = 0.98 * TAU * 440.0 / 48_000.0;
+        assert!(
+            max_step <= ideal_step * 2.5,
+            "crossfade exit produced a step click: max_step={max_step:.4} (ideal={ideal_step:.4})"
+        );
+    }
+
+    #[test]
+    fn unclamped_eq_boost_engages_limiter_while_flat_or_cut_eq_stays_bit_exact() {
+        // Case A: EQ enabled with `no_clip = false` but only cuts (<= 0 dB) => bit-exact bypass.
+        let handles_cut = MasterFxHandles::default();
+        let mut cut_gains = [0.0_f32; 10];
+        cut_gains[0] = -4.0;
+        handles_cut.eq_params.set(true, &cut_gains, false);
+        assert!(!handles_cut.eq_params.has_unclamped_boost());
+        let probe = vec![0.25_f32, -0.5, 0.75, -0.125];
+        let out_cut: Vec<f32> = MasterFxSource::new(
+            SamplesBuffer::new(nz!(2), nz!(48_000), probe.clone()),
+            handles_cut,
+        )
+        .collect();
+        assert_eq!(out_cut, probe);
+
+        // Case B: EQ enabled with positive boost and `no_clip = false` => limiter protects > 1.0 peaks.
+        let handles_hot = MasterFxHandles::default();
+        handles_hot.eq_params.set(true, &PRESETS[1].1, false);
+        assert!(handles_hot.eq_params.has_unclamped_boost());
+
+        let data = stereo_sine(62.5, 0.85, 24_000);
+        let eq_src = EqSource::new(
+            SamplesBuffer::new(nz!(2), nz!(48_000), data),
+            handles_hot.eq_params.clone(),
+        );
+        let peak = MasterFxSource::new(eq_src, handles_hot)
+            .fold(0.0_f32, |acc, x| acc.max(x.abs()));
+        assert!(
+            peak <= HARD_CAP + 1e-5,
+            "unclamped EQ boost exceeded master limiter cap: peak={peak}"
+        );
+    }
+
+    #[test]
+    fn smoothed_gain_and_resume_fade_eliminate_zipper_and_clicks() {
+        let handles = MasterFxHandles::default();
+        let gain_ctrl = Arc::new(PlayerGainControl::new(0.2));
+        let data = vec![0.8_f32; 8_000 * 2];
+        let mut src = MasterFxSource::with_gain_control(
+            SamplesBuffer::new(nz!(2), nz!(48_000), data),
+            handles,
+            gain_ctrl.clone(),
+        );
+
+        let mut prev = src.next().unwrap();
+        let _ = src.next().unwrap();
+        assert!((prev - 0.16).abs() < 1e-4);
+
+        // Abrupt gain jump 0.2 -> 0.9 must glide smoothly per sample (no zipper jump).
+        gain_ctrl.set_gain(0.9);
+        let mut max_step = 0.0_f32;
+        for _ in 0..2_000 {
+            let l = src.next().unwrap();
+            let _ = src.next().unwrap();
+            max_step = max_step.max((l - prev).abs());
+            prev = l;
+        }
+        assert!(
+            max_step < 0.01,
+            "gain jump produced zipper click: max_step={max_step:.4}"
+        );
+        assert!((prev - 0.72).abs() < 0.01);
+
+        // Trigger resume micro fade-in: immediate next frame must start at 0.0 and ramp cleanly.
+        gain_ctrl.trigger_resume_fade();
+        let first_resumed = src.next().unwrap();
+        let _ = src.next().unwrap();
+        assert!(
+            first_resumed.abs() < 1e-5,
+            "resume fade must start at 0.0 on frame 0, got {first_resumed}"
+        );
+        let mut last = first_resumed;
+        let mut max_resume_step = 0.0_f32;
+        for _ in 0..600 {
+            let l = src.next().unwrap();
+            let _ = src.next().unwrap();
+            max_resume_step = max_resume_step.max((l - last).abs());
+            last = l;
+        }
+        assert!(
+            max_resume_step < 0.01,
+            "resume fade-in stepped too abruptly: max_step={max_resume_step:.4}"
+        );
+        assert!((last - 0.72).abs() < 0.01);
+    }
+
+    #[test]
+    fn loudness_toggle_off_ramps_smoothly_to_bit_exact_bypass() {
+        let handles = MasterFxHandles::default();
+        handles.loudness.set_enabled(true);
+
+        let data = stereo_sine(440.0, 0.85, 48_000);
+        let mut src = MasterFxSource::new(
+            SamplesBuffer::new(nz!(2), nz!(48_000), data.clone()),
+            handles.clone(),
+        );
+        // Settle AGC attenuation on hot 440 Hz sine (~0.60 RMS => gain drops toward ~0.45).
+        let mut settled_peak = 0.0_f32;
+        let mut prev = 0.0_f32;
+        for k in 0..20_000 {
+            prev = src.next().unwrap();
+            let _ = src.next().unwrap();
+            if k >= 18_000 {
+                settled_peak = settled_peak.max(prev.abs());
+            }
+        }
+        assert!(settled_peak < 0.60, "expected AGC attenuation, got peak={settled_peak}");
+
+        // Disable Normalize mid-stream: must glide smoothly over ~25 ms without a click step.
+        handles.loudness.set_enabled(false);
+        let mut max_step = 0.0_f32;
+        for _ in 0..8_000 {
+            let l = src.next().unwrap();
+            let _ = src.next().unwrap();
+            max_step = max_step.max((l - prev).abs());
+            prev = l;
+        }
+        let ideal_step = 0.85 * TAU * 440.0 / 48_000.0;
+        assert!(
+            max_step <= ideal_step * 2.5,
+            "Loudness toggle-off produced click: max_step={max_step:.4} (ideal={ideal_step:.4})"
+        );
+        // After ramp + limiter release, samples pass bit-exact unmodified.
+        let frame_idx = 28_000;
+        let steady = src.next().unwrap();
+        assert_eq!(steady.to_bits(), data[frame_idx * 2].to_bits());
     }
 }
