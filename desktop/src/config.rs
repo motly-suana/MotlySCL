@@ -2685,13 +2685,18 @@ mod tests {
         );
         assert!(after_save.contains("0.77"));
 
-        // Explicit logout clears preserved envelopes cleanly.
+        // Replacing credentials via a fresh browser OAuth login (`invalidate_secrets_cache` +
+        // setting `oauth_session_id`) drops the old unreadable `oauth_token` envelope instead of
+        // resurrecting it alongside the new session.
         foreign.invalidate_secrets_cache();
+        foreign.oauth_token = None;
+        foreign.oauth_session_id = Some("new-browser-session-id".to_string());
         foreign
             .save_to_with_mode(&cfg_path, StorageMode::Portable)
-            .expect("save after logout");
-        let after_logout = fs::read_to_string(&cfg_path).unwrap();
-        assert!(!after_logout.contains("dpapi:v1:!!!not-valid-on-this-pc!!!"));
+            .expect("save after browser login");
+        let after_browser_login = fs::read_to_string(&cfg_path).unwrap();
+        assert!(!after_browser_login.contains("dpapi:v1:!!!not-valid-on-this-pc!!!"));
+        assert!(after_browser_login.contains("oauth_session_id"));
 
         // Unreadable `secret-service:v1:` envelope is also detected by reset check.
         fs::write(

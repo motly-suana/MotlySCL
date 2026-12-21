@@ -1008,9 +1008,9 @@ fn is_owned_temp_file(name: &str) -> bool {
     false
 }
 
-/// Matches strictly MotlySCL-generated Wrapped PNG filenames (`MotlySCL-Wrapped-<digits>[-<n>].png`)
-/// so Portable Reset clears exported Wrapped cards inside `<data_dir>/exports/` without ever
-/// deleting unrelated user images.
+/// Matches strictly MotlySCL-generated Wrapped PNG filenames (`MotlySCL-Wrapped-<digits>.png`
+/// or `MotlySCL-Wrapped-<digits>-<digits>.png`, mirroring `wrapped::write_unique_png`) so
+/// Portable Reset clears exported Wrapped cards without deleting user-named PNGs like dates.
 fn is_motly_wrapped_png(name: &str) -> bool {
     let Some(rest) = name
         .strip_prefix("MotlySCL-Wrapped-")
@@ -1018,7 +1018,11 @@ fn is_motly_wrapped_png(name: &str) -> bool {
     else {
         return false;
     };
-    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+    let is_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    match rest.split_once('-') {
+        Some((stamp, attempt)) => is_digits(stamp) && is_digits(attempt),
+        None => is_digits(rest),
+    }
 }
 
 fn is_motly_audio_cache_file(name: &str) -> bool {
@@ -1682,17 +1686,23 @@ mod tests {
         let portable_flag = root.join(PORTABLE_FLAG_NAME);
         let exports_subdir = root.join("exports");
         let wrapped_png = exports_subdir.join("MotlySCL-Wrapped-1734567890-1.png");
+        let wrapped_png_plain = exports_subdir.join("MotlySCL-Wrapped-1734567890.png");
+        let user_date_png = exports_subdir.join("MotlySCL-Wrapped-2026-12-21.png");
+        let bad_dash_png = exports_subdir.join("MotlySCL-Wrapped--.png");
         let foreign_png = exports_subdir.join("my_vacation_photo.png");
         fs::write(&foreign_file, b"keep me").expect("foreign");
         fs::write(&foreign_json_tmp, b"keep foreign json tmp").expect("foreign json tmp");
         fs::write(&portable_flag, b"").expect("portable flag");
         fs::create_dir_all(&exports_subdir).expect("exports");
         fs::write(&wrapped_png, b"wrapped png").expect("wrapped png");
+        fs::write(&wrapped_png_plain, b"wrapped png plain").expect("wrapped png plain");
+        fs::write(&user_date_png, b"user date png").expect("user date png");
+        fs::write(&bad_dash_png, b"bad dash png").expect("bad dash png");
         fs::write(&foreign_png, b"foreign png").expect("foreign png");
 
         let report = purge_all_app_data(&paths);
         assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
-        assert!(report.removed_files >= 18);
+        assert!(report.removed_files >= 19);
 
         assert!(!paths.config_path.exists());
         assert!(!root.join("config.json.tmp.999.0").exists());
@@ -1712,13 +1722,19 @@ mod tests {
             !wrapped_png.exists(),
             "Portable Reset must delete MotlySCL Wrapped PNGs"
         );
+        assert!(
+            !wrapped_png_plain.exists(),
+            "Portable Reset must delete timestamp-only MotlySCL Wrapped PNGs"
+        );
 
-        // Foreign files (including `notes.json.tmp.backup`, foreign cache tmp, foreign export PNG)
-        // & portable marker remain untouched!
+        // Foreign files (including `notes.json.tmp.backup`, foreign cache tmp, user date-named PNG,
+        // malformed dash PNG, foreign export PNG) & portable marker remain untouched!
         assert!(foreign_file.exists());
         assert!(foreign_json_tmp.exists());
         assert!(paths.cache_dir.join("foreign_cache.json.tmp.keep").exists());
         assert!(portable_flag.exists());
+        assert!(user_date_png.exists());
+        assert!(bad_dash_png.exists());
         assert!(foreign_png.exists());
 
         // Windows/macOS Setup reset (including `--data-dir` targeting Installed root) preserves/writes

@@ -51,15 +51,22 @@ impl MotlyApp {
                     }
                     self.auth_busy = false;
                     self.auth_error = None;
+                    let mut should_save = false;
                     if let Some(cid) = client_id {
                         if self.config.client_id.as_deref() != Some(cid.as_str()) {
                             self.config.client_id = Some(cid);
-                            self.save_config();
+                            should_save = true;
                         }
                     }
                     if self.token_pending_persist {
-                        // Token verified: safe to persist now.
+                        // Token verified: invalidate any preserved unreadable credential slots
+                        // from an earlier machine/session so saving does not resurrect old auth.
                         self.token_pending_persist = false;
+                        self.config.unreadable_secrets = false;
+                        self.config.invalidate_secrets_cache();
+                        should_save = true;
+                    }
+                    if should_save {
                         self.save_config();
                     }
                     let welcome = signed_in_toast(self.config.language, &user.username);
@@ -133,6 +140,8 @@ impl MotlyApp {
                         self.token_pending_persist = false;
                         self.config.oauth_token = None;
                         self.config.web_discover_token = None;
+                        self.config.unreadable_secrets = false;
+                        self.config.invalidate_secrets_cache();
                         let _ = crate::platform::secrets::delete_secret_for(
                             self.paths.mode,
                             "oauth_token",
