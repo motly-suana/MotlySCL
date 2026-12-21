@@ -380,6 +380,15 @@ impl ProgressDiskSaver {
         g.quiesced = false;
     }
 
+    #[cfg(test)]
+    fn wait_until_idle(&self) {
+        let (lock, cvar) = &*self.inner;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while g.in_flight || g.pending.is_some() {
+            g = cvar.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
     pub fn schedule(
         &self,
         rt: &tokio::runtime::Handle,
@@ -564,7 +573,7 @@ mod tests {
         // Once explicitly resumed, new writes persist normally again.
         saver.resume_writes();
         saver.schedule(rt.handle(), cfg_path.clone(), b"{}".to_vec(), true);
-        saver.begin_quiesce_and_drain();
+        saver.wait_until_idle();
         assert!(progress_path(&cfg_path).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }

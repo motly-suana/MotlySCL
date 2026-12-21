@@ -288,10 +288,7 @@ fn main() -> Result<(), String> {
         }
     };
 
-    let _installed_app_mutex = if !demo_capture_active
-        && paths.mode == paths::StorageMode::Installed
-        && !paths.custom_override
-    {
+    let _installed_app_mutex = if !demo_capture_active && paths.targets_installed_data_dir() {
         platform::acquire_installed_app_mutex()
     } else {
         None

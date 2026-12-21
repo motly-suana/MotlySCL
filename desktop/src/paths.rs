@@ -146,6 +146,18 @@ impl AppPaths {
         self.mode == StorageMode::Portable
     }
 
+    /// Returns `true` when this process targets the standard per-user Installed data directory
+    /// (either via default Installed mode OR via `--data-dir` / `MOTLY_DATA_DIR` pointing at the
+    /// exact same folder), so Windows holds `Local\MotlySCL_Setup_Running` for Inno `AppMutex`.
+    pub fn targets_installed_data_dir(&self) -> bool {
+        if self.mode == StorageMode::Installed && !self.custom_override {
+            return true;
+        }
+        let installed =
+            resolve_installed_paths(cfg!(target_os = "windows"), cfg!(target_os = "macos"));
+        self.scope_key == installed.scope_key
+    }
+
     pub fn migration_marker_path(&self) -> PathBuf {
         self.data_dir.join(MIGRATION_V2_MARKER)
     }
@@ -300,6 +312,28 @@ fn normalize_slashes_lower(p: &Path) -> String {
     stripped.trim_end_matches('/').to_ascii_lowercase()
 }
 
+#[cfg(not(target_os = "windows"))]
+fn looks_like_windows_path(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    let has_drive = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
+    has_drive || raw.contains('\\')
+}
+
+/// Uses Windows path separators for real filesystem `PathBuf` normalization on actual Windows
+/// hosts or when inspecting synthetic Windows paths (`C:\...`, `\\...`) in cross-platform tests,
+/// while keeping native POSIX `/tmp/...` paths intact when tests pass `is_windows = true` on Unix.
+fn use_windows_path_syntax(raw: &str, is_windows: bool) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = raw;
+        is_windows
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        is_windows && looks_like_windows_path(raw)
+    }
+}
+
 fn is_absolute_for_os(raw: &str, is_windows: bool) -> bool {
     if is_windows {
         let bytes = raw.as_bytes();
@@ -426,19 +460,115 @@ fn lexical_normalize_str(raw: &str, is_windows: bool) -> String {
     }
 }
 
+fn extract_windows_drive_or_unc_prefix(cwd: &str) -> Option<String> {
+    let mut s = cwd.replace('/', "\\");
+    if let Some(rest) = s
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| s.strip_prefix(r"\\?\unc\"))
+    {
+        s = format!(r"\\{rest}");
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        s = rest.to_string();
+    }
+    if let Some(unc_rest) = s.strip_prefix(r"\\") {
+        let mut parts = unc_rest.split('\\').filter(|p| !p.is_empty());
+        if let (Some(server), Some(share)) = (parts.next(), parts.next()) {
+            return Some(format!(r"\\{server}\{share}"));
+        }
+        return None;
+    }
+    let b = s.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        return Some(s[..2].to_string());
+    }
+    None
+}
+
+fn is_windows_root_relative(raw: &str) -> bool {
+    (raw.starts_with('\\') && !raw.starts_with(r"\\"))
+        || (raw.starts_with('/') && !raw.starts_with("//"))
+}
+
+/// Lexically normalizes native POSIX `Path` components without converting through `to_string_lossy`,
+/// preserving arbitrary non-UTF-8 `OsStr` bytes (e.g. `0xFF`) intact.
+#[cfg(unix)]
+fn lexical_normalize_native_unix(path: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let mut is_rooted = false;
+    let mut stack: Vec<&OsStr> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::RootDir => {
+                is_rooted = true;
+                stack.clear();
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if stack.last().is_some_and(|&top| top != OsStr::new("..")) {
+                    stack.pop();
+                } else if !is_rooted {
+                    stack.push(OsStr::new(".."));
+                }
+            }
+            Component::Normal(seg) => stack.push(seg),
+            Component::Prefix(p) => stack.push(p.as_os_str()),
+        }
+    }
+
+    let mut out = PathBuf::new();
+    if is_rooted {
+        out.push(Path::new("/"));
+    }
+    for seg in stack {
+        out.push(seg);
+    }
+    if out.as_os_str().is_empty() {
+        out.push(".");
+    }
+    out
+}
+
 pub fn lexical_normalize_path(path: &Path, is_windows: bool) -> PathBuf {
-    PathBuf::from(lexical_normalize_str(&path.to_string_lossy(), is_windows))
+    let raw = path.to_string_lossy();
+    let win_syntax = use_windows_path_syntax(&raw, is_windows);
+    #[cfg(unix)]
+    if !win_syntax {
+        return lexical_normalize_native_unix(path);
+    }
+    PathBuf::from(lexical_normalize_str(&raw, win_syntax))
 }
 
 /// Resolves relative `--data-dir` / `MOTLY_DATA_DIR` values against `cwd` and lexically
 /// normalizes `.` / `..` components before constructing `AppPaths` or deriving `scope_key`.
+/// Preserves native non-UTF-8 Unix path bytes and honors Windows drive root-relative paths
+/// (`cwd=C:\work`, `\profiles\music` -> `C:\profiles\music`).
 pub fn resolve_effective_data_dir(raw: &Path, cwd: Option<&Path>, is_windows: bool) -> PathBuf {
     let raw_str = raw.to_string_lossy();
-    let combined = if is_absolute_for_os(&raw_str, is_windows) {
+    let win_syntax = use_windows_path_syntax(&raw_str, is_windows)
+        || cwd.is_some_and(|base| use_windows_path_syntax(&base.to_string_lossy(), is_windows));
+    #[cfg(unix)]
+    if !win_syntax {
+        let joined = if raw.is_absolute() {
+            raw.to_path_buf()
+        } else if let Some(base) = cwd {
+            base.join(raw)
+        } else {
+            raw.to_path_buf()
+        };
+        return lexical_normalize_native_unix(&joined);
+    }
+
+    let combined = if is_absolute_for_os(&raw_str, win_syntax) {
         raw_str.into_owned()
+    } else if win_syntax && is_windows_root_relative(&raw_str) {
+        match cwd.and_then(|base| extract_windows_drive_or_unc_prefix(&base.to_string_lossy())) {
+            Some(prefix) => format!("{prefix}{raw_str}"),
+            None => raw_str.into_owned(),
+        }
     } else if let Some(base) = cwd {
         let base_str = base.to_string_lossy();
-        let sep = if is_windows { '\\' } else { '/' };
+        let sep = if win_syntax { '\\' } else { '/' };
         if base_str.ends_with('/') || base_str.ends_with('\\') {
             format!("{base_str}{raw_str}")
         } else {
@@ -447,7 +577,7 @@ pub fn resolve_effective_data_dir(raw: &Path, cwd: Option<&Path>, is_windows: bo
     } else {
         raw_str.into_owned()
     };
-    PathBuf::from(lexical_normalize_str(&combined, is_windows))
+    PathBuf::from(lexical_normalize_str(&combined, win_syntax))
 }
 
 /// Pure, filesystem-independent path normalization for deterministic single-instance scope keys
@@ -461,17 +591,27 @@ pub fn normalize_scope_path(path: &Path, is_windows: bool) -> String {
     }
 }
 
-/// Computes a stable 64-bit FNV-1a hex scope key purely from the normalized effective `data_dir`
-/// (independent of how the profile was selected, so auto-detected Portable and `--data-dir`
-/// pointing to the same folder always share one single-instance lock).
-pub fn compute_scope_key(data_dir: &Path, is_windows: bool) -> String {
-    let norm = normalize_scope_path(data_dir, is_windows);
+fn fnv1a_hex(bytes: &[u8]) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in norm.as_bytes() {
+    for b in bytes {
         hash ^= u64::from(*b);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     format!("{hash:016x}")
+}
+
+/// Computes a stable 64-bit FNV-1a hex scope key purely from the normalized effective `data_dir`
+/// (independent of how the profile was selected, so auto-detected Portable and `--data-dir`
+/// pointing to the same folder always share one single-instance lock).
+pub fn compute_scope_key(data_dir: &Path, is_windows: bool) -> String {
+    #[cfg(unix)]
+    if !is_windows {
+        use std::os::unix::ffi::OsStrExt;
+        let norm = lexical_normalize_native_unix(data_dir);
+        return fnv1a_hex(norm.as_os_str().as_bytes());
+    }
+    let norm = normalize_scope_path(data_dir, is_windows);
+    fnv1a_hex(norm.as_bytes())
 }
 
 /// Verifies that a Portable or custom data directory is a writable directory (not a regular
@@ -586,9 +726,7 @@ pub fn resolve_app_paths_with_cwd(
     // 2. Explicit `--portable` flag always uses `<anchor>/data` (unless anchor is unavailable).
     if overrides.force_portable {
         let Some(anchor_dir) = anchor else {
-            return Err(
-                "Cannot resolve executable directory for --portable mode.".to_string(),
-            );
+            return Err("Cannot resolve executable directory for --portable mode.".to_string());
         };
         return Ok(AppPaths::unified_root(
             StorageMode::Portable,
@@ -1026,7 +1164,12 @@ pub fn show_fatal_startup_error(title: &str, message: &str) {
         let mut m: Vec<u16> = message.encode_utf16().collect();
         m.push(0);
         unsafe {
-            MessageBoxW(std::ptr::null_mut(), m.as_ptr(), t.as_ptr(), MB_OK | MB_ICONERROR);
+            MessageBoxW(
+                std::ptr::null_mut(),
+                m.as_ptr(),
+                t.as_ptr(),
+                MB_OK | MB_ICONERROR,
+            );
         }
     }
 
@@ -1034,7 +1177,14 @@ pub fn show_fatal_startup_error(title: &str, message: &str) {
     {
         // Best-effort GUI notice on Linux desktop environments without extra crate dependencies.
         let _ = std::process::Command::new("zenity")
-            .args(["--error", "--no-markup", "--title", title, "--text", message])
+            .args([
+                "--error",
+                "--no-markup",
+                "--title",
+                title,
+                "--text",
+                message,
+            ])
             .status()
             .or_else(|_| {
                 std::process::Command::new("kdialog")
@@ -1066,7 +1216,8 @@ mod tests {
 
     fn unique_temp_dir(tag: &str) -> PathBuf {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("motly_paths_{tag}_{}_{n}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("motly_paths_{tag}_{}_{n}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp test dir");
         dir
@@ -1121,7 +1272,9 @@ mod tests {
         assert_eq!(ai_anchor, Some(PathBuf::from("/media/usb")));
 
         let mac_anchor = resolve_anchor_dir(
-            Some(Path::new("/Volumes/USB/MotlySCL.app/Contents/MacOS/MotlySCL")),
+            Some(Path::new(
+                "/Volumes/USB/MotlySCL.app/Contents/MacOS/MotlySCL",
+            )),
             None,
             true,
         );
@@ -1189,12 +1342,18 @@ mod tests {
         assert_eq!(paths.mode, StorageMode::Portable);
         assert_eq!(paths.data_dir, usb.join("data"));
         assert_eq!(paths.config_path, usb.join("data").join("config.json"));
-        assert_eq!(paths.audio_cache_dir, usb.join("data").join("cache").join("audio"));
+        assert_eq!(
+            paths.audio_cache_dir,
+            usb.join("data").join("cache").join("audio")
+        );
         assert_eq!(
             paths.library_cache_path,
             usb.join("data").join("cache").join("library_cache.json")
         );
-        assert_eq!(paths.crash_log_path, usb.join("data").join("logs").join("crash.log"));
+        assert_eq!(
+            paths.crash_log_path,
+            usb.join("data").join("logs").join("crash.log")
+        );
         let _ = fs::remove_dir_all(&usb);
 
         // Legacy v1.8 portable layout: config.json directly next to exe without portable.flag/data/.
@@ -1285,6 +1444,52 @@ mod tests {
         assert_eq!(cwd_a.data_dir, PathBuf::from("/work/profile_a/data"));
         assert_eq!(cwd_a.scope_key, abs_a.scope_key);
         assert_ne!(cwd_a.scope_key, cwd_b.scope_key);
+
+        // Windows root-relative path `\profiles\music` from `C:\work\sub` resolves to `C:\profiles\music`.
+        assert_eq!(
+            resolve_effective_data_dir(
+                Path::new(r"\profiles\music"),
+                Some(Path::new(r"C:\work\sub")),
+                true,
+            ),
+            PathBuf::from(r"C:\profiles\music")
+        );
+
+        // `--data-dir` pointing at the exact installed data directory still reports
+        // `targets_installed_data_dir() == true` so Windows holds `AppMutex`.
+        let installed =
+            resolve_installed_paths(cfg!(target_os = "windows"), cfg!(target_os = "macos"));
+        let custom_overlapping = AppPaths::unified_root(
+            StorageMode::Portable,
+            true,
+            installed.data_dir.clone(),
+            cfg!(target_os = "windows"),
+        );
+        assert!(custom_overlapping.targets_installed_data_dir());
+        assert!(!cwd_a.targets_installed_data_dir());
+
+        // Non-UTF-8 Unix path bytes must be preserved verbatim during lexical normalization
+        // and produce distinct single-instance scope keys for distinct raw byte sequences.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let raw_bytes = b"/tmp/motly_\xff/sub/../data";
+            let other_bytes = b"/tmp/motly_\xfe/data";
+            let resolved = resolve_effective_data_dir(
+                Path::new(OsStr::from_bytes(raw_bytes)),
+                Some(Path::new("/home/user")),
+                false,
+            );
+            assert_eq!(resolved.as_os_str().as_bytes(), b"/tmp/motly_\xff/data");
+            assert_eq!(
+                compute_scope_key(Path::new(OsStr::from_bytes(raw_bytes)), false),
+                compute_scope_key(&resolved, false)
+            );
+            assert_ne!(
+                compute_scope_key(&resolved, false),
+                compute_scope_key(Path::new(OsStr::from_bytes(other_bytes)), false)
+            );
+        }
     }
 
     #[test]
@@ -1404,7 +1609,11 @@ mod tests {
         .expect("resolve legacy portable");
         assert!(legacy_paths.legacy_unmarked_portable);
         let legacy_report = purge_all_app_data(&legacy_paths);
-        assert!(legacy_report.errors.is_empty(), "errors: {:?}", legacy_report.errors);
+        assert!(
+            legacy_report.errors.is_empty(),
+            "errors: {:?}",
+            legacy_report.errors
+        );
         assert!(!legacy_usb.join("config.json").exists());
         assert!(legacy_usb.join(PORTABLE_FLAG_NAME).is_file());
         let next_launch = resolve_app_paths_with(
@@ -1453,7 +1662,10 @@ mod tests {
             std::os::unix::fs::symlink(&outside, &sym_paths.logs_dir).expect("symlink logs");
 
             let _ = purge_all_app_data(&sym_paths);
-            assert!(victim.exists(), "purge must never traverse symlinked logs dir");
+            assert!(
+                victim.exists(),
+                "purge must never traverse symlinked logs dir"
+            );
             let _ = fs::remove_dir_all(&sym_root);
             let _ = fs::remove_dir_all(&outside);
 
@@ -1469,8 +1681,11 @@ mod tests {
                 let err_paths =
                     AppPaths::unified_root(StorageMode::Portable, false, err_root.clone(), false);
                 fs::create_dir_all(&err_paths.audio_cache_dir).expect("mkdir audio");
-                fs::set_permissions(&err_paths.audio_cache_dir, fs::Permissions::from_mode(0o000))
-                    .expect("chmod 000");
+                fs::set_permissions(
+                    &err_paths.audio_cache_dir,
+                    fs::Permissions::from_mode(0o000),
+                )
+                .expect("chmod 000");
                 let err_report = purge_all_app_data(&err_paths);
                 assert!(
                     !err_report.errors.is_empty(),

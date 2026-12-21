@@ -135,13 +135,15 @@ impl MotlyApp {
         self.drag_seek_secs = None;
         self.last_media_playing = Some(true);
 
-        if self.config.enable_playback_progress {
+        if self.config.enable_playback_progress && !self.migration_failed_read_only {
             let bytes = {
                 let mut store = self.progress.lock().unwrap_or_else(|e| e.into_inner());
                 store.set_last_session(Some(track.clone()), start_offset_secs);
                 store.serialize_bytes().ok()
             };
             if let Some(bytes) = bytes {
+                self.data_purged_clean = false;
+                self.progress_saver.resume_writes();
                 self.progress_saver
                     .schedule(&self.rt, self.cfg_path.clone(), bytes, false);
             }

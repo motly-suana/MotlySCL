@@ -18,8 +18,21 @@ use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::api::importer::MAX_IMPORTED_PLAYLISTS_BYTES;
 use crate::config::{MAX_LARGE_JSON_BYTES, MAX_SMALL_JSON_BYTES};
 use crate::paths::{AppPaths, StorageMode};
+
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", test)),
+    allow(dead_code)
+)]
+fn sidecar_max_bytes(name: &str) -> u64 {
+    if name == "imported_playlists.json" {
+        MAX_IMPORTED_PLAYLISTS_BYTES
+    } else {
+        MAX_SMALL_JSON_BYTES
+    }
+}
 
 #[cfg_attr(
     not(any(target_os = "windows", target_os = "macos", test)),
@@ -106,7 +119,8 @@ fn read_bounded_bytes(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
     }
     let file = fs::File::open(path)?;
     let mut buf = Vec::with_capacity(meta.len().min(max_bytes) as usize);
-    file.take(max_bytes.saturating_add(1)).read_to_end(&mut buf)?;
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
     if (buf.len() as u64) > max_bytes {
         return Err(std::io::Error::new(
             ErrorKind::InvalidData,
@@ -208,12 +222,13 @@ pub fn migrate_windows_legacy_dirs(
     let mut copied_files = 0usize;
 
     // Step 1: Copy sidecar user files first (`create_new` semantics: never clobber existing,
-    // bounded to MAX_SMALL_JSON_BYTES so oversized corrupt files fail clearly without OOM).
+    // honoring each store's supported size cap so valid imported playlists up to 8 MiB migrate
+    // while oversized corrupt files fail clearly without OOM).
     for name in USER_SIDECARS {
         let src = legacy_cfg_dir.join(name);
         let dst = target.data_dir.join(name);
         if src.is_file() && !dst.exists() {
-            match copy_file_new_atomic(&src, &dst, MAX_SMALL_JSON_BYTES) {
+            match copy_file_new_atomic(&src, &dst, sidecar_max_bytes(name)) {
                 Ok(true) => {
                     copied_files += 1;
                     log_lines.push(format!("copied: {name}"));
@@ -238,7 +253,11 @@ pub fn migrate_windows_legacy_dirs(
     // Step 2: Copy rebuildable `library_cache.json` into `<cache_dir>` and `crash.log` into `<logs_dir>`.
     let legacy_lib_cache = legacy_cfg_dir.join("library_cache.json");
     if legacy_lib_cache.is_file() && !target.library_cache_path.exists() {
-        match copy_file_new_atomic(&legacy_lib_cache, &target.library_cache_path, MAX_LARGE_JSON_BYTES) {
+        match copy_file_new_atomic(
+            &legacy_lib_cache,
+            &target.library_cache_path,
+            MAX_LARGE_JSON_BYTES,
+        ) {
             Ok(true) => {
                 copied_files += 1;
                 log_lines.push("copied: library_cache.json -> cache/".to_string());
@@ -269,7 +288,9 @@ pub fn migrate_windows_legacy_dirs(
                 log_lines.push("copied: config.json (commit point)".to_string());
                 if let Err(err) = scrub_plaintext_credentials_if_unprotected(&legacy_cfg) {
                     scrub_pending = true;
-                    log_lines.push(format!("WARN: legacy plaintext scrub deferred for retry: {err}"));
+                    log_lines.push(format!(
+                        "WARN: legacy plaintext scrub deferred for retry: {err}"
+                    ));
                 }
             }
             Ok(false) => {}
@@ -354,10 +375,7 @@ pub(crate) fn write_new_private_file(path: &Path, bytes: &[u8]) -> std::io::Resu
     if let Some(dir) = parent {
         fs::create_dir_all(dir)?;
     }
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file");
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let clean_name = file_name.strip_prefix('.').unwrap_or(file_name);
 
     let mut staged = None;
@@ -595,7 +613,7 @@ pub(crate) fn migrate_macos_legacy_config(
         let src = legacy_dir.join(sidecar);
         let dst = new_dir.join(sidecar);
         if src.is_file() && !dst.exists() {
-            let bytes = read_bounded_bytes(&src, MAX_SMALL_JSON_BYTES)
+            let bytes = read_bounded_bytes(&src, sidecar_max_bytes(sidecar))
                 .map_err(|e| format!("read legacy {sidecar} failed: {e}"))?;
             if let Err(err) = write_new_private_file(&dst, &bytes) {
                 if err.kind() != ErrorKind::AlreadyExists {
@@ -696,8 +714,16 @@ mod tests {
     #[test]
     fn windows_migration_moves_user_data_audio_cache_and_scrubs_plaintext() {
         let base = temp_root("happy");
-        let legacy_cfg_dir = base.join("roaming").join("MotlySCL").join("MotlySCL").join("config");
-        let legacy_cache_dir = base.join("local").join("MotlySCL").join("MotlySCL").join("cache");
+        let legacy_cfg_dir = base
+            .join("roaming")
+            .join("MotlySCL")
+            .join("MotlySCL")
+            .join("config");
+        let legacy_cache_dir = base
+            .join("local")
+            .join("MotlySCL")
+            .join("MotlySCL")
+            .join("cache");
         let target_root = base.join("local").join("MotlySCL");
 
         fs::create_dir_all(&legacy_cfg_dir).expect("legacy cfg");
@@ -713,9 +739,14 @@ mod tests {
         fs::write(legacy_cfg_dir.join("listening_stats.json"), "{}").expect("stats");
         fs::write(legacy_cfg_dir.join("imported_playlists.json"), "[]").expect("imp");
         fs::write(legacy_cfg_dir.join("library_cache.json"), "{}").expect("lib");
-        fs::write(legacy_cache_dir.join("audio").join("track_9.audio"), b"bytes").expect("audio");
+        fs::write(
+            legacy_cache_dir.join("audio").join("track_9.audio"),
+            b"bytes",
+        )
+        .expect("audio");
 
-        let target = AppPaths::unified_root(StorageMode::Installed, false, target_root.clone(), true);
+        let target =
+            AppPaths::unified_root(StorageMode::Installed, false, target_root.clone(), true);
         let outcome = migrate_windows_legacy_dirs(&legacy_cfg_dir, &legacy_cache_dir, &target);
         assert!(matches!(
             outcome,
@@ -754,7 +785,8 @@ mod tests {
         fs::write(legacy_cfg_dir.join("bookmarks.json"), r#"{"old":true}"#).expect("old bm");
 
         // Case A: target `config.json` already exists -> skip without overwriting.
-        let target_a = AppPaths::unified_root(StorageMode::Installed, false, target_root.clone(), true);
+        let target_a =
+            AppPaths::unified_root(StorageMode::Installed, false, target_root.clone(), true);
         fs::create_dir_all(&target_a.data_dir).expect("mkdir target");
         fs::write(&target_a.config_path, r#"{"volume":0.9}"#).expect("new cfg");
         let out_a = migrate_windows_legacy_dirs(&legacy_cfg_dir, &legacy_cache_dir, &target_a);
@@ -767,7 +799,8 @@ mod tests {
         let target_b_root = base.join("partial_root");
         let target_b = AppPaths::unified_root(StorageMode::Installed, false, target_b_root, true);
         fs::create_dir_all(&target_b.data_dir).expect("mkdir partial");
-        fs::write(target_b.data_dir.join("bookmarks.json"), r#"{"already":1}"#).expect("partial bm");
+        fs::write(target_b.data_dir.join("bookmarks.json"), r#"{"already":1}"#)
+            .expect("partial bm");
         let out_b = migrate_windows_legacy_dirs(&legacy_cfg_dir, &legacy_cache_dir, &target_b);
         assert!(matches!(
             out_b,
@@ -805,7 +838,40 @@ mod tests {
         assert!(matches!(out, MigrationOutcome::Failed { .. }));
         assert!(!target.config_path.exists());
         assert!(!target.migration_marker_path().exists());
-        assert_eq!(fs::metadata(&legacy_cfg).unwrap().len(), oversized_len as u64);
+        assert_eq!(
+            fs::metadata(&legacy_cfg).unwrap().len(),
+            oversized_len as u64
+        );
+
+        // A valid `imported_playlists.json` above 2 MiB (within MAX_IMPORTED_PLAYLISTS_BYTES = 8 MiB)
+        // MUST migrate cleanly instead of failing on the 2 MiB small-JSON cap.
+        let big_pl_base = temp_root("large_imported_playlists");
+        let pl_legacy_cfg = big_pl_base.join("legacy_cfg");
+        let pl_legacy_cache = big_pl_base.join("legacy_cache");
+        let pl_target_root = big_pl_base.join("new_root");
+        fs::create_dir_all(&pl_legacy_cfg).expect("mkdir");
+        fs::write(pl_legacy_cfg.join("config.json"), r#"{"volume":0.6}"#).expect("cfg");
+        let valid_large_len = (MAX_SMALL_JSON_BYTES as usize) + 64 * 1024;
+        let mut pl_bytes = vec![b' '; valid_large_len];
+        pl_bytes[0] = b'[';
+        pl_bytes[valid_large_len - 1] = b']';
+        fs::write(pl_legacy_cfg.join("imported_playlists.json"), &pl_bytes).expect("large pl");
+        let pl_target = AppPaths::unified_root(StorageMode::Installed, false, pl_target_root, true);
+        let pl_out = migrate_windows_legacy_dirs(&pl_legacy_cfg, &pl_legacy_cache, &pl_target);
+        assert!(matches!(
+            pl_out,
+            MigrationOutcome::Migrated {
+                copied_files: 2,
+                moved_audio_cache: false
+            }
+        ));
+        assert_eq!(
+            fs::metadata(pl_target.data_dir.join("imported_playlists.json"))
+                .unwrap()
+                .len(),
+            valid_large_len as u64
+        );
+        let _ = fs::remove_dir_all(&big_pl_base);
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -872,7 +938,10 @@ mod tests {
         assert!(matches!(ok, MigrationOutcome::Migrated { .. }));
         assert!(target.migration_marker_path().is_file());
         assert!(target.config_path.is_file());
-        assert_eq!(fs::read(new_dir.join("secrets.key")).unwrap(), vec![0x33u8; 32]);
+        assert_eq!(
+            fs::read(new_dir.join("secrets.key")).unwrap(),
+            vec![0x33u8; 32]
+        );
         assert!(!fs::read_to_string(&legacy_cfg)
             .unwrap()
             .contains("2-mac-plain"));
