@@ -575,10 +575,7 @@ impl AudioEngine {
             }),
         ));
 
-        let fx = MasterFxHandles {
-            eq_params: eq_params.clone(),
-            ..MasterFxHandles::default()
-        };
+        let fx = MasterFxHandles::with_eq_params(eq_params.clone());
         let engine = Self {
             rt,
             player: Arc::new(Mutex::new(None)),

@@ -127,6 +127,13 @@ impl Default for MasterFxHandles {
 }
 
 impl MasterFxHandles {
+    pub fn with_eq_params(eq_params: Arc<EqParams>) -> Self {
+        Self {
+            eq_params,
+            ..Self::default()
+        }
+    }
+
     /// Returns the highest sample rate among currently alive `<= 2ch` players so pre-allocated
     /// reverb buffers satisfy every live player (including 44.1 kHz <-> 48 kHz crossfades)
     /// without being clobbered by canceled pre-handoff candidates.
