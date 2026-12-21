@@ -2563,7 +2563,7 @@ mod tests {
         let cfg_path = dir.join("config.json");
 
         // 1. Portable save + reload roundtrip preserves token & settings cleanly.
-        let mut cfg = AppConfig {
+        let cfg = AppConfig {
             volume: 0.42,
             language: Language::Vietnamese,
             oauth_token: Some("2-portable-roundtrip-token".to_string()),
