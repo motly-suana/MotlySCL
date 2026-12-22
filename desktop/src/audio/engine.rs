@@ -360,7 +360,9 @@ pub struct AudioEngine {
     device_error: Arc<AtomicBool>,
     device_suspended: Arc<AtomicBool>,
     device_reconnected: Arc<AtomicBool>,
-    watcher_wake: Arc<(Mutex<()>, Condvar)>,
+    /// Sequence-counted condvar wakeup `(Mutex<wake_seq>, Condvar)` so control commands
+    /// and UI restores firing between watcher evaluation and `wait_timeout` are never lost.
+    watcher_wake: Arc<(Mutex<u64>, Condvar)>,
     load_gen: Arc<AtomicU64>,
     load_gen_notify: Arc<tokio::sync::Notify>,
     loading_gen: Arc<AtomicU64>,
@@ -409,11 +411,17 @@ fn drop_sink_detached(
     }
 }
 
+fn notify_watcher_wake(wake: &(Mutex<u64>, Condvar)) {
+    let mut seq = lock_unpoisoned(&wake.0);
+    *seq = seq.wrapping_add(1);
+    wake.1.notify_all();
+}
+
 fn make_sink_fatal_callback(
     tx: &Sender<AudioThreadCmd>,
     err_flag: &Arc<AtomicBool>,
     ready_flag: &Arc<AtomicBool>,
-    wake_thread: &Arc<(Mutex<()>, Condvar)>,
+    wake_thread: &Arc<(Mutex<u64>, Condvar)>,
 ) -> impl Fn() + Send + Sync + Clone + 'static {
     let tx = tx.clone();
     let err_flag = err_flag.clone();
@@ -423,8 +431,7 @@ fn make_sink_fatal_callback(
         err_flag.store(true, Ordering::Release);
         ready_flag.store(false, Ordering::Release);
         let _ = tx.send(AudioThreadCmd::Reconnect);
-        let _g = lock_unpoisoned(&wake_thread.0);
-        wake_thread.1.notify_all();
+        notify_watcher_wake(&wake_thread);
     }
 }
 
@@ -447,7 +454,7 @@ impl AudioEngine {
         let device_error = Arc::new(AtomicBool::new(false));
         let device_suspended = Arc::new(AtomicBool::new(false));
         let device_reconnected = Arc::new(AtomicBool::new(false));
-        let watcher_wake = Arc::new((Mutex::new(()), Condvar::new()));
+        let watcher_wake = Arc::new((Mutex::new(0u64), Condvar::new()));
 
         let (silent_mixer, _silent_out) = rodio::mixer::mixer(
             NonZeroU16::new(2).unwrap(),
@@ -517,8 +524,7 @@ impl AudioEngine {
                                 err_thread.store(false, Ordering::Release);
                                 ready_thread.store(true, Ordering::Release);
                                 reconn_thread.store(true, Ordering::Release);
-                                let _g = lock_unpoisoned(&wake_thread.0);
-                                wake_thread.1.notify_all();
+                                notify_watcher_wake(&wake_thread);
                             }
                             Err(err_msg) => {
                                 ready_thread.store(false, Ordering::Release);
@@ -776,8 +782,7 @@ impl AudioEngine {
     }
 
     fn wake_watcher(&self) {
-        let _g = lock_unpoisoned(&self.watcher_wake.0);
-        self.watcher_wake.1.notify_all();
+        notify_watcher_wake(&self.watcher_wake);
     }
 
     /// Wakes `audio-watcher` immediately when restoring the window from Tray/Minimize so
@@ -823,6 +828,7 @@ impl AudioEngine {
                 let mut default_output_check = Instant::now();
                 let mut active_playing = false;
                 let mut active_sleep_interval = Duration::from_millis(WATCHER_INTERVAL_MS);
+                let mut seen_wake_seq = *lock_unpoisoned(&engine.watcher_wake.0);
                 let mut idle_since: Option<Instant> = None;
                 let mut last_ab_seek = Instant::now() - Duration::from_secs(5);
 
@@ -833,24 +839,40 @@ impl AudioEngine {
 
                     {
                         let guard = lock_unpoisoned(&engine.watcher_wake.0);
-                        if active_playing {
-                            drop(
+                        // Only enter `wait`/`wait_timeout` if no control command or UI restore
+                        // bumped `watcher_wake` while we evaluated state on the prior iteration.
+                        if *guard == seen_wake_seq {
+                            let guard = if active_playing {
                                 engine
                                     .watcher_wake
                                     .1
-                                    .wait_timeout(guard, active_sleep_interval),
-                            );
-                        } else if engine.device_suspended.load(Ordering::Acquire)
-                            && !engine.device_reconnected.load(Ordering::Acquire)
-                            && engine.loading_gen.load(Ordering::Acquire) == 0
-                        {
-                            // Zero-wakeup deep idle sleep once CPAL/WASAPI stream is suspended.
-                            drop(engine.watcher_wake.1.wait(guard));
+                                    .wait_timeout(guard, active_sleep_interval)
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .0
+                            } else if engine.device_suspended.load(Ordering::Acquire)
+                                && !engine.device_reconnected.load(Ordering::Acquire)
+                                && engine.loading_gen.load(Ordering::Acquire) == 0
+                            {
+                                // Zero-wakeup deep idle sleep once CPAL/WASAPI stream is suspended.
+                                engine
+                                    .watcher_wake
+                                    .1
+                                    .wait(guard)
+                                    .unwrap_or_else(|e| e.into_inner())
+                            } else {
+                                engine
+                                    .watcher_wake
+                                    .1
+                                    .wait_timeout(
+                                        guard,
+                                        Duration::from_millis(WATCHER_IDLE_INTERVAL_MS),
+                                    )
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .0
+                            };
+                            seen_wake_seq = *guard;
                         } else {
-                            drop(engine.watcher_wake.1.wait_timeout(
-                                guard,
-                                Duration::from_millis(WATCHER_IDLE_INTERVAL_MS),
-                            ));
+                            seen_wake_seq = *guard;
                         }
                     }
 
@@ -3878,5 +3900,18 @@ mod tests {
             drop(guard);
             let _ = std::fs::remove_file(tmp);
         });
+    }
+
+    #[test]
+    fn watcher_wake_sequence_prevents_lost_wakeups_before_wait() {
+        let wake = (Mutex::new(0u64), Condvar::new());
+        let seen = *lock_unpoisoned(&wake.0);
+        // Control command fires while watcher is computing interval (before locking to wait).
+        notify_watcher_wake(&wake);
+        let current = *lock_unpoisoned(&wake.0);
+        assert_ne!(
+            current, seen,
+            "pending wake sequence must advance so watcher skips sleeping on stale interval"
+        );
     }
 }

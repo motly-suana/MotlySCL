@@ -1213,12 +1213,15 @@ mod tests {
 
     #[test]
     fn passthrough_mode_keeps_zero_ola_buffer_allocations_and_frees_on_return() {
+        let reclaimer = PitchBufferReclaimer::new();
         let params = Arc::new(TimePitchParams::default());
         let sr = 48_000usize;
         let samples = vec![0.15f32; sr * 2 * 2];
-        let mut src = TimePitchSource::new(
+        let mut src = TimePitchSource::with_nudge_and_reclaimer(
             SamplesBuffer::new(nz!(2), nz!(48000), samples),
             params.clone(),
+            None,
+            Some(reclaimer.sender()),
         );
 
         for _ in 0..128 {
@@ -1246,6 +1249,10 @@ mod tests {
         assert_eq!(src.overlap.capacity(), 0);
         assert_eq!(src.in_buf.capacity(), 0);
         assert_eq!(src.out_buf.capacity(), 0);
+        assert!(
+            reclaimer.drain_reclaimed() >= 1,
+            "OLA buffers must be transferred off-thread via PitchBufferReclaimer"
+        );
     }
 
     fn stereo_sine(freq_hz: f32, amp: f32, sr: u32, secs: f32) -> Vec<f32> {
@@ -1354,14 +1361,16 @@ mod tests {
 
     #[test]
     fn automix_nudge_adjusts_tempo_and_returns_cleanly_to_passthrough() {
+        let reclaimer = PitchBufferReclaimer::new();
         let params = Arc::new(TimePitchParams::default());
         let nudge = Arc::new(AtomicU32::new(1.05f32.to_bits()));
         let sr = 48_000u32;
         let samples = stereo_sine(440.0, 0.5, sr, 2.0);
-        let mut src = TimePitchSource::with_nudge(
+        let mut src = TimePitchSource::with_nudge_and_reclaimer(
             SamplesBuffer::new(nz!(2), nz!(48000), samples),
             params,
             Some(nudge.clone()),
+            Some(reclaimer.sender()),
         );
 
         let mut left = Vec::with_capacity(sr as usize);
@@ -1386,6 +1395,10 @@ mod tests {
         );
         assert_eq!(src.raw_hist.capacity(), 0);
         assert_eq!(src.frame_scratch.capacity(), 0);
+        assert!(
+            reclaimer.drain_reclaimed() >= 1,
+            "resampler buffers must be transferred off-thread via PitchBufferReclaimer"
+        );
     }
 
     #[test]
