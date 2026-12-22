@@ -11,6 +11,12 @@
 //! Also nudges the background audio device-management worker slightly above normal so
 //! reconnects stay responsive under heavy CPU load on low-core laptops.
 
+use std::num::NonZero;
+use std::time::Duration;
+
+use rodio::source::SeekError;
+use rodio::Source;
+
 /// Result of attempting to promote the current audio callback thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioPriorityOutcome {
@@ -90,8 +96,14 @@ mod imp {
             if module.is_null() {
                 return None;
             }
-            let set_sym = GetProcAddress(module, b"AvSetMmThreadCharacteristicsW\0".as_ptr())?;
-            let revert_sym = GetProcAddress(module, b"AvRevertMmThreadCharacteristics\0".as_ptr())?;
+            let set_sym = GetProcAddress(
+                module,
+                c"AvSetMmThreadCharacteristicsW".as_ptr().cast::<u8>(),
+            )?;
+            let revert_sym = GetProcAddress(
+                module,
+                c"AvRevertMmThreadCharacteristics".as_ptr().cast::<u8>(),
+            )?;
             Some(AvrtApi {
                 set_characteristics: std::mem::transmute::<
                     unsafe extern "system" fn() -> isize,
@@ -188,9 +200,68 @@ pub fn promote_audio_worker_thread() {
     imp::promote_audio_worker_thread();
 }
 
+/// Thin `rodio::Source` boundary attached directly to `Player::append(...)` so priority
+/// promotion runs strictly on the real-time audio playback callback thread — never on
+/// background AutoMix analysis or pre-append sample skipping on `spawn_blocking`.
+pub struct AudioCallbackPrioritySource<S> {
+    inner: S,
+    promoted: bool,
+}
+
+impl<S> AudioCallbackPrioritySource<S> {
+    pub fn new(inner: S) -> Self {
+        Self {
+            inner,
+            promoted: false,
+        }
+    }
+}
+
+impl<S: Source<Item = f32>> Iterator for AudioCallbackPrioritySource<S> {
+    type Item = f32;
+
+    #[inline]
+    fn next(&mut self) -> Option<f32> {
+        if !self.promoted {
+            self.promoted = true;
+            let _ = promote_audio_callback_thread();
+        }
+        self.inner.next()
+    }
+}
+
+impl<S: Source<Item = f32>> Source for AudioCallbackPrioritySource<S> {
+    #[inline]
+    fn current_span_len(&self) -> Option<usize> {
+        self.inner.current_span_len()
+    }
+
+    #[inline]
+    fn channels(&self) -> NonZero<u16> {
+        self.inner.channels()
+    }
+
+    #[inline]
+    fn sample_rate(&self) -> NonZero<u32> {
+        self.inner.sample_rate()
+    }
+
+    #[inline]
+    fn total_duration(&self) -> Option<Duration> {
+        self.inner.total_duration()
+    }
+
+    #[inline]
+    fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
+        self.inner.try_seek(pos)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rodio::buffer::SamplesBuffer;
+    use rodio::math::nz;
 
     #[test]
     fn promote_audio_threads_is_safe_and_idempotent() {
@@ -210,5 +281,24 @@ mod tests {
         assert_eq!(first, AudioPriorityOutcome::Unchanged);
         #[cfg(target_os = "windows")]
         let _ = first;
+    }
+
+    #[test]
+    fn callback_priority_source_passes_audio_samples_through_unchanged() {
+        let handle = std::thread::spawn(|| {
+            let buf = SamplesBuffer::new(
+                nz!(2),
+                nz!(48_000),
+                vec![0.25_f32, -0.5_f32, 0.75_f32, 0.0_f32],
+            );
+            let src = AudioCallbackPrioritySource::new(buf);
+            assert_eq!(src.channels().get(), 2);
+            assert_eq!(src.sample_rate().get(), 48_000);
+            src.collect::<Vec<f32>>()
+        });
+        assert_eq!(
+            handle.join().expect("source test thread panicked"),
+            vec![0.25_f32, -0.5_f32, 0.75_f32, 0.0_f32]
+        );
     }
 }

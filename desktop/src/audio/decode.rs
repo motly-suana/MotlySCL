@@ -132,7 +132,6 @@ impl<S: Source> Iterator for PanicSafeSource<S> {
     type Item = f32;
 
     fn next(&mut self) -> Option<f32> {
-        let _ = crate::audio::priority::promote_audio_callback_thread();
         let inner = self.inner.as_mut()?;
         match catch_unwind(AssertUnwindSafe(|| inner.next())) {
             Ok(sample) => {
@@ -467,7 +466,9 @@ where
     let fx_src = MasterFxSource::with_gain_control(pitch_src, fx_handles, gain.clone());
     let resampled =
         SincResamplerSource::with_resume_control(fx_src, output_sample_rate, Some(gain.clone()));
-    player.append(resampled);
+    player.append(crate::audio::priority::AudioCallbackPrioritySource::new(
+        resampled,
+    ));
     ManagedPlayer { player, gain }
 }
 

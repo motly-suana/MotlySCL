@@ -77,15 +77,19 @@ pub fn rank_output_configs_stereo_first(
 
 /// Formats an actionable error message when Linux audio output cannot be opened.
 #[cfg(any(target_os = "linux", test))]
-pub fn format_linux_no_output_error(server: SoundServerState, has_server_hint: bool) -> String {
-    if server.pipewire && !has_server_hint {
+pub fn format_linux_no_output_error(
+    server: SoundServerState,
+    has_pipewire_hint: bool,
+    has_pulse_hint: bool,
+) -> String {
+    if server.pipewire && !has_pipewire_hint {
         "PipeWire is running, but no ALSA PipeWire bridge was found. Install 'pipewire-alsa' \
          (e.g. 'sudo pacman -S pipewire-alsa' on Arch/CachyOS or 'sudo apt install pipewire-alsa' \
          on Debian/Ubuntu) and restart MotlySCL."
             .to_string()
     } else if server.pipewire {
         "PipeWire audio output is temporarily unavailable; waiting to reconnect.".to_string()
-    } else if server.pulse && !has_server_hint {
+    } else if server.pulse && !has_pulse_hint {
         "PulseAudio is running, but no ALSA PulseAudio bridge was found. Install 'alsa-plugins' / \
          'pulseaudio-alsa' and restart MotlySCL."
             .to_string()
@@ -615,12 +619,15 @@ where
     }
 
     let ranked = rank_linux_auto_devices(&descriptors, server);
-    let has_server_hint = descriptors.iter().any(|d| {
-        matches!(
-            classify_linux_device(&d.driver_id, &d.name, &d.extended_lower),
-            LinuxDeviceClass::PipeWireServer | LinuxDeviceClass::PulseServer
-        )
+    let has_pipewire_hint = descriptors.iter().any(|d| {
+        classify_linux_device(&d.driver_id, &d.name, &d.extended_lower)
+            == LinuxDeviceClass::PipeWireServer
     });
+    let has_pulse_hint = descriptors.iter().any(|d| {
+        classify_linux_device(&d.driver_id, &d.name, &d.extended_lower)
+            == LinuxDeviceClass::PulseServer
+    });
+    let has_server_hint = has_pipewire_hint || has_pulse_hint;
     let has_default_hint = descriptors
         .iter()
         .any(|d| d.driver_id.trim().eq_ignore_ascii_case("default"));
@@ -643,7 +650,11 @@ where
         }
     }
 
-    Err(format_linux_no_output_error(server, has_server_hint))
+    Err(format_linux_no_output_error(
+        server,
+        has_pipewire_hint,
+        has_pulse_hint,
+    ))
 }
 
 /// Opens the preferred output device or falls back cleanly without bypassing active Linux sound servers.
@@ -959,12 +970,15 @@ mod tests {
 
     #[test]
     fn linux_no_output_error_guides_pipewire_alsa_installation_when_bridge_missing() {
+        // Even if a stale Pulse ALSA hint exists, PipeWire without a PipeWire ALSA bridge
+        // still guides users to install `pipewire-alsa`.
         let missing_pw_alsa = format_linux_no_output_error(
             SoundServerState {
                 pipewire: true,
                 pulse: false,
             },
             false,
+            true,
         );
         assert!(missing_pw_alsa.contains("pipewire-alsa"));
         assert!(missing_pw_alsa.contains("pacman"));
@@ -974,6 +988,7 @@ mod tests {
                 pipewire: true,
                 pulse: true,
             },
+            true,
             true,
         );
         assert!(!pw_busy.contains("pipewire-alsa"));
@@ -985,10 +1000,11 @@ mod tests {
                 pulse: true,
             },
             false,
+            false,
         );
         assert!(missing_pulse_alsa.contains("pulseaudio-alsa"));
 
-        let bare_alsa = format_linux_no_output_error(SoundServerState::default(), false);
+        let bare_alsa = format_linux_no_output_error(SoundServerState::default(), false, false);
         assert!(bare_alsa.contains("No usable audio output device"));
     }
 }

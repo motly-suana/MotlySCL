@@ -1195,6 +1195,10 @@ impl AudioEngine {
         self.build_player_from_file_with_params(path, start_paused, initial_seek_secs, vol, None)
     }
 
+    pub fn has_device_error(&self) -> bool {
+        self.device_error.load(Ordering::Acquire)
+    }
+
     pub fn set_output_device(&self, device_name: Option<String>) {
         self.cancel_transitions(false);
         let _ = self
