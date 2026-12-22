@@ -259,12 +259,13 @@ impl ArtworkCache {
         }
     }
 
-    /// Drops the `320×320` Now Playing hero texture and its `32×32` ambient cover seed when
-    /// the Now Playing sheet closes. Returns `true` if a resident hero/ambient resource was freed.
+    /// Drops the `320×320` Now Playing hero texture and the shared single-slot `32×32`
+    /// ambient cover seed (used exclusively by Now Playing's Living Light shader) when the
+    /// Now Playing sheet closes. Returns `true` if a resident hero/ambient resource was freed.
     pub fn release_hero(&mut self) -> bool {
         let had_hero = self.hero.take().is_some();
         let had_ambient = self.active_ambient.take().is_some();
-        if had_hero || had_ambient || self.hero_inflight.is_some() {
+        if had_hero || self.hero_inflight.is_some() {
             self.hero_gen.fetch_add(1, Ordering::AcqRel);
             self.hero_inflight = None;
         }

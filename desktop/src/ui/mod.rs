@@ -214,6 +214,20 @@ fn evict_non_imported_playlist_tracks(
     cleared_playlists
 }
 
+/// Returns `true` when an async `PlaylistTracksLoaded` response should populate
+/// `self.playlists` in RAM (the playlist is still open on the Playlists tab, or it is a
+/// locally imported playlist). Late responses after closing a playlist or leaving the
+/// Playlists tab must not re-populate evicted library track buffers.
+pub(super) fn should_cache_loaded_library_playlist(
+    active_tab: NavTab,
+    selected_playlist_id: Option<u64>,
+    imported_playlists: &[Playlist],
+    playlist_id: u64,
+) -> bool {
+    (active_tab == NavTab::Playlists && selected_playlist_id == Some(playlist_id))
+        || imported_playlists.iter().any(|ip| ip.id == playlist_id)
+}
+
 pub(super) struct PendingLikeToggle {
     pub req_gen: u64,
     pub in_flight_target: bool,
@@ -1181,9 +1195,13 @@ impl MotlyApp {
             self.clear_feed_state();
             freed_heavy = true;
         }
-        if plan.clear_search && (!self.search_results.is_empty() || !self.search_users.is_empty()) {
+        if plan.clear_search {
+            let had_results = !self.search_results.is_empty() || !self.search_users.is_empty();
+            // Always bump `search_gen` & clear `search_busy` so an in-flight first-page
+            // search response cannot populate `search_results` or keep the spinner running
+            // after leaving the Search tab.
             self.clear_search_state();
-            freed_heavy = true;
+            freed_heavy |= had_results;
         }
         if plan.clear_playlist_tracks {
             self.selected_playlist_id = None;
@@ -5002,7 +5020,7 @@ mod tests {
 
         // Keeping playlist 10 clears only Remote B while preserving Remote A and Imported.
         assert_eq!(
-            evict_non_imported_playlist_tracks(&mut playlists, &[imported.clone()], Some(10)),
+            evict_non_imported_playlist_tracks(&mut playlists, std::slice::from_ref(&imported), Some(10)),
             1
         );
         assert_eq!(playlists[0].tracks.len(), 2);
@@ -5012,11 +5030,38 @@ mod tests {
 
         // Closing playlist (`None`) clears remaining remote tracks while keeping Imported intact.
         assert_eq!(
-            evict_non_imported_playlist_tracks(&mut playlists, &[imported], None),
+            evict_non_imported_playlist_tracks(&mut playlists, std::slice::from_ref(&imported), None),
             1
         );
         assert!(playlists[0].tracks.is_empty());
         assert_eq!(playlists[0].tracks.capacity(), 0);
         assert_eq!(playlists[2].tracks.len(), 2);
+
+        // Late PlaylistTracksLoaded responses are retained only while that playlist stays open
+        // on the Playlists tab (or when it is an imported playlist).
+        assert!(should_cache_loaded_library_playlist(
+            NavTab::Playlists,
+            Some(10),
+            std::slice::from_ref(&imported),
+            10,
+        ));
+        assert!(!should_cache_loaded_library_playlist(
+            NavTab::Playlists,
+            None,
+            std::slice::from_ref(&imported),
+            10,
+        ));
+        assert!(!should_cache_loaded_library_playlist(
+            NavTab::Likes,
+            Some(10),
+            std::slice::from_ref(&imported),
+            10,
+        ));
+        assert!(should_cache_loaded_library_playlist(
+            NavTab::Likes,
+            None,
+            std::slice::from_ref(&imported),
+            imported.id,
+        ));
     }
 }

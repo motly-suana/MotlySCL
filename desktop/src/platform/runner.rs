@@ -1219,6 +1219,10 @@ impl MotlyRunner {
         let is_minimized = win.is_minimized() == Some(true);
         let dims: [u32; 2] = phys_size.into();
         if gl_ready && !gpu_occluded && dims[0] > 0 && dims[1] > 0 && !is_minimized {
+            // Capture frame start BEFORE tessellation/swap so blocking VSync swaps on 60 Hz
+            // displays never miss the next refresh (16.67ms >= 16ms -> stays at full 60 FPS),
+            // while high-refresh displays (144-240 Hz, 4-7ms swaps) still wait until 16ms/33ms.
+            let frame_start = Instant::now();
             st.gl_state.ensure_surface_size(phys_size);
             let glass_frame_id = if crate::ui::glass_gl::should_use_shader() {
                 Some(crate::ui::glass_gl::begin_frame())
@@ -1262,7 +1266,7 @@ impl MotlyRunner {
                 && !is_minimized
                 && st.app.wants_smooth_lyrics_pacing()
             {
-                st.last_smooth_lyrics_paint = Some(Instant::now());
+                st.last_smooth_lyrics_paint = Some(frame_start);
             } else {
                 st.last_smooth_lyrics_paint = None;
             }
@@ -2128,14 +2132,23 @@ mod tests {
 
         let t0 = Instant::now();
         assert_eq!(smooth_lyrics_next_due(None, true, t0), t0);
+        // High-refresh display (e.g. 144 Hz, ~7ms swap): next frame waits until t0 + 16ms.
+        let after_fast_swap = t0 + Duration::from_millis(7);
         assert_eq!(
-            smooth_lyrics_next_due(Some(t0), true, t0 + Duration::from_millis(5)),
+            smooth_lyrics_next_due(Some(t0), true, after_fast_swap),
             t0 + Duration::from_millis(16)
         );
+        assert!(after_fast_swap < smooth_lyrics_next_due(Some(t0), true, after_fast_swap));
+        // Blocking 60 Hz VSync swap (~16.7ms since frame_start): next frame is due immediately
+        // so focused 60 Hz displays never drop to 30 FPS.
+        let after_60hz_swap = t0 + Duration::from_millis(17);
+        assert!(after_60hz_swap >= smooth_lyrics_next_due(Some(t0), true, after_60hz_swap));
+        // Unfocused stays capped to <= 30 FPS (33ms) even after a 60 Hz swap.
         assert_eq!(
-            smooth_lyrics_next_due(Some(t0), false, t0 + Duration::from_millis(5)),
+            smooth_lyrics_next_due(Some(t0), false, after_60hz_swap),
             t0 + Duration::from_millis(33)
         );
+        assert!(after_60hz_swap < smooth_lyrics_next_due(Some(t0), false, after_60hz_swap));
     }
 
     #[test]

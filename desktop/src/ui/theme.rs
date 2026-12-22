@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use egui::{
@@ -16,6 +16,7 @@ use crate::config::{AccentMode, ThemePreset};
 static ACTIVE_THEME: AtomicU8 = AtomicU8::new(0);
 static BACKDROP_EFFECTS_ENABLED: AtomicBool = AtomicBool::new(true);
 static FORCE_DARK_SURFACE: AtomicBool = AtomicBool::new(false);
+static FONT_ATLAS_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 pub fn set_active_theme(preset: ThemePreset) {
     ACTIVE_THEME.store(preset.as_u8(), Ordering::Relaxed);
@@ -602,11 +603,16 @@ fn force_apply_system_fonts(
 ) {
     let key = (script_mask, include_ui_symbols, prefer_cn);
     let key_id = egui::Id::new("motly_applied_font_key");
-    ctx.set_fonts(build_font_definitions(
-        script_mask,
-        include_ui_symbols,
-        prefer_cn,
-    ));
+    let mut defs = build_font_definitions(script_mask, include_ui_symbols, prefer_cn);
+    // `egui::Context::set_fonts` skips rebuilding `Fonts` (and its grown `TextureAtlas`)
+    // whenever `current_fonts.definitions() == &new_defs`. Inserting a tiny monotonic
+    // unused family tag forces a real `FontsImpl` replacement at zero glyph/font cost.
+    let epoch = FONT_ATLAS_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
+    defs.families.insert(
+        FontFamily::Name(Arc::from(format!("__motly_atlas_epoch_{epoch}"))),
+        Vec::new(),
+    );
+    ctx.set_fonts(defs);
     ctx.data_mut(|d| d.insert_temp(key_id, key));
     crate::ui::display_text::clear_wrapped_text_cache(ctx);
 }
@@ -1071,6 +1077,47 @@ mod tests {
             LIVE_FONT_ATLAS_RECLAIM_BYTES
         ));
         assert!(should_reclaim_live_font_atlas(8 * 1024 * 1024));
+    }
+
+    #[test]
+    fn reclaim_bloated_font_atlas_replaces_same_key_definitions_and_shrinks_atlas() {
+        let ctx = egui::Context::default();
+        let raw_4k = || egui::RawInput {
+            max_texture_side: Some(4096),
+            ..Default::default()
+        };
+
+        // Install base fonts with key (0, true, false), then rasterize large glyphs until
+        // the 4096px-wide atlas reaches >= 4 MiB (4096x256 RGBA8).
+        apply_system_fonts(&ctx, 0, true, false);
+        let sample = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+        let _ = ctx.run(raw_4k(), |ctx| {
+            ctx.fonts_mut(|fonts| {
+                for pt in [84.0_f32, 112.0, 144.0] {
+                    let _ = fonts.layout_no_wrap(sample.to_string(), bold(pt), Color32::WHITE);
+                }
+            });
+        });
+
+        let grown_bytes = font_atlas_bytes(&ctx);
+        assert!(
+            grown_bytes >= LIVE_FONT_ATLAS_RECLAIM_BYTES,
+            "expected grown atlas >= 4 MiB, got {grown_bytes}"
+        );
+
+        // Reclaiming with the EXACT SAME (loaded_mask=0, include_ui_symbols=true, prefer_cn=false)
+        // must bypass egui's `FontDefinitions ==` no-op and shrink the atlas on the next pass.
+        assert!(reclaim_bloated_font_atlas_if_needed(&ctx, 0, false));
+        let _ = ctx.run(raw_4k(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.label("ok");
+            });
+        });
+        let reclaimed_bytes = font_atlas_bytes(&ctx);
+        assert!(
+            reclaimed_bytes < grown_bytes && reclaimed_bytes < LIVE_FONT_ATLAS_RECLAIM_BYTES,
+            "expected atlas to shrink below 4 MiB after reclaim, got {reclaimed_bytes} (was {grown_bytes})"
+        );
     }
 
     #[test]
