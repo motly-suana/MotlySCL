@@ -59,15 +59,21 @@ pub fn detect_version_flags(raw: &str) -> u16 {
     {
         flags |= VER_LIVE;
     }
-    if ["acoustic", "stripped", "piano ver"]
+    if ["acoustic", "stripped", "piano ver", "piano version"]
         .iter()
         .any(|k| contains_word_phrase(&lower, k))
     {
         flags |= VER_ACOUSTIC;
     }
-    if ["sped up", "speed up", "nightcore", "fast ver"]
-        .iter()
-        .any(|k| contains_word_phrase(&lower, k))
+    if [
+        "sped up",
+        "speed up",
+        "nightcore",
+        "fast ver",
+        "fast version",
+    ]
+    .iter()
+    .any(|k| contains_word_phrase(&lower, k))
     {
         flags |= VER_SPED_UP;
     }
@@ -403,5 +409,7 @@ mod tests {
         assert_ne!(detect_version_flags("Alive (Live)"), 0);
         assert_ne!(detect_version_flags("Hello [Piano Cover]"), 0);
         assert_ne!(detect_version_flags("Song (VIP Flip)"), 0);
+        assert_ne!(detect_version_flags("Song (Piano Version)"), 0);
+        assert_ne!(detect_version_flags("Song (Fast Version)"), 0);
     }
 }

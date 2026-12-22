@@ -7,7 +7,7 @@
 //! path traversal (`..` / `%2e`), non-443 ports, query/fragment injection, and
 //! loopback / private / link-local / single-label internal hosts to prevent SSRF.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use url::{Host, Url};
 
@@ -183,16 +183,19 @@ pub fn validate_lyricsplus_mirror_url(raw: &str) -> Result<String, String> {
     }
 }
 
-/// Performs a bounded pre-connect DNS check verifying that every resolved IP for a validated
-/// LyricsPlus mirror host is globally routable (blocking custom domains pointing at loopback,
-/// RFC1918, link-local, CGNAT, or ULA targets).
-pub(crate) async fn verify_mirror_resolves_public(base_url: &str) -> Result<(), String> {
+/// Resolves a custom LyricsPlus mirror host once, verifies every returned IP is globally
+/// routable (blocking loopback, RFC1918, link-local, CGNAT, and ULA), and builds a transient
+/// zero-idle-pool HTTPS-only no-redirect client pinned directly to those validated addresses
+/// via `resolve_to_addrs` (eliminating DNS-rebinding TOCTOU while reusing the singleton TLS config).
+pub(crate) async fn resolve_and_pin_custom_mirror(
+    base_url: &str,
+) -> Result<reqwest::Client, String> {
     let parsed = Url::parse(base_url).map_err(|_| "Invalid mirror URL".to_string())?;
     let host = parsed
         .host_str()
         .ok_or_else(|| "Mirror URL missing host".to_string())?;
     let port = parsed.port().unwrap_or(443);
-    let addrs = tokio::time::timeout(
+    let resolved = tokio::time::timeout(
         std::time::Duration::from_secs(2),
         tokio::net::lookup_host((host, port)),
     )
@@ -200,9 +203,8 @@ pub(crate) async fn verify_mirror_resolves_public(base_url: &str) -> Result<(), 
     .map_err(|_| "Mirror DNS lookup timed out".to_string())?
     .map_err(|_| "Mirror DNS lookup failed".to_string())?;
 
-    let mut count = 0usize;
-    for addr in addrs {
-        count += 1;
+    let mut addrs: Vec<SocketAddr> = Vec::with_capacity(8);
+    for addr in resolved {
         let forbidden = match addr.ip() {
             IpAddr::V4(ip) => is_forbidden_ipv4(ip),
             IpAddr::V6(ip) => is_forbidden_ipv6(ip),
@@ -210,11 +212,22 @@ pub(crate) async fn verify_mirror_resolves_public(base_url: &str) -> Result<(), 
         if forbidden {
             return Err("Mirror host resolved to a local or private IP address".to_string());
         }
+        if addrs.len() < 8 {
+            addrs.push(addr);
+        }
     }
-    if count == 0 {
+    if addrs.is_empty() {
         return Err("Mirror host did not resolve to any address".to_string());
     }
-    Ok(())
+
+    reqwest::Client::builder()
+        .https_only(true)
+        .use_preconfigured_tls(crate::api::shared_rustls_client_config().clone())
+        .redirect(reqwest::redirect::Policy::none())
+        .pool_max_idle_per_host(0)
+        .resolve_to_addrs(host, &addrs)
+        .build()
+        .map_err(|_| "Failed to build pinned mirror client".to_string())
 }
 
 #[cfg(test)]
