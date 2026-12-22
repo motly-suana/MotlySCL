@@ -60,23 +60,27 @@ fn pick_better(a: Option<ScoredLyrics>, b: Option<ScoredLyrics>) -> Option<Score
     }
 }
 
-async fn race_default_lrclib_and_netease(
-    http: &Client,
+struct LookupCtx<'a> {
     track_id: u64,
-    pairs: &[(String, String)],
-    raw_title: &str,
+    pairs: &'a [(String, String)],
+    raw_title: &'a str,
     target_ver_flags: u16,
     duration_secs: f64,
     duration_param: u64,
+}
+
+async fn race_default_lrclib_and_netease(
+    http: &Client,
+    ctx: &LookupCtx<'_>,
 ) -> (Option<ScoredLyrics>, Option<TrackLyrics>) {
     let lrclib_fut = try_lrclib(
         http,
-        track_id,
-        pairs,
-        raw_title,
-        target_ver_flags,
-        duration_secs,
-        duration_param,
+        ctx.track_id,
+        ctx.pairs,
+        ctx.raw_title,
+        ctx.target_ver_flags,
+        ctx.duration_secs,
+        ctx.duration_param,
     );
     tokio::pin!(lrclib_fut);
 
@@ -95,19 +99,38 @@ async fn race_default_lrclib_and_netease(
         let ne_synced = if lrc_synced.is_some() {
             tokio::time::timeout(
                 WORD_UPGRADE_GRACE,
-                try_netease(http, track_id, pairs, target_ver_flags, duration_secs),
+                try_netease(
+                    http,
+                    ctx.track_id,
+                    ctx.pairs,
+                    ctx.target_ver_flags,
+                    ctx.duration_secs,
+                ),
             )
             .await
             .ok()
             .flatten()
         } else {
-            try_netease(http, track_id, pairs, target_ver_flags, duration_secs).await
+            try_netease(
+                http,
+                ctx.track_id,
+                ctx.pairs,
+                ctx.target_ver_flags,
+                ctx.duration_secs,
+            )
+            .await
         };
         return (pick_better(lrc_synced, ne_synced), lrc_plain);
     }
 
     // LRCLIB took >350ms -> hedge NetEase concurrently!
-    let netease_fut = try_netease(http, track_id, pairs, target_ver_flags, duration_secs);
+    let netease_fut = try_netease(
+        http,
+        ctx.track_id,
+        ctx.pairs,
+        ctx.target_ver_flags,
+        ctx.duration_secs,
+    );
     tokio::pin!(netease_fut);
 
     tokio::select! {
@@ -127,10 +150,9 @@ async fn race_default_lrclib_and_netease(
                 return (ne_synced, None);
             }
             let (lrc_synced, lrc_plain) =
-                match tokio::time::timeout(WORD_UPGRADE_GRACE, &mut lrclib_fut).await {
-                    Ok(res) => res,
-                    Err(_) => (None, None),
-                };
+                tokio::time::timeout(WORD_UPGRADE_GRACE, &mut lrclib_fut)
+                    .await
+                    .unwrap_or_default();
             (pick_better(lrc_synced, ne_synced), lrc_plain)
         }
     }
@@ -138,21 +160,16 @@ async fn race_default_lrclib_and_netease(
 
 async fn race_with_opt_in_lyricsplus(
     http: &Client,
-    track_id: u64,
-    pairs: &[(String, String)],
-    raw_title: &str,
-    target_ver_flags: u16,
-    duration_secs: f64,
-    duration_param: u64,
+    ctx: &LookupCtx<'_>,
     mirror_override: Option<&str>,
 ) -> (Option<ScoredLyrics>, Option<TrackLyrics>) {
     let lp_fut = try_lyricsplus(
         http,
-        track_id,
-        pairs,
-        target_ver_flags,
-        duration_secs,
-        duration_param,
+        ctx.track_id,
+        ctx.pairs,
+        ctx.target_ver_flags,
+        ctx.duration_secs,
+        ctx.duration_param,
         mirror_override,
     );
     tokio::pin!(lp_fut);
@@ -167,29 +184,12 @@ async fn race_with_opt_in_lyricsplus(
             return (lp_res, None);
         }
         // LyricsPlus missed or returned weak match -> run default LRCLIB + NetEase race.
-        let (def_synced, lrc_plain) = race_default_lrclib_and_netease(
-            http,
-            track_id,
-            pairs,
-            raw_title,
-            target_ver_flags,
-            duration_secs,
-            duration_param,
-        )
-        .await;
+        let (def_synced, lrc_plain) = race_default_lrclib_and_netease(http, ctx).await;
         return (pick_better(lp_res, def_synced), lrc_plain);
     }
 
     // LyricsPlus took >350ms -> hedge LRCLIB + NetEase alongside the still-running LyricsPlus.
-    let fallback_fut = race_default_lrclib_and_netease(
-        http,
-        track_id,
-        pairs,
-        raw_title,
-        target_ver_flags,
-        duration_secs,
-        duration_param,
-    );
+    let fallback_fut = race_default_lrclib_and_netease(http, ctx);
     tokio::pin!(fallback_fut);
 
     tokio::select! {
@@ -198,10 +198,9 @@ async fn race_with_opt_in_lyricsplus(
                 return (lp_res, None);
             }
             let (def_synced, lrc_plain) =
-                match tokio::time::timeout(WORD_UPGRADE_GRACE, &mut fallback_fut).await {
-                    Ok(res) => res,
-                    Err(_) => (None, None),
-                };
+                tokio::time::timeout(WORD_UPGRADE_GRACE, &mut fallback_fut)
+                    .await
+                    .unwrap_or_default();
             (pick_better(lp_res, def_synced), lrc_plain)
         }
         (def_synced, lrc_plain) = &mut fallback_fut => {
@@ -256,31 +255,25 @@ pub async fn fetch_lyrics_for_track_with_options(
     } else {
         180
     };
+    let lookup_ctx = LookupCtx {
+        track_id,
+        pairs: &pairs,
+        raw_title: title,
+        target_ver_flags,
+        duration_secs,
+        duration_param,
+    };
 
     // Step 1-2: Smart Staggered Hedged Race across synced/word-timed providers.
     let (best_synced, lrclib_plain) = if opts.enable_lyricsplus {
         race_with_opt_in_lyricsplus(
             no_redirect_http,
-            track_id,
-            &pairs,
-            title,
-            target_ver_flags,
-            duration_secs,
-            duration_param,
+            &lookup_ctx,
             opts.lyricsplus_mirror.as_deref(),
         )
         .await
     } else {
-        race_default_lrclib_and_netease(
-            no_redirect_http,
-            track_id,
-            &pairs,
-            title,
-            target_ver_flags,
-            duration_secs,
-            duration_param,
-        )
-        .await
+        race_default_lrclib_and_netease(no_redirect_http, &lookup_ctx).await
     };
 
     let resolved: Option<TrackLyrics> = if let Some(best) = best_synced {
