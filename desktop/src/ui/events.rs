@@ -1249,6 +1249,9 @@ impl MotlyApp {
                         self.lyrics_cache_tracks = tracks;
                     }
                 }
+                AppEvent::AudioOutputError(error) => {
+                    self.show_toast(ctx, ToastKind::Error, error);
+                }
                 AppEvent::AudioEnded => {
                     self.play_next(true);
                 }

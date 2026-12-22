@@ -132,6 +132,7 @@ impl<S: Source> Iterator for PanicSafeSource<S> {
     type Item = f32;
 
     fn next(&mut self) -> Option<f32> {
+        let _ = crate::audio::priority::promote_audio_callback_thread();
         let inner = self.inner.as_mut()?;
         match catch_unwind(AssertUnwindSafe(|| inner.next())) {
             Ok(sample) => {
