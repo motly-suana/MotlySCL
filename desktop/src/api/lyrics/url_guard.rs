@@ -187,47 +187,74 @@ pub fn validate_lyricsplus_mirror_url(raw: &str) -> Result<String, String> {
 /// routable (blocking loopback, RFC1918, link-local, CGNAT, and ULA), and builds a transient
 /// zero-idle-pool HTTPS-only no-redirect client pinned directly to those validated addresses
 /// via `resolve_to_addrs` (eliminating DNS-rebinding TOCTOU while reusing the singleton TLS config).
+///
+/// Handles literal public IPv4/IPv6 hosts directly (avoiding bracketed IPv6 `lookup_host`
+/// failures) without issuing redundant DNS queries.
 pub(crate) async fn resolve_and_pin_custom_mirror(
     base_url: &str,
 ) -> Result<reqwest::Client, String> {
     let parsed = Url::parse(base_url).map_err(|_| "Invalid mirror URL".to_string())?;
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| "Mirror URL missing host".to_string())?;
     let port = parsed.port().unwrap_or(443);
-    let resolved = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        tokio::net::lookup_host((host, port)),
-    )
-    .await
-    .map_err(|_| "Mirror DNS lookup timed out".to_string())?
-    .map_err(|_| "Mirror DNS lookup failed".to_string())?;
 
-    let mut addrs: Vec<SocketAddr> = Vec::with_capacity(8);
-    for addr in resolved {
-        let forbidden = match addr.ip() {
-            IpAddr::V4(ip) => is_forbidden_ipv4(ip),
-            IpAddr::V6(ip) => is_forbidden_ipv6(ip),
-        };
-        if forbidden {
-            return Err("Mirror host resolved to a local or private IP address".to_string());
-        }
-        if addrs.len() < 8 {
-            addrs.push(addr);
-        }
-    }
-    if addrs.is_empty() {
-        return Err("Mirror host did not resolve to any address".to_string());
-    }
-
-    reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .https_only(true)
         .use_preconfigured_tls(crate::api::shared_rustls_client_config().clone())
         .redirect(reqwest::redirect::Policy::none())
-        .pool_max_idle_per_host(0)
-        .resolve_to_addrs(host, &addrs)
-        .build()
-        .map_err(|_| "Failed to build pinned mirror client".to_string())
+        .pool_max_idle_per_host(0);
+
+    match parsed.host() {
+        Some(Host::Ipv4(ip)) => {
+            if is_forbidden_ipv4(ip) {
+                return Err("Mirror IP is local or private".to_string());
+            }
+            builder
+                .build()
+                .map_err(|_| "Failed to build mirror client".to_string())
+        }
+        Some(Host::Ipv6(ip)) => {
+            if is_forbidden_ipv6(ip) {
+                return Err("Mirror IP is local or private".to_string());
+            }
+            builder
+                .build()
+                .map_err(|_| "Failed to build mirror client".to_string())
+        }
+        Some(Host::Domain(domain)) => {
+            if is_forbidden_domain(domain) {
+                return Err("Mirror host is not a public domain".to_string());
+            }
+            let lookup_key = domain.trim_matches(['[', ']']);
+            let resolved = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                tokio::net::lookup_host((lookup_key, port)),
+            )
+            .await
+            .map_err(|_| "Mirror DNS lookup timed out".to_string())?
+            .map_err(|_| "Mirror DNS lookup failed".to_string())?;
+
+            let mut addrs: Vec<SocketAddr> = Vec::with_capacity(8);
+            for addr in resolved {
+                let forbidden = match addr.ip() {
+                    IpAddr::V4(ip) => is_forbidden_ipv4(ip),
+                    IpAddr::V6(ip) => is_forbidden_ipv6(ip),
+                };
+                if forbidden {
+                    return Err("Mirror host resolved to a local or private IP address".to_string());
+                }
+                if addrs.len() < 8 {
+                    addrs.push(addr);
+                }
+            }
+            if addrs.is_empty() {
+                return Err("Mirror host did not resolve to any address".to_string());
+            }
+            builder
+                .resolve_to_addrs(domain, &addrs)
+                .build()
+                .map_err(|_| "Failed to build pinned mirror client".to_string())
+        }
+        None => Err("Mirror URL missing host".to_string()),
+    }
 }
 
 #[cfg(test)]
@@ -288,5 +315,20 @@ mod tests {
                 "expected rejection for: {bad}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn resolve_and_pin_handles_public_ipv6_literal_and_blocks_private_ipv6() {
+        assert!(
+            resolve_and_pin_custom_mirror("https://[2606:4700:4700::1111]")
+                .await
+                .is_ok()
+        );
+        assert!(resolve_and_pin_custom_mirror("https://[::1]")
+            .await
+            .is_err());
+        assert!(resolve_and_pin_custom_mirror("https://127.0.0.1")
+            .await
+            .is_err());
     }
 }

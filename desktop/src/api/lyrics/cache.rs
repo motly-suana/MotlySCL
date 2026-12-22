@@ -50,6 +50,8 @@ struct LyricsCacheEnvelope {
     cached_at_secs: u64,
     used_lyricsplus: bool,
     #[serde(default)]
+    lyricsplus_mirror: Option<String>,
+    #[serde(default)]
     lyrics: Option<TrackLyrics>,
 }
 
@@ -58,6 +60,8 @@ struct LyricsCacheEnvelopeRef<'a> {
     v: u8,
     cached_at_secs: u64,
     used_lyricsplus: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lyricsplus_mirror: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     lyrics: Option<&'a TrackLyrics>,
 }
@@ -107,7 +111,18 @@ fn cache_file_path(
     cache_dir.join(format!("track_{track_id}_{sig:016x}.json"))
 }
 
+/// Verifies that neither `dir` nor its immediate parent (`cache/`) is a symbolic link
+/// so no cache read, write, or deletion can traverse through a replaced symlinked parent.
+fn parent_is_symlink(dir: &Path) -> bool {
+    dir.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .is_some_and(|p| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()))
+}
+
 fn is_real_non_symlink_dir(dir: &Path) -> bool {
+    if parent_is_symlink(dir) {
+        return false;
+    }
     match fs::symlink_metadata(dir) {
         Ok(m) => !m.file_type().is_symlink() && m.is_dir(),
         Err(_) => false,
@@ -132,9 +147,12 @@ fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
 
 /// Reads a cached lyrics entry from disk (0 B resident RAM cache).
 ///
-/// Upgrades automatically when the user newly enables LyricsPlus and the cached entry
-/// was previously fetched without LyricsPlus at lower than word-level precision (or was
-/// a negative miss).
+/// Upgrades automatically when:
+/// - the user newly enables LyricsPlus and the cached entry was fetched without LyricsPlus
+///   at lower than word-level precision (or was a negative miss), OR
+/// - the user changed their configured LyricsPlus mirror (`active_mirror`) so results/misses
+///   from an old mirror do not shadow the newly configured replacement mirror.
+#[allow(clippy::too_many_arguments)]
 pub fn lookup_cached_lyrics(
     cache_dir: &Path,
     track_id: u64,
@@ -142,6 +160,7 @@ pub fn lookup_cached_lyrics(
     artist: &str,
     duration_secs: f64,
     enable_lyricsplus: bool,
+    active_mirror: Option<&str>,
     bypass_negative_cache: bool,
 ) -> CacheLookup {
     if !is_real_non_symlink_dir(cache_dir) {
@@ -158,6 +177,8 @@ pub fn lookup_cached_lyrics(
         return CacheLookup::Miss;
     }
 
+    let mirror_changed = enable_lyricsplus && env.lyricsplus_mirror.as_deref() != active_mirror;
+
     match env.lyrics {
         Some(mut lyrics) => {
             if lyrics.track_id != track_id {
@@ -167,13 +188,15 @@ pub fn lookup_cached_lyrics(
                 lyrics.precision = super::parsers::detect_word_precision(&lyrics.synced);
             }
             // If user opted into LyricsPlus after a line/plain cache hit from default sources,
-            // allow a fresh lookup once so they can benefit from word/syllable sync.
-            if enable_lyricsplus
-                && !env.used_lyricsplus
-                && lyrics.precision < SyncPrecision::Word
-                && !lyrics.instrumental
-            {
-                return CacheLookup::Miss;
+            // or switched to a different LyricsPlus mirror, allow a fresh lookup once.
+            if enable_lyricsplus && !lyrics.instrumental {
+                let needs_upgrade = !env.used_lyricsplus && lyrics.precision < SyncPrecision::Word;
+                let from_old_mirror = mirror_changed
+                    && (lyrics.source.as_deref() == Some("LyricsPlus")
+                        || lyrics.precision < SyncPrecision::Word);
+                if needs_upgrade || from_old_mirror {
+                    return CacheLookup::Miss;
+                }
             }
             CacheLookup::Hit(lyrics)
         }
@@ -181,7 +204,7 @@ pub fn lookup_cached_lyrics(
             if bypass_negative_cache {
                 return CacheLookup::Miss;
             }
-            if enable_lyricsplus && !env.used_lyricsplus {
+            if enable_lyricsplus && (!env.used_lyricsplus || mirror_changed) {
                 return CacheLookup::Miss;
             }
             let age = now_epoch_secs().saturating_sub(env.cached_at_secs);
@@ -194,8 +217,8 @@ pub fn lookup_cached_lyrics(
     }
 }
 
-/// Persists a fetched lyrics result (or negative miss) to disk with non-blocking `0o600`
-/// atomic write and LRU eviction, fenced by `write_epoch`.
+/// Persists a fetched lyrics result (or confirmed negative miss) to disk with non-blocking
+/// `0o600` atomic write and LRU eviction, fenced by `write_epoch`.
 #[allow(clippy::too_many_arguments)]
 pub fn save_cached_lyrics(
     cache_dir: &Path,
@@ -204,6 +227,7 @@ pub fn save_cached_lyrics(
     artist: &str,
     duration_secs: f64,
     used_lyricsplus: bool,
+    lyricsplus_mirror: Option<&str>,
     lyrics: Option<&TrackLyrics>,
     write_epoch: Option<(&AtomicU64, u64)>,
 ) {
@@ -217,16 +241,14 @@ pub fn save_cached_lyrics(
         }
     }
 
-    // Refuse symlinked cache_dir (or symlinked parent cache_dir).
+    // Refuse symlinked parent (`cache/`) or symlinked leaf (`lyrics_cache/`).
+    if parent_is_symlink(cache_dir) {
+        return;
+    }
     match fs::symlink_metadata(cache_dir) {
         Ok(m) if m.file_type().is_symlink() || !m.is_dir() => return,
         Ok(_) => {}
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            if let Some(parent) = cache_dir.parent() {
-                if fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_symlink()) {
-                    return;
-                }
-            }
             if fs::create_dir_all(cache_dir).is_err() {
                 return;
             }
@@ -238,6 +260,7 @@ pub fn save_cached_lyrics(
         v: CACHE_SCHEMA_VERSION,
         cached_at_secs: now_epoch_secs(),
         used_lyricsplus,
+        lyricsplus_mirror,
         lyrics,
     };
     let Ok(bytes) = serde_json::to_vec(&env) else {
@@ -330,12 +353,20 @@ pub fn lyrics_cache_stats(cache_dir: &Path) -> (u64, usize) {
     (total_bytes, count)
 }
 
-/// Clears only allowlisted MotlySCL lyrics cache files inside `cache_dir` (refuses symlinks).
+/// Clears only allowlisted MotlySCL lyrics cache files inside `cache_dir` (refuses symlinks
+/// on both `cache_dir` and its parent, and reports incomplete deletion honestly).
 pub fn clear_lyrics_cache_dir(cache_dir: &Path, epoch: &AtomicU64) -> Result<usize, String> {
     let _guard = lyrics_cache_io_lock()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     epoch.fetch_add(1, Ordering::SeqCst);
+
+    if parent_is_symlink(cache_dir) {
+        return Err(format!(
+            "Refusing to clear lyrics cache beneath symlinked parent '{}'",
+            cache_dir.display()
+        ));
+    }
 
     match fs::symlink_metadata(cache_dir) {
         Ok(m) if m.file_type().is_symlink() => {
@@ -353,7 +384,16 @@ pub fn clear_lyrics_cache_dir(cache_dir: &Path, epoch: &AtomicU64) -> Result<usi
     let entries =
         fs::read_dir(cache_dir).map_err(|e| format!("Failed to read lyrics cache: {e}"))?;
     let mut removed = 0usize;
-    for entry in entries.flatten() {
+    let mut first_err: Option<String> = None;
+
+    for entry_res in entries {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(e) => {
+                first_err.get_or_insert_with(|| format!("Failed to enumerate lyrics cache: {e}"));
+                continue;
+            }
+        };
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
@@ -361,13 +401,29 @@ pub fn clear_lyrics_cache_dir(cache_dir: &Path, epoch: &AtomicU64) -> Result<usi
         if !is_motly_lyrics_cache_file(name) {
             continue;
         }
-        if let Ok(meta) = fs::symlink_metadata(&path) {
-            if !meta.file_type().is_symlink() && meta.is_file() && fs::remove_file(&path).is_ok() {
-                removed += 1;
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {}
+            Ok(_) => match fs::remove_file(&path) {
+                Ok(()) => removed += 1,
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => {
+                    first_err.get_or_insert_with(|| {
+                        format!("Failed to remove lyrics cache file '{name}': {e}")
+                    });
+                }
+            },
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => {
+                first_err.get_or_insert_with(|| {
+                    format!("Failed to inspect lyrics cache file '{name}': {e}")
+                });
             }
         }
     }
     let _ = fs::remove_dir(cache_dir);
+    if let Some(err) = first_err {
+        return Err(err);
+    }
     Ok(removed)
 }
 
@@ -415,12 +471,13 @@ mod tests {
             "Ca sĩ",
             180.0,
             false,
+            None,
             Some(&sample),
             Some((&epoch, 1)),
         );
 
         // Default mode hits immediately
-        match lookup_cached_lyrics(&dir, 99, "Xin chào", "Ca sĩ", 180.0, false, false) {
+        match lookup_cached_lyrics(&dir, 99, "Xin chào", "Ca sĩ", 180.0, false, None, false) {
             CacheLookup::Hit(got) => {
                 assert_eq!(got.track_id, 99);
                 assert_eq!(got.synced.len(), 1);
@@ -430,18 +487,70 @@ mod tests {
 
         // Turning ON LyricsPlus allows upgrading a Line-only default cache hit
         assert!(matches!(
-            lookup_cached_lyrics(&dir, 99, "Xin chào", "Ca sĩ", 180.0, true, false),
+            lookup_cached_lyrics(
+                &dir,
+                99,
+                "Xin chào",
+                "Ca sĩ",
+                180.0,
+                true,
+                Some("https://lyricsplus.binimum.org"),
+                false
+            ),
             CacheLookup::Miss
         ));
 
-        // Negative cache hit is honored unless bypassed by explicit Retry
+        // Switching LyricsPlus mirror A -> B invalidates both positive LyricsPlus hits and negative misses
+        let mut lp_sample = sample.clone();
+        lp_sample.source = Some("LyricsPlus".to_string());
+        lp_sample.precision = SyncPrecision::Syllable;
+        save_cached_lyrics(
+            &dir,
+            99,
+            "Xin chào",
+            "Ca sĩ",
+            180.0,
+            true,
+            Some("https://mirror-a.example"),
+            Some(&lp_sample),
+            Some((&epoch, 1)),
+        );
+        assert!(matches!(
+            lookup_cached_lyrics(
+                &dir,
+                99,
+                "Xin chào",
+                "Ca sĩ",
+                180.0,
+                true,
+                Some("https://mirror-a.example"),
+                false
+            ),
+            CacheLookup::Hit(_)
+        ));
+        assert!(matches!(
+            lookup_cached_lyrics(
+                &dir,
+                99,
+                "Xin chào",
+                "Ca sĩ",
+                180.0,
+                true,
+                Some("https://mirror-b.example"),
+                false
+            ),
+            CacheLookup::Miss
+        ));
+
+        // Negative cache hit is honored unless bypassed by explicit Retry or mirror switch
         save_cached_lyrics(
             &dir,
             100,
             "Beat Instrumental",
             "Producer",
             150.0,
-            false,
+            true,
+            Some("https://mirror-a.example"),
             None,
             Some((&epoch, 1)),
         );
@@ -452,7 +561,8 @@ mod tests {
                 "Beat Instrumental",
                 "Producer",
                 150.0,
-                false,
+                true,
+                Some("https://mirror-a.example"),
                 false
             ),
             CacheLookup::NegativeHit
@@ -464,7 +574,21 @@ mod tests {
                 "Beat Instrumental",
                 "Producer",
                 150.0,
-                false,
+                true,
+                Some("https://mirror-b.example"),
+                false
+            ),
+            CacheLookup::Miss
+        ));
+        assert!(matches!(
+            lookup_cached_lyrics(
+                &dir,
+                100,
+                "Beat Instrumental",
+                "Producer",
+                150.0,
+                true,
+                Some("https://mirror-a.example"),
                 true
             ),
             CacheLookup::Miss
@@ -479,11 +603,12 @@ mod tests {
             "Artist",
             200.0,
             false,
+            None,
             Some(&sample),
             Some((&epoch, 1)),
         );
         assert!(matches!(
-            lookup_cached_lyrics(&dir, 101, "Stale", "Artist", 200.0, false, false),
+            lookup_cached_lyrics(&dir, 101, "Stale", "Artist", 200.0, false, None, false),
             CacheLookup::Miss
         ));
 
@@ -492,6 +617,25 @@ mod tests {
         let removed = clear_lyrics_cache_dir(&dir, &epoch).expect("clear cache");
         assert_eq!(removed, 2);
         assert_eq!(lyrics_cache_stats(&dir), (0, 0));
+
+        #[cfg(unix)]
+        {
+            let real_parent = temp_cache_dir("parent_real");
+            let real_leaf = real_parent.join("lyrics_cache");
+            fs::create_dir_all(&real_leaf).expect("mkdir real leaf");
+            let victim = real_leaf.join("track_77_0000000000000000.json");
+            fs::write(&victim, b"{}").expect("victim");
+
+            let holder = temp_cache_dir("parent_sym_holder");
+            let sym_parent = holder.join("cache_link");
+            std::os::unix::fs::symlink(&real_parent, &sym_parent).expect("symlink parent");
+            let through_sym = sym_parent.join("lyrics_cache");
+
+            assert!(clear_lyrics_cache_dir(&through_sym, &epoch).is_err());
+            assert!(victim.exists(), "must not delete through symlinked parent");
+            let _ = fs::remove_dir_all(&holder);
+            let _ = fs::remove_dir_all(&real_parent);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -508,6 +652,7 @@ mod tests {
                 "Artist",
                 180.0,
                 false,
+                None,
                 None,
                 Some((&epoch, 1)),
             );

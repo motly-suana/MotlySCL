@@ -162,22 +162,80 @@ fn breakers_lock() -> &'static Mutex<[ProviderBreaker; PROVIDER_COUNT]> {
     BREAKERS.get_or_init(|| Mutex::new([ProviderBreaker::new(); PROVIDER_COUNT]))
 }
 
-pub fn can_attempt(id: LyricsProviderId) -> bool {
-    let mut guard = breakers_lock().lock().unwrap_or_else(|e| e.into_inner());
-    guard[id as usize].can_attempt(Instant::now())
+/// RAII token for a single provider HTTP attempt.
+///
+/// If an in-flight `HalfOpen` probe is cancelled/dropped (e.g. by staggered hedging,
+/// outer lookup timeout, or a track switch) before settling, `Drop` automatically calls
+/// `record_neutral` so `probe_in_flight` can never deadlock the provider.
+pub struct ProbeGuard {
+    provider: LyricsProviderId,
+    settled: bool,
 }
 
-pub fn record_success(id: LyricsProviderId) {
+impl ProbeGuard {
+    pub fn mark_success(mut self) {
+        self.settled = true;
+        record_success(self.provider);
+    }
+
+    pub fn mark_neutral(mut self) {
+        self.settled = true;
+        record_neutral(self.provider);
+    }
+
+    pub fn mark_transient_failure(mut self, retry_after: Option<Duration>) {
+        self.settled = true;
+        record_transient_failure(self.provider, retry_after);
+    }
+}
+
+impl Drop for ProbeGuard {
+    fn drop(&mut self) {
+        if !self.settled {
+            record_neutral(self.provider);
+        }
+    }
+}
+
+/// Attempts to acquire permission to query `id`, returning a cancellation-safe [`ProbeGuard`].
+pub fn try_acquire(id: LyricsProviderId) -> Option<ProbeGuard> {
+    let mut guard = breakers_lock().lock().unwrap_or_else(|e| e.into_inner());
+    if guard[id as usize].can_attempt(Instant::now()) {
+        Some(ProbeGuard {
+            provider: id,
+            settled: false,
+        })
+    } else {
+        None
+    }
+}
+
+/// Non-mutating check whether `id` is currently blocked by an active `Open` cooldown or
+/// an already-in-flight `HalfOpen` probe.
+pub fn is_blocked(id: LyricsProviderId) -> bool {
+    let guard = breakers_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let slot = &guard[id as usize];
+    let now = Instant::now();
+    match slot.state {
+        CircuitState::Closed => false,
+        CircuitState::Open => slot
+            .opened_at
+            .is_none_or(|opened| now.saturating_duration_since(opened) < slot.cooldown),
+        CircuitState::HalfOpen => slot.probe_in_flight,
+    }
+}
+
+fn record_success(id: LyricsProviderId) {
     let mut guard = breakers_lock().lock().unwrap_or_else(|e| e.into_inner());
     guard[id as usize].record_success();
 }
 
-pub fn record_neutral(id: LyricsProviderId) {
+fn record_neutral(id: LyricsProviderId) {
     let mut guard = breakers_lock().lock().unwrap_or_else(|e| e.into_inner());
     guard[id as usize].record_neutral();
 }
 
-pub fn record_transient_failure(id: LyricsProviderId, retry_after: Option<Duration>) {
+fn record_transient_failure(id: LyricsProviderId, retry_after: Option<Duration>) {
     let mut guard = breakers_lock().lock().unwrap_or_else(|e| e.into_inner());
     guard[id as usize].record_transient_failure(Instant::now(), retry_after);
 }
@@ -259,5 +317,29 @@ mod tests {
         b.record_transient_failure(t0 + Duration::from_secs(2), None);
         assert!(!b.can_attempt(t0 + Duration::from_secs(400)));
         assert!(b.can_attempt(t0 + Duration::from_secs(901)));
+    }
+
+    #[test]
+    fn dropped_probe_guard_releases_half_open_slot_on_cancellation() {
+        let id = LyricsProviderId::LyricsOvh;
+        reset_provider(id);
+        {
+            let mut guard = breakers_lock().lock().unwrap_or_else(|e| e.into_inner());
+            let slot = &mut guard[id as usize];
+            slot.state = CircuitState::Open;
+            slot.opened_at = Some(Instant::now() - BREAKER_COOLDOWN - Duration::from_secs(1));
+        }
+
+        // First acquire enters HalfOpen (`probe_in_flight = true`), blocking concurrent attempts.
+        let probe = try_acquire(id).expect("first HalfOpen probe must be acquired");
+        assert!(try_acquire(id).is_none());
+
+        // Simulating future cancellation by dropping `probe` without settling releases the slot.
+        drop(probe);
+        assert!(
+            try_acquire(id).is_some(),
+            "provider must not stay deadlocked after a cancelled HalfOpen probe"
+        );
+        reset_provider(id);
     }
 }

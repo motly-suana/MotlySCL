@@ -216,7 +216,21 @@ fn advance_smooth_clock(
         };
     }
 
-    let frame_dt = (now - p.last_frame_time).clamp(0.0, 0.10);
+    // After a deliberate sparse sleep (e.g. Karaoke-OFF waiting for the next lyric boundary),
+    // re-anchor cleanly onto the fresh audio snapshot rather than capping advancement to 100ms
+    // and leaving the newly entered lyric line inactive.
+    let raw_dt = (now - p.last_frame_time).max(0.0);
+    if snap_changed && raw_dt > 0.15 {
+        return SmoothLyricsClock {
+            track_id,
+            visual_pos: snap_pos.max(p.visual_pos),
+            last_frame_time: now,
+            last_snap_pos: snap_pos,
+            last_snap_time: now,
+        };
+    }
+
+    let frame_dt = raw_dt.min(0.10);
     let extrap_dt = (now - anchor_time).clamp(0.0, 1.5);
     let target = anchor_pos + extrap_dt * rate;
 
@@ -979,6 +993,27 @@ pub fn render_lyrics_column(
     action
 }
 
+/// Returns a guaranteed finite end timestamp for any lyric line (including background rows
+/// whose upstream omitted `duration`), preventing untimed background vocals from staying
+/// active or holding 60fps pacing indefinitely.
+fn finite_line_end_secs(line: &LyricLine) -> f64 {
+    if let Some(end) = line.end_secs.filter(|&e| e.is_finite() && e > line.time_secs + 0.05) {
+        return end;
+    }
+    if let Some(last_w) = line.words.last() {
+        let w_end = last_w.time_secs + last_w.duration_secs;
+        if w_end.is_finite() && w_end > line.time_secs + 0.05 {
+            return w_end;
+        }
+    }
+    let natural = if line.is_background {
+        (line.text.chars().count() as f64 * 0.13).clamp(1.8, 5.0)
+    } else {
+        (line.text.chars().count() as f64 * 0.13).clamp(2.8, 7.5)
+    };
+    line.time_secs + natural
+}
+
 /// Detects an active instrumental intro or mid-song interlude (`>= 5.0s`) and returns
 /// `(upcoming_line_idx, progress_0_to_1)` for subtle 3-dot breathing indicator rendering.
 fn active_interlude_progress(
@@ -997,26 +1032,35 @@ fn active_interlude_progress(
         }
         return None;
     };
-    let next = lines.get(idx + 1)?;
-    let cur = &lines[idx];
-    let cur_end = cur.end_secs.unwrap_or_else(|| {
-        let natural = (cur.text.chars().count() as f64 * 0.13).clamp(2.8, 7.5);
-        cur.time_secs + natural
-    });
-    let gap = next.time_secs - cur_end;
+
+    // Compute the latest vocal completion time across the active lead row and any
+    // accompanying background rows overlapping it, then locate the next future vocal row.
+    let mut cur_end = finite_line_end_secs(&lines[idx]);
+    let mut next_future_idx: Option<usize> = None;
+    for (j, cand) in lines.iter().enumerate().skip(idx + 1) {
+        if cand.time_secs <= cur_end + 0.25 {
+            cur_end = cur_end.max(finite_line_end_secs(cand));
+        } else {
+            next_future_idx = Some(j);
+            break;
+        }
+    }
+    let next_idx = next_future_idx?;
+    let next_start = lines[next_idx].time_secs;
+    let gap = next_start - cur_end;
     if gap >= INTERLUDE_MIN_GAP_SECS
         && effective_pos >= cur_end + 0.35
-        && effective_pos < next.time_secs - 0.25
+        && effective_pos < next_start - 0.25
     {
         let frac =
             ((effective_pos - cur_end - 0.35) / (gap - 0.60).max(0.5)).clamp(0.0, 1.0) as f32;
-        return Some((idx + 1, frac));
+        return Some((next_idx, frac));
     }
     None
 }
 
 /// Computes exact wall-clock seconds until the next lyric boundary (line entry or background
-/// vocal transition) so Karaoke-OFF playback wakes only when needed (~0.3 Hz instead of 60 Hz).
+/// vocal transition) so Karaoke-OFF playback wakes only when needed.
 fn next_lyric_wake_secs(lines: &[LyricLine], effective_pos: f64, speed: f32) -> Option<f64> {
     let rate = f64::from(speed.clamp(0.5, 2.0));
     let mut soonest = f64::INFINITY;
@@ -1027,11 +1071,9 @@ fn next_lyric_wake_secs(lines: &[LyricLine], effective_pos: f64, speed: f32) -> 
             break;
         }
         if line.is_background {
-            if let Some(end) = line.end_secs {
-                let exit_at = end + 0.20;
-                if exit_at > effective_pos + 0.01 {
-                    soonest = soonest.min(exit_at - effective_pos);
-                }
+            let exit_at = finite_line_end_secs(line) + 0.20;
+            if exit_at > effective_pos + 0.01 {
+                soonest = soonest.min(exit_at - effective_pos);
             }
         }
     }
@@ -1094,7 +1136,11 @@ fn render_synced_depth_lyrics(
                 .iter()
                 .rposition(|l| l.time_secs <= effective_pos + 0.14)
         });
-    let interlude = active_interlude_progress(&lyr.synced, active_idx, effective_pos);
+    let interlude = if props.karaoke_enabled {
+        active_interlude_progress(&lyr.synced, active_idx, effective_pos)
+    } else {
+        None
+    };
 
     let avail_w = (rect.width() - 12.0).max(120.0);
     let text_max_w = (avail_w - ROW_PAD_X * 2.0).max(80.0);
@@ -1227,7 +1273,7 @@ fn render_synced_depth_lyrics(
 
             let bg_window_active = line.is_background
                 && effective_pos + 0.14 >= line.time_secs
-                && line.end_secs.is_none_or(|end| effective_pos <= end + 0.20);
+                && effective_pos <= finite_line_end_secs(line) + 0.20;
             let is_active = active_idx == Some(i) || bg_window_active;
             // Slot-indexed ID (independent of track_id) caps AnimationManager entries to O(lines)
             // instead of growing unboundedly across tracks over long sessions.
@@ -1444,9 +1490,9 @@ fn render_synced_depth_lyrics(
         && lyr.synced.iter().any(|l| {
             l.is_background
                 && effective_pos + 0.14 >= l.time_secs
-                && l.end_secs.is_none_or(|e| effective_pos <= e + 0.05)
+                && effective_pos <= finite_line_end_secs(l) + 0.05
         });
-    let interlude_active = props.is_playing && interlude.is_some();
+    let interlude_active = props.is_playing && karaoke_on && interlude.is_some();
     let needs_smooth = scroll_animating
         || row_animating
         || karaoke_sweep_active
@@ -1765,5 +1811,31 @@ mod tests {
         let wake_2x = next_lyric_wake_secs(&lines, 18.0, 2.0).unwrap();
         assert!((wake_1x - 3.86).abs() < 0.05);
         assert!((wake_2x - 1.93).abs() < 0.05);
+
+        // Interlude still fires when an expired background row sits between two verses
+        let with_bg = vec![
+            lines[0].clone(),
+            LyricLine {
+                time_secs: 11.0,
+                end_secs: None, // untimed background row must still expire finitely
+                text: "(Ooh)".into(),
+                words: Vec::new(),
+                is_background: true,
+                singer: Some(1),
+            },
+            lines[1].clone(),
+        ];
+        assert!(finite_line_end_secs(&with_bg[1]) < 15.0);
+        let mid_bg =
+            active_interlude_progress(&with_bg, Some(0), 17.5).expect("interlude past bg");
+        assert_eq!(mid_bg.0, 2);
+
+        // Smooth clock re-anchors cleanly onto fresh snapshot after a scheduled sparse sleep
+        let c0 = advance_smooth_clock(None, 7, 9.56, 100.0, true, 1.0);
+        let c1 = advance_smooth_clock(Some(c0), 7, 9.86, 100.30, true, 1.0);
+        assert!(
+            (c1.visual_pos - 9.86).abs() < 1e-6,
+            "sparse wake after 0.30s sleep must re-anchor instead of lagging at 9.67s"
+        );
     }
 }

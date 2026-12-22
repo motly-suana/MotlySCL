@@ -282,6 +282,13 @@ fn token_jaccard(a: &str, b: &str) -> f64 {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct CandidateScore {
+    pub total: f64,
+    pub text_score: f64,
+    pub dur_diff: Option<f64>,
+}
+
 /// Scores a lyrics search candidate against the playing track by duration closeness,
 /// normalized title/artist overlap, version-keyword affinity, and sync precision.
 #[allow(clippy::too_many_arguments)]
@@ -293,7 +300,7 @@ pub fn score_lyrics_candidate(
     cand_artist: &str,
     cand_dur_secs: Option<f64>,
     precision: SyncPrecision,
-) -> (f64, Option<f64>) {
+) -> CandidateScore {
     let mut best_text_score = 0.0_f64;
     let cand_title_clean = strip_soundcloud_noise(cand_title);
     let cand_artist_clean = strip_soundcloud_noise(cand_artist);
@@ -331,10 +338,11 @@ pub fn score_lyrics_candidate(
         SyncPrecision::Line => 0.0,
         SyncPrecision::Plain => -20.0,
     };
-    (
-        best_text_score + dur_score - ver_penalty + precision_bonus,
+    CandidateScore {
+        total: best_text_score + dur_score - ver_penalty + precision_bonus,
+        text_score: best_text_score,
         dur_diff,
-    )
+    }
 }
 
 #[cfg(test)]
@@ -381,7 +389,7 @@ mod tests {
             "Reupload Channel",
         );
         let ver = detect_version_flags("Sơn Tùng M-TP - Lạc Trôi (Official Audio)");
-        let (studio_score, _) = score_lyrics_candidate(
+        let studio = score_lyrics_candidate(
             &pairs,
             ver,
             233.0,
@@ -390,7 +398,7 @@ mod tests {
             Some(233.5),
             SyncPrecision::Line,
         );
-        let (wrong_live_score, _) = score_lyrics_candidate(
+        let wrong_live = score_lyrics_candidate(
             &pairs,
             ver,
             233.0,
@@ -399,7 +407,19 @@ mod tests {
             Some(260.0),
             SyncPrecision::Word,
         );
-        assert!(studio_score > wrong_live_score + 80.0);
+        assert!(studio.total > wrong_live.total + 80.0);
+        assert!(studio.text_score > 90.0);
+
+        let unrelated = score_lyrics_candidate(
+            &pairs,
+            ver,
+            233.0,
+            "Completely Different Song",
+            "Unknown Person",
+            Some(233.0),
+            SyncPrecision::Syllable,
+        );
+        assert!(unrelated.text_score < 1.0);
     }
 
     #[test]

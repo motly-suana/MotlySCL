@@ -1781,6 +1781,14 @@ impl MotlyApp {
         });
     }
 
+    fn reload_lyrics_for_source_change(&mut self, ctx: &egui::Context) {
+        reset_provider(LyricsProviderId::LyricsPlus);
+        self.reset_lyrics_state();
+        quiesce_and_drain_lyrics_cache_writes(&self.lyrics_cache_epoch);
+        lyrics_view::clear_lyrics_cache(ctx);
+        self.ensure_visible_lyrics_loaded();
+    }
+
     pub(super) fn trigger_lyrics_cache_stats_refresh(&mut self) {
         self.lyrics_cache_stats_gen = self.lyrics_cache_stats_gen.wrapping_add(1);
         let gen = self.lyrics_cache_stats_gen;
@@ -3392,10 +3400,7 @@ impl NativeApp for MotlyApp {
             self.show_toast(ctx, ToastKind::Info, msg);
         }
         if st.lyrics_source_changed {
-            reset_provider(LyricsProviderId::LyricsPlus);
-            self.reset_lyrics_state();
-            lyrics_view::clear_lyrics_cache(ctx);
-            self.ensure_visible_lyrics_loaded();
+            self.reload_lyrics_for_source_change(ctx);
         }
         if st.save_lyricsplus_mirror {
             let trimmed = self.lyricsplus_mirror_input.trim();
@@ -3403,10 +3408,7 @@ impl NativeApp for MotlyApp {
                 self.config.lyricsplus_mirror = None;
                 self.lyricsplus_mirror_input.clear();
                 self.save_config();
-                reset_provider(LyricsProviderId::LyricsPlus);
-                self.reset_lyrics_state();
-                lyrics_view::clear_lyrics_cache(ctx);
-                self.ensure_visible_lyrics_loaded();
+                self.reload_lyrics_for_source_change(ctx);
                 let msg = tr(self.config.language).lyricsplus_mirror_saved_toast;
                 self.show_toast(ctx, ToastKind::Success, msg);
             } else {
@@ -3415,10 +3417,7 @@ impl NativeApp for MotlyApp {
                         self.config.lyricsplus_mirror = Some(clean.clone());
                         self.lyricsplus_mirror_input = clean;
                         self.save_config();
-                        reset_provider(LyricsProviderId::LyricsPlus);
-                        self.reset_lyrics_state();
-                        lyrics_view::clear_lyrics_cache(ctx);
-                        self.ensure_visible_lyrics_loaded();
+                        self.reload_lyrics_for_source_change(ctx);
                         let msg = tr(self.config.language).lyricsplus_mirror_saved_toast;
                         self.show_toast(ctx, ToastKind::Success, msg);
                     }
@@ -3433,15 +3432,13 @@ impl NativeApp for MotlyApp {
             self.config.lyricsplus_mirror = None;
             self.lyricsplus_mirror_input.clear();
             self.save_config();
-            reset_provider(LyricsProviderId::LyricsPlus);
-            self.reset_lyrics_state();
-            lyrics_view::clear_lyrics_cache(ctx);
-            self.ensure_visible_lyrics_loaded();
+            self.reload_lyrics_for_source_change(ctx);
             let msg = tr(self.config.language).lyricsplus_mirror_saved_toast;
             self.show_toast(ctx, ToastKind::Info, msg);
         }
         if st.clear_lyrics_cache {
             self.abort_inflight_lyrics();
+            self.lyrics_cache_stats_gen = self.lyrics_cache_stats_gen.wrapping_add(1);
             match clear_lyrics_cache_dir(&self.paths.lyrics_cache_dir, &self.lyrics_cache_epoch) {
                 Ok(_) => {
                     self.lyrics_cache_bytes = 0;
@@ -3450,7 +3447,10 @@ impl NativeApp for MotlyApp {
                     let msg = tr(self.config.language).lyrics_cache_cleared_toast;
                     self.show_toast(ctx, ToastKind::Success, msg);
                 }
-                Err(e) => self.show_toast(ctx, ToastKind::Error, e),
+                Err(e) => {
+                    self.trigger_lyrics_cache_stats_refresh();
+                    self.show_toast(ctx, ToastKind::Error, e);
+                }
             }
         }
         if st.refresh_lyrics_cache_stats {
@@ -4110,6 +4110,7 @@ impl MotlyApp {
         self.discord_id_input.shrink_to_fit();
         self.lyricsplus_mirror_input.clear();
         self.lyricsplus_mirror_input.shrink_to_fit();
+        self.lyrics_cache_stats_gen = self.lyrics_cache_stats_gen.wrapping_add(1);
         self.lyrics_cache_bytes = 0;
         self.lyrics_cache_tracks = 0;
         reset_circuit_breakers();

@@ -9,7 +9,7 @@
 //!
 //! Every provider runs over the neutral `no_redirect_http` client (HTTPS-only, zero redirects,
 //! zero SoundCloud auth headers), strict `<= 4s` per-request timeout, `<= 512 KiB` response cap,
-//! and per-provider Circuit Breaker protection.
+//! and cancellation-safe RAII Circuit Breaker protection (`record_success` only after full body read).
 
 use reqwest::header::USER_AGENT;
 use reqwest::{Client, StatusCode};
@@ -25,11 +25,36 @@ use super::url_guard::{
 };
 use super::{SyncPrecision, TrackLyrics, LYRICS_USER_AGENT, MAX_LYRICS_BYTES, SOURCE_TIMEOUT};
 
+/// Minimum title/artist text similarity required before accepting a candidate so identical
+/// durations on unrelated songs can never masquerade as a match.
+const MIN_LYRICSPLUS_TEXT_SCORE: f64 = 25.0;
+const MIN_SEARCH_TEXT_SCORE: f64 = 20.0;
+
 #[derive(Debug, Clone)]
 pub(crate) struct ScoredLyrics {
     pub lyrics: TrackLyrics,
     pub score: f64,
+    pub text_score: f64,
     pub dur_diff: Option<f64>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct LrclibResult {
+    pub synced: Option<ScoredLyrics>,
+    pub plain: Option<TrackLyrics>,
+    pub had_transient_error: bool,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ProviderResult {
+    pub synced: Option<ScoredLyrics>,
+    pub had_transient_error: bool,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct PlainResult {
+    pub plain: Option<TrackLyrics>,
+    pub had_transient_error: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -124,13 +149,18 @@ struct LyricsOvhResp {
     lyrics: Option<String>,
 }
 
+enum BodyReadError {
+    TooLarge,
+    Transport,
+}
+
 async fn read_capped_bytes(
     mut resp: reqwest::Response,
     max_bytes: usize,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, BodyReadError> {
     if let Some(len) = resp.content_length() {
         if len > max_bytes as u64 {
-            return Err("Lyrics response exceeded maximum allowed size".to_string());
+            return Err(BodyReadError::TooLarge);
         }
     }
     let mut buf = Vec::with_capacity(
@@ -138,43 +168,61 @@ async fn read_capped_bytes(
             .map(|n| (n as usize).min(max_bytes))
             .unwrap_or(4096),
     );
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| format!("Lyrics read error: {e}"))?
-    {
-        if buf.len().saturating_add(chunk.len()) > max_bytes {
-            return Err("Lyrics response exceeded maximum allowed size".to_string());
+    loop {
+        match tokio::time::timeout(SOURCE_TIMEOUT, resp.chunk()).await {
+            Ok(Ok(Some(chunk))) => {
+                if buf.len().saturating_add(chunk.len()) > max_bytes {
+                    return Err(BodyReadError::TooLarge);
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(Ok(None)) => return Ok(buf),
+            Ok(Err(_)) | Err(_) => return Err(BodyReadError::Transport),
         }
-        buf.extend_from_slice(&chunk);
     }
-    Ok(buf)
 }
 
-async fn read_capped_json<T: serde::de::DeserializeOwned>(
-    resp: reqwest::Response,
-    max_bytes: usize,
-) -> Result<T, String> {
-    let buf = read_capped_bytes(resp, max_bytes).await?;
-    serde_json::from_slice(&buf).map_err(|e| format!("Lyrics JSON parse error: {e}"))
-}
-
-enum SendOutcome {
-    Ok(reqwest::Response),
+enum FetchBytesOutcome {
+    Ok(Vec<u8>),
     NotFound,
     Unavailable,
 }
 
-async fn send_guarded(req: reqwest::RequestBuilder, provider: LyricsProviderId) -> SendOutcome {
+/// Sends a single HTTP request and reads its complete bounded body under a cancellation-safe
+/// RAII [`breaker::ProbeGuard`]:
+/// - Records `success` ONLY after the full response body completes cleanly.
+/// - Records `transient_failure` on connect/timeout/body-read errors, `429`, `5xx`, or `3xx`.
+/// - Automatically releases a `HalfOpen` probe on future drop/cancellation.
+async fn send_and_read_capped(
+    req: reqwest::RequestBuilder,
+    provider: LyricsProviderId,
+    max_bytes: usize,
+) -> FetchBytesOutcome {
+    let Some(guard) = breaker::try_acquire(provider) else {
+        return FetchBytesOutcome::Unavailable;
+    };
+
     match req.timeout(SOURCE_TIMEOUT).send().await {
         Ok(resp) => {
             let status = resp.status();
             if status.is_success() {
-                breaker::record_success(provider);
-                SendOutcome::Ok(resp)
+                match read_capped_bytes(resp, max_bytes).await {
+                    Ok(bytes) => {
+                        guard.mark_success();
+                        FetchBytesOutcome::Ok(bytes)
+                    }
+                    Err(BodyReadError::TooLarge) => {
+                        guard.mark_neutral();
+                        FetchBytesOutcome::NotFound
+                    }
+                    Err(BodyReadError::Transport) => {
+                        guard.mark_transient_failure(None);
+                        FetchBytesOutcome::Unavailable
+                    }
+                }
             } else if status == StatusCode::NOT_FOUND {
-                breaker::record_neutral(provider);
-                SendOutcome::NotFound
+                guard.mark_neutral();
+                FetchBytesOutcome::NotFound
             } else if status == StatusCode::TOO_MANY_REQUESTS
                 || status.is_server_error()
                 || status.is_redirection()
@@ -184,16 +232,16 @@ async fn send_guarded(req: reqwest::RequestBuilder, provider: LyricsProviderId) 
                 } else {
                     None
                 };
-                breaker::record_transient_failure(provider, retry_after);
-                SendOutcome::Unavailable
+                guard.mark_transient_failure(retry_after);
+                FetchBytesOutcome::Unavailable
             } else {
-                breaker::record_neutral(provider);
-                SendOutcome::NotFound
+                guard.mark_neutral();
+                FetchBytesOutcome::NotFound
             }
         }
         Err(_) => {
-            breaker::record_transient_failure(provider, None);
-            SendOutcome::Unavailable
+            guard.mark_transient_failure(None);
+            FetchBytesOutcome::Unavailable
         }
     }
 }
@@ -272,21 +320,27 @@ fn score_lrclib_item(
     let Some(lyrics) = lrclib_item_to_lyrics(track_id, item) else {
         return (None, None);
     };
+    let scored = score_lyrics_candidate(
+        pairs,
+        target_ver_flags,
+        duration_secs,
+        &cand_title,
+        &cand_artist,
+        cand_dur,
+        lyrics.precision,
+    );
+    if (!cand_title.is_empty() || !cand_artist.is_empty())
+        && scored.text_score < MIN_SEARCH_TEXT_SCORE
+    {
+        return (None, None);
+    }
     if !lyrics.synced.is_empty() || lyrics.instrumental {
-        let (score, dur_diff) = score_lyrics_candidate(
-            pairs,
-            target_ver_flags,
-            duration_secs,
-            &cand_title,
-            &cand_artist,
-            cand_dur,
-            lyrics.precision,
-        );
         return (
             Some(ScoredLyrics {
                 lyrics,
-                score: score + exact_bonus,
-                dur_diff,
+                score: scored.total + exact_bonus,
+                text_score: scored.text_score,
+                dur_diff: scored.dur_diff,
             }),
             None,
         );
@@ -295,9 +349,9 @@ fn score_lrclib_item(
 }
 
 /// Fetches lyrics from LRCLIB using:
-/// 1. Exact `/api/get` (now parses `hasWordSync` + `lyricsfile` word/syllable timings)
+/// 1. Exact `/api/get` (parses `hasWordSync` + `lyricsfile` word/syllable timings)
 /// 2. Metadata-only `/api/v2/search` -> ranks candidates -> fetches full payload via `/api/get/{id}`
-///    for only the top 2 matches (drastically cutting RAM & bandwidth vs v1 `/api/search`)
+///    for only the top 2 matches
 /// 3. Automatic fallback to `/api/search` only if `/api/v2/search` is unavailable.
 pub(crate) async fn try_lrclib(
     http: &Client,
@@ -307,13 +361,15 @@ pub(crate) async fn try_lrclib(
     target_ver_flags: u16,
     duration_secs: f64,
     duration_param: u64,
-) -> (Option<ScoredLyrics>, Option<TrackLyrics>) {
-    if !breaker::can_attempt(LyricsProviderId::Lrclib) {
-        return (None, None);
+) -> LrclibResult {
+    if breaker::is_blocked(LyricsProviderId::Lrclib) {
+        return LrclibResult {
+            had_transient_error: true,
+            ..LrclibResult::default()
+        };
     }
 
-    let mut best_synced: Option<ScoredLyrics> = None;
-    let mut plain_fallback: Option<TrackLyrics> = None;
+    let mut out = LrclibResult::default();
 
     // 1. Exact `/api/get` lookup across normalized `(artist, title)` pairs.
     for (q_artist, q_title) in pairs.iter().take(2) {
@@ -327,9 +383,9 @@ pub(crate) async fn try_lrclib(
             duration_param
         );
         let req = http.get(&get_url).header(USER_AGENT, LYRICS_USER_AGENT);
-        match send_guarded(req, LyricsProviderId::Lrclib).await {
-            SendOutcome::Ok(resp) => {
-                if let Ok(item) = read_capped_json::<LrcLibItem>(resp, MAX_LYRICS_BYTES).await {
+        match send_and_read_capped(req, LyricsProviderId::Lrclib, MAX_LYRICS_BYTES).await {
+            FetchBytesOutcome::Ok(bytes) => {
+                if let Ok(item) = serde_json::from_slice::<LrcLibItem>(&bytes) {
                     let (scored, plain) = score_lrclib_item(
                         track_id,
                         item,
@@ -339,22 +395,26 @@ pub(crate) async fn try_lrclib(
                         22.0,
                     );
                     if let Some(s) = scored {
-                        let is_word_or_inst =
-                            s.lyrics.precision >= SyncPrecision::Word || s.lyrics.instrumental;
-                        if best_synced.as_ref().is_none_or(|cur| s.score > cur.score) {
-                            best_synced = Some(s);
+                        let is_word_or_inst = (s.lyrics.precision >= SyncPrecision::Word
+                            || s.lyrics.instrumental)
+                            && s.text_score >= 30.0
+                            && s.dur_diff.is_none_or(|d| d <= 3.5);
+                        if out.synced.as_ref().is_none_or(|cur| s.score > cur.score) {
+                            out.synced = Some(s);
                         }
-                        // Return immediately if exact match already carries word/syllable sync!
                         if is_word_or_inst {
-                            return (best_synced, plain_fallback);
+                            return out;
                         }
-                    } else if plain_fallback.is_none() {
-                        plain_fallback = plain;
+                    } else if out.plain.is_none() {
+                        out.plain = plain;
                     }
                 }
             }
-            SendOutcome::NotFound => {}
-            SendOutcome::Unavailable => return (best_synced, plain_fallback),
+            FetchBytesOutcome::NotFound => {}
+            FetchBytesOutcome::Unavailable => {
+                out.had_transient_error = true;
+                return out;
+            }
         }
     }
 
@@ -384,40 +444,44 @@ pub(crate) async fn try_lrclib(
             urlencoding::encode(trimmed)
         );
         let req = http.get(&search_url).header(USER_AGENT, LYRICS_USER_AGENT);
-        match send_guarded(req, LyricsProviderId::Lrclib).await {
-            SendOutcome::Ok(resp) => {
-                if let Ok(items) =
-                    read_capped_json::<Vec<LrcLibV2SearchItem>>(resp, MAX_LYRICS_BYTES).await
-                {
+        match send_and_read_capped(req, LyricsProviderId::Lrclib, MAX_LYRICS_BYTES).await {
+            FetchBytesOutcome::Ok(bytes) => {
+                if let Ok(items) = serde_json::from_slice::<Vec<LrcLibV2SearchItem>>(&bytes) {
                     for item in items {
                         let cand_title = item.track_name.as_deref().unwrap_or_default();
                         let cand_artist = item.artist_name.as_deref().unwrap_or_default();
+                        let hint_prec = if item.has_word_sync && item.has_lyricsfile {
+                            SyncPrecision::Word
+                        } else if item.has_synced_lyrics || item.instrumental {
+                            SyncPrecision::Line
+                        } else {
+                            SyncPrecision::Plain
+                        };
+                        let scored = score_lyrics_candidate(
+                            pairs,
+                            target_ver_flags,
+                            duration_secs,
+                            cand_title,
+                            cand_artist,
+                            item.duration,
+                            hint_prec,
+                        );
+                        if scored.text_score < MIN_SEARCH_TEXT_SCORE {
+                            continue;
+                        }
                         if item.has_synced_lyrics || item.has_word_sync || item.instrumental {
-                            let hint_prec = if item.has_word_sync && item.has_lyricsfile {
-                                SyncPrecision::Word
-                            } else {
-                                SyncPrecision::Line
-                            };
-                            let (score, dur_diff) = score_lyrics_candidate(
-                                pairs,
-                                target_ver_flags,
-                                duration_secs,
-                                cand_title,
-                                cand_artist,
-                                item.duration,
-                                hint_prec,
-                            );
-                            if dur_diff.is_some_and(|d| d > 25.0) && !ranked_v2_ids.is_empty() {
+                            if scored.dur_diff.is_some_and(|d| d > 25.0)
+                                && !ranked_v2_ids.is_empty()
+                            {
                                 continue;
                             }
                             if !ranked_v2_ids.iter().any(|(id, _, _)| *id == item.id) {
-                                ranked_v2_ids.push((item.id, score, item.has_word_sync));
+                                ranked_v2_ids.push((item.id, scored.total, item.has_word_sync));
                             }
                         } else if item.has_plain_lyrics && plain_candidate_id.is_none() {
                             plain_candidate_id = Some(item.id);
                         }
                     }
-                    // Early exit once we already see a strong word-synced metadata candidate.
                     if ranked_v2_ids
                         .iter()
                         .any(|&(_, score, ws)| ws && score >= 155.0)
@@ -426,19 +490,22 @@ pub(crate) async fn try_lrclib(
                     }
                 }
             }
-            SendOutcome::NotFound => {
+            FetchBytesOutcome::NotFound => {
                 v2_supported = false;
                 break;
             }
-            SendOutcome::Unavailable => return (best_synced, plain_fallback),
+            FetchBytesOutcome::Unavailable => {
+                out.had_transient_error = true;
+                return out;
+            }
         }
     }
 
     if v2_supported && !ranked_v2_ids.is_empty() {
         ranked_v2_ids.sort_by(|a, b| b.1.total_cmp(&a.1));
         for (id, est_score, _) in ranked_v2_ids.into_iter().take(2) {
-            // Skip network call if our existing exact `/api/get` match already beats this candidate.
-            if best_synced
+            if out
+                .synced
                 .as_ref()
                 .is_some_and(|b| b.lyrics.precision >= SyncPrecision::Word && b.score >= est_score)
             {
@@ -446,9 +513,9 @@ pub(crate) async fn try_lrclib(
             }
             let by_id_url = format!("https://lrclib.net/api/get/{id}");
             let req = http.get(&by_id_url).header(USER_AGENT, LYRICS_USER_AGENT);
-            match send_guarded(req, LyricsProviderId::Lrclib).await {
-                SendOutcome::Ok(resp) => {
-                    if let Ok(item) = read_capped_json::<LrcLibItem>(resp, MAX_LYRICS_BYTES).await {
+            match send_and_read_capped(req, LyricsProviderId::Lrclib, MAX_LYRICS_BYTES).await {
+                FetchBytesOutcome::Ok(bytes) => {
+                    if let Ok(item) = serde_json::from_slice::<LrcLibItem>(&bytes) {
                         let (scored, plain) = score_lrclib_item(
                             track_id,
                             item,
@@ -460,49 +527,32 @@ pub(crate) async fn try_lrclib(
                         if let Some(s) = scored {
                             let got_word = s.lyrics.precision >= SyncPrecision::Word
                                 && s.dur_diff.is_some_and(|d| d <= 3.5);
-                            if best_synced.as_ref().is_none_or(|cur| s.score > cur.score) {
-                                best_synced = Some(s);
+                            if out.synced.as_ref().is_none_or(|cur| s.score > cur.score) {
+                                out.synced = Some(s);
                             }
                             if got_word {
                                 break;
                             }
-                        } else if plain_fallback.is_none() {
-                            plain_fallback = plain;
+                        } else if out.plain.is_none() {
+                            out.plain = plain;
                         }
                     }
                 }
-                SendOutcome::NotFound => {}
-                SendOutcome::Unavailable => break,
-            }
-        }
-    } else if v2_supported && best_synced.is_none() && plain_fallback.is_none() {
-        if let Some(pid) = plain_candidate_id {
-            let by_id_url = format!("https://lrclib.net/api/get/{pid}");
-            let req = http.get(&by_id_url).header(USER_AGENT, LYRICS_USER_AGENT);
-            if let SendOutcome::Ok(resp) = send_guarded(req, LyricsProviderId::Lrclib).await {
-                if let Ok(item) = read_capped_json::<LrcLibItem>(resp, MAX_LYRICS_BYTES).await {
-                    let (_, plain) = score_lrclib_item(
-                        track_id,
-                        item,
-                        pairs,
-                        target_ver_flags,
-                        duration_secs,
-                        0.0,
-                    );
-                    plain_fallback = plain;
+                FetchBytesOutcome::NotFound => {}
+                FetchBytesOutcome::Unavailable => {
+                    out.had_transient_error = true;
+                    break;
                 }
             }
         }
-    } else if !v2_supported && best_synced.is_none() {
-        // Graceful fallback to v1 `/api/search` only if `/api/v2/search` ever becomes unavailable.
-        if let Some(q) = queries.first() {
-            let search_url = format!("https://lrclib.net/api/search?q={}", urlencoding::encode(q));
-            let req = http.get(&search_url).header(USER_AGENT, LYRICS_USER_AGENT);
-            if let SendOutcome::Ok(resp) = send_guarded(req, LyricsProviderId::Lrclib).await {
-                if let Ok(items) = read_capped_json::<Vec<LrcLibItem>>(resp, MAX_LYRICS_BYTES).await
-                {
-                    for item in items {
-                        let (scored, plain) = score_lrclib_item(
+    } else if v2_supported && out.synced.is_none() && out.plain.is_none() {
+        if let Some(pid) = plain_candidate_id {
+            let by_id_url = format!("https://lrclib.net/api/get/{pid}");
+            let req = http.get(&by_id_url).header(USER_AGENT, LYRICS_USER_AGENT);
+            match send_and_read_capped(req, LyricsProviderId::Lrclib, MAX_LYRICS_BYTES).await {
+                FetchBytesOutcome::Ok(bytes) => {
+                    if let Ok(item) = serde_json::from_slice::<LrcLibItem>(&bytes) {
+                        let (_, plain) = score_lrclib_item(
                             track_id,
                             item,
                             pairs,
@@ -510,20 +560,46 @@ pub(crate) async fn try_lrclib(
                             duration_secs,
                             0.0,
                         );
-                        if let Some(s) = scored {
-                            if best_synced.as_ref().is_none_or(|cur| s.score > cur.score) {
-                                best_synced = Some(s);
+                        out.plain = plain;
+                    }
+                }
+                FetchBytesOutcome::NotFound => {}
+                FetchBytesOutcome::Unavailable => out.had_transient_error = true,
+            }
+        }
+    } else if !v2_supported && out.synced.is_none() {
+        if let Some(q) = queries.first() {
+            let search_url = format!("https://lrclib.net/api/search?q={}", urlencoding::encode(q));
+            let req = http.get(&search_url).header(USER_AGENT, LYRICS_USER_AGENT);
+            match send_and_read_capped(req, LyricsProviderId::Lrclib, MAX_LYRICS_BYTES).await {
+                FetchBytesOutcome::Ok(bytes) => {
+                    if let Ok(items) = serde_json::from_slice::<Vec<LrcLibItem>>(&bytes) {
+                        for item in items {
+                            let (scored, plain) = score_lrclib_item(
+                                track_id,
+                                item,
+                                pairs,
+                                target_ver_flags,
+                                duration_secs,
+                                0.0,
+                            );
+                            if let Some(s) = scored {
+                                if out.synced.as_ref().is_none_or(|cur| s.score > cur.score) {
+                                    out.synced = Some(s);
+                                }
+                            } else if out.plain.is_none() {
+                                out.plain = plain;
                             }
-                        } else if plain_fallback.is_none() {
-                            plain_fallback = plain;
                         }
                     }
                 }
+                FetchBytesOutcome::NotFound => {}
+                FetchBytesOutcome::Unavailable => out.had_transient_error = true,
             }
         }
     }
 
-    (best_synced, plain_fallback)
+    out
 }
 
 /// Optional opt-in LyricsPlus (KPOE) provider: fetches syllable/word-timed JSON with
@@ -536,30 +612,37 @@ pub(crate) async fn try_lyricsplus(
     duration_secs: f64,
     duration_param: u64,
     mirror_override: Option<&str>,
-) -> Option<ScoredLyrics> {
-    if !breaker::can_attempt(LyricsProviderId::LyricsPlus) {
-        return None;
+) -> ProviderResult {
+    if breaker::is_blocked(LyricsProviderId::LyricsPlus) {
+        return ProviderResult {
+            synced: None,
+            had_transient_error: true,
+        };
     }
 
     let raw_mirror = mirror_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(DEFAULT_LYRICSPLUS_MIRROR);
-    let base_url = validate_lyricsplus_mirror_url(raw_mirror).ok()?;
+    let Ok(base_url) = validate_lyricsplus_mirror_url(raw_mirror) else {
+        return ProviderResult::default();
+    };
     let pinned_client = if base_url == DEFAULT_LYRICSPLUS_MIRROR {
         None
     } else {
         match resolve_and_pin_custom_mirror(&base_url).await {
             Ok(client) => Some(client),
             Err(_) => {
-                breaker::record_neutral(LyricsProviderId::LyricsPlus);
-                return None;
+                return ProviderResult {
+                    synced: None,
+                    had_transient_error: true,
+                };
             }
         }
     };
     let active_client = pinned_client.as_ref().unwrap_or(no_redirect_http);
 
-    let mut best_match: Option<ScoredLyrics> = None;
+    let mut out = ProviderResult::default();
     for (q_artist, q_title) in pairs.iter().take(2) {
         if q_title.is_empty() {
             continue;
@@ -572,17 +655,14 @@ pub(crate) async fn try_lyricsplus(
         let req = active_client
             .get(&url)
             .header(USER_AGENT, LYRICS_USER_AGENT);
-        match send_guarded(req, LyricsProviderId::LyricsPlus).await {
-            SendOutcome::Ok(resp) => {
-                let Ok(bytes) = read_capped_bytes(resp, MAX_LYRICS_BYTES).await else {
-                    continue;
-                };
+        match send_and_read_capped(req, LyricsProviderId::LyricsPlus, MAX_LYRICS_BYTES).await {
+            FetchBytesOutcome::Ok(bytes) => {
                 let Ok(parsed) = parse_lyricsplus_json(&bytes) else {
                     continue;
                 };
                 let cand_title = parsed.title.as_deref().unwrap_or(q_title);
                 let cand_artist = parsed.artist.as_deref().unwrap_or(q_artist);
-                let (score, dur_diff) = score_lyrics_candidate(
+                let scored = score_lyrics_candidate(
                     pairs,
                     target_ver_flags,
                     duration_secs,
@@ -591,8 +671,12 @@ pub(crate) async fn try_lyricsplus(
                     parsed.duration_secs,
                     parsed.precision,
                 );
-                // Guard against unrelated wrong-track matches returned by fuzzy upstreams.
-                if dur_diff.is_some_and(|d| d > 16.0) || score < 60.0 {
+                // Require genuine title/artist text affinity so matching duration alone on an
+                // unrelated song can never pass or cancel default providers.
+                if scored.text_score < MIN_LYRICSPLUS_TEXT_SCORE
+                    || scored.dur_diff.is_some_and(|d| d > 16.0)
+                    || scored.total < 60.0
+                {
                     continue;
                 }
                 let candidate = ScoredLyrics {
@@ -604,26 +688,32 @@ pub(crate) async fn try_lyricsplus(
                         source: Some("LyricsPlus".to_string()),
                         precision: parsed.precision,
                     },
-                    score: score + 8.0,
-                    dur_diff,
+                    score: scored.total + 8.0,
+                    text_score: scored.text_score,
+                    dur_diff: scored.dur_diff,
                 };
                 let is_strong = candidate.lyrics.precision >= SyncPrecision::Word
+                    && candidate.text_score >= 30.0
                     && candidate.dur_diff.is_none_or(|d| d <= 4.0);
-                if best_match
+                if out
+                    .synced
                     .as_ref()
                     .is_none_or(|cur| candidate.score > cur.score)
                 {
-                    best_match = Some(candidate);
+                    out.synced = Some(candidate);
                 }
                 if is_strong {
-                    return best_match;
+                    return out;
                 }
             }
-            SendOutcome::NotFound => {}
-            SendOutcome::Unavailable => return best_match,
+            FetchBytesOutcome::NotFound => {}
+            FetchBytesOutcome::Unavailable => {
+                out.had_transient_error = true;
+                return out;
+            }
         }
     }
-    best_match
+    out
 }
 
 /// Fetches synced LRC & word-by-word YRC karaoke lyrics from NetEase Cloud Music.
@@ -633,12 +723,15 @@ pub(crate) async fn try_netease(
     pairs: &[(String, String)],
     target_ver_flags: u16,
     duration_secs: f64,
-) -> Option<ScoredLyrics> {
-    if !breaker::can_attempt(LyricsProviderId::NetEase) {
-        return None;
+) -> ProviderResult {
+    if breaker::is_blocked(LyricsProviderId::NetEase) {
+        return ProviderResult {
+            synced: None,
+            had_transient_error: true,
+        };
     }
 
-    let mut best_match: Option<ScoredLyrics> = None;
+    let mut out = ProviderResult::default();
 
     for (q_artist, q_title) in pairs.iter().take(2) {
         let query = if q_artist.is_empty() {
@@ -654,12 +747,16 @@ pub(crate) async fn try_netease(
             .get(&search_url)
             .header(USER_AGENT, LYRICS_USER_AGENT)
             .header("Referer", "https://music.163.com/");
-        let resp = match send_guarded(req, LyricsProviderId::NetEase).await {
-            SendOutcome::Ok(r) => r,
-            SendOutcome::NotFound => continue,
-            SendOutcome::Unavailable => return best_match,
-        };
-        let Ok(search) = read_capped_json::<NetEaseSearchResp>(resp, MAX_LYRICS_BYTES).await else {
+        let bytes =
+            match send_and_read_capped(req, LyricsProviderId::NetEase, MAX_LYRICS_BYTES).await {
+                FetchBytesOutcome::Ok(b) => b,
+                FetchBytesOutcome::NotFound => continue,
+                FetchBytesOutcome::Unavailable => {
+                    out.had_transient_error = true;
+                    return out;
+                }
+            };
+        let Ok(search) = serde_json::from_slice::<NetEaseSearchResp>(&bytes) else {
             continue;
         };
         let Some(songs) = search.result.map(|r| r.songs) else {
@@ -669,9 +766,9 @@ pub(crate) async fn try_netease(
             continue;
         }
 
-        let mut ranked: Vec<(u64, f64, Option<f64>)> = songs
+        let mut ranked: Vec<(u64, f64, f64, Option<f64>)> = songs
             .iter()
-            .map(|s| {
+            .filter_map(|s| {
                 let artists_joined = s
                     .artists
                     .iter()
@@ -679,7 +776,7 @@ pub(crate) async fn try_netease(
                     .collect::<Vec<_>>()
                     .join(" ");
                 let cand_dur = (s.duration > 1000).then_some(s.duration as f64 / 1000.0);
-                let (score, dur_diff) = score_lyrics_candidate(
+                let scored = score_lyrics_candidate(
                     pairs,
                     target_ver_flags,
                     duration_secs,
@@ -688,13 +785,18 @@ pub(crate) async fn try_netease(
                     cand_dur,
                     SyncPrecision::Line,
                 );
-                (s.id, score, dur_diff)
+                (scored.text_score >= MIN_SEARCH_TEXT_SCORE).then_some((
+                    s.id,
+                    scored.total,
+                    scored.text_score,
+                    scored.dur_diff,
+                ))
             })
             .collect();
         ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
 
-        for (song_id, base_score, dur_diff) in ranked.into_iter().take(2) {
-            if dur_diff.is_some_and(|d| d > 22.0) && best_match.is_some() {
+        for (song_id, base_score, text_score, dur_diff) in ranked.into_iter().take(2) {
+            if dur_diff.is_some_and(|d| d > 22.0) && out.synced.is_some() {
                 continue;
             }
             let lyr_url =
@@ -703,13 +805,17 @@ pub(crate) async fn try_netease(
                 .get(&lyr_url)
                 .header(USER_AGENT, LYRICS_USER_AGENT)
                 .header("Referer", "https://music.163.com/");
-            let lresp = match send_guarded(lreq, LyricsProviderId::NetEase).await {
-                SendOutcome::Ok(r) => r,
-                SendOutcome::NotFound => continue,
-                SendOutcome::Unavailable => return best_match,
-            };
-            let Ok(lbody) = read_capped_json::<NetEaseLyricResp>(lresp, MAX_LYRICS_BYTES).await
-            else {
+            let lbytes =
+                match send_and_read_capped(lreq, LyricsProviderId::NetEase, MAX_LYRICS_BYTES).await
+                {
+                    FetchBytesOutcome::Ok(b) => b,
+                    FetchBytesOutcome::NotFound => continue,
+                    FetchBytesOutcome::Unavailable => {
+                        out.had_transient_error = true;
+                        return out;
+                    }
+                };
+            let Ok(lbody) = serde_json::from_slice::<NetEaseLyricResp>(&lbytes) else {
                 continue;
             };
 
@@ -727,16 +833,18 @@ pub(crate) async fn try_netease(
                             precision,
                         },
                         score: base_score + 16.0,
+                        text_score,
                         dur_diff,
                     };
-                    if best_match
+                    if out
+                        .synced
                         .as_ref()
                         .is_none_or(|cur| candidate.score > cur.score)
                     {
-                        best_match = Some(candidate);
+                        out.synced = Some(candidate);
                     }
                     if dur_diff.is_some_and(|d| d <= 3.0) {
-                        return best_match;
+                        return out;
                     }
                     continue;
                 }
@@ -755,22 +863,24 @@ pub(crate) async fn try_netease(
                             precision,
                         },
                         score: base_score,
+                        text_score,
                         dur_diff,
                     };
-                    if best_match
+                    if out
+                        .synced
                         .as_ref()
                         .is_none_or(|cur| candidate.score > cur.score)
                     {
-                        best_match = Some(candidate);
+                        out.synced = Some(candidate);
                     }
                     if dur_diff.is_some_and(|d| d <= 3.0) {
-                        return best_match;
+                        return out;
                     }
                 }
             }
         }
     }
-    best_match
+    out
 }
 
 /// Plain-text lyrics fallback chain (`Lyrist` -> `Lyrics.ovh`), guarded by Circuit Breakers.
@@ -778,65 +888,80 @@ pub(crate) async fn try_plain_fallbacks(
     http: &Client,
     track_id: u64,
     pairs: &[(String, String)],
-) -> Option<TrackLyrics> {
+) -> PlainResult {
+    let mut out = PlainResult::default();
     for (q_artist, q_title) in pairs.iter().take(2) {
         if q_artist.is_empty() || q_title.is_empty() {
             continue;
         }
 
-        if breaker::can_attempt(LyricsProviderId::Lyrist) {
+        if breaker::is_blocked(LyricsProviderId::Lyrist) {
+            out.had_transient_error = true;
+        } else {
             let lyrist_url = format!(
                 "https://lyrist.vercel.app/api/{}/{}",
                 urlencoding::encode(q_title),
                 urlencoding::encode(q_artist)
             );
             let req = http.get(&lyrist_url).header(USER_AGENT, LYRICS_USER_AGENT);
-            if let SendOutcome::Ok(resp) = send_guarded(req, LyricsProviderId::Lyrist).await {
-                if let Ok(body) = read_capped_json::<LyristResp>(resp, MAX_LYRICS_BYTES).await {
-                    if let Some(txt) = body
-                        .lyrics
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| s.len() > 24)
-                    {
-                        return Some(TrackLyrics {
-                            track_id,
-                            synced: Vec::new(),
-                            plain: Some(txt),
-                            instrumental: false,
-                            source: Some("Lyrist".to_string()),
-                            precision: SyncPrecision::Plain,
-                        });
+            match send_and_read_capped(req, LyricsProviderId::Lyrist, MAX_LYRICS_BYTES).await {
+                FetchBytesOutcome::Ok(bytes) => {
+                    if let Ok(body) = serde_json::from_slice::<LyristResp>(&bytes) {
+                        if let Some(txt) = body
+                            .lyrics
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| s.len() > 24)
+                        {
+                            out.plain = Some(TrackLyrics {
+                                track_id,
+                                synced: Vec::new(),
+                                plain: Some(txt),
+                                instrumental: false,
+                                source: Some("Lyrist".to_string()),
+                                precision: SyncPrecision::Plain,
+                            });
+                            return out;
+                        }
                     }
                 }
+                FetchBytesOutcome::NotFound => {}
+                FetchBytesOutcome::Unavailable => out.had_transient_error = true,
             }
         }
 
-        if breaker::can_attempt(LyricsProviderId::LyricsOvh) {
+        if breaker::is_blocked(LyricsProviderId::LyricsOvh) {
+            out.had_transient_error = true;
+        } else {
             let ovh_url = format!(
                 "https://api.lyrics.ovh/v1/{}/{}",
                 urlencoding::encode(q_artist),
                 urlencoding::encode(q_title)
             );
             let req = http.get(&ovh_url).header(USER_AGENT, LYRICS_USER_AGENT);
-            if let SendOutcome::Ok(resp) = send_guarded(req, LyricsProviderId::LyricsOvh).await {
-                if let Ok(body) = read_capped_json::<LyricsOvhResp>(resp, MAX_LYRICS_BYTES).await {
-                    if let Some(txt) = body
-                        .lyrics
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| s.len() > 24)
-                    {
-                        return Some(TrackLyrics {
-                            track_id,
-                            synced: Vec::new(),
-                            plain: Some(txt),
-                            instrumental: false,
-                            source: Some("Lyrics.ovh".to_string()),
-                            precision: SyncPrecision::Plain,
-                        });
+            match send_and_read_capped(req, LyricsProviderId::LyricsOvh, MAX_LYRICS_BYTES).await {
+                FetchBytesOutcome::Ok(bytes) => {
+                    if let Ok(body) = serde_json::from_slice::<LyricsOvhResp>(&bytes) {
+                        if let Some(txt) = body
+                            .lyrics
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| s.len() > 24)
+                        {
+                            out.plain = Some(TrackLyrics {
+                                track_id,
+                                synced: Vec::new(),
+                                plain: Some(txt),
+                                instrumental: false,
+                                source: Some("Lyrics.ovh".to_string()),
+                                precision: SyncPrecision::Plain,
+                            });
+                            return out;
+                        }
                     }
                 }
+                FetchBytesOutcome::NotFound => {}
+                FetchBytesOutcome::Unavailable => out.had_transient_error = true,
             }
         }
     }
-    None
+    out
 }
