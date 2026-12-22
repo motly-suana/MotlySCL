@@ -4081,10 +4081,15 @@ impl NativeApp for MotlyApp {
         if self.active_tab != NavTab::Discover && self.discover_shelves_cache.is_some() {
             self.discover_shelves_cache = None;
         }
+        if !ctx.input(|i| i.pointer.primary_down()) {
+            // Sweep any orphaned Wave scrub slot once visible cards finish handling release
+            // (e.g. pointer released after scrolling the dragged Wave card outside the viewport).
+            wave_card::clear_active_scrub(ctx);
+        }
         let library_lists_visible = !self.now_playing_open
             && now_playing_t <= 0.01
             && !self.miniplayer_mode
-            && self.active_tab != NavTab::Settings;
+            && (self.active_tab != NavTab::Settings || self.profile_view_open);
         if library_lists_visible {
             self.hidden_list_since = None;
             self.hidden_list_evicted = false;
