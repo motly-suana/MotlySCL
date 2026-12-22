@@ -126,25 +126,40 @@ pub struct ActiveLyricSnippet<'a> {
     pub next_change_secs: Option<f64>,
 }
 
-/// Resolves the active lyric line and upcoming line at `position_secs` without heap allocations.
+/// Resolves the active lyric line and upcoming line for `playback_pos_secs` + `sync_offset_secs`
+/// without heap allocations.
 ///
+/// - Positive `sync_offset_secs` shifts lyrics earlier; negative shifts lyrics later (kept unclamped
+///   below `0.0` so early negative-offset intros wait for the real lyric entry time instead of
+///   triggering line 1 prematurely or miscomputing `next_change_secs`).
+/// - `next_change_secs` is returned as a playback-time delta `(next_lyric_time - sync_offset) -
+///   playback_pos == next_lyric_time - lyric_pos`.
 /// - Skips empty lines and background vocal lines (unless all lines are background).
 /// - Shows `"♪"` with the upcoming first line during intros or long instrumental gaps (> 3s).
 /// - Falls back to the first 1-2 non-empty lines for plain (unsynced) lyrics.
 pub fn resolve_active_lyric_pair(
     lyrics: &TrackLyrics,
-    position_secs: f64,
+    playback_pos_secs: f64,
+    sync_offset_secs: f64,
 ) -> Option<ActiveLyricSnippet<'_>> {
     if lyrics.instrumental {
         return None;
     }
 
     if !lyrics.synced.is_empty() {
-        let pos = if position_secs.is_finite() {
-            position_secs.max(0.0)
+        let base_pos = if playback_pos_secs.is_finite() {
+            playback_pos_secs.max(0.0)
         } else {
             0.0
         };
+        let offset = if sync_offset_secs.is_finite() {
+            sync_offset_secs.clamp(-30.0, 30.0)
+        } else {
+            0.0
+        };
+        // Keep `lyric_pos` unclamped when negative so negative offsets at track start delay
+        // line 1 accurately and yield the exact playback-time delta until the next boundary.
+        let lyric_pos = base_pos + offset;
         let has_primary = lyrics
             .synced
             .iter()
@@ -161,7 +176,7 @@ pub fn resolve_active_lyric_pair(
         let mut last_active: Option<&LyricLine> = None;
         let mut next_line: Option<&LyricLine> = None;
         for line in lyrics.synced.iter().filter(|l| is_eligible(l)) {
-            if line.time_secs <= pos + 0.08 {
+            if line.time_secs <= lyric_pos + 0.08 {
                 last_active = Some(line);
             } else {
                 next_line = Some(line);
@@ -170,7 +185,7 @@ pub fn resolve_active_lyric_pair(
         }
 
         let next_text = next_line.map(|l| l.text.trim());
-        let next_change = next_line.map(|l| (l.time_secs - pos).max(0.05));
+        let next_change = next_line.map(|l| (l.time_secs - lyric_pos).max(0.05));
 
         return match last_active {
             None => next_text.map(|first| ActiveLyricSnippet {
@@ -180,10 +195,10 @@ pub fn resolve_active_lyric_pair(
             }),
             Some(cur) => {
                 let interlude_at = cur.end_secs.map(|end| end + 3.0);
-                let in_interlude = interlude_at.is_some_and(|t| pos > t) && next_text.is_some();
+                let in_interlude = interlude_at.is_some_and(|t| lyric_pos > t) && next_text.is_some();
                 let next_change = match (next_line, interlude_at) {
                     (Some(l), Some(t)) if !in_interlude && t < l.time_secs => {
-                        Some((t - pos).max(0.05))
+                        Some((t - lyric_pos).max(0.05))
                     }
                     _ => next_change,
                 };
@@ -247,25 +262,51 @@ mod snippet_tests {
         };
 
         // Pre-intro shows music note + upcoming first line.
-        let intro = resolve_active_lyric_pair(&synced, 2.0).expect("intro snippet");
+        let intro = resolve_active_lyric_pair(&synced, 2.0, 0.0).expect("intro snippet");
         assert_eq!(intro.current, "♪");
         assert_eq!(intro.next, Some("First line"));
         assert!((intro.next_change_secs.unwrap() - 8.0).abs() < 0.01);
 
+        // Positive offset (+5s at pos=6s -> lyric_pos=11s): line 1 active, interlude at 16s is 5s away.
+        let pos_off = resolve_active_lyric_pair(&synced, 6.0, 5.0).expect("positive offset");
+        assert_eq!(pos_off.current, "First line");
+        assert_eq!(pos_off.next, Some("Second line"));
+        assert!((pos_off.next_change_secs.unwrap() - 5.0).abs() < 0.01);
+
+        // Negative offset (-5s at pos=2s -> lyric_pos=-3s): remains in intro and waits 13s for 10s line.
+        let neg_off = resolve_active_lyric_pair(&synced, 2.0, -5.0).expect("negative offset");
+        assert_eq!(neg_off.current, "♪");
+        assert_eq!(neg_off.next, Some("First line"));
+        assert!((neg_off.next_change_secs.unwrap() - 13.0).abs() < 0.01);
+
+        // Negative offset with a line starting at 0.0s must NOT trigger early at pos=2.0s when offset=-5.0s.
+        let zero_start = TrackLyrics {
+            track_id: 9,
+            synced: vec![line(0.0, Some(4.0), "Immediate opener", false)],
+            plain: None,
+            instrumental: false,
+            source: Some("lrclib".to_string()),
+            precision: SyncPrecision::Line,
+        };
+        let delayed = resolve_active_lyric_pair(&zero_start, 2.0, -5.0).expect("delayed opener");
+        assert_eq!(delayed.current, "♪");
+        assert_eq!(delayed.next, Some("Immediate opener"));
+        assert!((delayed.next_change_secs.unwrap() - 3.0).abs() < 0.01);
+
         // Active line skips background vocal, previews Second line, and schedules repaint at
         // the interlude threshold (`end_secs + 3.0 = 16.0s`, i.e. 4.5s from `pos = 11.5s`).
-        let active = resolve_active_lyric_pair(&synced, 11.5).expect("active snippet");
+        let active = resolve_active_lyric_pair(&synced, 11.5, 0.0).expect("active snippet");
         assert_eq!(active.current, "First line");
         assert_eq!(active.next, Some("Second line"));
         assert!((active.next_change_secs.unwrap() - 4.5).abs() < 0.01);
 
         // Long gap (> 3s after end_secs=13.0) falls back to interlude note + next line.
-        let interlude = resolve_active_lyric_pair(&synced, 17.5).expect("interlude snippet");
+        let interlude = resolve_active_lyric_pair(&synced, 17.5, 0.0).expect("interlude snippet");
         assert_eq!(interlude.current, "♪");
         assert_eq!(interlude.next, Some("Second line"));
 
         // Final line has no next line.
-        let tail = resolve_active_lyric_pair(&synced, 30.0).expect("tail snippet");
+        let tail = resolve_active_lyric_pair(&synced, 30.0, 0.0).expect("tail snippet");
         assert_eq!(tail.current, "Final line");
         assert_eq!(tail.next, None);
         assert_eq!(tail.next_change_secs, None);
@@ -279,7 +320,7 @@ mod snippet_tests {
             source: Some("lyrist".to_string()),
             precision: SyncPrecision::Plain,
         };
-        let p = resolve_active_lyric_pair(&plain, 5.0).expect("plain snippet");
+        let p = resolve_active_lyric_pair(&plain, 5.0, 0.0).expect("plain snippet");
         assert_eq!(p.current, "Verse 1");
         assert_eq!(p.next, Some("Verse 2"));
         assert_eq!(p.next_change_secs, None);
@@ -293,7 +334,7 @@ mod snippet_tests {
             source: None,
             precision: SyncPrecision::Plain,
         };
-        assert!(resolve_active_lyric_pair(&inst, 1.0).is_none());
+        assert!(resolve_active_lyric_pair(&inst, 1.0, 0.0).is_none());
     }
 }
 

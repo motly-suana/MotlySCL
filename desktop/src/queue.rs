@@ -146,12 +146,16 @@ pub fn adjust_manual_on_swap(
     let target_in = range.contains(&target_idx);
     let updated = match (moved_in, target_in) {
         (true, true) | (false, false) => range.len(),
-        (true, false) => range.len().saturating_sub(1),
+        // Pushing a manual track outside the region keeps only the contiguous prefix before it
+        // (covers both adjacent move-down at `range.end - 1` and arbitrary non-adjacent swaps).
+        (true, false) => moved_idx.saturating_sub(range.start),
+        // Pulling the adjacent first playlist track up joins the manual region; any non-adjacent
+        // swap into `target_idx` shrinks the manual prefix to stop before the foreign track.
         (false, true) => {
             if moved_idx == range.end && target_idx.saturating_add(1) == range.end {
                 range.len().saturating_add(1)
             } else {
-                range.len()
+                target_idx.saturating_sub(range.start)
             }
         }
     };
@@ -334,5 +338,15 @@ mod tests {
         assert_eq!(adjust_manual_on_swap(3, 2, Some(0), Some(0), 4, 2), 3);
         // Swapping strictly inside manual region preserves count.
         assert_eq!(adjust_manual_on_swap(1, 2, Some(0), Some(0), 4, 2), 2);
+
+        // Non-adjacent swaps across the boundary shrink the manual prefix before the foreign slot
+        // so playlist tracks are never mislabeled as manual.
+        // Queue [cur(0), M1(1), M2(2), P1(3), P2(4)], manual=2, range=1..3:
+        // Swapping P2(4) into M2(2) leaves only M1(1) manual (1).
+        assert_eq!(adjust_manual_on_swap(4, 2, Some(0), Some(0), 5, 2), 1);
+        // Swapping P2(4) into M1(1) leaves 0 manual tracks.
+        assert_eq!(adjust_manual_on_swap(4, 1, Some(0), Some(0), 5, 2), 0);
+        // Swapping M1(1) out to P2(4) leaves 0 manual tracks.
+        assert_eq!(adjust_manual_on_swap(1, 4, Some(0), Some(0), 5, 2), 0);
     }
 }
