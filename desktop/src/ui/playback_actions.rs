@@ -378,7 +378,14 @@ impl MotlyApp {
             }
         }
         let prev_index = self.queue_index;
+        let removed_id = self.queue[idx].id;
+        let was_manual =
+            crate::queue::manual_queue_range(self.queue.len(), prev_index, self.manual_queue_count)
+                .contains(&idx);
         remove_and_shrink(&mut self.queue, idx);
+        if let Some(orig) = self.pre_shuffle_queue.as_mut().filter(|_| !was_manual) {
+            crate::queue::remove_from_pre_shuffle_snapshot(orig, removed_id);
+        }
         self.manual_queue_count = crate::queue::adjust_manual_on_remove(
             idx,
             prev_index,
@@ -389,6 +396,7 @@ impl MotlyApp {
             if idx == cur {
                 if self.queue.is_empty() {
                     self.audio.stop();
+                    self.pre_shuffle_queue = None;
                     self.queue_index = None;
                     self.manual_queue_count = 0;
                     self.active_track_meta = None;
@@ -1060,6 +1068,11 @@ impl MotlyApp {
         }
         if include_profile_likes {
             for t in &mut self.profile_likes {
+                f(t);
+            }
+        }
+        if let Some(ref mut orig) = self.pre_shuffle_queue {
+            for t in orig.iter_mut() {
                 f(t);
             }
         }

@@ -928,21 +928,21 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
                         time_font.clone(),
                         time_col,
                     );
-                    let (total_w, _) = crate::ui::theme::tabular_time_advances(
+                    let total_metrics = crate::ui::theme::measure_tabular_time(
                         ui.painter(),
                         &total_str,
                         &time_font,
                     );
-                    let total_pos = pos2(meta_right - total_w, row2_y + 1.0);
+                    let total_pos = pos2(meta_right - total_metrics.total_w, row2_y + 1.0);
                     let trect = Rect::from_min_size(
                         pos2(total_pos.x - 3.0, row2_y - 2.0),
-                        vec2(total_w + 6.0, 16.0),
+                        vec2(total_metrics.total_w + 6.0, 16.0),
                     );
                     let tresp = ui
                         .interact(trect, Id::new("motly_time_toggle"), Sense::click())
                         .on_hover_cursor(CursorIcon::PointingHand)
                         .on_hover_text(s.time_remaining_tip);
-                    crate::ui::theme::paint_tabular_time(
+                    crate::ui::theme::paint_tabular_time_with_metrics(
                         ui.painter(),
                         pos2(meta_right, row2_y + 1.0),
                         Align2::RIGHT_TOP,
@@ -956,6 +956,7 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
                             },
                             bar_alpha,
                         ),
+                        total_metrics,
                     );
                     if tresp.clicked() {
                         *props.show_remaining_time = !*props.show_remaining_time;

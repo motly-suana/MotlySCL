@@ -902,31 +902,104 @@ pub fn format_duration_secs(secs: f64) -> String {
     }
 }
 
-/// Computes the horizontal advance widths of a timestamp string using a fixed cell width
-/// equal to `'0'` for ASCII digits `'0'..='9'`, eliminating horizontal jitter on ticking clocks
-/// without requiring OpenType `tnum` font tables.
-pub fn tabular_time_advances(painter: &egui::Painter, text: &str, font: &FontId) -> (f32, f32) {
-    let digit_w = painter
+/// Pre-measured fixed glyph metrics for tabular playback timestamps.
+#[derive(Debug, Clone, Copy)]
+pub struct TabularTimeMetrics {
+    pub digit_w: f32,
+    pub sep_w: f32,
+    pub minus_w: f32,
+    pub line_h: f32,
+    pub total_w: f32,
+}
+
+/// Pure width calculator for tabular timestamps (ASCII digits share `digit_w`,
+/// `:` uses `sep_w`, `-` uses `minus_w`).
+#[inline]
+pub fn compute_tabular_time_width(text: &str, digit_w: f32, sep_w: f32, minus_w: f32) -> f32 {
+    text.bytes().fold(0.0_f32, |acc, b| match b {
+        b'0'..=b'9' => acc + digit_w,
+        b':' => acc + sep_w,
+        b'-' => acc + minus_w,
+        _ => acc + digit_w,
+    })
+}
+
+/// Measures a timestamp string once using fixed `'0'`-width digit cells so callers can
+/// size hit rects and pass the metrics directly into [`paint_tabular_time_with_metrics`]
+/// without measuring twice.
+pub fn measure_tabular_time(
+    painter: &egui::Painter,
+    text: &str,
+    font: &FontId,
+) -> TabularTimeMetrics {
+    let zero_sz = painter
         .layout_no_wrap("0".to_string(), font.clone(), Color32::WHITE)
-        .size()
-        .x;
-    let sep_w = painter
-        .layout_no_wrap(":".to_string(), font.clone(), Color32::WHITE)
-        .size()
-        .x;
-    let total_w = text.chars().fold(0.0_f32, |acc, ch| {
-        if ch.is_ascii_digit() {
-            acc + digit_w
-        } else if ch == ':' {
-            acc + sep_w
-        } else {
-            acc + painter
-                .layout_no_wrap(ch.to_string(), font.clone(), Color32::WHITE)
-                .size()
-                .x
-        }
-    });
-    (total_w, digit_w)
+        .size();
+    let sep_w = if text.as_bytes().contains(&b':') {
+        painter
+            .layout_no_wrap(":".to_string(), font.clone(), Color32::WHITE)
+            .size()
+            .x
+    } else {
+        0.0
+    };
+    let minus_w = if text.as_bytes().contains(&b'-') {
+        painter
+            .layout_no_wrap("-".to_string(), font.clone(), Color32::WHITE)
+            .size()
+            .x
+    } else {
+        0.0
+    };
+    let total_w = compute_tabular_time_width(text, zero_sz.x, sep_w, minus_w);
+    TabularTimeMetrics {
+        digit_w: zero_sz.x,
+        sep_w,
+        minus_w,
+        line_h: zero_sz.y,
+        total_w,
+    }
+}
+
+/// Paints a duration/timestamp string using precomputed [`TabularTimeMetrics`].
+pub fn paint_tabular_time_with_metrics(
+    painter: &egui::Painter,
+    pos: egui::Pos2,
+    align: egui::Align2,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    metrics: TabularTimeMetrics,
+) -> f32 {
+    let mut x = match align.x() {
+        egui::Align::Min => pos.x,
+        egui::Align::Center => pos.x - metrics.total_w * 0.5,
+        egui::Align::Max => pos.x - metrics.total_w,
+    };
+    let top_y = match align.y() {
+        egui::Align::Min => pos.y,
+        egui::Align::Center => pos.y - metrics.line_h * 0.5,
+        egui::Align::Max => pos.y - metrics.line_h,
+    };
+    for ch in text.chars() {
+        let mut buf = [0u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        let cell_w = match ch {
+            '0'..='9' => metrics.digit_w,
+            ':' => metrics.sep_w,
+            '-' => metrics.minus_w,
+            _ => metrics.digit_w,
+        };
+        painter.text(
+            egui::pos2(x + cell_w * 0.5, top_y),
+            egui::Align2::CENTER_TOP,
+            s,
+            font.clone(),
+            color,
+        );
+        x += cell_w;
+    }
+    metrics.total_w
 }
 
 /// Paints a duration/timestamp string with tabular (fixed-width) digits so playback timers
@@ -934,37 +1007,13 @@ pub fn tabular_time_advances(painter: &egui::Painter, text: &str, font: &FontId)
 pub fn paint_tabular_time(
     painter: &egui::Painter,
     pos: egui::Pos2,
-    align: Align2,
+    align: egui::Align2,
     text: &str,
     font: FontId,
     color: Color32,
 ) -> f32 {
-    let (total_w, digit_w) = tabular_time_advances(painter, text, &font);
-    let line_h = painter
-        .layout_no_wrap("0".to_string(), font.clone(), color)
-        .size()
-        .y;
-    let mut x = match align.x() {
-        egui::Align::Min => pos.x,
-        egui::Align::Center => pos.x - total_w * 0.5,
-        egui::Align::Max => pos.x - total_w,
-    };
-    let top_y = match align.y() {
-        egui::Align::Min => pos.y,
-        egui::Align::Center => pos.y - line_h * 0.5,
-        egui::Align::Max => pos.y - line_h,
-    };
-    for ch in text.chars() {
-        let mut buf = [0u8; 4];
-        let s = ch.encode_utf8(&mut buf);
-        let g = painter.layout_no_wrap(s.to_string(), font.clone(), color);
-        let gw = g.size().x;
-        let cell_w = if ch.is_ascii_digit() { digit_w } else { gw };
-        let dx = (cell_w - gw) * 0.5;
-        painter.galley(egui::pos2(x + dx, top_y), g, color);
-        x += cell_w;
-    }
-    total_w
+    let metrics = measure_tabular_time(painter, text, &font);
+    paint_tabular_time_with_metrics(painter, pos, align, text, font, color, metrics)
 }
 
 #[cfg(test)]
@@ -985,6 +1034,17 @@ mod tests {
             cur, target,
             "lerp_color must never stall before reaching target"
         );
+    }
+
+    #[test]
+    fn tabular_time_width_is_invariant_across_digit_values() {
+        let w_narrow = compute_tabular_time_width("1:11", 6.5, 3.0, 4.0);
+        let w_wide = compute_tabular_time_width("8:88", 6.5, 3.0, 4.0);
+        assert_eq!(w_narrow, w_wide);
+        assert_eq!(w_narrow, 3.0 * 6.5 + 3.0);
+
+        let w_rem = compute_tabular_time_width("-12:34", 6.5, 3.0, 4.0);
+        assert_eq!(w_rem, 4.0 + 4.0 * 6.5 + 3.0);
     }
 
     #[test]

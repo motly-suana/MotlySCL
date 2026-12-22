@@ -1347,26 +1347,29 @@ fn paint_np_scrubber(
     } else {
         "0:00".to_string()
     };
-    let (rw, _) = crate::ui::theme::tabular_time_advances(ui.painter(), &right_str, &regular(11.0));
+    let right_font = regular(11.0);
+    let right_metrics =
+        crate::ui::theme::measure_tabular_time(ui.painter(), &right_str, &right_font);
     let r_rect = Rect::from_min_size(
-        pos2(rect.right() - rw - 4.0, time_y - 8.0),
-        vec2(rw + 8.0, 16.0),
+        pos2(rect.right() - right_metrics.total_w - 4.0, time_y - 8.0),
+        vec2(right_metrics.total_w + 8.0, 16.0),
     );
     let r_resp = ui
         .interact(r_rect, Id::new("motly_np_time_toggle"), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand)
         .on_hover_text(s.time_remaining_tip);
-    crate::ui::theme::paint_tabular_time(
+    crate::ui::theme::paint_tabular_time_with_metrics(
         ui.painter(),
         pos2(rect.right(), time_y),
         Align2::RIGHT_CENTER,
         &right_str,
-        regular(11.0),
+        right_font,
         if r_resp.hovered() {
             Color32::WHITE
         } else {
             NP_TEXT_MUTED
         },
+        right_metrics,
     );
     if r_resp.clicked() {
         *props.show_remaining_time = !*props.show_remaining_time;

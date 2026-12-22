@@ -537,39 +537,45 @@ fn render_card(ctx: &egui::Context, props: MiniplayerProps<'_>) -> MiniplayerAct
         egui::Popup::menu(&more_resp).show(|ui| {
             let s = tr(props.lang);
             ui.set_min_width(176.0);
-            if ui.button(expand_tip(props.lang).as_ref()).clicked() {
-                action.exit_miniplayer = true;
-                ui.close();
-            }
-            if ui.button(shade_tip(props.lang, false)).clicked() {
-                action.toggle_shade = true;
-                ui.close();
-            }
-            if props.lyrics_enabled
-                && ui
-                    .button(lyrics_tip(props.lang, props.show_lyrics))
-                    .clicked()
-            {
-                action.toggle_lyrics = true;
-                ui.close();
-            }
-            if let Some(track) = props.current_track {
-                ui.separator();
-                let (liked, _) = effective_track_like(track);
-                if ui
-                    .button(if liked { s.unlike_tip } else { s.like_tip })
-                    .clicked()
-                {
-                    action.toggle_like = Some((track.id, !liked));
-                    ui.close();
-                }
-                if let Some(url) = track.permalink_url.as_deref().filter(|u| !u.is_empty()) {
-                    if ui.button(s.ctx_copy_link).clicked() {
-                        action.copy_link = Some(url.to_string());
+            let max_menu_h = (ctx.content_rect().height() - 16.0).max(80.0);
+            egui::ScrollArea::vertical()
+                .max_height(max_menu_h)
+                .show(ui, |ui| {
+                    if ui.button(expand_tip(props.lang).as_ref()).clicked() {
+                        action.exit_miniplayer = true;
                         ui.close();
                     }
-                }
-            }
+                    if ui.button(shade_tip(props.lang, false)).clicked() {
+                        action.toggle_shade = true;
+                        ui.close();
+                    }
+                    if props.lyrics_enabled
+                        && ui
+                            .button(lyrics_tip(props.lang, props.show_lyrics))
+                            .clicked()
+                    {
+                        action.toggle_lyrics = true;
+                        ui.close();
+                    }
+                    if let Some(track) = props.current_track {
+                        ui.separator();
+                        let (liked, _) = effective_track_like(track);
+                        if ui
+                            .button(if liked { s.unlike_tip } else { s.like_tip })
+                            .clicked()
+                        {
+                            action.toggle_like = Some((track.id, !liked));
+                            ui.close();
+                        }
+                        if let Some(url) = track.permalink_url.as_deref().filter(|u| !u.is_empty())
+                        {
+                            if ui.button(s.ctx_copy_link).clicked() {
+                                action.copy_link = Some(url.to_string());
+                                ui.close();
+                            }
+                        }
+                    }
+                });
         });
 
         // Like heart

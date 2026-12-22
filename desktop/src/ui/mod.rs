@@ -2527,9 +2527,7 @@ impl NativeApp for MotlyApp {
                 self.toggle_miniplayer(ctx, window);
             }
             if let Some(url) = mini_action.copy_link {
-                ctx.copy_text(url);
-                let msg = tr(self.config.language).toast_track_link_copied;
-                self.show_toast(ctx, ToastKind::Info, msg);
+                self.copy_track_url(ctx, url);
             }
             if self.config.artwork_mode != ArtworkMode::NowPlayingOnly
                 && self.artwork.release_hero()
@@ -2542,8 +2540,11 @@ impl NativeApp for MotlyApp {
                 .as_ref()
                 .and_then(|t| t.artwork_url.as_deref().or(t.artist_avatar_url.as_deref()));
             self.run_hidden_list_cache_eviction(ctx, mini_active_art);
+            let mini_toast_active = self.render_toast(ctx, now);
             self.poll_deferred_trim(ctx);
-            if snap.is_playing {
+            if mini_toast_active {
+                ctx.request_repaint_after(Duration::from_millis(33));
+            } else if snap.is_playing {
                 let base_ms: u64 = if window_focused { 250 } else { 1000 };
                 let delay_ms = match mini_action.next_lyric_change_secs {
                     Some(secs) if secs.is_finite() => {
@@ -2679,7 +2680,11 @@ impl NativeApp for MotlyApp {
             self.shuffle = !self.shuffle;
             if self.shuffle {
                 if self.pre_shuffle_queue.is_none() && !self.queue.is_empty() {
-                    self.pre_shuffle_queue = Some(self.queue.clone());
+                    self.pre_shuffle_queue = Some(crate::queue::capture_pre_shuffle_queue(
+                        &self.queue,
+                        self.queue_index,
+                        self.manual_queue_count,
+                    ));
                 }
                 self.shuffle_upcoming_queue();
                 let msg = tr(self.config.language).toast_queue_shuffled;
@@ -2718,9 +2723,7 @@ impl NativeApp for MotlyApp {
             self.toggle_like(ctx, tid, liked);
         }
         if let Some(url) = bar_action.copy_link {
-            ctx.copy_text(url);
-            let msg = tr(self.config.language).toast_track_link_copied;
-            self.show_toast(ctx, ToastKind::Info, msg);
+            self.copy_track_url(ctx, url);
         }
         if bar_action.toggle_now_playing {
             self.now_playing_open = !self.now_playing_open;

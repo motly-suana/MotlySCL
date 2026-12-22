@@ -161,6 +161,12 @@ enum PrefetchState {
         cancel: Arc<AtomicBool>,
     },
     Ready(Box<PreparedNext>),
+    /// A ready prefetched track has been popped for async crossfade player construction;
+    /// prevents Stage A from re-arming a duplicate prefetch for the same `load_gen` before
+    /// `trigger_crossfade` swaps the player and resets the position clock.
+    Promoting {
+        expected_load_gen: u64,
+    },
     Failed {
         track_id: u64,
         queue_index: usize,
@@ -1843,7 +1849,8 @@ impl AudioEngine {
                             let reader = GrowingReader::open(live_for_decode)
                                 .map_err(|e| format!("GrowingReader failed: {e}"))?;
                             let (mixer, output_sr, used_mgen) = engine_for_decode.checkout_mixer();
-                            let vol = *lock_unpoisoned(&engine_for_decode.volume);
+                            let vol =
+                                perceptual_volume_gain(*lock_unpoisoned(&engine_for_decode.volume));
                             let (player, dur, applied) = create_player_from_reader(
                                 reader,
                                 total,
@@ -2410,6 +2417,7 @@ impl AudioEngine {
             (Some(h), PrefetchState::Ready(prep)) => {
                 prep.hint.track_id == h.track_id && prep.hint.queue_index == h.queue_index
             }
+            (Some(_), PrefetchState::Promoting { .. }) => true,
             (None, PrefetchState::Idle) => true,
             _ => false,
         };
@@ -2485,7 +2493,9 @@ impl AudioEngine {
                     self.remove_part_file_with_retry(part);
                 }
             }
-            PrefetchState::Idle | PrefetchState::Failed { .. } => {}
+            PrefetchState::Idle
+            | PrefetchState::Promoting { .. }
+            | PrefetchState::Failed { .. } => {}
         }
     }
 
@@ -2533,25 +2543,31 @@ impl AudioEngine {
         let remaining = (active_dur - song_pos_secs).max(0.0);
 
         // Stage B: promote ready prefetched track when hitting planned trigger window.
+        let has_fading_out = lock_unpoisoned(&self.fading_out).is_some();
+        let loading_gen = self.loading_gen.load(Ordering::Acquire);
+        let current_load_gen = self.load_gen.load(Ordering::Acquire);
         let trigger_ready: Option<Box<PreparedNext>> = {
-            if lock_unpoisoned(&self.fading_out).is_some()
-                || self.loading_gen.load(Ordering::Acquire) != 0
-            {
-                None
-            } else {
-                let mut pf = lock_unpoisoned(&self.prefetch);
-                match &*pf {
-                    PrefetchState::Ready(prep)
-                        if remaining <= prep.plan.out_trigger_remaining_secs
-                            && prep.hint.track_id != active_id =>
-                    {
-                        match std::mem::replace(&mut *pf, PrefetchState::Idle) {
-                            PrefetchState::Ready(p) => Some(p),
-                            _ => None,
-                        }
+            let mut pf = lock_unpoisoned(&self.prefetch);
+            match &*pf {
+                PrefetchState::Ready(prep)
+                    if can_promote_prefetched_next(
+                        remaining,
+                        prep.plan.out_trigger_remaining_secs,
+                        has_fading_out,
+                        loading_gen,
+                    ) =>
+                {
+                    match std::mem::replace(
+                        &mut *pf,
+                        PrefetchState::Promoting {
+                            expected_load_gen: current_load_gen,
+                        },
+                    ) {
+                        PrefetchState::Ready(p) => Some(p),
+                        _ => None,
                     }
-                    _ => None,
                 }
+                _ => None,
             }
         };
         if let Some(prep) = trigger_ready {
@@ -2560,14 +2576,13 @@ impl AudioEngine {
         }
 
         // Stage A: arm background prefetch ~12s before the transition starts.
-        if remaining <= f64::from(fade_secs) + 12.0 {
+        // Allows `RepeatMode::One` and adjacent duplicate track IDs; `spawn_prefetch_task`
+        // independently guards against live in-flight `.part` collisions when uncached.
+        if can_arm_prefetch_hint(remaining, fade_secs, has_fading_out, loading_gen) {
             let hint_opt = lock_unpoisoned(&self.next_track_hint).clone();
             let Some(hint) = hint_opt else {
                 return;
             };
-            if hint.track_id == active_id {
-                return;
-            }
             let cancel = Arc::new(AtomicBool::new(false));
             {
                 let mut pf = lock_unpoisoned(&self.prefetch);
@@ -2583,6 +2598,18 @@ impl AudioEngine {
             let active_cached_path =
                 active_cached.or_else(|| self.cache.resolve_valid_cached(active_id));
             self.spawn_prefetch_task(hint, active_dur, active_cached_path, mode, fade_secs, cancel);
+        }
+    }
+
+    fn clear_promoting_if_matches(&self, expected_load_gen: u64) {
+        let mut pf = lock_unpoisoned(&self.prefetch);
+        if matches!(
+            *pf,
+            PrefetchState::Promoting {
+                expected_load_gen: gen_id
+            } if gen_id == expected_load_gen
+        ) {
+            *pf = PrefetchState::Idle;
         }
     }
 
@@ -3053,6 +3080,7 @@ impl AudioEngine {
             .and_then(|r| r);
 
             let Ok((new_player, decoded_dur, applied_seek, used_mgen)) = built else {
+                engine.clear_promoting_if_matches(expected_lgen);
                 if let Some(cancel) = prep.source.download_cancel {
                     cancel.store(true, Ordering::Release);
                 }
@@ -3072,6 +3100,7 @@ impl AudioEngine {
                 || engine.load_gen.load(Ordering::Acquire) != expected_lgen
                 || engine.device_error.load(Ordering::Acquire)
             {
+                engine.clear_promoting_if_matches(expected_lgen);
                 new_player.set_volume(0.0);
                 new_player.stop();
                 drop(new_player);
@@ -3142,6 +3171,7 @@ impl AudioEngine {
                 let Some(next_gen) = bumped else {
                     drop(guard);
                     drop(active_guard);
+                    engine.clear_promoting_if_matches(expected_lgen);
                     new_player.set_volume(0.0);
                     new_player.stop();
                     drop(new_player);
@@ -3200,6 +3230,7 @@ impl AudioEngine {
             }
 
             lock_unpoisoned(&engine.position_clock).reset(applied_seek);
+            engine.clear_promoting_if_matches(expected_lgen);
             *lock_unpoisoned(&engine.ab_loop) = None;
             engine.has_track.store(true, Ordering::Release);
             engine.ended_notified.store(false, Ordering::Relaxed);
@@ -3452,6 +3483,34 @@ impl AudioEngine {
     }
 }
 
+/// Pure engine guard for Stage B (promoting a ready prefetched track into crossfade).
+///
+/// Does not reject matching `track_id`s so cached `RepeatMode::One` and adjacent duplicate
+/// queue items transition seamlessly.
+#[inline]
+fn can_promote_prefetched_next(
+    remaining_secs: f64,
+    out_trigger_remaining_secs: f64,
+    has_fading_out: bool,
+    loading_gen: u64,
+) -> bool {
+    !has_fading_out && loading_gen == 0 && remaining_secs <= out_trigger_remaining_secs
+}
+
+/// Pure engine guard for Stage A (arming background prefetch ahead of the fade trigger).
+///
+/// Does not reject matching `track_id`s; live in-flight downloads for an uncached same-ID track
+/// remain protected inside `spawn_prefetch_task` via `get_live(hint.track_id).is_some()`.
+#[inline]
+fn can_arm_prefetch_hint(
+    remaining_secs: f64,
+    fade_secs: f32,
+    has_fading_out: bool,
+    loading_gen: u64,
+) -> bool {
+    !has_fading_out && loading_gen == 0 && remaining_secs <= f64::from(fade_secs) + 12.0
+}
+
 /// Maps a linear `[0.0, 1.0]` UI volume slider position to a perceptual (quadratic taper)
 /// local audio amplitude gain. Keeps `0.0` silent and `1.0` full-scale while giving much finer
 /// control at quiet listening levels (`0.5` slider -> `0.25` gain ≈ `-12 dB`).
@@ -3538,5 +3597,22 @@ mod tests {
         assert!((perceptual_volume_gain(0.5) - 0.25).abs() < 1e-6);
         assert!(perceptual_volume_gain(0.2) < perceptual_volume_gain(0.5));
         assert!(perceptual_volume_gain(0.5) < perceptual_volume_gain(0.8));
+    }
+
+    #[test]
+    fn transition_engine_guards_allow_same_track_id_repeat_one_and_block_overlap() {
+        // Stage A: arms ~12s before fade regardless of whether next track shares active track_id.
+        assert!(can_arm_prefetch_hint(15.0, 6.0, false, 0));
+        assert!(!can_arm_prefetch_hint(25.0, 6.0, false, 0));
+        // Blocked while another crossfade or manual load is active.
+        assert!(!can_arm_prefetch_hint(10.0, 6.0, true, 0));
+        assert!(!can_arm_prefetch_hint(10.0, 6.0, false, 7));
+
+        // Stage B: promotes ready Repeat-One / duplicate-ID prefetch at trigger window.
+        assert!(can_promote_prefetched_next(5.5, 6.0, false, 0));
+        assert!(!can_promote_prefetched_next(7.0, 6.0, false, 0));
+        // Blocked while a fade-out or manual load is already in progress.
+        assert!(!can_promote_prefetched_next(5.5, 6.0, true, 0));
+        assert!(!can_promote_prefetched_next(5.5, 6.0, false, 3));
     }
 }
