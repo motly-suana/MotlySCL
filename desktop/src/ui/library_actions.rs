@@ -359,6 +359,9 @@ impl MotlyApp {
                     self.output_devices.clear();
                     self.output_devices.shrink_to_fit();
                 }
+                if self.now_playing_open {
+                    self.ensure_visible_lyrics_loaded();
+                }
                 return;
             }
         }

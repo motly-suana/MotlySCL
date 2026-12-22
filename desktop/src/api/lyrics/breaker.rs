@@ -165,8 +165,9 @@ fn breakers_lock() -> &'static Mutex<[ProviderBreaker; PROVIDER_COUNT]> {
 /// RAII token for a single provider HTTP attempt.
 ///
 /// If an in-flight `HalfOpen` probe is cancelled/dropped (e.g. by staggered hedging,
-/// outer lookup timeout, or a track switch) before settling, `Drop` automatically calls
-/// `record_neutral` so `probe_in_flight` can never deadlock the provider.
+/// outer lookup timeout, or a track switch) before settling, `Drop` releases
+/// `probe_in_flight` while keeping `HalfOpen` intact so the provider is neither
+/// deadlocked nor prematurely marked `Closed`.
 pub struct ProbeGuard {
     provider: LyricsProviderId,
     settled: bool,
@@ -192,7 +193,7 @@ impl ProbeGuard {
 impl Drop for ProbeGuard {
     fn drop(&mut self) {
         if !self.settled {
-            record_neutral(self.provider);
+            release_cancelled_probe(self.provider);
         }
     }
 }
@@ -233,6 +234,11 @@ fn record_success(id: LyricsProviderId) {
 fn record_neutral(id: LyricsProviderId) {
     let mut guard = breakers_lock().lock().unwrap_or_else(|e| e.into_inner());
     guard[id as usize].record_neutral();
+}
+
+fn release_cancelled_probe(id: LyricsProviderId) {
+    let mut guard = breakers_lock().lock().unwrap_or_else(|e| e.into_inner());
+    guard[id as usize].probe_in_flight = false;
 }
 
 fn record_transient_failure(id: LyricsProviderId, retry_after: Option<Duration>) {
@@ -334,8 +340,13 @@ mod tests {
         let probe = try_acquire(id).expect("first HalfOpen probe must be acquired");
         assert!(try_acquire(id).is_none());
 
-        // Simulating future cancellation by dropping `probe` without settling releases the slot.
+        // Simulating future cancellation by dropping `probe` without settling releases the slot
+        // while keeping the circuit in `HalfOpen` (cancellation carries no health signal).
         drop(probe);
+        {
+            let guard = breakers_lock().lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(guard[id as usize].state(), CircuitState::HalfOpen);
+        }
         assert!(
             try_acquire(id).is_some(),
             "provider must not stay deadlocked after a cancelled HalfOpen probe"

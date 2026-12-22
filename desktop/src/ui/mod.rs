@@ -1782,8 +1782,8 @@ impl MotlyApp {
     }
 
     fn reload_lyrics_for_source_change(&mut self, ctx: &egui::Context) {
-        reset_provider(LyricsProviderId::LyricsPlus);
         self.reset_lyrics_state();
+        reset_provider(LyricsProviderId::LyricsPlus);
         quiesce_and_drain_lyrics_cache_writes(&self.lyrics_cache_epoch);
         lyrics_view::clear_lyrics_cache(ctx);
         self.ensure_visible_lyrics_loaded();
