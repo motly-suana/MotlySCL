@@ -287,16 +287,10 @@ pub struct TimePitchSource<S: Source> {
 }
 
 impl<S: Source> TimePitchSource<S> {
+    /// Standalone constructor without off-thread reclaimer (used by DSP benchmarks and unit tests).
+    #[allow(dead_code)]
     pub fn new(inner: S, params: Arc<TimePitchParams>) -> Self {
         Self::with_nudge_and_reclaimer(inner, params, None, None)
-    }
-
-    pub fn with_nudge(
-        inner: S,
-        params: Arc<TimePitchParams>,
-        nudge_bits: Option<Arc<AtomicU32>>,
-    ) -> Self {
-        Self::with_nudge_and_reclaimer(inner, params, nudge_bits, None)
     }
 
     pub(crate) fn with_nudge_and_reclaimer(
