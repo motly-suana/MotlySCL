@@ -913,13 +913,14 @@ pub struct TabularTimeMetrics {
 }
 
 /// Pure width calculator for tabular timestamps (ASCII digits share `digit_w`,
-/// `:` uses `sep_w`, `-` uses `minus_w`).
+/// `:` uses `sep_w`, `-` uses `minus_w`). Iterates `chars()` to match
+/// [`paint_tabular_time_with_metrics`] cell-for-cell even on non-ASCII strings.
 #[inline]
 pub fn compute_tabular_time_width(text: &str, digit_w: f32, sep_w: f32, minus_w: f32) -> f32 {
-    text.bytes().fold(0.0_f32, |acc, b| match b {
-        b'0'..=b'9' => acc + digit_w,
-        b':' => acc + sep_w,
-        b'-' => acc + minus_w,
+    text.chars().fold(0.0_f32, |acc, ch| match ch {
+        '0'..='9' => acc + digit_w,
+        ':' => acc + sep_w,
+        '-' => acc + minus_w,
         _ => acc + digit_w,
     })
 }
@@ -1045,6 +1046,10 @@ mod tests {
 
         let w_rem = compute_tabular_time_width("-12:34", 6.5, 3.0, 4.0);
         assert_eq!(w_rem, 4.0 + 4.0 * 6.5 + 3.0);
+
+        // Non-ASCII character counts as 1 char cell, never per UTF-8 byte.
+        let w_unicode = compute_tabular_time_width("—1:00", 6.5, 3.0, 4.0);
+        assert_eq!(w_unicode, 4.0 * 6.5 + 3.0);
     }
 
     #[test]

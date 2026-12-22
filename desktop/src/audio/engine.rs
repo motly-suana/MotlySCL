@@ -163,9 +163,12 @@ enum PrefetchState {
     Ready(Box<PreparedNext>),
     /// A ready prefetched track has been popped for async crossfade player construction;
     /// prevents Stage A from re-arming a duplicate prefetch for the same `load_gen` before
-    /// `trigger_crossfade` swaps the player and resets the position clock.
+    /// `trigger_crossfade` swaps the player and resets the position clock, and allows
+    /// `clear_prefetch` / `set_next_track_hint` to cancel the pending promotion cleanly.
     Promoting {
-        expected_load_gen: u64,
+        track_id: u64,
+        queue_index: usize,
+        cancel: Arc<AtomicBool>,
     },
     Failed {
         track_id: u64,
@@ -2411,13 +2414,13 @@ impl AudioEngine {
         }
         let matches_existing_prefetch = match (&hint, &*lock_unpoisoned(&self.prefetch)) {
             (Some(h), PrefetchState::Loading { track_id, queue_index, .. })
+            | (Some(h), PrefetchState::Promoting { track_id, queue_index, .. })
             | (Some(h), PrefetchState::Failed { track_id, queue_index }) => {
                 *track_id == h.track_id && *queue_index == h.queue_index
             }
             (Some(h), PrefetchState::Ready(prep)) => {
                 prep.hint.track_id == h.track_id && prep.hint.queue_index == h.queue_index
             }
-            (Some(_), PrefetchState::Promoting { .. }) => true,
             (None, PrefetchState::Idle) => true,
             _ => false,
         };
@@ -2476,7 +2479,7 @@ impl AudioEngine {
     fn clear_prefetch(&self) {
         let prev = std::mem::replace(&mut *lock_unpoisoned(&self.prefetch), PrefetchState::Idle);
         match prev {
-            PrefetchState::Loading { cancel, .. } => {
+            PrefetchState::Loading { cancel, .. } | PrefetchState::Promoting { cancel, .. } => {
                 cancel.store(true, Ordering::Release);
             }
             PrefetchState::Ready(prep) => {
@@ -2493,9 +2496,7 @@ impl AudioEngine {
                     self.remove_part_file_with_retry(part);
                 }
             }
-            PrefetchState::Idle
-            | PrefetchState::Promoting { .. }
-            | PrefetchState::Failed { .. } => {}
+            PrefetchState::Idle | PrefetchState::Failed { .. } => {}
         }
     }
 
@@ -2545,8 +2546,7 @@ impl AudioEngine {
         // Stage B: promote ready prefetched track when hitting planned trigger window.
         let has_fading_out = lock_unpoisoned(&self.fading_out).is_some();
         let loading_gen = self.loading_gen.load(Ordering::Acquire);
-        let current_load_gen = self.load_gen.load(Ordering::Acquire);
-        let trigger_ready: Option<Box<PreparedNext>> = {
+        let trigger_ready: Option<(Box<PreparedNext>, Arc<AtomicBool>)> = {
             let mut pf = lock_unpoisoned(&self.prefetch);
             match &*pf {
                 PrefetchState::Ready(prep)
@@ -2557,21 +2557,26 @@ impl AudioEngine {
                         loading_gen,
                     ) =>
                 {
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    let track_id = prep.hint.track_id;
+                    let queue_index = prep.hint.queue_index;
                     match std::mem::replace(
                         &mut *pf,
                         PrefetchState::Promoting {
-                            expected_load_gen: current_load_gen,
+                            track_id,
+                            queue_index,
+                            cancel: cancel.clone(),
                         },
                     ) {
-                        PrefetchState::Ready(p) => Some(p),
+                        PrefetchState::Ready(p) => Some((p, cancel)),
                         _ => None,
                     }
                 }
                 _ => None,
             }
         };
-        if let Some(prep) = trigger_ready {
-            self.trigger_crossfade(*prep);
+        if let Some((prep, promote_cancel)) = trigger_ready {
+            self.trigger_crossfade(*prep, promote_cancel);
             return;
         }
 
@@ -2601,13 +2606,11 @@ impl AudioEngine {
         }
     }
 
-    fn clear_promoting_if_matches(&self, expected_load_gen: u64) {
+    fn clear_promoting_if_matches(&self, promote_cancel: &Arc<AtomicBool>) {
         let mut pf = lock_unpoisoned(&self.prefetch);
         if matches!(
             *pf,
-            PrefetchState::Promoting {
-                expected_load_gen: gen_id
-            } if gen_id == expected_load_gen
+            PrefetchState::Promoting { ref cancel, .. } if Arc::ptr_eq(cancel, promote_cancel)
         ) {
             *pf = PrefetchState::Idle;
         }
@@ -3008,12 +3011,32 @@ impl AudioEngine {
         self.spawn_play_report(client, track_id, duration_secs, expected_gen, false);
     }
 
-    fn trigger_crossfade(&self, mut prep: PreparedNext) {
+    fn discard_active_source(&self, source: ActiveSource) {
+        if let Some(cancel) = source.download_cancel {
+            cancel.store(true, Ordering::Release);
+        }
+        if let Some(abort) = source.download_abort {
+            abort.abort();
+        }
+        if let Some(live) = source.live {
+            live.abort();
+        }
+        if let Some(part) = source.part_path {
+            self.remove_part_file_with_retry(part);
+        }
+    }
+
+    fn trigger_crossfade(&self, mut prep: PreparedNext, promote_cancel: Arc<AtomicBool>) {
         let my_tgen = self.transition_gen.load(Ordering::Acquire);
         let expected_lgen = self.load_gen.load(Ordering::Acquire);
         let engine = self.clone();
 
         self.rt.spawn(async move {
+            if promote_cancel.load(Ordering::Acquire) {
+                engine.clear_promoting_if_matches(&promote_cancel);
+                engine.discard_active_source(prep.source);
+                return;
+            }
             let cached = prep
                 .source
                 .cached_path
@@ -3080,42 +3103,21 @@ impl AudioEngine {
             .and_then(|r| r);
 
             let Ok((new_player, decoded_dur, applied_seek, used_mgen)) = built else {
-                engine.clear_promoting_if_matches(expected_lgen);
-                if let Some(cancel) = prep.source.download_cancel {
-                    cancel.store(true, Ordering::Release);
-                }
-                if let Some(abort) = prep.source.download_abort {
-                    abort.abort();
-                }
-                if let Some(live) = prep.source.live {
-                    live.abort();
-                }
-                if let Some(part) = prep.source.part_path {
-                    engine.remove_part_file_with_retry(part);
-                }
+                engine.clear_promoting_if_matches(&promote_cancel);
+                engine.discard_active_source(prep.source);
                 return;
             };
 
-            if engine.transition_gen.load(Ordering::Acquire) != my_tgen
+            if promote_cancel.load(Ordering::Acquire)
+                || engine.transition_gen.load(Ordering::Acquire) != my_tgen
                 || engine.load_gen.load(Ordering::Acquire) != expected_lgen
                 || engine.device_error.load(Ordering::Acquire)
             {
-                engine.clear_promoting_if_matches(expected_lgen);
+                engine.clear_promoting_if_matches(&promote_cancel);
                 new_player.set_volume(0.0);
                 new_player.stop();
                 drop(new_player);
-                if let Some(cancel) = prep.source.download_cancel {
-                    cancel.store(true, Ordering::Release);
-                }
-                if let Some(abort) = prep.source.download_abort {
-                    abort.abort();
-                }
-                if let Some(live) = prep.source.live {
-                    live.abort();
-                }
-                if let Some(part) = prep.source.part_path {
-                    engine.remove_part_file_with_retry(part);
-                }
+                engine.discard_active_source(prep.source);
                 return;
             }
 
@@ -3152,7 +3154,8 @@ impl AudioEngine {
             let new_gen = {
                 let mut active_guard = lock_unpoisoned(&engine.active);
                 let mut guard = lock_unpoisoned(&engine.player);
-                let still_valid = engine.transition_gen.load(Ordering::Acquire) == my_tgen
+                let still_valid = !promote_cancel.load(Ordering::Acquire)
+                    && engine.transition_gen.load(Ordering::Acquire) == my_tgen
                     && !engine.device_error.load(Ordering::Acquire);
                 let bumped = if still_valid {
                     engine
@@ -3171,22 +3174,11 @@ impl AudioEngine {
                 let Some(next_gen) = bumped else {
                     drop(guard);
                     drop(active_guard);
-                    engine.clear_promoting_if_matches(expected_lgen);
+                    engine.clear_promoting_if_matches(&promote_cancel);
                     new_player.set_volume(0.0);
                     new_player.stop();
                     drop(new_player);
-                    if let Some(cancel) = prep.source.download_cancel {
-                        cancel.store(true, Ordering::Release);
-                    }
-                    if let Some(abort) = prep.source.download_abort {
-                        abort.abort();
-                    }
-                    if let Some(live) = prep.source.live {
-                        live.abort();
-                    }
-                    if let Some(part) = prep.source.part_path {
-                        engine.remove_part_file_with_retry(part);
-                    }
+                    engine.discard_active_source(prep.source);
                     return;
                 };
                 engine.suppress_ended();
@@ -3230,7 +3222,7 @@ impl AudioEngine {
             }
 
             lock_unpoisoned(&engine.position_clock).reset(applied_seek);
-            engine.clear_promoting_if_matches(expected_lgen);
+            engine.clear_promoting_if_matches(&promote_cancel);
             *lock_unpoisoned(&engine.ab_loop) = None;
             engine.has_track.store(true, Ordering::Release);
             engine.ended_notified.store(false, Ordering::Relaxed);

@@ -1144,6 +1144,20 @@ impl MotlyApp {
         })
     }
 
+    fn enable_shuffle_with_snapshot(&mut self, ctx: &egui::Context) {
+        self.shuffle = true;
+        if self.pre_shuffle_queue.is_none() && !self.queue.is_empty() {
+            self.pre_shuffle_queue = Some(crate::queue::capture_pre_shuffle_queue(
+                &self.queue,
+                self.queue_index,
+                self.manual_queue_count,
+            ));
+        }
+        self.shuffle_upcoming_queue();
+        let msg = tr(self.config.language).toast_queue_shuffled;
+        self.show_toast(ctx, ToastKind::Info, msg);
+    }
+
     fn sync_headless(&self) {
         self.sync_headless_inner(self.window_hidden.load(Ordering::Acquire));
     }
@@ -2677,30 +2691,21 @@ impl NativeApp for MotlyApp {
             self.play_prev();
         }
         if bar_action.toggle_shuffle {
-            self.shuffle = !self.shuffle;
-            if self.shuffle {
-                if self.pre_shuffle_queue.is_none() && !self.queue.is_empty() {
-                    self.pre_shuffle_queue = Some(crate::queue::capture_pre_shuffle_queue(
+            if !self.shuffle {
+                self.enable_shuffle_with_snapshot(ctx);
+            } else {
+                self.shuffle = false;
+                if let Some(orig) = self.pre_shuffle_queue.take() {
+                    let (restored, idx, manual) = crate::queue::restore_pre_shuffle_queue(
                         &self.queue,
                         self.queue_index,
                         self.manual_queue_count,
-                    ));
+                        orig,
+                    );
+                    self.queue = restored;
+                    self.queue_index = idx;
+                    self.manual_queue_count = manual;
                 }
-                self.shuffle_upcoming_queue();
-                let msg = tr(self.config.language).toast_queue_shuffled;
-                self.show_toast(ctx, ToastKind::Info, msg);
-            } else if let Some(orig) = self.pre_shuffle_queue.take() {
-                let (restored, idx, manual) = crate::queue::restore_pre_shuffle_queue(
-                    &self.queue,
-                    self.queue_index,
-                    self.manual_queue_count,
-                    orig,
-                );
-                self.queue = restored;
-                self.queue_index = idx;
-                self.manual_queue_count = manual;
-                self.sync_headless();
-            } else {
                 self.sync_headless();
             }
         }
@@ -3195,10 +3200,7 @@ impl NativeApp for MotlyApp {
             self.move_queue_item(idx, delta);
         }
         if main_action.shuffle_queue || main_action.now_playing.shuffle_queue {
-            self.shuffle = true;
-            self.shuffle_upcoming_queue();
-            let msg = tr(self.config.language).toast_queue_shuffled;
-            self.show_toast(ctx, ToastKind::Info, msg);
+            self.enable_shuffle_with_snapshot(ctx);
         }
         if main_action.clear_queue || main_action.now_playing.clear_queue {
             self.clear_queue_and_stop();
@@ -3864,10 +3866,7 @@ impl NativeApp for MotlyApp {
                 self.copy_track_url(ctx, url);
             }
             if qd.shuffle_queue {
-                self.shuffle = true;
-                self.shuffle_upcoming_queue();
-                let msg = tr(self.config.language).toast_queue_shuffled;
-                self.show_toast(ctx, ToastKind::Info, msg);
+                self.enable_shuffle_with_snapshot(ctx);
             }
             if qd.clear_queue {
                 self.clear_queue_and_stop();
