@@ -70,16 +70,10 @@ pub(crate) fn scale_mouse_scroll_delta(
     }
     match delta {
         MouseScrollDelta::PixelDelta(pos) => {
-            let sx = if pos.x.is_finite() {
-                pos.x * LINUX_TOUCHPAD_SCROLL_MULTIPLIER
-            } else {
-                0.0
-            };
-            let sy = if pos.y.is_finite() {
-                pos.y * LINUX_TOUCHPAD_SCROLL_MULTIPLIER
-            } else {
-                0.0
-            };
+            let sx = pos.x * LINUX_TOUCHPAD_SCROLL_MULTIPLIER;
+            let sx = if sx.is_finite() { sx } else { 0.0 };
+            let sy = pos.y * LINUX_TOUCHPAD_SCROLL_MULTIPLIER;
+            let sy = if sy.is_finite() { sy } else { 0.0 };
             MouseScrollDelta::PixelDelta(PhysicalPosition::new(sx, sy))
         }
         line @ MouseScrollDelta::LineDelta(_, _) => line,
@@ -2253,10 +2247,16 @@ mod tests {
         assert_eq!(scale_mouse_scroll_delta(line, true), line);
         assert_eq!(scale_mouse_scroll_delta(line, false), line);
 
-        // Non-finite values sanitize safely to 0.0 instead of propagating NaN/Inf.
+        // Non-finite inputs and post-multiplication overflows sanitize safely to 0.0.
         let bad = MouseScrollDelta::PixelDelta(PhysicalPosition::new(f64::NAN, f64::INFINITY));
         assert_eq!(
             scale_mouse_scroll_delta(bad, true),
+            MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 0.0))
+        );
+        let overflow =
+            MouseScrollDelta::PixelDelta(PhysicalPosition::new(f64::MAX, -f64::MAX));
+        assert_eq!(
+            scale_mouse_scroll_delta(overflow, true),
             MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 0.0))
         );
     }

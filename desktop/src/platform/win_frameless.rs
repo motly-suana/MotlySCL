@@ -384,42 +384,44 @@ unsafe extern "system" fn frameless_wndproc(
         WM_GETMINMAXINFO => {
             // Let winit / DefWindowProc populate `ptMinTrackSize` / `ptMaxTrackSize` first.
             let res = call_orig(hwnd, msg, wparam, lparam);
-            if lparam != 0 {
-                if let Some(mi) = monitor_info_for_window(hwnd) {
-                    let rc_work = WorkAreaPx {
-                        left: mi.rcWork.left,
-                        top: mi.rcWork.top,
-                        right: mi.rcWork.right,
-                        bottom: mi.rcWork.bottom,
-                    };
-                    let rc_monitor = WorkAreaPx {
-                        left: mi.rcMonitor.left,
-                        top: mi.rcMonitor.top,
-                        right: mi.rcMonitor.right,
-                        bottom: mi.rcMonitor.bottom,
-                    };
-                    let ([px, py], [sx, sy]) = compute_maximized_minmax_bounds(rc_work, rc_monitor);
-                    let mmi = &mut *(lparam as *mut MINMAXINFO);
-                    mmi.ptMaxPosition = POINT { x: px, y: py };
-                    mmi.ptMaxSize = POINT { x: sx, y: sy };
-                    return 0;
-                }
+            if lparam == 0 {
+                return res;
             }
-            res
+            let Some(mi) = monitor_info_for_window(hwnd) else {
+                return res;
+            };
+            let rc_work = WorkAreaPx {
+                left: mi.rcWork.left,
+                top: mi.rcWork.top,
+                right: mi.rcWork.right,
+                bottom: mi.rcWork.bottom,
+            };
+            let rc_monitor = WorkAreaPx {
+                left: mi.rcMonitor.left,
+                top: mi.rcMonitor.top,
+                right: mi.rcMonitor.right,
+                bottom: mi.rcMonitor.bottom,
+            };
+            let ([px, py], [sx, sy]) = compute_maximized_minmax_bounds(rc_work, rc_monitor);
+            let mmi = &mut *(lparam as *mut MINMAXINFO);
+            mmi.ptMaxPosition = POINT { x: px, y: py };
+            mmi.ptMaxSize = POINT { x: sx, y: sy };
+            0
         }
         WM_NCCALCSIZE => {
             if wparam != 0 && lparam != 0 {
                 let params = &mut *(lparam as *mut NCCALCSIZE_PARAMS);
                 if IsZoomed(hwnd) != 0 {
-                    if let Some(mi) = monitor_info_for_window(hwnd) {
-                        params.rgrc[0] = mi.rcWork;
-                        if mi.rcWork.left == mi.rcMonitor.left
-                            && mi.rcWork.top == mi.rcMonitor.top
-                            && mi.rcWork.right == mi.rcMonitor.right
-                            && mi.rcWork.bottom == mi.rcMonitor.bottom
-                        {
-                            params.rgrc[0].bottom -= 1;
-                        }
+                    let Some(mi) = monitor_info_for_window(hwnd) else {
+                        return 0;
+                    };
+                    params.rgrc[0] = mi.rcWork;
+                    if mi.rcWork.left == mi.rcMonitor.left
+                        && mi.rcWork.top == mi.rcMonitor.top
+                        && mi.rcWork.right == mi.rcMonitor.right
+                        && mi.rcWork.bottom == mi.rcMonitor.bottom
+                    {
+                        params.rgrc[0].bottom -= 1;
                     }
                 }
                 return 0;

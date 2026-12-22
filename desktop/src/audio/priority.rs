@@ -6,7 +6,8 @@
 //! On Windows, promotes the CPAL/rodio playback callback thread into the Multimedia Class
 //! Scheduler Service (MMCSS) `"Pro Audio"` task via `avrt.dll` (loaded strictly from
 //! `System32` to prevent DLL hijacking), falling back safely to
-//! `SetThreadPriority(THREAD_PRIORITY_TIME_CRITICAL)` when MMCSS is unavailable.
+//! `SetThreadPriority(THREAD_PRIORITY_HIGHEST)` when MMCSS is unavailable (bounded above
+//! normal apps without risking `TIME_CRITICAL` priority inversion).
 //! Also nudges the background audio device-management worker slightly above normal so
 //! reconnects stay responsive under heavy CPU load on low-core laptops.
 
@@ -16,9 +17,9 @@ pub enum AudioPriorityOutcome {
     /// Registered with Windows MMCSS (`"Pro Audio"`).
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     MmcssProAudio,
-    /// Fallback to Win32 `THREAD_PRIORITY_TIME_CRITICAL`.
+    /// Fallback to Win32 `THREAD_PRIORITY_HIGHEST`.
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-    TimeCriticalFallback,
+    HighestPriorityFallback,
     /// No-op on platforms whose audio backend already manages real-time scheduling,
     /// or when the OS declined priority elevation.
     Unchanged,
@@ -30,13 +31,13 @@ mod imp {
     use std::cell::{Cell, RefCell};
     use std::ptr::null_mut;
     use std::sync::OnceLock;
-    use windows_sys::Win32::Foundation::{BOOL, HANDLE};
+    use windows_sys::core::BOOL;
+    use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::System::LibraryLoader::{
         GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
     };
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
-        THREAD_PRIORITY_TIME_CRITICAL,
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST,
     };
 
     type AvSetMmThreadCharacteristicsWFn =
@@ -146,9 +147,9 @@ mod imp {
             }
         }
 
-        let ok = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
+        let ok = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
         if ok != 0 {
-            AudioPriorityOutcome::TimeCriticalFallback
+            AudioPriorityOutcome::HighestPriorityFallback
         } else {
             AudioPriorityOutcome::Unchanged
         }
