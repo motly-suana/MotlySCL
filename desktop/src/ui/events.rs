@@ -624,13 +624,13 @@ impl MotlyApp {
                         &self.imported_playlists,
                         playlist_id,
                     );
-                    for pl in &mut self.playlists {
-                        if pl.id == playlist_id {
-                            if !tracks.is_empty() {
-                                pl.track_count = tracks.len();
-                            }
-                            if retain_in_library {
+                    if retain_in_library {
+                        for pl in &mut self.playlists {
+                            if pl.id == playlist_id {
                                 pl.tracks = tracks.clone();
+                                if !tracks.is_empty() {
+                                    pl.track_count = tracks.len();
+                                }
                             }
                         }
                     }

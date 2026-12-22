@@ -1091,13 +1091,16 @@ mod tests {
         // the 4096px-wide atlas reaches >= 4 MiB (4096x256 RGBA8).
         apply_system_fonts(&ctx, 0, true, false);
         let sample = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-        let _ = ctx.run(raw_4k(), |ctx| {
-            ctx.fonts_mut(|fonts| {
-                for pt in [84.0_f32, 112.0, 144.0] {
+        for pt in [84.0_f32, 112.0, 144.0, 176.0, 208.0] {
+            let _ = ctx.run(raw_4k(), |ctx| {
+                ctx.fonts_mut(|fonts| {
                     let _ = fonts.layout_no_wrap(sample.to_string(), bold(pt), Color32::WHITE);
-                }
+                });
             });
-        });
+            if font_atlas_bytes(&ctx) >= LIVE_FONT_ATLAS_RECLAIM_BYTES {
+                break;
+            }
+        }
 
         let grown_bytes = font_atlas_bytes(&ctx);
         assert!(
