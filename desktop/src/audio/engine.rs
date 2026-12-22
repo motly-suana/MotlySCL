@@ -1191,7 +1191,7 @@ impl AudioEngine {
         start_paused: bool,
         initial_seek_secs: f64,
     ) -> Result<(ManagedPlayer, Option<f64>, f64, u64), String> {
-        let vol = *lock_unpoisoned(&self.volume);
+        let vol = perceptual_volume_gain(*lock_unpoisoned(&self.volume));
         self.build_player_from_file_with_params(path, start_paused, initial_seek_secs, vol, None)
     }
 
@@ -2222,18 +2222,24 @@ impl AudioEngine {
     }
 
     pub fn set_volume(&self, vol: f32) {
-        let clamped = vol.clamp(0.0, 1.0);
+        let clamped = if vol.is_finite() {
+            vol.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         *lock_unpoisoned(&self.volume) = clamped;
         if self.cast.is_active() {
+            // Cast/DLNA speakers apply their own hardware volume taper.
             self.cast.set_volume(clamped);
             return;
         }
+        let gain = perceptual_volume_gain(clamped);
         let in_gain = f32::from_bits(self.fade_in_gain_bits.load(Ordering::Acquire));
         if let Some(ref p) = *lock_unpoisoned(&self.player) {
-            p.set_smooth_gain((clamped * in_gain).clamp(0.0, 1.0));
+            p.set_smooth_gain((gain * in_gain).clamp(0.0, 1.0));
         }
         if let Some(ref f) = *lock_unpoisoned(&self.fading_out) {
-            f.player.set_smooth_gain((clamped * f.gain).clamp(0.0, 1.0));
+            f.player.set_smooth_gain((gain * f.gain).clamp(0.0, 1.0));
         }
     }
 
@@ -2334,6 +2340,7 @@ impl AudioEngine {
         let start_gen = self.load_gen.load(Ordering::Acquire);
         self.rt.spawn(async move {
             let base_vol = *lock_unpoisoned(&eng.volume);
+            let base_gain = perceptual_volume_gain(base_vol);
             for step in 1..=48 {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 if eng.load_gen.load(Ordering::Acquire) != start_gen
@@ -2346,7 +2353,7 @@ impl AudioEngine {
                     if p.is_paused() {
                         break;
                     }
-                    p.set_smooth_gain((base_vol * g).clamp(0.0, 1.0));
+                    p.set_smooth_gain((base_gain * g).clamp(0.0, 1.0));
                 }
             }
             if eng.load_gen.load(Ordering::Acquire) == start_gen {
@@ -2493,7 +2500,7 @@ impl AudioEngine {
         self.cleanup_fading_out();
         self.clear_prefetch();
         if restore_active_player {
-            let vol = *lock_unpoisoned(&self.volume);
+            let vol = perceptual_volume_gain(*lock_unpoisoned(&self.volume));
             if let Some(ref p) = *lock_unpoisoned(&self.player) {
                 p.set_smooth_gain(vol);
             }
@@ -3276,9 +3283,9 @@ impl AudioEngine {
                     }
                 }
 
-                let base_vol = *lock_unpoisoned(&engine.volume);
+                let base_gain = perceptual_volume_gain(*lock_unpoisoned(&engine.volume));
                 if let Some(ref p) = *lock_unpoisoned(&engine.player) {
-                    p.set_smooth_gain((base_vol * in_gain).clamp(0.0, 1.0));
+                    p.set_smooth_gain((base_gain * in_gain).clamp(0.0, 1.0));
                 }
 
                 let drop_old_early = {
@@ -3289,7 +3296,7 @@ impl AudioEngine {
                         } else {
                             f.gain = out_gain;
                             f.player
-                                .set_smooth_gain((base_vol * out_gain).clamp(0.0, 1.0));
+                                .set_smooth_gain((base_gain * out_gain).clamp(0.0, 1.0));
                             false
                         }
                     } else {
@@ -3313,9 +3320,9 @@ impl AudioEngine {
                     nb.store(1.0f32.to_bits(), Ordering::Release);
                 }
                 *lock_unpoisoned(&engine.fade_in_nudge) = None;
-                let base_vol = *lock_unpoisoned(&engine.volume);
+                let base_gain = perceptual_volume_gain(*lock_unpoisoned(&engine.volume));
                 if let Some(ref p) = *lock_unpoisoned(&engine.player) {
-                    p.set_smooth_gain(base_vol);
+                    p.set_smooth_gain(base_gain);
                 }
                 engine.cleanup_fading_out();
                 engine.notify_hidden_trim(Duration::from_secs(HIDDEN_POST_CROSSFADE_TRIM_SECS));
@@ -3445,6 +3452,18 @@ impl AudioEngine {
     }
 }
 
+/// Maps a linear `[0.0, 1.0]` UI volume slider position to a perceptual (quadratic taper)
+/// local audio amplitude gain. Keeps `0.0` silent and `1.0` full-scale while giving much finer
+/// control at quiet listening levels (`0.5` slider -> `0.25` gain ≈ `-12 dB`).
+#[inline]
+pub fn perceptual_volume_gain(linear_slider: f32) -> f32 {
+    if !linear_slider.is_finite() {
+        return 0.0;
+    }
+    let x = linear_slider.clamp(0.0, 1.0);
+    x * x
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3506,5 +3525,18 @@ mod tests {
     fn default_output_poll_interval_slows_down_while_window_is_hidden() {
         assert_eq!(default_output_poll_interval(false), Duration::from_secs(3));
         assert_eq!(default_output_poll_interval(true), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn perceptual_volume_gain_tapers_smoothly_and_sanitizes_inputs() {
+        assert_eq!(perceptual_volume_gain(0.0), 0.0);
+        assert_eq!(perceptual_volume_gain(1.0), 1.0);
+        assert_eq!(perceptual_volume_gain(-0.5), 0.0);
+        assert_eq!(perceptual_volume_gain(2.0), 1.0);
+        assert_eq!(perceptual_volume_gain(f32::NAN), 0.0);
+        assert_eq!(perceptual_volume_gain(f32::INFINITY), 0.0);
+        assert!((perceptual_volume_gain(0.5) - 0.25).abs() < 1e-6);
+        assert!(perceptual_volume_gain(0.2) < perceptual_volume_gain(0.5));
+        assert!(perceptual_volume_gain(0.5) < perceptual_volume_gain(0.8));
     }
 }

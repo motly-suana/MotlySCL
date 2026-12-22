@@ -74,6 +74,7 @@ impl MotlyApp {
     }
 
     pub(super) fn replace_queue(&mut self, new_list: Vec<Track>, start_idx: usize) -> usize {
+        self.pre_shuffle_queue = None;
         let (merged, idx, preserved) = crate::queue::replace_queue_preserving_manual(
             &self.queue,
             self.queue_index,
@@ -101,7 +102,9 @@ impl MotlyApp {
         } else {
             Vec::new()
         };
+        let pre_shuffle = list.clone();
         self.queue = list;
+        self.pre_shuffle_queue = Some(pre_shuffle);
         self.queue_index = None;
         self.manual_queue_count = 0;
         self.shuffle = true;
@@ -421,6 +424,7 @@ impl MotlyApp {
         self.audio.stop();
         self.queue.clear();
         self.queue.shrink_to_fit();
+        self.pre_shuffle_queue = None;
         self.queue_index = None;
         self.manual_queue_count = 0;
         self.auto_skip_unplayable = false;

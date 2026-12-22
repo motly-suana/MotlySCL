@@ -902,6 +902,71 @@ pub fn format_duration_secs(secs: f64) -> String {
     }
 }
 
+/// Computes the horizontal advance widths of a timestamp string using a fixed cell width
+/// equal to `'0'` for ASCII digits `'0'..='9'`, eliminating horizontal jitter on ticking clocks
+/// without requiring OpenType `tnum` font tables.
+pub fn tabular_time_advances(painter: &egui::Painter, text: &str, font: &FontId) -> (f32, f32) {
+    let digit_w = painter
+        .layout_no_wrap("0".to_string(), font.clone(), Color32::WHITE)
+        .size()
+        .x;
+    let sep_w = painter
+        .layout_no_wrap(":".to_string(), font.clone(), Color32::WHITE)
+        .size()
+        .x;
+    let total_w = text.chars().fold(0.0_f32, |acc, ch| {
+        if ch.is_ascii_digit() {
+            acc + digit_w
+        } else if ch == ':' {
+            acc + sep_w
+        } else {
+            acc + painter
+                .layout_no_wrap(ch.to_string(), font.clone(), Color32::WHITE)
+                .size()
+                .x
+        }
+    });
+    (total_w, digit_w)
+}
+
+/// Paints a duration/timestamp string with tabular (fixed-width) digits so playback timers
+/// never jitter horizontally when seconds change. Returns the rendered total width in points.
+pub fn paint_tabular_time(
+    painter: &egui::Painter,
+    pos: egui::Pos2,
+    align: Align2,
+    text: &str,
+    font: FontId,
+    color: Color32,
+) -> f32 {
+    let (total_w, digit_w) = tabular_time_advances(painter, text, &font);
+    let line_h = painter
+        .layout_no_wrap("0".to_string(), font.clone(), color)
+        .size()
+        .y;
+    let mut x = match align.x() {
+        egui::Align::Min => pos.x,
+        egui::Align::Center => pos.x - total_w * 0.5,
+        egui::Align::Max => pos.x - total_w,
+    };
+    let top_y = match align.y() {
+        egui::Align::Min => pos.y,
+        egui::Align::Center => pos.y - line_h * 0.5,
+        egui::Align::Max => pos.y - line_h,
+    };
+    for ch in text.chars() {
+        let mut buf = [0u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        let g = painter.layout_no_wrap(s.to_string(), font.clone(), color);
+        let gw = g.size().x;
+        let cell_w = if ch.is_ascii_digit() { digit_w } else { gw };
+        let dx = (cell_w - gw) * 0.5;
+        painter.galley(egui::pos2(x + dx, top_y), g, color);
+        x += cell_w;
+    }
+    total_w
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

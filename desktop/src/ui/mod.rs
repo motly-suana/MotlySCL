@@ -473,6 +473,7 @@ pub struct MotlyApp {
     update_check_busy: bool,
     update_status_msg: Option<String>,
     shuffle: bool,
+    pre_shuffle_queue: Option<Vec<Track>>,
     repeat: RepeatMode,
     auto_skip_unplayable: bool,
     consecutive_unplayable_skips: usize,
@@ -657,8 +658,17 @@ impl MotlyApp {
         if let Some(ref tb) = taskbar {
             tb.set_language(config.language);
         }
-        let media =
-            MediaController::start(hwnd_ptr, media_tx, window_hidden.clone(), wake_ui.clone());
+        let wake_for_raise = wake_tray.clone();
+        let raise_window: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            wake_for_raise(crate::platform::tray::TrayWakeIntent::Show);
+        });
+        let media = MediaController::start(
+            hwnd_ptr,
+            media_tx,
+            window_hidden.clone(),
+            wake_ui.clone(),
+            raise_window,
+        );
         media.set_allow_cover_url(config.artwork_mode != ArtworkMode::Off);
         let tray = TrayController::init(hwnd_isize, tray_tx, window_hidden.clone(), wake_tray);
         if let Some(ref t) = tray {
@@ -982,6 +992,7 @@ impl MotlyApp {
             update_check_busy: false,
             update_status_msg: None,
             shuffle: false,
+            pre_shuffle_queue: None,
             repeat: RepeatMode::Off,
             auto_skip_unplayable: false,
             consecutive_unplayable_skips: 0,
@@ -2353,6 +2364,16 @@ impl NativeApp for MotlyApp {
             } else if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::ArrowLeft)) {
                 self.play_prev();
             } else if ctx.input(|i| {
+                i.modifiers.command
+                    && !i.modifiers.shift
+                    && !i.modifiers.alt
+                    && i.key_pressed(egui::Key::L)
+            }) {
+                if let Some(ref track) = current_track_cloned {
+                    let (liked, _) = crate::ui::widgets::effective_track_like(track);
+                    self.toggle_like(ctx, track.id, !liked);
+                }
+            } else if ctx.input(|i| {
                 (!i.modifiers.command && !i.modifiers.alt && i.key_pressed(egui::Key::ArrowRight))
                     || (!i.modifiers.any() && i.key_pressed(egui::Key::L))
             }) {
@@ -2505,6 +2526,11 @@ impl NativeApp for MotlyApp {
             if mini_action.exit_miniplayer {
                 self.toggle_miniplayer(ctx, window);
             }
+            if let Some(url) = mini_action.copy_link {
+                ctx.copy_text(url);
+                let msg = tr(self.config.language).toast_track_link_copied;
+                self.show_toast(ctx, ToastKind::Info, msg);
+            }
             if self.config.artwork_mode != ArtworkMode::NowPlayingOnly
                 && self.artwork.release_hero()
             {
@@ -2652,9 +2678,25 @@ impl NativeApp for MotlyApp {
         if bar_action.toggle_shuffle {
             self.shuffle = !self.shuffle;
             if self.shuffle {
+                if self.pre_shuffle_queue.is_none() && !self.queue.is_empty() {
+                    self.pre_shuffle_queue = Some(self.queue.clone());
+                }
                 self.shuffle_upcoming_queue();
                 let msg = tr(self.config.language).toast_queue_shuffled;
                 self.show_toast(ctx, ToastKind::Info, msg);
+            } else if let Some(orig) = self.pre_shuffle_queue.take() {
+                let (restored, idx, manual) = crate::queue::restore_pre_shuffle_queue(
+                    &self.queue,
+                    self.queue_index,
+                    self.manual_queue_count,
+                    orig,
+                );
+                self.queue = restored;
+                self.queue_index = idx;
+                self.manual_queue_count = manual;
+                self.sync_headless();
+            } else {
+                self.sync_headless();
             }
         }
         if bar_action.cycle_repeat {
@@ -2674,6 +2716,11 @@ impl NativeApp for MotlyApp {
         }
         if let Some((tid, liked)) = bar_action.toggle_like {
             self.toggle_like(ctx, tid, liked);
+        }
+        if let Some(url) = bar_action.copy_link {
+            ctx.copy_text(url);
+            let msg = tr(self.config.language).toast_track_link_copied;
+            self.show_toast(ctx, ToastKind::Info, msg);
         }
         if bar_action.toggle_now_playing {
             self.now_playing_open = !self.now_playing_open;
@@ -4363,6 +4410,7 @@ impl MotlyApp {
 
         self.queue.clear();
         self.queue.shrink_to_fit();
+        self.pre_shuffle_queue = None;
         self.queue_index = None;
         self.manual_queue_count = 0;
         self.active_track_meta = None;
