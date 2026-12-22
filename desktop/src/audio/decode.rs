@@ -1090,13 +1090,14 @@ mod tests {
         assert_eq!(safe.sample_rate().get(), 44_100);
         assert_eq!(safe.current_span_len(), Some(255));
         for expected in 2049..2304usize {
-            assert_eq!(safe.next(), Some(expected as f32));
             assert_eq!(safe.channels().get(), 2);
             assert_eq!(safe.sample_rate().get(), 44_100);
+            assert_eq!(safe.next(), Some(expected as f32));
         }
         // Buffer drained right at the format boundary: metadata switches immediately to span 2.
         assert_eq!(safe.channels().get(), 1);
         assert_eq!(safe.sample_rate().get(), 48_000);
+        assert_eq!(safe.current_span_len(), Some(1152));
         assert_eq!(safe.next(), Some(2304.0));
         assert_eq!(safe.current_span_len(), Some(1151));
     }
