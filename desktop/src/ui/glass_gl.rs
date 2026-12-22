@@ -918,7 +918,7 @@ unsafe fn run_blur_pass(
     gl.draw_arrays(glow::TRIANGLES, 0, 3);
 }
 
-unsafe fn create_rgba8_fbo(
+pub(crate) unsafe fn create_rgba8_fbo(
     gl: &glow::Context,
     width: u32,
     height: u32,
@@ -960,6 +960,7 @@ unsafe fn create_rgba8_fbo(
     let fbo = match gl.create_framebuffer() {
         Ok(f) => f,
         Err(e) => {
+            gl.bind_texture(glow::TEXTURE_2D, None);
             gl.delete_texture(tex);
             return Err(e);
         }
@@ -973,6 +974,8 @@ unsafe fn create_rgba8_fbo(
         0,
     );
     let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+    gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+    gl.bind_texture(glow::TEXTURE_2D, None);
     if status != glow::FRAMEBUFFER_COMPLETE {
         gl.delete_framebuffer(fbo);
         gl.delete_texture(tex);

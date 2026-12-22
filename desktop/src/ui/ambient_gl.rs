@@ -344,11 +344,7 @@ fn lerp_palette_rgb(a: [[f32; 3]; 3], b: [[f32; 3]; 3], t: f32) -> [[f32; 3]; 3]
             x[2] + (y[2] - x[2]) * t,
         ]
     };
-    [
-        mix_c(a[0], b[0]),
-        mix_c(a[1], b[1]),
-        mix_c(a[2], b[2]),
-    ]
+    [mix_c(a[0], b[0]), mix_c(a[1], b[1]), mix_c(a[2], b[2])]
 }
 
 #[derive(Clone)]
@@ -614,7 +610,11 @@ impl AmbientEngine {
                     return false;
                 }
             };
-            let (fbo, fbo_tex) = match create_ambient_fbo(gl, AMBIENT_FBO_W, AMBIENT_FBO_H) {
+            let (fbo, fbo_tex) = match super::glass_gl::create_rgba8_fbo(
+                gl,
+                AMBIENT_FBO_W as u32,
+                AMBIENT_FBO_H as u32,
+            ) {
                 Ok(pair) => pair,
                 Err(err) => {
                     gl.delete_texture(prev_tex);
@@ -726,71 +726,6 @@ unsafe fn create_ambient_texture(gl: &glow::Context) -> Result<glow::Texture, St
     );
     gl.bind_texture(glow::TEXTURE_2D, None);
     Ok(tex)
-}
-
-unsafe fn create_ambient_fbo(
-    gl: &glow::Context,
-    w: i32,
-    h: i32,
-) -> Result<(glow::Framebuffer, glow::Texture), String> {
-    let tex = gl.create_texture().map_err(|e| e.to_string())?;
-    gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-    gl.tex_parameter_i32(
-        glow::TEXTURE_2D,
-        glow::TEXTURE_MIN_FILTER,
-        glow::LINEAR as i32,
-    );
-    gl.tex_parameter_i32(
-        glow::TEXTURE_2D,
-        glow::TEXTURE_MAG_FILTER,
-        glow::LINEAR as i32,
-    );
-    gl.tex_parameter_i32(
-        glow::TEXTURE_2D,
-        glow::TEXTURE_WRAP_S,
-        glow::CLAMP_TO_EDGE as i32,
-    );
-    gl.tex_parameter_i32(
-        glow::TEXTURE_2D,
-        glow::TEXTURE_WRAP_T,
-        glow::CLAMP_TO_EDGE as i32,
-    );
-    gl.tex_image_2d(
-        glow::TEXTURE_2D,
-        0,
-        glow::RGBA8 as i32,
-        w,
-        h,
-        0,
-        glow::RGBA,
-        glow::UNSIGNED_BYTE,
-        glow::PixelUnpackData::Slice(None),
-    );
-    let fbo = match gl.create_framebuffer() {
-        Ok(f) => f,
-        Err(err) => {
-            gl.bind_texture(glow::TEXTURE_2D, None);
-            gl.delete_texture(tex);
-            return Err(err);
-        }
-    };
-    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
-    gl.framebuffer_texture_2d(
-        glow::FRAMEBUFFER,
-        glow::COLOR_ATTACHMENT0,
-        glow::TEXTURE_2D,
-        Some(tex),
-        0,
-    );
-    let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
-    gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-    gl.bind_texture(glow::TEXTURE_2D, None);
-    if status != glow::FRAMEBUFFER_COMPLETE {
-        gl.delete_framebuffer(fbo);
-        gl.delete_texture(tex);
-        return Err(format!("incomplete ambient FBO status 0x{status:x}"));
-    }
-    Ok((fbo, tex))
 }
 
 unsafe fn upload_ambient_rgba(

@@ -270,6 +270,30 @@ fn pop_by_live_index(
     bucket.remove(pos)
 }
 
+/// Pops a copy for a saved snapshot ID, preferring the active slot (when requested), then
+/// any pending live copy (`idx >= cur`), and falling back to historical copies (`idx < cur`)
+/// only when no active/pending copy remains. This prevents an already-consumed manual copy
+/// from occupying a saved slot while leaving its pending playlist copy to be appended again.
+fn pop_preferred_snapshot_copy(
+    pool: &mut HashMap<u64, VecDeque<(usize, Track)>>,
+    id: u64,
+    valid_current_idx: Option<usize>,
+    prefer_active: bool,
+) -> Option<(usize, Track)> {
+    let bucket = pool.get_mut(&id)?;
+    if let Some(cur) = valid_current_idx {
+        if prefer_active {
+            if let Some(pos) = bucket.iter().position(|(idx, _)| *idx == cur) {
+                return bucket.remove(pos);
+            }
+        }
+        if let Some(pos) = bucket.iter().position(|(idx, _)| *idx >= cur) {
+            return bucket.remove(pos);
+        }
+    }
+    bucket.pop_front()
+}
+
 /// Restores the pre-shuffle order from compact `original_ids` when the user turns Shuffle off,
 /// reconstructing tracks via `HashMap<u64, VecDeque<(usize, Track)>>` so legitimate duplicate
 /// track IDs preserve their ID sequence and multiplicity, keeping the active track selected
@@ -321,15 +345,8 @@ pub fn restore_pre_shuffle_queue(
     let mut restored_idx: Option<usize> = None;
 
     for id in original_ids {
-        // When the active track shares its ID with an earlier consumed duplicate, prefer
-        // matching the exact active slot first so the consumed copy stays behind and is skipped.
-        let popped = if restored_idx.is_none() && active_id == Some(id) {
-            valid_current_idx
-                .and_then(|cur| pop_by_live_index(&mut pool, id, cur))
-                .or_else(|| pool.get_mut(&id).and_then(VecDeque::pop_front))
-        } else {
-            pool.get_mut(&id).and_then(VecDeque::pop_front)
-        };
+        let prefer_active = restored_idx.is_none() && active_id == Some(id);
+        let popped = pop_preferred_snapshot_copy(&mut pool, id, valid_current_idx, prefer_active);
 
         if let Some((live_idx, track)) = popped {
             if restored_idx.is_none() && valid_current_idx == Some(live_idx) {
@@ -530,6 +547,15 @@ mod tests {
         assert_eq!(idx_dup, Some(0));
         assert_eq!(manual_dup, 0);
         assert_eq!(ids(&restored_dup), vec![10, 20]);
+
+        // Consumed manual copy before active + pending playlist copy after active with the
+        // same ID: snapshot slot must claim the pending copy so fallback does not duplicate it.
+        let manual_and_pending = vec![track(1), track(2), track(3), track(2)];
+        let (restored_mp, idx_mp, manual_mp) =
+            restore_pre_shuffle_queue(&manual_and_pending, Some(2), 0, vec![1, 2, 3]);
+        assert_eq!(idx_mp, Some(2));
+        assert_eq!(manual_mp, 0);
+        assert_eq!(ids(&restored_mp), vec![1, 2, 3]);
 
         // Unconsumed late additions strictly after active index are still preserved.
         let with_late = vec![track(2), track(1), track(88)];

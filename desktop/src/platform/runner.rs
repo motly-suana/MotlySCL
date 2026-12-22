@@ -419,17 +419,36 @@ impl GlState {
     }
 }
 
-/// Minimum interval between free-hover `CursorMoved` repaints (~60 Hz) when no primary
-/// mouse button is held, preventing 144–240 Hz displays from triggering full-rate Liquid
+/// Minimum interval between free-hover `CursorMoved` repaints (~60 Hz) when no mouse
+/// button is held, preventing 144–240 Hz displays from triggering full-rate Liquid
 /// Glass blurs on idle cursor movement while always scheduling the final cursor position.
 const CURSOR_MOVE_MIN_INTERVAL: Duration = Duration::from_millis(16);
 
+fn mouse_button_bit(button: MouseButton) -> u8 {
+    match button {
+        MouseButton::Left => 1 << 0,
+        MouseButton::Right => 1 << 1,
+        MouseButton::Middle => 1 << 2,
+        MouseButton::Back => 1 << 3,
+        MouseButton::Forward => 1 << 4,
+        MouseButton::Other(_) => 1 << 5,
+    }
+}
+
+fn update_held_mouse_buttons(mask: u8, button: MouseButton, state: ElementState) -> u8 {
+    let bit = mouse_button_bit(button);
+    match state {
+        ElementState::Pressed => mask | bit,
+        ElementState::Released => mask & !bit,
+    }
+}
+
 fn cursor_move_repaint_deadline(
     last_paint_at: Option<Instant>,
-    primary_down: bool,
+    any_button_down: bool,
     now: Instant,
 ) -> Instant {
-    if primary_down {
+    if any_button_down {
         return now;
     }
     last_paint_at.map_or(now, |last| (last + CURSOR_MOVE_MIN_INTERVAL).max(now))
@@ -715,7 +734,7 @@ struct ActiveRunner {
     redraw_queued_at: Option<Instant>,
     last_paint_at: Option<Instant>,
     last_smooth_lyrics_paint: Option<Instant>,
-    primary_pointer_down: bool,
+    held_mouse_buttons: u8,
     first_frame_shown: bool,
     is_maximized: bool,
     minimized_sleep: bool,
@@ -1102,7 +1121,7 @@ impl MotlyRunner {
             st.next_repaint = None;
         }
         let mut raw_input = st.egui_winit.take_egui_input(win);
-        let hover_only_input = !st.primary_pointer_down
+        let hover_only_input = st.held_mouse_buttons == 0
             && !raw_input.events.is_empty()
             && raw_input
                 .events
@@ -1544,7 +1563,7 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             redraw_queued_at: Some(Instant::now()),
             last_paint_at: None,
             last_smooth_lyrics_paint: None,
-            primary_pointer_down: false,
+            held_mouse_buttons: 0,
             first_frame_shown: false,
             is_maximized: initial_maximized,
             minimized_sleep: false,
@@ -1818,15 +1837,12 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
         }
 
         match &event {
-            WindowEvent::MouseInput {
-                button: MouseButton::Left,
-                state,
-                ..
-            } => {
-                st.primary_pointer_down = *state == ElementState::Pressed;
+            WindowEvent::MouseInput { button, state, .. } => {
+                st.held_mouse_buttons =
+                    update_held_mouse_buttons(st.held_mouse_buttons, *button, *state);
             }
             WindowEvent::Focused(false) => {
-                st.primary_pointer_down = false;
+                st.held_mouse_buttons = 0;
             }
             _ => {}
         }
@@ -1850,7 +1866,7 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
         } else if resp.repaint && !st.occluded && st.gl_state.window.is_minimized() != Some(true) {
             let now = Instant::now();
             let due = if is_cursor_moved {
-                cursor_move_repaint_deadline(st.last_paint_at, st.primary_pointer_down, now)
+                cursor_move_repaint_deadline(st.last_paint_at, st.held_mouse_buttons != 0, now)
             } else {
                 now
             };
@@ -2384,5 +2400,15 @@ mod tests {
             viewport_repaint_deadline(anim_delay, true, t0, now_after_pass),
             now_after_pass + anim_delay
         );
+
+        // Held-button bitmask tracks both left and right drags independently (e.g. right-click
+        // bookmark range drag on player_bar) and clears cleanly on release.
+        let m1 = update_held_mouse_buttons(0, MouseButton::Right, ElementState::Pressed);
+        assert_ne!(m1, 0);
+        let m2 = update_held_mouse_buttons(m1, MouseButton::Left, ElementState::Pressed);
+        let m3 = update_held_mouse_buttons(m2, MouseButton::Left, ElementState::Released);
+        assert_ne!(m3, 0, "releasing left button must keep right drag active");
+        let m4 = update_held_mouse_buttons(m3, MouseButton::Right, ElementState::Released);
+        assert_eq!(m4, 0);
     }
 }
