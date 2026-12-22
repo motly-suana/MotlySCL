@@ -2159,6 +2159,9 @@ impl NativeApp for MotlyApp {
 
         let now = ctx.input(|i| i.time);
         let window_focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        if !window_focused {
+            wave_card::clear_active_scrub(ctx);
+        }
         self.drain_events(ctx);
         if self.hide_requested || self.explicit_quit_requested() {
             return;

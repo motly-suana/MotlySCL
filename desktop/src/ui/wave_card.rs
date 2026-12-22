@@ -56,6 +56,27 @@ struct ActiveWaveScrub {
     speed_divisor: f32,
 }
 
+impl Default for ActiveWaveScrub {
+    fn default() -> Self {
+        Self {
+            widget_id: egui::Id::NULL,
+            current_frac: 0.0,
+            last_x: 0.0,
+            speed_divisor: 1.0,
+        }
+    }
+}
+
+/// Returns `true` only for a genuine primary-button release on a focused window (never
+/// committing a scrub aborted by Escape, focus loss, or an in-flight drag).
+pub(crate) const fn should_commit_wave_scrub(
+    window_focused: bool,
+    escape_pressed: bool,
+    primary_down: bool,
+) -> bool {
+    window_focused && !escape_pressed && !primary_down
+}
+
 /// Updates an active drag-scrub session for pointer position `pos` (shared between
 /// continuous `dragged()` frames and the final release frame on `drag_stopped()`).
 fn step_wave_scrub(
@@ -144,7 +165,7 @@ pub(crate) fn fine_scrub_speed_divisor(
     } else {
         0.0
     };
-    let by_offset = if offset >= 136.0 {
+    let by_offset: f32 = if offset >= 136.0 {
         8.0
     } else if offset >= 72.0 {
         4.0
@@ -423,13 +444,27 @@ pub fn track_wave_card(
             .interact(wave_r, wave_id, Sense::click_and_drag())
             .on_hover_cursor(CursorIcon::PointingHand);
 
+        let (shift_held, escape_pressed, window_focused, primary_down) = ui.input(|i| {
+            (
+                i.modifiers.shift,
+                i.key_pressed(egui::Key::Escape),
+                i.viewport().focused.unwrap_or(true),
+                i.pointer.primary_down(),
+            )
+        });
+
         let scrub_slot_id = egui::Id::new(WAVE_SCRUB_SLOT_KEY);
         let mut active_scrub = ui
             .ctx()
             .data(|d| d.get_temp::<ActiveWaveScrub>(scrub_slot_id))
             .filter(|s| s.widget_id == wave_id);
 
-        if wave_resp.drag_started() {
+        if !window_focused || escape_pressed {
+            if active_scrub.is_some() {
+                active_scrub = None;
+                clear_active_scrub(ui.ctx());
+            }
+        } else if wave_resp.drag_started_by(egui::PointerButton::Primary) {
             if let Some(pos) = wave_resp
                 .interact_pointer_pos()
                 .or_else(|| ui.ctx().pointer_interact_pos())
@@ -450,47 +485,37 @@ pub fn track_wave_card(
             }
         }
 
-        let shift_held = ui.input(|i| i.modifiers.shift);
-        if wave_resp.dragged() {
-            if let Some(pos) = wave_resp
-                .interact_pointer_pos()
-                .or_else(|| ui.ctx().pointer_interact_pos())
-            {
-                let mut scrub = active_scrub.unwrap_or_else(|| {
-                    let start_frac = if wave_r.width() > 0.0 {
-                        ((pos.x - wave_r.left()) / wave_r.width()).clamp(0.0, MAX_SEEK_FRACTION)
-                    } else {
-                        0.0
-                    };
-                    ActiveWaveScrub {
-                        widget_id: wave_id,
-                        current_frac: start_frac,
-                        last_x: pos.x,
-                        speed_divisor: 1.0,
-                    }
-                });
-                step_wave_scrub(&mut scrub, pos, wave_r, track.duration_ms, shift_held);
-                active_scrub = Some(scrub);
-                ui.ctx().data_mut(|d| d.insert_temp(scrub_slot_id, scrub));
-            }
-        }
-
-        let mut scrub_commit_frac: Option<f32> = None;
-        if wave_resp.drag_stopped() {
-            if let Some(mut scrub) = active_scrub.take() {
+        let primary_dragged = wave_resp.dragged_by(egui::PointerButton::Primary);
+        if window_focused && !escape_pressed && primary_dragged {
+            if let Some(mut scrub) = active_scrub {
                 if let Some(pos) = wave_resp
                     .interact_pointer_pos()
                     .or_else(|| ui.ctx().pointer_interact_pos())
                 {
                     step_wave_scrub(&mut scrub, pos, wave_r, track.duration_ms, shift_held);
+                    active_scrub = Some(scrub);
+                    ui.ctx().data_mut(|d| d.insert_temp(scrub_slot_id, scrub));
                 }
-                scrub_commit_frac = Some(scrub.current_frac);
+            }
+        }
+
+        let mut scrub_commit_frac: Option<f32> = None;
+        if wave_resp.drag_stopped_by(egui::PointerButton::Primary) {
+            if let Some(mut scrub) = active_scrub.take() {
+                if should_commit_wave_scrub(window_focused, escape_pressed, primary_down) {
+                    if let Some(pos) = wave_resp
+                        .interact_pointer_pos()
+                        .or_else(|| ui.ctx().pointer_interact_pos())
+                    {
+                        step_wave_scrub(&mut scrub, pos, wave_r, track.duration_ms, shift_held);
+                    }
+                    scrub_commit_frac = Some(scrub.current_frac);
+                }
             }
             clear_active_scrub(ui.ctx());
-        } else if active_scrub.is_some()
-            && !wave_resp.dragged()
-            && !ui.input(|i| i.pointer.primary_down())
-        {
+        } else if active_scrub.is_some() && !primary_dragged && !primary_down {
+            // Interrupted drags (e.g. card scrolled offscreen or another widget stole the
+            // pointer) intentionally cancel without seeking so playback never jumps unexpectedly.
             active_scrub = None;
             clear_active_scrub(ui.ctx());
         }
@@ -506,14 +531,17 @@ pub fn track_wave_card(
         };
 
         let dur_secs = (track.duration_ms as f64) / 1000.0;
-        let played_frac = if let Some(scrub) = active_scrub {
-            scrub.current_frac
+        // Keep the released scrub position rendered on the commit frame so the waveform bar
+        // never snaps back to the old playback position before the seek action is applied.
+        let preview_frac = active_scrub.map(|s| s.current_frac).or(scrub_commit_frac);
+        let played_frac = if let Some(frac) = preview_frac {
+            frac
         } else if is_current && dur_secs > 0.0 {
             (active_pos_secs / dur_secs).clamp(0.0, 1.0) as f32
         } else {
             0.0
         };
-        let hover_frac = if active_scrub.is_some() {
+        let hover_frac = if preview_frac.is_some() {
             None
         } else {
             wave_resp
@@ -537,7 +565,7 @@ pub fn track_wave_card(
         let idle_top_col = glass(0.46 * base_alpha);
         let idle_bot_col = glass(0.18 * base_alpha);
 
-        let show_progress = is_current || active_scrub.is_some();
+        let show_progress = is_current || preview_frac.is_some();
         let painter = ui.painter();
         for i in 0..visible_bars {
             let val = sample_waveform_bar(bars, i, visible_bars);
@@ -604,12 +632,12 @@ pub fn track_wave_card(
         }
 
         // Elapsed badge (left of baseline when current) & total duration badge (right of baseline)
-        let shown_elapsed = if let Some(scrub) = active_scrub {
-            dur_secs * f64::from(scrub.current_frac)
+        let shown_elapsed = if let Some(frac) = preview_frac {
+            dur_secs * f64::from(frac)
         } else {
             active_pos_secs
         };
-        if (is_current || active_scrub.is_some()) && shown_elapsed > 0.0 {
+        if (is_current || preview_frac.is_some()) && shown_elapsed > 0.0 {
             let cur_txt = format_duration_secs(shown_elapsed);
             let cg = painter.layout_no_wrap(cur_txt, bold(10.0), accent);
             let badge_r = Rect::from_min_size(
@@ -631,7 +659,7 @@ pub fn track_wave_card(
             painter.galley(badge_r.center() - dg.size() * 0.5, dg, Color32::WHITE);
         }
 
-        if active_scrub.is_some() || wave_resp.dragged() {
+        if active_scrub.is_some() || primary_dragged {
             child_clicked = true;
         }
         if let Some(frac) = scrub_commit_frac {
@@ -1054,5 +1082,11 @@ mod tests {
         assert!(ctx.data(|d| d.get_temp::<ActiveWaveScrub>(slot_id)).is_some());
         clear_active_scrub(&ctx);
         assert!(ctx.data(|d| d.get_temp::<ActiveWaveScrub>(slot_id)).is_none());
+
+        // Only a focused, non-Escape primary-button release commits a scrub seek.
+        assert!(should_commit_wave_scrub(true, false, false));
+        assert!(!should_commit_wave_scrub(false, false, false));
+        assert!(!should_commit_wave_scrub(true, true, false));
+        assert!(!should_commit_wave_scrub(true, false, true));
     }
 }

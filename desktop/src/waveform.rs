@@ -401,7 +401,10 @@ mod tests {
         let bars = downsample_waveform_samples(&single_spike);
         assert_eq!(bars.len(), WAVEFORM_BARS);
         assert_eq!(WAVEFORM_BARS, 256);
-        let spike_bucket = (500 * WAVEFORM_BARS) / 1800;
+        let bucket_for = |sample_idx: usize, total: usize| {
+            ((sample_idx + 1) * WAVEFORM_BARS - 1) / total
+        };
+        let spike_bucket = bucket_for(500, 1800);
         assert_eq!(bars[spike_bucket], 255);
         assert!(bars[0] < 100);
 
@@ -414,9 +417,9 @@ mod tests {
             *s = 140.0; // sustained full-energy drop
         }
         let set_bars = downsample_waveform_samples(&dj_set);
-        let quiet_idx = (100 * WAVEFORM_BARS) / 1800;
-        let breakdown_spike_idx = (400 * WAVEFORM_BARS) / 1800;
-        let drop_idx = (1050 * WAVEFORM_BARS) / 1800;
+        let quiet_idx = bucket_for(100, 1800);
+        let breakdown_spike_idx = bucket_for(400, 1800);
+        let drop_idx = bucket_for(1050, 1800);
         assert_eq!(set_bars[drop_idx], 255);
         assert!(
             set_bars[breakdown_spike_idx] > set_bars[quiet_idx] + 50,
