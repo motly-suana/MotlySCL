@@ -179,8 +179,14 @@ pub fn resolve_active_lyric_pair(
                 next_change_secs: next_change,
             }),
             Some(cur) => {
-                let in_interlude =
-                    cur.end_secs.is_some_and(|end| pos > end + 3.0) && next_text.is_some();
+                let interlude_at = cur.end_secs.map(|end| end + 3.0);
+                let in_interlude = interlude_at.is_some_and(|t| pos > t) && next_text.is_some();
+                let next_change = match (next_line, interlude_at) {
+                    (Some(l), Some(t)) if !in_interlude && t < l.time_secs => {
+                        Some((t - pos).max(0.05))
+                    }
+                    _ => next_change,
+                };
                 if in_interlude {
                     Some(ActiveLyricSnippet {
                         current: "♪",
@@ -246,10 +252,12 @@ mod snippet_tests {
         assert_eq!(intro.next, Some("First line"));
         assert!((intro.next_change_secs.unwrap() - 8.0).abs() < 0.01);
 
-        // Active line skips background vocal and previews Second line.
+        // Active line skips background vocal, previews Second line, and schedules repaint at
+        // the interlude threshold (`end_secs + 3.0 = 16.0s`, i.e. 4.5s from `pos = 11.5s`).
         let active = resolve_active_lyric_pair(&synced, 11.5).expect("active snippet");
         assert_eq!(active.current, "First line");
         assert_eq!(active.next, Some("Second line"));
+        assert!((active.next_change_secs.unwrap() - 4.5).abs() < 0.01);
 
         // Long gap (> 3s after end_secs=13.0) falls back to interlude note + next line.
         let interlude = resolve_active_lyric_pair(&synced, 17.5).expect("interlude snippet");

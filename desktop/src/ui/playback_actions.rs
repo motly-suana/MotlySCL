@@ -54,9 +54,6 @@ impl MotlyApp {
                 self.queue_index = Some(0);
                 self.manual_queue_count = preserved;
                 let start = crate::queue::upcoming_shuffle_start(self.queue.len(), preserved);
-                if start == 1 && preserved > 0 {
-                    self.manual_queue_count = 0;
-                }
                 let tail = &mut self.queue[start..];
                 for i in (1..tail.len()).rev() {
                     let j = (next_u64() as usize) % (i + 1);
@@ -66,7 +63,9 @@ impl MotlyApp {
                 return;
             }
         }
-        self.manual_queue_count = 0;
+        if self.manual_queue_count < self.queue.len() {
+            self.manual_queue_count = 0;
+        }
         for i in (1..self.queue.len()).rev() {
             let j = (next_u64() as usize) % (i + 1);
             self.queue.swap(i, j);
@@ -654,7 +653,9 @@ impl MotlyApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
             }
             self.miniplayer_sync_grace_frames = 3;
-            if !self.is_lyrics_visible() {
+            if self.is_lyrics_visible() {
+                self.ensure_visible_lyrics_loaded();
+            } else {
                 self.reset_lyrics_state();
                 crate::ui::lyrics_view::clear_lyrics_cache(ctx);
             }

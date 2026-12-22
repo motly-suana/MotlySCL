@@ -1144,6 +1144,7 @@ impl MotlyApp {
             self.headless.sync_from_ui(
                 &self.queue,
                 self.queue_index,
+                self.manual_queue_count,
                 self.repeat,
                 self.shuffle,
                 self.auto_skip_unplayable,
@@ -2450,6 +2451,10 @@ impl NativeApp for MotlyApp {
             } else {
                 None
             };
+            let mini_lyrics_offset = current_track_cloned
+                .as_ref()
+                .map(|t| f64::from(self.config.lyrics_offset_for(t.id)))
+                .unwrap_or(0.0);
             let mini_action = render_miniplayer(
                 ctx,
                 MiniplayerProps {
@@ -2462,6 +2467,7 @@ impl NativeApp for MotlyApp {
                     show_lyrics: show_mini_lyrics,
                     lyrics: mini_lyrics,
                     lyrics_busy: show_mini_lyrics && self.lyrics_busy,
+                    lyrics_offset_secs: mini_lyrics_offset,
                     accent: self.accent_color,
                     dominant_tint: self.dominant_tint,
                     lang: self.config.language,

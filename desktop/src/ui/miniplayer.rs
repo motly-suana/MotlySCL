@@ -94,6 +94,7 @@ pub struct MiniplayerProps<'a> {
     pub show_lyrics: bool,
     pub lyrics: Option<&'a TrackLyrics>,
     pub lyrics_busy: bool,
+    pub lyrics_offset_secs: f64,
     pub accent: Color32,
     pub dominant_tint: Color32,
     pub lang: Language,
@@ -528,10 +529,11 @@ fn render_card(ctx: &egui::Context, props: MiniplayerProps<'_>) -> MiniplayerAct
         let pos = props.snap.position_secs.clamp(0.0, dur.max(1.0));
         let bar_y = inner.bottom() - 12.0;
 
-        // Compact 1-2 line lyrics strip (strictly clipped so next line never peeks outside)
-        if props.lyrics_enabled && props.show_lyrics {
-            let lyrics_top = art_rect.bottom() + 8.0;
-            let lyrics_bottom = (bar_y - 10.0).max(lyrics_top + 18.0);
+        // Compact 1-2 line lyrics strip (only drawn when there is room above the progress bar,
+        // and strictly clipped so the next line never peeks outside).
+        let lyrics_top = art_rect.bottom() + 8.0;
+        let lyrics_bottom = bar_y - 10.0;
+        if props.lyrics_enabled && props.show_lyrics && lyrics_bottom >= lyrics_top + 18.0 {
             let lyrics_rect = Rect::from_min_max(
                 pos2(inner.left(), lyrics_top),
                 pos2(inner.right(), lyrics_bottom),
@@ -541,12 +543,13 @@ fn render_card(ctx: &egui::Context, props: MiniplayerProps<'_>) -> MiniplayerAct
             let s = tr(props.lang);
             let inner_l = lyrics_rect.shrink2(vec2(8.0, 4.0));
             let clip_ui_rect = lyrics_rect.shrink2(vec2(4.0, 2.0));
+            let lyric_pos = (pos + props.lyrics_offset_secs).max(0.0);
             let (line1, line2, is_muted) = if props.current_track.is_none() {
                 ("♪", None, true)
             } else if let Some(lyr) = props.lyrics {
                 if lyr.instrumental {
                     (s.lyrics_instrumental, None, true)
-                } else if let Some(snippet) = resolve_active_lyric_pair(lyr, pos) {
+                } else if let Some(snippet) = resolve_active_lyric_pair(lyr, lyric_pos) {
                     action.next_lyric_change_secs = snippet.next_change_secs;
                     (snippet.current, snippet.next, false)
                 } else {
@@ -851,11 +854,12 @@ fn render_shade(ctx: &egui::Context, props: MiniplayerProps<'_>) -> MiniplayerAc
                 TEXT_PRIMARY,
                 text_w,
             );
+            let lyric_pos = (pos + props.lyrics_offset_secs).max(0.0);
             let synced_line = if props.lyrics_enabled && props.show_lyrics {
                 props
                     .lyrics
                     .filter(|l| !l.synced.is_empty())
-                    .and_then(|l| resolve_active_lyric_pair(l, pos))
+                    .and_then(|l| resolve_active_lyric_pair(l, lyric_pos))
                     .map(|sn| {
                         action.next_lyric_change_secs = sn.next_change_secs;
                         sn.current

@@ -11,11 +11,10 @@ impl MotlyApp {
         if let Some(synced) = self.headless.take_ui_sync() {
             let prev_idx = self.queue_index;
             self.queue_index = synced.queue_index;
-            self.manual_queue_count = crate::queue::adjust_manual_on_index_change(
-                prev_idx,
-                self.queue_index,
+            self.manual_queue_count = crate::queue::clamp_manual_count(
                 self.queue.len(),
-                self.manual_queue_count,
+                self.queue_index,
+                synced.manual_queue_count,
             );
             self.active_load_gen = synced.active_load_gen;
             self.is_buffering = synced.is_buffering;

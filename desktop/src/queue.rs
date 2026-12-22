@@ -80,22 +80,9 @@ pub fn adjust_manual_on_index_change(
     };
     let updated = match old_index {
         Some(old_cur) if new_cur == old_cur => manual_count,
-        Some(old_cur) if new_cur > old_cur => {
-            let consumed = new_cur - old_cur;
-            if consumed <= manual_count {
-                manual_count - consumed
-            } else {
-                0
-            }
-        }
+        Some(old_cur) if new_cur > old_cur => manual_count.saturating_sub(new_cur - old_cur),
         Some(_) => 0,
-        None => {
-            if new_cur < manual_count {
-                manual_count - new_cur - 1
-            } else {
-                0
-            }
-        }
+        None => manual_count.saturating_sub(new_cur.saturating_add(1)),
     };
     clamp_manual_count(queue_len, Some(new_cur), updated)
 }
@@ -132,10 +119,14 @@ pub fn adjust_manual_on_remove(
     clamp_manual_count(new_queue_len, next_index, updated)
 }
 
-/// Updates `manual_count` after swapping `idx_a` and `idx_b` inside `queue`.
+/// Updates `manual_count` after swapping `moved_idx` with `target_idx` inside `queue`.
+///
+/// Keeps the manual Up-Next region contiguous across both active-track swaps and
+/// boundary-crossing moves (pushing the last manual track down leaves the manual region;
+/// pulling the first playlist track up joins it).
 pub fn adjust_manual_on_swap(
-    idx_a: usize,
-    idx_b: usize,
+    moved_idx: usize,
+    target_idx: usize,
     old_index: Option<usize>,
     new_index: Option<usize>,
     queue_len: usize,
@@ -143,17 +134,28 @@ pub fn adjust_manual_on_swap(
 ) -> usize {
     let range = manual_queue_range(queue_len, old_index, manual_count);
     if old_index != new_index {
-        // The active track itself moved; keep manual count only if it did not jump past the region.
-        let moved_into_manual = new_index.is_some_and(|ni| range.contains(&ni));
-        let updated = if moved_into_manual {
-            range.len().saturating_sub(1)
-        } else {
-            0
-        };
+        // Active track moved; remaining manual tracks are strictly those after `new_index`
+        // that were still inside the prior manual range.
+        let updated = new_index
+            .filter(|ni| range.contains(ni))
+            .map_or(0, |ni| range.end.saturating_sub(ni + 1));
         return clamp_manual_count(queue_len, new_index, updated);
     }
-    let _ = (idx_a, idx_b);
-    clamp_manual_count(queue_len, new_index, range.len())
+
+    let moved_in = range.contains(&moved_idx);
+    let target_in = range.contains(&target_idx);
+    let updated = match (moved_in, target_in) {
+        (true, true) | (false, false) => range.len(),
+        (true, false) => range.len().saturating_sub(1),
+        (false, true) => {
+            if moved_idx == range.end && target_idx.saturating_add(1) == range.end {
+                range.len().saturating_add(1)
+            } else {
+                range.len()
+            }
+        }
+    };
+    clamp_manual_count(queue_len, new_index, updated)
 }
 
 /// Copies the remaining manually queued tracks in playback order.
@@ -215,10 +217,10 @@ pub fn replace_queue_preserving_manual(
 
 /// Returns the starting index inside `queue` (after the active track has been placed at `0`)
 /// from which `shuffle_upcoming_queue` should randomize tracks, preserving the manual Up-Next
-/// region unless every upcoming track is already manual.
+/// region whenever any playlist/radio track remains after it.
 pub fn upcoming_shuffle_start(queue_len: usize, manual_count: usize) -> usize {
     let non_manual_start = 1usize.saturating_add(manual_count);
-    if non_manual_start + 1 < queue_len {
+    if non_manual_start < queue_len {
         non_manual_start
     } else {
         1
@@ -308,9 +310,29 @@ mod tests {
     fn shuffle_start_preserves_manual_region_when_playlist_tail_exists() {
         // [cur=0, M1, M2, P1, P2, P3] -> shuffle starts at index 3 (P1..=P3)
         assert_eq!(upcoming_shuffle_start(6, 2), 3);
-        // [cur=0, M1, M2, P1] -> only 1 playlist track left; shuffle all upcoming (start=1)
-        assert_eq!(upcoming_shuffle_start(4, 2), 1);
+        // [cur=0, M1, M2, P1] -> even 1 playlist track protects the manual region
+        assert_eq!(upcoming_shuffle_start(4, 2), 3);
+        // [cur=0, M1, M2] -> all upcoming tracks are manual -> shuffle among manual tracks (start=1)
+        assert_eq!(upcoming_shuffle_start(3, 2), 1);
         // No manual tracks -> shuffle from index 1
         assert_eq!(upcoming_shuffle_start(5, 0), 1);
+    }
+
+    #[test]
+    fn swap_updates_manual_count_for_active_and_boundary_crossing_moves() {
+        // Queue [A(0), M1(1), M2(2), M3(3), P1(4), P2(5)], manual=3, range=1..4
+        // Swapping active 0 directly with M3 at 3 leaves 0 manual tracks after index 3.
+        assert_eq!(adjust_manual_on_swap(0, 3, Some(0), Some(3), 6, 3), 0);
+        // Swapping active 0 with M1 at 1 leaves M2, M3 (2 manual tracks).
+        assert_eq!(adjust_manual_on_swap(0, 1, Some(0), Some(1), 6, 3), 2);
+
+        // Queue [cur(0), M1(1), M2(2), P1(3)], manual=2, range=1..3
+        // Moving M2 (idx 2) down across boundary to idx 3 shrinks manual region to [M1] (1),
+        // never mislabeling P1 as manual.
+        assert_eq!(adjust_manual_on_swap(2, 3, Some(0), Some(0), 4, 2), 1);
+        // Pulling P1 (idx 3) up into manual region (idx 2) expands manual region cleanly to 3.
+        assert_eq!(adjust_manual_on_swap(3, 2, Some(0), Some(0), 4, 2), 3);
+        // Swapping strictly inside manual region preserves count.
+        assert_eq!(adjust_manual_on_swap(1, 2, Some(0), Some(0), 4, 2), 2);
     }
 }
