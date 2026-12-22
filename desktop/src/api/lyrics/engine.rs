@@ -477,11 +477,12 @@ mod tests {
             0.85,
             Some(1.0)
         )));
-        // Duration-only or artist-only match (`title_sim == 0.0`) MUST NOT short-circuit.
+        // Duration-only or artist-only match (`title_sim == 0.0`) MUST NOT short-circuit
+        // even when `text_score >= 45.0` and `score >= 145.0`.
         assert!(!is_tight_word_match(&sample_scored(
             SyncPrecision::Syllable,
             185.0,
-            35.0,
+            80.0,
             0.0,
             Some(0.0)
         )));

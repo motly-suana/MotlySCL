@@ -498,7 +498,14 @@ pub(crate) async fn try_lrclib(
                                 .dur_diff
                                 .is_some_and(|d| d > MAX_SYNCED_DURATION_DRIFT_SECS)
                             {
-                                if item.has_plain_lyrics && plain_candidate_id.is_none() {
+                                // Keep identity-matching synced-only or plain entries as plain
+                                // candidates so `score_lrclib_item` can fetch & convert to plain
+                                // text instead of dropping valid lyrics on long remixes.
+                                if (item.has_plain_lyrics
+                                    || item.has_synced_lyrics
+                                    || item.has_word_sync)
+                                    && plain_candidate_id.is_none()
+                                {
                                     plain_candidate_id = Some(item.id);
                                 }
                                 continue;
@@ -966,7 +973,7 @@ pub(crate) async fn try_plain_fallbacks(
                                 );
                                 candidate_passes_identity_gate(&scored)
                             }
-                            _ => true,
+                            _ => false,
                         };
                         if meta_ok {
                             if let Some(txt) = body

@@ -627,10 +627,15 @@ mod tests {
                 "plain": "Wrong cached song",
                 "instrumental": false,
                 "source": "LRCLib",
-                "precision": "Plain"
+                "precision": "plain"
             }
         });
-        fs::write(&v1_path, serde_json::to_vec(&v1_json).unwrap()).expect("write v1");
+        let v1_bytes = serde_json::to_vec(&v1_json).unwrap();
+        assert!(
+            serde_json::from_slice::<LyricsCacheEnvelope>(&v1_bytes).is_ok(),
+            "v1 fixture must deserialize cleanly so the schema version check is exercised"
+        );
+        fs::write(&v1_path, &v1_bytes).expect("write v1");
         assert!(matches!(
             lookup_cached_lyrics(
                 &dir,

@@ -133,13 +133,80 @@ fn find_ascii_marker_ci(s: &str, marker_lower: &str) -> Option<usize> {
     None
 }
 
+fn is_noise_pipe_segment(seg: &str) -> bool {
+    let lower = seg.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    if matches!(
+        lower.as_str(),
+        "official"
+            | "official audio"
+            | "official video"
+            | "official music video"
+            | "official mv"
+            | "official m/v"
+            | "official lyric"
+            | "official lyrics"
+            | "official lyric video"
+            | "official lyrics video"
+            | "official visualizer"
+            | "music video"
+            | "lyric video"
+            | "lyrics video"
+            | "lyrics"
+            | "lyric"
+            | "visualizer"
+            | "audio"
+            | "audio only"
+            | "full"
+            | "full audio"
+            | "full hd"
+            | "mv"
+            | "m/v"
+            | "hd"
+            | "hq"
+            | "4k"
+            | "vietsub"
+    ) {
+        return true;
+    }
+    lower.split_whitespace().all(|tok| {
+        matches!(
+            tok,
+            "official"
+                | "music"
+                | "video"
+                | "mv"
+                | "m/v"
+                | "audio"
+                | "lyric"
+                | "lyrics"
+                | "hd"
+                | "hq"
+                | "4k"
+                | "full"
+                | "vietsub"
+                | "visualizer"
+        )
+    })
+}
+
 /// Strips trailing SoundCloud uploader noise (`prod. X`, `ft. Y`, `| Official Audio`, `@handle`,
-/// `free dl`, `hq/hd/4k`) so exact matching succeeds far more often.
+/// `free dl`, `hq/hd/4k`) while preserving `Artist | Title` pipe-separated titles so exact
+/// matching succeeds far more often.
 pub fn strip_soundcloud_noise(raw: &str) -> String {
     let mut s = strip_brackets(raw);
-    if let Some((before_pipe, _)) = s.split_once('|') {
-        if !before_pipe.trim().is_empty() {
-            s = before_pipe.trim().to_string();
+    if s.contains('|') {
+        let kept: Vec<&str> = s
+            .split('|')
+            .map(str::trim)
+            .filter(|seg| !is_noise_pipe_segment(seg))
+            .collect();
+        match kept.as_slice() {
+            [only] => s = (*only).to_string(),
+            [first, second, ..] => s = format!("{first} - {second}"),
+            [] => {}
         }
     }
     for marker in [
@@ -152,8 +219,14 @@ pub fn strip_soundcloud_noise(raw: &str) -> String {
         " official audio",
         " official music video",
         " official video",
+        " official mv",
+        " official m/v",
         " official lyric",
+        " lyrics video",
         " lyric video",
+        " full hd",
+        " full audio",
+        " vietsub",
         " free dl",
         " free download",
     ] {
@@ -171,16 +244,20 @@ pub fn strip_soundcloud_noise(raw: &str) -> String {
             !tok.starts_with('@')
                 && !matches!(
                     tl.as_str(),
-                    "hq" | "hd" | "4k" | "mv" | "lyrics" | "lyric" | "audio"
+                    "hq" | "hd" | "4k" | "mv" | "m/v" | "lyrics" | "lyric" | "audio"
                 )
         })
         .collect::<Vec<_>>()
         .join(" ");
-    if cleaned.is_empty() {
+    let base = if cleaned.is_empty() {
         s.split_whitespace().collect::<Vec<_>>().join(" ")
     } else {
         cleaned
-    }
+    };
+    base.trim()
+        .trim_matches(['-', '\u{2013}', '\u{2014}', '|'])
+        .trim()
+        .to_string()
 }
 
 fn split_title_dash(s: &str) -> Option<(&str, &str)> {
@@ -280,9 +357,12 @@ pub fn extract_artist_title_pairs(raw_title: &str, raw_artist: &str) -> Vec<(Str
         }
 
         if !left_is_artist && !right_is_artist && detect_version_flags(right) != 0 {
-            // Trailing edition/remixer dash (e.g. "Trơn - Huy Lee Remix", artist = "Bình Gold"):
-            // `left` is the core song title, not an embedded artist.
+            // Preserve BOTH interpretations when the right side carries an edition keyword:
+            // 1. Trailing remixer/edition (`"Trơn - Huy Lee Remix"`, artist = `"Bình Gold"`)
+            // 2. Artist-first remix upload by an unrelated channel (`"Bình Gold - Trơn Remix"`,
+            //    artist = `"Chill Music VN"`).
             push_unique_pair(&mut pairs, q_artist.clone(), left.to_string());
+            push_unique_pair(&mut pairs, left.to_string(), right.to_string());
             push_unique_pair(&mut pairs, q_artist.clone(), stripped.clone());
             if !primary_artist.is_empty() {
                 push_unique_pair(&mut pairs, primary_artist, left.to_string());
@@ -292,11 +372,11 @@ pub fn extract_artist_title_pairs(raw_title: &str, raw_artist: &str) -> Vec<(Str
 
         // Unrelated uploader channel (e.g. "Chill Music VN"): emit BOTH orientations so
         // strict title matching finds the real song whether the title is `Artist - Song` or
-        // `Song - Artist`.
+        // `Song - Artist`. Avoid pairing the unrelated channel with `left` as a standalone
+        // title so an embedded artist on the left cannot pass title-only matching.
         push_unique_pair(&mut pairs, left.to_string(), right.to_string());
         push_unique_pair(&mut pairs, right.to_string(), left.to_string());
         push_unique_pair(&mut pairs, q_artist.clone(), right.to_string());
-        push_unique_pair(&mut pairs, q_artist.clone(), left.to_string());
         if !primary_artist.is_empty() {
             push_unique_pair(&mut pairs, primary_artist, right.to_string());
         }
@@ -729,6 +809,43 @@ mod tests {
             !candidate_passes_identity_gate(&other_same_remixer),
             "shared remixer suffix must never match two different songs: {other_same_remixer:?}"
         );
+
+        // Artist-first remix by an unrelated reupload channel ("Bình Gold - Trơn Remix" by
+        // "Chill Music VN") MUST still match "Trơn Remix" by "Bình Gold".
+        let reup_remix_pairs =
+            extract_artist_title_pairs("Bình Gold - Trơn Remix", "Chill Music VN");
+        let reup_remix_match = score_lyrics_candidate(
+            &reup_remix_pairs,
+            detect_version_flags("Bình Gold - Trơn Remix"),
+            208.0,
+            "Trơn Remix",
+            "Bình Gold",
+            Some(208.0),
+            SyncPrecision::Line,
+        );
+        assert!(
+            candidate_passes_identity_gate(&reup_remix_match),
+            "artist-first remix from reupload channel must remain matchable: {reup_remix_match:?}"
+        );
+
+        // Pipe-separated Vietnamese SoundCloud uploads ("Bình Gold | Bốc Bát Họ | Official MV")
+        // preserve both artist and song title instead of truncating everything after the first '|'.
+        let pipe_pairs =
+            extract_artist_title_pairs("Bình Gold | Bốc Bát Họ | Official MV", "Bình Gold");
+        assert_eq!(
+            pipe_pairs[0],
+            ("Bình Gold".to_string(), "Bốc Bát Họ".to_string())
+        );
+        let pipe_match = score_lyrics_candidate(
+            &pipe_pairs,
+            0,
+            233.0,
+            "Bốc Bát Họ",
+            "Bình Gold",
+            Some(233.0),
+            SyncPrecision::Line,
+        );
+        assert!(candidate_passes_identity_gate(&pipe_match));
     }
 
     #[test]
