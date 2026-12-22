@@ -3953,8 +3953,10 @@ impl NativeApp for MotlyApp {
             synced_lyrics_active: lyrics_smooth_needed,
         });
         if let Some(wake_secs) = main_action.now_playing.lyrics_next_wake_secs {
-            let wake_dur = Duration::from_secs_f64(wake_secs);
-            delay = Some(delay.map_or(wake_dur, |d| d.min(wake_dur)));
+            if wake_secs.is_finite() {
+                let wake_dur = Duration::from_secs_f64(wake_secs.clamp(0.0, 60.0));
+                delay = Some(delay.map_or(wake_dur, |d| d.min(wake_dur)));
+            }
         }
         if let Some(delay) = delay {
             ctx.request_repaint_after(delay);

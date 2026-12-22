@@ -113,6 +113,18 @@ impl ProviderBreaker {
             .map(|d| d.clamp(MIN_RETRY_AFTER, MAX_RETRY_AFTER))
             .unwrap_or(BREAKER_COOLDOWN);
 
+        if self.state == CircuitState::Open {
+            // Never shorten an active Open cooldown on late failures from already-in-flight
+            // hedged requests; only extend if the new backoff pushes the deadline further out.
+            let new_deadline = now + custom_cooldown;
+            let cur_deadline = self.opened_at.map(|o| o + self.cooldown);
+            if cur_deadline.is_none_or(|cur| new_deadline > cur) {
+                self.opened_at = Some(now);
+                self.cooldown = custom_cooldown;
+            }
+            return;
+        }
+
         if self.state == CircuitState::HalfOpen {
             self.state = CircuitState::Open;
             self.opened_at = Some(now);
@@ -182,7 +194,8 @@ pub fn reset_circuit_breakers() {
     *guard = [ProviderBreaker::new(); PROVIDER_COUNT];
 }
 
-/// Parses an integer `Retry-After` HTTP header value in seconds, if present.
+/// Parses an integer delta-seconds `Retry-After` HTTP header value; non-numeric HTTP-date
+/// values return `None` and safely fall back to the default 5-minute breaker cooldown.
 pub fn parse_retry_after(resp: &reqwest::Response) -> Option<Duration> {
     let val = resp.headers().get(reqwest::header::RETRY_AFTER)?;
     let secs = val.to_str().ok()?.trim().parse::<u64>().ok()?;
@@ -232,5 +245,19 @@ mod tests {
 
         b.record_transient_failure(t0 + Duration::from_secs(47), None);
         assert_eq!(b.state(), CircuitState::Open);
+    }
+
+    #[test]
+    fn late_failure_never_shortens_active_open_cooldown() {
+        let mut b = ProviderBreaker::new();
+        let t0 = Instant::now();
+        // Server requests 15-minute Retry-After backoff
+        b.record_transient_failure(t0, Some(Duration::from_secs(900)));
+        assert_eq!(b.state(), CircuitState::Open);
+
+        // Late hedged network timeout (default 5-min cooldown) arrives 2s later: must NOT shorten!
+        b.record_transient_failure(t0 + Duration::from_secs(2), None);
+        assert!(!b.can_attempt(t0 + Duration::from_secs(400)));
+        assert!(b.can_attempt(t0 + Duration::from_secs(901)));
     }
 }

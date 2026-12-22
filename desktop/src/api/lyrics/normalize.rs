@@ -16,6 +16,31 @@ const VER_SLOWED: u16 = 1 << 4;
 const VER_INSTRUMENTAL: u16 = 1 << 5;
 const VER_COVER: u16 = 1 << 6;
 
+/// Matches `phrase` (already lowercase ASCII) strictly on alphanumeric word boundaries so
+/// substrings like `"alive"`, `"discover"`, or `"backflip"` never false-trigger `"live"`,
+/// `"cover"`, or `"flip"`.
+fn contains_word_phrase(lower: &str, phrase: &str) -> bool {
+    let mut start = 0usize;
+    while let Some(rel) = lower[start..].find(phrase) {
+        let idx = start + rel;
+        let end = idx + phrase.len();
+        let before_ok = lower[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let after_ok = lower[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
+        if before_ok && after_ok {
+            return true;
+        }
+        let step = lower[idx..].chars().next().map_or(1, char::len_utf8);
+        start = idx + step;
+    }
+    false
+}
+
 /// Detects musical edition/version markers from raw track titles BEFORE bracket stripping
 /// so candidate scoring penalizes mismatches (e.g. Live/Remix/Sped-Up vs Studio) without
 /// ever penalizing a user legitimately playing a Live or Remix track.
@@ -24,41 +49,44 @@ pub fn detect_version_flags(raw: &str) -> u16 {
     let mut flags = 0u16;
     if ["remix", "bootleg", "mashup", "vip mix", "club mix", "flip"]
         .iter()
-        .any(|k| lower.contains(k))
+        .any(|k| contains_word_phrase(&lower, k))
     {
         flags |= VER_REMIX;
     }
     if ["live", "concert", "unplugged", "tiny desk", "in session"]
         .iter()
-        .any(|k| lower.contains(k))
+        .any(|k| contains_word_phrase(&lower, k))
     {
         flags |= VER_LIVE;
     }
     if ["acoustic", "stripped", "piano ver"]
         .iter()
-        .any(|k| lower.contains(k))
+        .any(|k| contains_word_phrase(&lower, k))
     {
         flags |= VER_ACOUSTIC;
     }
     if ["sped up", "speed up", "nightcore", "fast ver"]
         .iter()
-        .any(|k| lower.contains(k))
+        .any(|k| contains_word_phrase(&lower, k))
     {
         flags |= VER_SPED_UP;
     }
     if ["slowed", "reverb", "chopped", "screwed"]
         .iter()
-        .any(|k| lower.contains(k))
+        .any(|k| contains_word_phrase(&lower, k))
     {
         flags |= VER_SLOWED;
     }
     if ["instrumental", "karaoke", "off vocal"]
         .iter()
-        .any(|k| lower.contains(k))
+        .any(|k| contains_word_phrase(&lower, k))
     {
         flags |= VER_INSTRUMENTAL;
     }
-    if ["cover", "tribute"].iter().any(|k| lower.contains(k)) {
+    if ["cover", "tribute"]
+        .iter()
+        .any(|k| contains_word_phrase(&lower, k))
+    {
         flags |= VER_COVER;
     }
     flags
@@ -366,5 +394,14 @@ mod tests {
             SyncPrecision::Word,
         );
         assert!(studio_score > wrong_live_score + 80.0);
+    }
+
+    #[test]
+    fn detect_version_flags_respects_word_boundaries() {
+        assert_eq!(detect_version_flags("Alive"), 0);
+        assert_eq!(detect_version_flags("Discover & Undercover Backflip"), 0);
+        assert_ne!(detect_version_flags("Alive (Live)"), 0);
+        assert_ne!(detect_version_flags("Hello [Piano Cover]"), 0);
+        assert_ne!(detect_version_flags("Song (VIP Flip)"), 0);
     }
 }

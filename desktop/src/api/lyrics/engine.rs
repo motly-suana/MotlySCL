@@ -26,12 +26,11 @@ const STAGGER_HEDGE_DELAY: Duration = Duration::from_millis(350);
 const WORD_UPGRADE_GRACE: Duration = Duration::from_millis(1200);
 
 fn is_tight_word_match(cand: &ScoredLyrics) -> bool {
+    let fits_track = cand.score >= 145.0 && cand.dur_diff.is_none_or(|d| d <= 3.5);
     if cand.lyrics.instrumental {
-        return true;
+        return fits_track;
     }
-    cand.lyrics.precision >= SyncPrecision::Word
-        && cand.score >= 145.0
-        && cand.dur_diff.is_none_or(|d| d <= 3.5)
+    cand.lyrics.precision >= SyncPrecision::Word && fits_track
 }
 
 fn pick_better(a: Option<ScoredLyrics>, b: Option<ScoredLyrics>) -> Option<ScoredLyrics> {
@@ -362,5 +361,14 @@ mod tests {
             160.0,
             Some(8.0)
         )));
+
+        // Low-confidence / wrong-duration instrumental candidate must NOT short-circuit other providers.
+        let mut wrong_inst = sample_scored(SyncPrecision::Plain, 70.0, Some(30.0));
+        wrong_inst.lyrics.instrumental = true;
+        assert!(!is_tight_word_match(&wrong_inst));
+
+        let mut tight_inst = sample_scored(SyncPrecision::Plain, 165.0, Some(1.0));
+        tight_inst.lyrics.instrumental = true;
+        assert!(is_tight_word_match(&tight_inst));
     }
 }

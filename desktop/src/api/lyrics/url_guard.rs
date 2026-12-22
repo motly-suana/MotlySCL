@@ -183,6 +183,40 @@ pub fn validate_lyricsplus_mirror_url(raw: &str) -> Result<String, String> {
     }
 }
 
+/// Performs a bounded pre-connect DNS check verifying that every resolved IP for a validated
+/// LyricsPlus mirror host is globally routable (blocking custom domains pointing at loopback,
+/// RFC1918, link-local, CGNAT, or ULA targets).
+pub(crate) async fn verify_mirror_resolves_public(base_url: &str) -> Result<(), String> {
+    let parsed = Url::parse(base_url).map_err(|_| "Invalid mirror URL".to_string())?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "Mirror URL missing host".to_string())?;
+    let port = parsed.port().unwrap_or(443);
+    let addrs = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        tokio::net::lookup_host((host, port)),
+    )
+    .await
+    .map_err(|_| "Mirror DNS lookup timed out".to_string())?
+    .map_err(|_| "Mirror DNS lookup failed".to_string())?;
+
+    let mut count = 0usize;
+    for addr in addrs {
+        count += 1;
+        let forbidden = match addr.ip() {
+            IpAddr::V4(ip) => is_forbidden_ipv4(ip),
+            IpAddr::V6(ip) => is_forbidden_ipv6(ip),
+        };
+        if forbidden {
+            return Err("Mirror host resolved to a local or private IP address".to_string());
+        }
+    }
+    if count == 0 {
+        return Err("Mirror host did not resolve to any address".to_string());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -20,7 +20,9 @@ use super::normalize::{score_lyrics_candidate, strip_soundcloud_noise};
 use super::parsers::{
     detect_word_precision, parse_lrc, parse_lyricsfile, parse_lyricsplus_json, parse_netease_yrc,
 };
-use super::url_guard::{validate_lyricsplus_mirror_url, DEFAULT_LYRICSPLUS_MIRROR};
+use super::url_guard::{
+    validate_lyricsplus_mirror_url, verify_mirror_resolves_public, DEFAULT_LYRICSPLUS_MIRROR,
+};
 use super::{SyncPrecision, TrackLyrics, LYRICS_USER_AGENT, MAX_LYRICS_BYTES, SOURCE_TIMEOUT};
 
 #[derive(Debug, Clone)]
@@ -544,6 +546,10 @@ pub(crate) async fn try_lyricsplus(
         .filter(|s| !s.is_empty())
         .unwrap_or(DEFAULT_LYRICSPLUS_MIRROR);
     let base_url = validate_lyricsplus_mirror_url(raw_mirror).ok()?;
+    if verify_mirror_resolves_public(&base_url).await.is_err() {
+        breaker::record_transient_failure(LyricsProviderId::LyricsPlus, None);
+        return None;
+    }
 
     let mut best_match: Option<ScoredLyrics> = None;
     for (q_artist, q_title) in pairs.iter().take(2) {
