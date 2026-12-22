@@ -97,7 +97,7 @@ struct SmoothLyricsClock {
 
 #[derive(Clone)]
 struct CachedLyricRow {
-    job: Arc<egui::text::LayoutJob>,
+    galley: Arc<egui::Galley>,
     slot_height: f32,
     text_height: f32,
     text_width: f32,
@@ -115,6 +115,8 @@ struct LyricsLayoutCache {
     line_count: usize,
     wrap_w_bucket: i32,
     ppp_bits: u32,
+    font_atlas_epoch: u64,
+    is_light_theme: bool,
     has_duet: bool,
     rows: Vec<CachedLyricRow>,
     row_tops: Vec<f32>,
@@ -123,7 +125,7 @@ struct LyricsLayoutCache {
 
 #[derive(Clone)]
 struct CachedPlainRow {
-    job: Option<Arc<egui::text::LayoutJob>>,
+    galley: Option<Arc<egui::Galley>>,
     slot_height: f32,
     text_height: f32,
 }
@@ -134,6 +136,8 @@ struct PlainLyricsLayoutCache {
     plain_len: usize,
     wrap_w_bucket: i32,
     ppp_bits: u32,
+    font_atlas_epoch: u64,
+    is_light_theme: bool,
     rows: Vec<CachedPlainRow>,
     row_tops: Vec<f32>,
     total_rows_h: f32,
@@ -477,6 +481,8 @@ fn get_or_build_layout_cache(
     let safe_wrap_w = safe_wrap_w.max(80.0);
     let wrap_w_bucket = safe_wrap_w as i32;
     let ppp_bits = ui.ctx().pixels_per_point().to_bits();
+    let font_atlas_epoch = crate::ui::theme::font_atlas_epoch();
+    let light_theme = crate::ui::theme::is_light_theme();
     let cache_id = Id::new(LAYOUT_CACHE_ID);
 
     if let Some(cached) = ui
@@ -487,6 +493,8 @@ fn get_or_build_layout_cache(
             && cached.line_count == lyr.synced.len()
             && cached.wrap_w_bucket == wrap_w_bucket
             && cached.ppp_bits == ppp_bits
+            && cached.font_atlas_epoch == font_atlas_epoch
+            && cached.is_light_theme == light_theme
         {
             return cached;
         }
@@ -512,13 +520,8 @@ fn get_or_build_layout_cache(
         } else {
             BASE_FONT_SIZE * 1.15
         };
-        let job = Arc::new(egui::text::LayoutJob::simple(
-            visual,
-            font,
-            Color32::WHITE,
-            safe_wrap_w,
-        ));
-        let galley = ui.painter().layout_job((*job).clone());
+        let job = egui::text::LayoutJob::simple(visual, font, Color32::WHITE, safe_wrap_w);
+        let galley = ui.painter().layout_job(job);
         let text_h = galley.size().y.max(min_h);
         let text_w = galley.size().x.min(safe_wrap_w);
         let pad_y = if line.is_background {
@@ -537,7 +540,7 @@ fn get_or_build_layout_cache(
         row_tops.push(cursor_y);
         cursor_y += slot_height + gap_y;
         rows.push(CachedLyricRow {
-            job,
+            galley,
             slot_height,
             text_height: text_h,
             text_width: text_w,
@@ -554,6 +557,8 @@ fn get_or_build_layout_cache(
         line_count: lyr.synced.len(),
         wrap_w_bucket,
         ppp_bits,
+        font_atlas_epoch,
+        is_light_theme: light_theme,
         has_duet,
         rows,
         row_tops,
@@ -573,6 +578,8 @@ fn get_or_build_plain_layout_cache(
     let wrap_w = ((avail_w / WRAP_BUCKET_PX).floor() * WRAP_BUCKET_PX).max(120.0);
     let wrap_w_bucket = wrap_w as i32;
     let ppp_bits = ui.ctx().pixels_per_point().to_bits();
+    let font_atlas_epoch = crate::ui::theme::font_atlas_epoch();
+    let light_theme = crate::ui::theme::is_light_theme();
     let cache_id = Id::new(PLAIN_LAYOUT_CACHE_ID);
 
     if let Some(cached) = ui
@@ -583,6 +590,8 @@ fn get_or_build_plain_layout_cache(
             && cached.plain_len == plain.len()
             && cached.wrap_w_bucket == wrap_w_bucket
             && cached.ppp_bits == ppp_bits
+            && cached.font_atlas_epoch == font_atlas_epoch
+            && cached.is_light_theme == light_theme
         {
             return cached;
         }
@@ -599,25 +608,20 @@ fn get_or_build_plain_layout_cache(
             let slot_height = 14.0_f32;
             cursor_y += slot_height;
             rows.push(CachedPlainRow {
-                job: None,
+                galley: None,
                 slot_height,
                 text_height: 0.0,
             });
             continue;
         }
         let visual = display_text(raw_line).into_owned();
-        let job = Arc::new(egui::text::LayoutJob::simple(
-            visual,
-            font.clone(),
-            Color32::WHITE,
-            wrap_w,
-        ));
-        let galley = ui.painter().layout_job((*job).clone());
+        let job = egui::text::LayoutJob::simple(visual, font.clone(), Color32::WHITE, wrap_w);
+        let galley = ui.painter().layout_job(job);
         let text_h = galley.size().y.max(22.0);
         let slot_height = text_h + 10.0;
         cursor_y += slot_height;
         rows.push(CachedPlainRow {
-            job: Some(job),
+            galley: Some(galley),
             slot_height,
             text_height: text_h,
         });
@@ -628,6 +632,8 @@ fn get_or_build_plain_layout_cache(
         plain_len: plain.len(),
         wrap_w_bucket,
         ppp_bits,
+        font_atlas_epoch,
+        is_light_theme: light_theme,
         rows,
         row_tops,
         total_rows_h: cursor_y,
@@ -1337,7 +1343,7 @@ fn render_synced_depth_lyrics(
             if cached_row.is_background {
                 style.alpha = (style.alpha * 0.78).clamp(0.0, 0.92);
             }
-            let galley = ui.painter().layout_job((*cached_row.job).clone());
+            let galley = Arc::clone(&cached_row.galley);
             let text_top = row_rect.top() + (cached_row.slot_height - cached_row.text_height) * 0.5;
             let right_duet = cache.has_duet && cached_row.singer == Some(2) && !cached_row.is_rtl;
             let (text_origin, pivot) = if right_duet {
@@ -1569,7 +1575,7 @@ fn render_plain_lyrics(
         let mut visible = Vec::with_capacity(last_vis.saturating_sub(first_vis));
         for i in first_vis..last_vis {
             let row = &cache.rows[i];
-            let Some(ref job) = row.job else {
+            let Some(ref cached_galley) = row.galley else {
                 continue;
             };
             let top_y = rows_origin_y + cache.row_tops[i];
@@ -1580,7 +1586,7 @@ fn render_plain_lyrics(
             if row_rect.bottom() < rect.top() - 32.0 || row_rect.top() > rect.bottom() + 32.0 {
                 continue;
             }
-            let galley = ui.painter().layout_job((**job).clone());
+            let galley = Arc::clone(cached_galley);
             visible.push((row_rect, row.text_height, galley));
         }
 

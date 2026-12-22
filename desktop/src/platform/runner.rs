@@ -41,8 +41,9 @@ use winit::dpi::LogicalSize;
 #[cfg(any(target_os = "linux", test))]
 use winit::dpi::PhysicalPosition;
 #[cfg(any(target_os = "linux", test))]
-use winit::event::MouseScrollDelta;
-use winit::event::{DeviceEvent, DeviceId, StartCause, WindowEvent};
+use winit::event::{
+    DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, StartCause, WindowEvent,
+};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::{Icon, UserAttentionType, Window, WindowAttributes, WindowId};
 
@@ -338,7 +339,10 @@ impl GlState {
     }
 
     fn resize(&mut self, physical_size: winit::dpi::PhysicalSize<u32>) {
-        if physical_size.width == 0 || physical_size.height == 0 {
+        if physical_size.width == 0
+            || physical_size.height == 0
+            || self.surface_size == (physical_size.width, physical_size.height)
+        {
             return;
         }
         if !self.ensure_current() {
@@ -414,6 +418,22 @@ impl GlState {
             }
         }
     }
+}
+
+/// Minimum interval between free-hover `CursorMoved` repaints (~60 Hz) when no primary
+/// mouse button is held, preventing 144–240 Hz displays from triggering full-rate Liquid
+/// Glass blurs on idle cursor movement while always scheduling the final cursor position.
+const CURSOR_MOVE_MIN_INTERVAL: Duration = Duration::from_millis(16);
+
+fn cursor_move_repaint_deadline(
+    last_paint_at: Option<Instant>,
+    primary_down: bool,
+    now: Instant,
+) -> Instant {
+    if primary_down {
+        return now;
+    }
+    last_paint_at.map_or(now, |last| (last + CURSOR_MOVE_MIN_INTERVAL).max(now))
 }
 
 /// Cap `egui`'s reported `max_texture_side` at `4096` (`4096×4096` = 16.77M px).
@@ -675,7 +695,9 @@ struct ActiveRunner {
     startup_trim_at: Option<Instant>,
     hidden_trim: HiddenTrimSchedule,
     redraw_queued_at: Option<Instant>,
+    last_paint_at: Option<Instant>,
     last_smooth_lyrics_paint: Option<Instant>,
+    primary_pointer_down: bool,
     first_frame_shown: bool,
     is_maximized: bool,
     minimized_sleep: bool,
@@ -1261,19 +1283,25 @@ impl MotlyRunner {
             // displays never miss the next refresh (16.67ms >= 16ms -> stays at full 60 FPS),
             // while high-refresh displays (144-240 Hz, 4-7ms swaps) still wait until 16ms/33ms.
             let frame_start = Instant::now();
+            st.last_paint_at = Some(frame_start);
             st.gl_state.ensure_surface_size(phys_size);
+            let mut released_disabled_gl = false;
             let glass_frame_id = if crate::ui::glass_gl::should_use_shader() {
                 Some(crate::ui::glass_gl::begin_frame())
             } else {
-                if crate::ui::glass_gl::release_gpu_resources_if_allocated(&st.gl_state.gl) {
-                    crate::platform::trim_process_memory();
-                }
+                released_disabled_gl |=
+                    crate::ui::glass_gl::release_gpu_resources(&st.gl_state.gl);
                 None
             };
             let ambient_frame_id = crate::ui::ambient_gl::begin_frame();
-            if !crate::ui::theme::backdrop_effects_enabled()
-                && crate::ui::ambient_gl::release_gpu_resources_if_allocated(&st.gl_state.gl)
-            {
+            if !crate::ui::theme::backdrop_effects_enabled() {
+                released_disabled_gl |=
+                    crate::ui::ambient_gl::release_gpu_resources(&st.gl_state.gl);
+            }
+            if released_disabled_gl {
+                unsafe {
+                    st.gl_state.gl.finish();
+                }
                 crate::platform::trim_process_memory();
             }
             let clipped = st.egui_ctx.tessellate(shapes, pixels_per_point);
@@ -1481,7 +1509,9 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             startup_trim_at: None,
             hidden_trim: HiddenTrimSchedule::default(),
             redraw_queued_at: Some(Instant::now()),
+            last_paint_at: None,
             last_smooth_lyrics_paint: None,
+            primary_pointer_down: false,
             first_frame_shown: false,
             is_maximized: initial_maximized,
             minimized_sleep: false,
@@ -1753,7 +1783,22 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             return;
         }
 
+        match &event {
+            WindowEvent::MouseInput {
+                button: MouseButton::Left,
+                state,
+                ..
+            } => {
+                st.primary_pointer_down = *state == ElementState::Pressed;
+            }
+            WindowEvent::Focused(false) | WindowEvent::CursorLeft { .. } => {
+                st.primary_pointer_down = false;
+            }
+            _ => {}
+        }
+
         let is_scale_changed = matches!(event, WindowEvent::ScaleFactorChanged { .. });
+        let is_cursor_moved = matches!(event, WindowEvent::CursorMoved { .. });
         let resp = st.egui_winit.on_window_event(&st.gl_state.window, &event);
         if is_scale_changed {
             let inner = st.gl_state.window.inner_size();
@@ -1769,7 +1814,13 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
                 st.gl_state.window.request_redraw();
             }
         } else if resp.repaint && !st.occluded && st.gl_state.window.is_minimized() != Some(true) {
-            st.next_repaint = Some(Instant::now());
+            let now = Instant::now();
+            let due = if is_cursor_moved {
+                cursor_move_repaint_deadline(st.last_paint_at, st.primary_pointer_down, now)
+            } else {
+                now
+            };
+            st.next_repaint = Some(st.next_repaint.map_or(due, |cur| cur.min(due)));
         }
     }
 
@@ -2258,6 +2309,28 @@ mod tests {
         assert_eq!(
             scale_mouse_scroll_delta(overflow, true),
             MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 0.0))
+        );
+    }
+
+    #[test]
+    fn cursor_move_throttle_caps_free_hover_at_60hz_and_keeps_drag_immediate() {
+        let t0 = Instant::now();
+        // Free hover 4ms after last paint schedules deadline at t0 + 16ms (never drops final pos).
+        assert_eq!(
+            cursor_move_repaint_deadline(Some(t0), false, t0 + Duration::from_millis(4)),
+            t0 + CURSOR_MOVE_MIN_INTERVAL
+        );
+        // Once >= 16ms elapsed, paints immediately.
+        let t_later = t0 + Duration::from_millis(20);
+        assert_eq!(
+            cursor_move_repaint_deadline(Some(t0), false, t_later),
+            t_later
+        );
+        // Dragging / scrubbing with primary button held stays full refresh rate.
+        let t_drag = t0 + Duration::from_millis(2);
+        assert_eq!(
+            cursor_move_repaint_deadline(Some(t0), true, t_drag),
+            t_drag
         );
     }
 }

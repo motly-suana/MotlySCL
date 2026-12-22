@@ -595,6 +595,13 @@ pub fn restore_ui_fonts(ctx: &egui::Context, loaded_mask: u8, prefer_cn: bool) {
     let _ = (ctx, loaded_mask, prefer_cn);
 }
 
+/// Returns the current monotonic Font Atlas epoch, incremented every time
+/// `ctx.set_fonts(...)` replaces `egui`'s font atlas so cached `Arc<egui::Galley>` entries
+/// (such as in `lyrics_view`) invalidate automatically and never sample stale UV coordinates.
+pub fn font_atlas_epoch() -> u64 {
+    FONT_ATLAS_EPOCH.load(Ordering::Acquire)
+}
+
 fn force_apply_system_fonts(
     ctx: &egui::Context,
     script_mask: u8,
@@ -607,7 +614,7 @@ fn force_apply_system_fonts(
     // `egui::Context::set_fonts` skips rebuilding `Fonts` (and its grown `TextureAtlas`)
     // whenever `current_fonts.definitions() == &new_defs`. Inserting a tiny monotonic
     // unused family tag forces a real `FontsImpl` replacement at zero glyph/font cost.
-    let epoch = FONT_ATLAS_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
+    let epoch = FONT_ATLAS_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
     defs.families.insert(
         FontFamily::Name(Arc::from(format!("__motly_atlas_epoch_{epoch}"))),
         Vec::new(),
@@ -615,6 +622,7 @@ fn force_apply_system_fonts(
     ctx.set_fonts(defs);
     ctx.data_mut(|d| d.insert_temp(key_id, key));
     crate::ui::display_text::clear_wrapped_text_cache(ctx);
+    crate::ui::lyrics_view::clear_lyrics_cache(ctx);
 }
 
 fn apply_system_fonts(
