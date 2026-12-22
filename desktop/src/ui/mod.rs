@@ -2178,6 +2178,7 @@ impl NativeApp for MotlyApp {
         if self.window_hidden.load(Ordering::Acquire) {
             return;
         }
+        let _font_atlas_sync = theme::begin_frame_font_atlas_sync(ctx);
         track_anim::begin_frame();
         self.track_window_geometry(window);
 
@@ -2485,9 +2486,11 @@ impl NativeApp for MotlyApp {
             let _ = self.paint_backdrop(ctx, now, snap.is_playing, window_focused, art_url, 0.0);
             let show_mini_lyrics = self.config.enable_lyrics && self.config.miniplayer_show_lyrics;
             let mini_lyrics = if show_mini_lyrics {
-                self.lyrics
-                    .as_ref()
-                    .filter(|l| current_track_cloned.as_ref().is_some_and(|t| t.id == l.track_id))
+                self.lyrics.as_ref().filter(|l| {
+                    current_track_cloned
+                        .as_ref()
+                        .is_some_and(|t| t.id == l.track_id)
+                })
             } else {
                 None
             };
@@ -2561,7 +2564,7 @@ impl NativeApp for MotlyApp {
             self.run_hidden_list_cache_eviction(ctx, mini_active_art);
             let mini_toast_active = self.render_toast(ctx, now);
             self.poll_deferred_trim(ctx);
-        track_anim::prune();
+            track_anim::prune();
             if mini_toast_active {
                 ctx.request_repaint_after(Duration::from_millis(33));
             } else if snap.is_playing {
@@ -5149,7 +5152,11 @@ mod tests {
 
         // Keeping playlist 10 clears only Remote B while preserving Remote A and Imported.
         assert_eq!(
-            evict_non_imported_playlist_tracks(&mut playlists, std::slice::from_ref(&imported), Some(10)),
+            evict_non_imported_playlist_tracks(
+                &mut playlists,
+                std::slice::from_ref(&imported),
+                Some(10)
+            ),
             1
         );
         assert_eq!(playlists[0].tracks.len(), 2);
@@ -5159,7 +5166,11 @@ mod tests {
 
         // Closing playlist (`None`) clears remaining remote tracks while keeping Imported intact.
         assert_eq!(
-            evict_non_imported_playlist_tracks(&mut playlists, std::slice::from_ref(&imported), None),
+            evict_non_imported_playlist_tracks(
+                &mut playlists,
+                std::slice::from_ref(&imported),
+                None
+            ),
             1
         );
         assert!(playlists[0].tracks.is_empty());

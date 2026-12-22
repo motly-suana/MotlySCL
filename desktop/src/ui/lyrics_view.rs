@@ -158,12 +158,21 @@ struct DepthFocusStyle {
     proximity: f32,
 }
 
-/// Drops cached lyric layout jobs, scroll metadata, and smooth clock state (called when
-/// hiding to Tray or closing Lyrics so zero lyric memory lingers while inactive).
-pub fn clear_lyrics_cache(ctx: &egui::Context) {
+/// Drops only cached lyric `Galley` layout tables while preserving scroll position
+/// (`LyricsScrollMeta`, `PLAIN_TRACK_ID`) and smooth playback clock state (used when
+/// fonts or the glyph atlas are replaced mid-session).
+pub fn clear_lyrics_layout_cache(ctx: &egui::Context) {
     ctx.data_mut(|d| {
         d.remove_temp::<Arc<LyricsLayoutCache>>(Id::new(LAYOUT_CACHE_ID));
         d.remove_temp::<Arc<PlainLyricsLayoutCache>>(Id::new(PLAIN_LAYOUT_CACHE_ID));
+    });
+}
+
+/// Drops cached lyric layout jobs, scroll metadata, and smooth clock state (called when
+/// hiding to Tray or closing Lyrics so zero lyric memory lingers while inactive).
+pub fn clear_lyrics_cache(ctx: &egui::Context) {
+    clear_lyrics_layout_cache(ctx);
+    ctx.data_mut(|d| {
         d.remove_temp::<SmoothLyricsClock>(Id::new(PLL_CLOCK_ID));
         d.remove_temp::<LyricsScrollMeta>(Id::new(SCROLL_META_ID));
         d.remove_temp::<u64>(Id::new(PLAIN_TRACK_ID));
@@ -481,7 +490,7 @@ fn get_or_build_layout_cache(
     let safe_wrap_w = safe_wrap_w.max(80.0);
     let wrap_w_bucket = safe_wrap_w as i32;
     let ppp_bits = ui.ctx().pixels_per_point().to_bits();
-    let font_atlas_epoch = crate::ui::theme::font_atlas_epoch();
+    let font_atlas_epoch = crate::ui::theme::active_font_atlas_generation(ui.ctx());
     let light_theme = crate::ui::theme::is_light_theme();
     let cache_id = Id::new(LAYOUT_CACHE_ID);
 
@@ -566,6 +575,7 @@ fn get_or_build_layout_cache(
     });
     ui.ctx()
         .data_mut(|d| d.insert_temp(cache_id, Arc::clone(&cache)));
+    crate::ui::theme::record_font_atlas_high_water(ui.ctx());
     cache
 }
 
@@ -578,7 +588,7 @@ fn get_or_build_plain_layout_cache(
     let wrap_w = ((avail_w / WRAP_BUCKET_PX).floor() * WRAP_BUCKET_PX).max(120.0);
     let wrap_w_bucket = wrap_w as i32;
     let ppp_bits = ui.ctx().pixels_per_point().to_bits();
-    let font_atlas_epoch = crate::ui::theme::font_atlas_epoch();
+    let font_atlas_epoch = crate::ui::theme::active_font_atlas_generation(ui.ctx());
     let light_theme = crate::ui::theme::is_light_theme();
     let cache_id = Id::new(PLAIN_LAYOUT_CACHE_ID);
 
@@ -640,6 +650,7 @@ fn get_or_build_plain_layout_cache(
     });
     ui.ctx()
         .data_mut(|d| d.insert_temp(cache_id, Arc::clone(&cache)));
+    crate::ui::theme::record_font_atlas_high_water(ui.ctx());
     cache
 }
 
@@ -1003,7 +1014,10 @@ pub fn render_lyrics_column(
 /// whose upstream omitted `duration`), preventing untimed background vocals from staying
 /// active or holding 60fps pacing indefinitely.
 fn finite_line_end_secs(line: &LyricLine) -> f64 {
-    if let Some(end) = line.end_secs.filter(|&e| e.is_finite() && e > line.time_secs + 0.05) {
+    if let Some(end) = line
+        .end_secs
+        .filter(|&e| e.is_finite() && e > line.time_secs + 0.05)
+    {
         return end;
     }
     if let Some(last_w) = line.words.last() {
@@ -1836,8 +1850,7 @@ mod tests {
             lines[1].clone(),
         ];
         assert!(finite_line_end_secs(&with_bg[1]) < 15.0);
-        let mid_bg =
-            active_interlude_progress(&with_bg, Some(0), 17.5).expect("interlude past bg");
+        let mid_bg = active_interlude_progress(&with_bg, Some(0), 17.5).expect("interlude past bg");
         assert_eq!(mid_bg.0, 2);
 
         // Smooth clock re-anchors cleanly onto fresh snapshot after a scheduled sparse sleep
@@ -1847,5 +1860,68 @@ mod tests {
             (c1.visual_pos - 9.86).abs() < 1e-6,
             "sparse wake after 0.30s sleep must re-anchor instead of lagging at 9.67s"
         );
+    }
+
+    #[test]
+    fn clear_lyrics_layout_cache_preserves_scroll_and_clock_state() {
+        let ctx = egui::Context::default();
+        let meta = LyricsScrollMeta {
+            track_id: 42,
+            manual_until: 120.0,
+            cur_off: 315.5,
+            needs_reset: false,
+        };
+        let clock = SmoothLyricsClock {
+            track_id: 42,
+            visual_pos: 18.25,
+            last_frame_time: 100.0,
+            last_snap_pos: 18.0,
+            last_snap_time: 99.75,
+        };
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                Id::new(LAYOUT_CACHE_ID),
+                Arc::new(LyricsLayoutCache::default()),
+            );
+            d.insert_temp(
+                Id::new(PLAIN_LAYOUT_CACHE_ID),
+                Arc::new(PlainLyricsLayoutCache::default()),
+            );
+            d.insert_temp(Id::new(SCROLL_META_ID), meta);
+            d.insert_temp(Id::new(PLAIN_TRACK_ID), 42_u64);
+            d.insert_temp(Id::new(PLL_CLOCK_ID), clock);
+        });
+
+        clear_lyrics_layout_cache(&ctx);
+        ctx.data(|d| {
+            assert!(d
+                .get_temp::<Arc<LyricsLayoutCache>>(Id::new(LAYOUT_CACHE_ID))
+                .is_none());
+            assert!(d
+                .get_temp::<Arc<PlainLyricsLayoutCache>>(Id::new(PLAIN_LAYOUT_CACHE_ID))
+                .is_none());
+            let kept_meta = d
+                .get_temp::<LyricsScrollMeta>(Id::new(SCROLL_META_ID))
+                .expect("scroll meta must survive font replacement");
+            assert_eq!(kept_meta.track_id, 42);
+            assert!((kept_meta.cur_off - 315.5).abs() < 1e-4);
+            assert_eq!(d.get_temp::<u64>(Id::new(PLAIN_TRACK_ID)), Some(42));
+            assert_eq!(
+                d.get_temp::<SmoothLyricsClock>(Id::new(PLL_CLOCK_ID)),
+                Some(clock)
+            );
+        });
+
+        // Full `clear_lyrics_cache` (on Tray hide / close) still clears everything.
+        clear_lyrics_cache(&ctx);
+        ctx.data(|d| {
+            assert!(d
+                .get_temp::<LyricsScrollMeta>(Id::new(SCROLL_META_ID))
+                .is_none());
+            assert!(d.get_temp::<u64>(Id::new(PLAIN_TRACK_ID)).is_none());
+            assert!(d
+                .get_temp::<SmoothLyricsClock>(Id::new(PLL_CLOCK_ID))
+                .is_none());
+        });
     }
 }
