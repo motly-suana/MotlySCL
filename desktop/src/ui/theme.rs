@@ -524,9 +524,16 @@ pub fn sync_script_fonts(
 // With `MAX_UI_TEXTURE_SIDE = 4096`, an empty `4096×32` atlas is 512 KiB and a small
 // Latin session (`4096×64`) is 1 MiB. Resetting on Tray/Minimize above 1 MiB reclaims
 // `>= 2 MiB` grown atlases back to 512 KiB without re-rasterizing tiny sessions, while
-// live reclamation above 4 MiB trims `>= 8 MiB` giant Lyrics atlases with zero thrash.
+// live reclamation at `>= 4 MiB` trims `4096×256`+ grown atlases cleanly with zero thrash.
 const SLEEP_FONT_ATLAS_MAX_BYTES: usize = 1024 * 1024;
 const LIVE_FONT_ATLAS_RECLAIM_BYTES: usize = 4 * 1024 * 1024;
+
+/// Returns `true` when the live font glyph atlas has grown to or beyond the 4 MiB threshold
+/// (`4096×256` RGBA8) and should be rebuilt on the next quiet transition (leaving Lyrics,
+/// Discover, or Artist Profile).
+pub const fn should_reclaim_live_font_atlas(atlas_bytes: usize) -> bool {
+    atlas_bytes >= LIVE_FONT_ATLAS_RECLAIM_BYTES
+}
 
 /// Returns the current resident byte size of egui's managed font glyph atlas texture.
 pub fn font_atlas_bytes(ctx: &egui::Context) -> usize {
@@ -563,15 +570,15 @@ pub fn reset_fonts_for_sleep(ctx: &egui::Context, loaded_mask: &mut u8) {
     }
 }
 
-/// One-shot reclamation of an oversized glyph atlas (> 4 MiB, typically grown by giant
-/// 26–30pt Lyrics rendering) when returning to the normal library UI. Returns `true` if
+/// One-shot reclamation of an oversized glyph atlas (`>= 4 MiB`, e.g. after Lyrics,
+/// Discover, or Profile browsing) when returning to normal views. Returns `true` if
 /// the font atlas was rebuilt so the caller can trim reclaimed process pages after swap.
 pub fn reclaim_bloated_font_atlas_if_needed(
     ctx: &egui::Context,
     loaded_mask: u8,
     prefer_cn: bool,
 ) -> bool {
-    if font_atlas_bytes(ctx) > LIVE_FONT_ATLAS_RECLAIM_BYTES {
+    if should_reclaim_live_font_atlas(font_atlas_bytes(ctx)) {
         force_apply_system_fonts(ctx, loaded_mask, true, prefer_cn);
         true
     } else {
@@ -1051,6 +1058,19 @@ mod tests {
         let mut mask = 0b0101;
         reset_fonts_for_sleep(&ctx, &mut mask);
         assert_eq!(mask, 0);
+    }
+
+    #[test]
+    fn live_font_atlas_reclaim_threshold_triggers_at_or_above_4mib() {
+        assert!(!should_reclaim_live_font_atlas(0));
+        assert!(!should_reclaim_live_font_atlas(1024 * 1024));
+        assert!(!should_reclaim_live_font_atlas(
+            LIVE_FONT_ATLAS_RECLAIM_BYTES - 1
+        ));
+        assert!(should_reclaim_live_font_atlas(
+            LIVE_FONT_ATLAS_RECLAIM_BYTES
+        ));
+        assert!(should_reclaim_live_font_atlas(8 * 1024 * 1024));
     }
 
     #[test]
