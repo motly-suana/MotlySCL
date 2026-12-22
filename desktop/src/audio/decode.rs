@@ -98,14 +98,53 @@ fn opus_packet_samples_48k(pkt: &[u8]) -> u64 {
     frame_samples * frame_count
 }
 
+const PANIC_SAFE_BLOCK_CAP: usize = 512;
+
+/// Computes the number of samples `PanicSafeSource` should pull in a single `catch_unwind`
+/// block, aligned to whole multi-channel frames and bounded by `current_span_len()` so it
+/// never crosses a format-changing span boundary.
+///
+/// Guards against degenerate `channels == 0 || channels > PANIC_SAFE_BLOCK_CAP` by falling
+/// back to single-sample pulls (`1`).
+#[inline]
+fn panic_safe_block_len(channels: usize, span_len: Option<usize>) -> usize {
+    if channels == 0 || channels > PANIC_SAFE_BLOCK_CAP {
+        return 1;
+    }
+    let max_aligned = (PANIC_SAFE_BLOCK_CAP / channels) * channels;
+    match span_len {
+        None => max_aligned,
+        Some(0) => 1,
+        Some(rem) => {
+            let clamped = rem.min(max_aligned);
+            if clamped >= channels {
+                (clamped / channels) * channels
+            } else {
+                clamped
+            }
+        }
+    }
+}
+
 /// Wraps any `rodio::Source` so panics inside third-party demuxers or codecs
 /// (`symphonia-format-isomp4`, `opus-decoder`, etc.) cleanly end the track
 /// instead of unwinding into the CPAL WASAPI audio output callback.
+///
+/// Pulls frame-aligned blocks up to `PANIC_SAFE_BLOCK_CAP` (512 samples inline,
+/// zero heap allocation) per `catch_unwind` instead of per-sample to cut RT overhead.
 pub struct PanicSafeSource<S: Source> {
     inner: Option<S>,
     channels: NonZero<u16>,
     sample_rate: NonZero<u32>,
     total_duration: Option<Duration>,
+    buf: [f32; PANIC_SAFE_BLOCK_CAP],
+    buf_pos: usize,
+    buf_len: usize,
+    /// Remaining samples in the current span *after* `self.buf[..buf_len]` was pulled,
+    /// captured from `inner.current_span_len()` before refilling so crossing to the next
+    /// span inside `inner` never leaks the next span's length into `current_span_len()`.
+    buf_span_remaining_after_buf: Option<usize>,
+    inner_ended: bool,
 }
 
 impl<S: Source> PanicSafeSource<S> {
@@ -124,32 +163,89 @@ impl<S: Source> PanicSafeSource<S> {
             channels,
             sample_rate,
             total_duration,
+            buf: [0.0; PANIC_SAFE_BLOCK_CAP],
+            buf_pos: 0,
+            buf_len: 0,
+            buf_span_remaining_after_buf: None,
+            inner_ended: false,
         })
+    }
+
+    fn refill_block(&mut self) -> bool {
+        let Some(inner) = self.inner.as_mut() else {
+            return false;
+        };
+        let buf = &mut self.buf;
+        let mut written = 0usize;
+        let mut ended = false;
+        let mut span_channels = self.channels;
+        let mut span_rate = self.sample_rate;
+        let mut orig_span_len = None;
+
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            span_channels = inner.channels();
+            span_rate = inner.sample_rate();
+            orig_span_len = inner.current_span_len();
+            let target = panic_safe_block_len(span_channels.get() as usize, orig_span_len);
+            while written < target {
+                match inner.next() {
+                    Some(sample) => {
+                        buf[written] = sample;
+                        written += 1;
+                    }
+                    None => {
+                        ended = true;
+                        break;
+                    }
+                }
+            }
+        }))
+        .is_err();
+
+        self.buf_pos = 0;
+        self.buf_len = written;
+        self.buf_span_remaining_after_buf = orig_span_len.map(|s| s.saturating_sub(written));
+        self.channels = span_channels;
+        self.sample_rate = span_rate;
+        if ended || panicked {
+            self.inner = None;
+            self.inner_ended = true;
+        }
+        written > 0
     }
 }
 
 impl<S: Source> Iterator for PanicSafeSource<S> {
     type Item = f32;
 
+    #[inline]
     fn next(&mut self) -> Option<f32> {
-        let inner = self.inner.as_mut()?;
-        match catch_unwind(AssertUnwindSafe(|| inner.next())) {
-            Ok(sample) => {
-                if sample.is_none() {
-                    self.inner = None;
-                }
-                sample
-            }
-            Err(_) => {
-                self.inner = None;
-                None
-            }
+        if self.buf_pos < self.buf_len {
+            let sample = self.buf[self.buf_pos];
+            self.buf_pos += 1;
+            return Some(sample);
+        }
+        if self.refill_block() {
+            let sample = self.buf[0];
+            self.buf_pos = 1;
+            Some(sample)
+        } else {
+            None
         }
     }
 }
 
 impl<S: Source> Source for PanicSafeSource<S> {
     fn current_span_len(&self) -> Option<usize> {
+        let buffered = self.buf_len.saturating_sub(self.buf_pos);
+        if buffered > 0 {
+            if self.inner_ended {
+                return Some(buffered);
+            }
+            return self
+                .buf_span_remaining_after_buf
+                .map(|after| buffered.saturating_add(after));
+        }
         let inner = self.inner.as_ref()?;
         catch_unwind(AssertUnwindSafe(|| inner.current_span_len()))
             .ok()
@@ -169,15 +265,32 @@ impl<S: Source> Source for PanicSafeSource<S> {
     }
 
     fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
+        // Always flush buffered pre-seek samples so stale audio cannot play after seek.
+        self.buf_pos = 0;
+        self.buf_len = 0;
+        self.buf_span_remaining_after_buf = None;
         let Some(inner) = self.inner.as_mut() else {
             return Err(SeekError::NotSupported {
                 underlying_source: "stream ended",
             });
         };
-        match catch_unwind(AssertUnwindSafe(|| inner.try_seek(pos))) {
-            Ok(res) => res,
+        match catch_unwind(AssertUnwindSafe(|| {
+            let res = inner.try_seek(pos);
+            let ch = inner.channels();
+            let sr = inner.sample_rate();
+            (res, ch, sr)
+        })) {
+            Ok((res, ch, sr)) => {
+                if res.is_ok() {
+                    self.channels = ch;
+                    self.sample_rate = sr;
+                    self.inner_ended = false;
+                }
+                res
+            }
             Err(_) => {
                 self.inner = None;
+                self.inner_ended = true;
                 Err(SeekError::NotSupported {
                     underlying_source: "decoder seek panicked",
                 })
@@ -459,10 +572,13 @@ where
     }
     let gain = Arc::new(PlayerGainControl::new(volume));
     let eq_src = EqSource::new(safe, eq_params);
-    let pitch_src = match rate_nudge_bits {
-        Some(nudge) => TimePitchSource::with_nudge(eq_src, time_pitch, Some(nudge)),
-        None => TimePitchSource::new(eq_src, time_pitch),
-    };
+    let pitch_reclaim_tx = Some(fx_handles.pitch_reclaimer.sender());
+    let pitch_src = TimePitchSource::with_nudge_and_reclaimer(
+        eq_src,
+        time_pitch,
+        rate_nudge_bits,
+        pitch_reclaim_tx,
+    );
     let fx_src = MasterFxSource::with_gain_control(pitch_src, fx_handles, gain.clone());
     let resampled =
         SincResamplerSource::with_resume_control(fx_src, output_sample_rate, Some(gain.clone()));
@@ -474,7 +590,10 @@ where
 
 /// Opens a lightweight standalone decoded `Source` (without EQ/pitch/Mixer) for bounded
 /// background beat/silence analysis in `audio::transition`.
-pub fn open_analysis_source(path: &Path, seek_secs: f64) -> Option<Box<dyn Source<Item = f32> + Send>> {
+pub fn open_analysis_source(
+    path: &Path,
+    seek_secs: f64,
+) -> Option<Box<dyn Source<Item = f32> + Send>> {
     let mut probe = File::open(path).ok()?;
     let byte_len = probe.metadata().ok()?.len();
     let mut head = [0u8; 64];
@@ -488,7 +607,8 @@ pub fn open_analysis_source(path: &Path, seek_secs: f64) -> Option<Box<dyn Sourc
         let (safe, _, _) = open_opus_source(buffered, true, seek_secs).ok()?;
         Some(Box::new(safe))
     } else {
-        let (safe, _, _) = open_symphonia_source(buffered, byte_len, byte_len > 0, seek_secs).ok()?;
+        let (safe, _, _) =
+            open_symphonia_source(buffered, byte_len, byte_len > 0, seek_secs).ok()?;
         Some(Box::new(safe))
     }
 }
@@ -742,6 +862,111 @@ mod tests {
         assert_eq!(safe.next(), None);
     }
 
+    #[test]
+    fn panic_safe_block_len_aligns_channels_respects_spans_and_guards_extremes() {
+        // Stereo & 8-channel surround divide 512 evenly.
+        assert_eq!(panic_safe_block_len(2, None), 512);
+        assert_eq!(panic_safe_block_len(8, None), 512);
+        // 6-channel 5.1 rounds down to whole 6-sample frames (510 = 85 * 6).
+        assert_eq!(panic_safe_block_len(6, None), 510);
+        // Span length strictly caps block size and aligns to whole frames.
+        assert_eq!(panic_safe_block_len(2, Some(100)), 100);
+        assert_eq!(panic_safe_block_len(6, Some(20)), 18);
+        assert_eq!(panic_safe_block_len(6, Some(3)), 3);
+        assert_eq!(panic_safe_block_len(2, Some(0)), 1);
+        // Degenerate channel counts fall back safely to single-sample pulls.
+        assert_eq!(panic_safe_block_len(0, None), 1);
+        assert_eq!(panic_safe_block_len(513, None), 1);
+        assert_eq!(panic_safe_block_len(512, None), 512);
+    }
+
+    #[test]
+    fn panic_safe_source_flushes_buffer_on_seek_and_respects_span_boundaries() {
+        struct TwoSpanSeekSource {
+            pos: usize,
+            span1_len: usize,
+            total_len: usize,
+        }
+
+        impl Iterator for TwoSpanSeekSource {
+            type Item = f32;
+
+            fn next(&mut self) -> Option<f32> {
+                if self.pos >= self.total_len {
+                    return None;
+                }
+                let val = self.pos as f32;
+                self.pos += 1;
+                Some(val)
+            }
+        }
+
+        impl Source for TwoSpanSeekSource {
+            fn current_span_len(&self) -> Option<usize> {
+                if self.pos < self.span1_len {
+                    Some(self.span1_len - self.pos)
+                } else {
+                    Some(self.total_len.saturating_sub(self.pos))
+                }
+            }
+
+            fn channels(&self) -> NonZero<u16> {
+                if self.pos < self.span1_len {
+                    NonZero::new(2).unwrap()
+                } else {
+                    NonZero::new(1).unwrap()
+                }
+            }
+
+            fn sample_rate(&self) -> NonZero<u32> {
+                if self.pos < self.span1_len {
+                    NonZero::new(44_100).unwrap()
+                } else {
+                    NonZero::new(48_000).unwrap()
+                }
+            }
+
+            fn total_duration(&self) -> Option<Duration> {
+                None
+            }
+
+            fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
+                self.pos = (pos.as_secs() as usize).min(self.total_len);
+                Ok(())
+            }
+        }
+
+        let mut safe = PanicSafeSource::try_new(TwoSpanSeekSource {
+            pos: 0,
+            span1_len: 10,
+            total_len: 20,
+        })
+        .unwrap();
+
+        // First pull buffers strictly span 1 (10 samples) and does not cross into span 2.
+        assert_eq!(safe.next(), Some(0.0));
+        assert_eq!(safe.channels().get(), 2);
+        assert_eq!(safe.sample_rate().get(), 44_100);
+        assert_eq!(safe.current_span_len(), Some(9));
+
+        // Seeking flushes buffered samples [1..10] and jumps straight to sample 14 in span 2.
+        safe.try_seek(Duration::from_secs(14)).unwrap();
+        assert_eq!(safe.channels().get(), 1);
+        assert_eq!(safe.sample_rate().get(), 48_000);
+        assert_eq!(safe.next(), Some(14.0));
+        assert_eq!(safe.current_span_len(), Some(5));
+
+        // Large span (> 512) reports buffered + remaining accurately across refills.
+        let mut long_span = PanicSafeSource::try_new(TwoSpanSeekSource {
+            pos: 0,
+            span1_len: 1000,
+            total_len: 1020,
+        })
+        .unwrap();
+        assert_eq!(long_span.next(), Some(0.0));
+        assert_eq!(long_span.current_span_len(), Some(999));
+    }
+
     struct SineNoneSpanSource {
         frame: usize,
         total_frames: usize,
@@ -805,17 +1030,8 @@ mod tests {
         let eq = Arc::new(EqParams::default());
         let tp = Arc::new(TimePitchParams::default());
         let fx = MasterFxHandles::default();
-        let player = attach_source_to_player(
-            safe,
-            &mixer,
-            48_000,
-            1.0,
-            None,
-            eq,
-            tp.clone(),
-            fx,
-            false,
-        );
+        let player =
+            attach_source_to_player(safe, &mixer, 48_000, 1.0, None, eq, tp.clone(), fx, false);
 
         // Pull 0.25s at 0 st -> ~440 Hz
         let mut base_left = Vec::with_capacity(12_000);
