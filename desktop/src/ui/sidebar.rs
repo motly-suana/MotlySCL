@@ -58,6 +58,15 @@ fn snap_px(val: f32, ppp: f32) -> f32 {
     (val * scale).round() / scale
 }
 
+#[inline]
+fn effective_prev_collapse_t(effects_enabled: bool, cached_pos: Option<f32>) -> f32 {
+    if effects_enabled {
+        cached_pos.unwrap_or(0.0).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
 pub struct SidebarProps<'a> {
     pub active_tab: &'a mut NavTab,
     pub now_playing_open: bool,
@@ -212,9 +221,10 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
         && panel_alpha > 0.5
         && !egui::Popup::is_any_open(ctx)
     {
-        let prev_t = crate::ui::spring::peek_f32(ctx, collapse_sp_id)
-            .unwrap_or(0.0)
-            .clamp(0.0, 1.0);
+        let prev_t = effective_prev_collapse_t(
+            backdrop_effects_enabled(),
+            crate::ui::spring::peek_f32(ctx, collapse_sp_id),
+        );
         let prev_w = snap_px(
             egui::lerp(SIDEBAR_RAIL_W..=SIDEBAR_FULL_W, 1.0 - prev_t),
             ppp,
@@ -1362,6 +1372,15 @@ mod tests {
         assert_eq!(snap_px(74.6, 1.0), 75.0);
         assert_eq!(snap_px(74.4, 2.0), 74.5);
         assert!((snap_px(74.1, 1.25) - 74.4).abs() < 1e-5);
+    }
+
+    #[test]
+    fn effective_prev_collapse_t_ignores_stale_spring_when_effects_disabled() {
+        assert_eq!(effective_prev_collapse_t(true, Some(0.6)), 0.6);
+        assert_eq!(effective_prev_collapse_t(true, None), 0.0);
+        // With backdrop effects off, `spring_f32` snaps directly to target without updating
+        // `ctx.data`; clicking inside the expanded sidebar must use `0.0`, never stale `1.0`.
+        assert_eq!(effective_prev_collapse_t(false, Some(1.0)), 0.0);
     }
 
     #[test]

@@ -139,6 +139,15 @@ const NOW_PLAYING_IDLE_DELAY: Duration = Duration::from_secs(30);
 const OPEN_IDLE_TRIM_DELAY: Duration = Duration::from_secs(20);
 const SIDEBAR_SAVE_DEBOUNCE: Duration = Duration::from_millis(1200);
 const POST_ANIM_TRIM_DELAY: Duration = Duration::from_millis(250);
+const OVERLAY_SPRING_KEYS: [&str; 7] = [
+    "motly_qa_pop_t",
+    "motly_qd_drawer_t",
+    "motly_cast_pop_t",
+    "motly_bm_pop_t",
+    "motly_shortcuts_t",
+    "motly_changelog_t",
+    "motly_reset_modal_t",
+];
 
 /// Debounced persistence for `sidebar_collapsed`: never runs synchronous `save_config()` /
 /// `sync_all()` during a click or active spring frame. Starts a 400 ms countdown strictly
@@ -573,9 +582,12 @@ pub struct MotlyApp {
     /// Serializes off-thread deferred `config.json` writes against foreground `save_config()`,
     /// `on_exit()`, and Factory Reset so background saves never stall the UI or race disk state.
     config_save_lock: Arc<std::sync::Mutex<()>>,
-    /// Monotonic epoch bumped on every foreground `save_config()` and Factory Reset so any
-    /// older queued background sidebar save aborts safely before touching disk.
+    /// Monotonic epoch bumped on every deferred/foreground config save, logout, and Factory Reset
+    /// so any older queued background sidebar save aborts safely before touching disk.
     config_save_epoch: Arc<AtomicU64>,
+    /// Latest spawned off-thread sidebar config save handle so `on_exit` can synchronously flush
+    /// if a queued background write has not yet finished before Tokio runtime teardown.
+    pending_bg_config_save: Option<tokio::task::JoinHandle<()>>,
     /// Defers `ctx.clear_animations()` from tab switches until the closing sidebar finishes settling.
     pending_clear_animations: bool,
     /// Defers immediate post-paint working-set trims until ~250 ms after active UI motion settles.
@@ -1097,6 +1109,7 @@ impl MotlyApp {
             pending_sidebar_save: DeferredConfigSave::default(),
             config_save_lock: Arc::new(std::sync::Mutex::new(())),
             config_save_epoch: Arc::new(AtomicU64::new(0)),
+            pending_bg_config_save: None,
             pending_clear_animations: false,
             pending_trim_after_motion: false,
             font_atlas_reclaim_armed: false,
@@ -1553,6 +1566,7 @@ impl MotlyApp {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             self.config_save_epoch.fetch_add(1, Ordering::AcqRel);
+            self.pending_bg_config_save = None;
             self.config
                 .save_to_with_mode(&self.cfg_path, self.paths.mode)
         };
@@ -2286,14 +2300,18 @@ impl NativeApp for MotlyApp {
     fn on_exit(&mut self, window: &Window) {
         if !self.data_purged_clean && !self.migration_failed_read_only {
             self.persist_window_geometry_on_exit(window);
-            if !self.token_pending_persist && self.pending_sidebar_save.take_pending_for_flush() {
+            let has_unfinished_bg_save = self
+                .pending_bg_config_save
+                .take()
+                .is_some_and(|handle| !handle.is_finished());
+            let needs_flush =
+                self.pending_sidebar_save.take_pending_for_flush() || has_unfinished_bg_save;
+            if !self.token_pending_persist && needs_flush {
+                // Synchronous `save_config()` acquires `config_save_lock`, invalidates any
+                // not-yet-started queued background save, and durably persists the latest state.
                 self.save_config();
             } else {
-                // Fence any in-flight background sidebar save before tearing down the process.
-                let _save_guard = self
-                    .config_save_lock
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                self.fence_background_config_saves();
             }
             self.flush_progress_sync_on_exit();
         }
@@ -2987,7 +3005,10 @@ impl NativeApp for MotlyApp {
                         || self.bookmarks_open
                         || self.shortcuts_open
                         || self.changelog_open
-                        || self.reset_modal_open,
+                        || self.reset_modal_open
+                        || OVERLAY_SPRING_KEYS.iter().any(|key| {
+                            spring::peek_f32(ctx, egui::Id::new(*key)).is_some_and(|v| v > 0.01)
+                        }),
                     enable_discover: self.config.enable_discover,
                     enable_following_feed: self.config.enable_following_feed,
                     available_update: sidebar_update,
@@ -4399,6 +4420,17 @@ impl MotlyApp {
         }
     }
 
+    /// Acquires the config write lock and bumps `config_save_epoch` so any in-flight
+    /// background sidebar save completes and any queued stale snapshot aborts cleanly.
+    pub(super) fn fence_background_config_saves(&mut self) {
+        let _save_guard = self
+            .config_save_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.config_save_epoch.fetch_add(1, Ordering::AcqRel);
+        self.pending_bg_config_save = None;
+    }
+
     fn poll_deferred_sidebar_save(&mut self, ctx: &egui::Context) {
         if self.data_purged_clean || self.migration_failed_read_only {
             self.pending_sidebar_save.clear();
@@ -4414,19 +4446,21 @@ impl MotlyApp {
         {
             // Persist `sidebar_collapsed` durably (`sync_all`) on a background blocking thread
             // so the UI main thread NEVER stalls on disk flush right before/after a toggle.
+            // Bump `config_save_epoch` per snapshot so an older delayed worker can never
+            // overwrite a newer deferred snapshot out of order.
             let cfg_snapshot = self.config.clone();
             let cfg_path = self.cfg_path.clone();
             let mode = self.paths.mode;
             let save_lock = self.config_save_lock.clone();
             let save_epoch = self.config_save_epoch.clone();
-            let expected_epoch = save_epoch.load(Ordering::Acquire);
-            self.rt.spawn_blocking(move || {
+            let expected_epoch = save_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+            self.pending_bg_config_save = Some(self.rt.spawn_blocking(move || {
                 let _guard = save_lock.lock().unwrap_or_else(|e| e.into_inner());
                 if save_epoch.load(Ordering::Acquire) != expected_epoch {
                     return;
                 }
                 let _ = cfg_snapshot.save_to_with_mode(&cfg_path, mode);
-            });
+            }));
         } else if let Some(due) = self.pending_sidebar_save.next_deadline() {
             ctx.request_repaint_after(due.saturating_duration_since(now_inst));
         }
@@ -4514,13 +4548,7 @@ impl MotlyApp {
         self.audio.stop();
         let progress_drained = self.progress_saver.begin_quiesce_and_drain();
         crate::wrapped::quiesce_and_drain_wrapped_writes(&self.wrapped_write_epoch);
-        {
-            let _save_guard = self
-                .config_save_lock
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            self.config_save_epoch.fetch_add(1, Ordering::AcqRel);
-        }
+        self.fence_background_config_saves();
         self.pending_sidebar_save.clear();
         self.abort_inflight_lyrics();
         quiesce_and_drain_lyrics_cache_writes(&self.lyrics_cache_epoch);
