@@ -220,6 +220,7 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
         && !action.collapsed_changed
         && panel_alpha > 0.5
         && !egui::Popup::is_any_open(ctx)
+        && !props.any_overlay_open
     {
         let prev_t = effective_prev_collapse_t(
             backdrop_effects_enabled(),
