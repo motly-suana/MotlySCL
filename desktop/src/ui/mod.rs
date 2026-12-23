@@ -137,7 +137,7 @@ const HIDDEN_LIST_EVICT_DELAY: Duration = Duration::from_secs(7);
 const LIBRARY_KAWARP_IDLE_DELAY: Duration = Duration::from_secs(6);
 const NOW_PLAYING_IDLE_DELAY: Duration = Duration::from_secs(30);
 const OPEN_IDLE_TRIM_DELAY: Duration = Duration::from_secs(20);
-const SIDEBAR_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
+const SIDEBAR_SAVE_DEBOUNCE: Duration = Duration::from_millis(1200);
 const POST_ANIM_TRIM_DELAY: Duration = Duration::from_millis(250);
 
 /// Debounced persistence for `sidebar_collapsed`: never runs synchronous `save_config()` /
@@ -567,8 +567,15 @@ pub struct MotlyApp {
     sidebar_animating: bool,
     /// True while any UI spring or sheet/sidebar transition is actively animating this frame.
     ui_animation_active: bool,
-    /// Debounced `sidebar_collapsed` persistence (saves 400 ms after spring settles, or on exit).
+    /// Debounced `sidebar_collapsed` persistence (runs off-thread 1.2s after spring settles,
+    /// or flushes synchronously on exit/tray/minimize; serialized by `config_save_lock`).
     pending_sidebar_save: DeferredConfigSave,
+    /// Serializes off-thread deferred `config.json` writes against foreground `save_config()`,
+    /// `on_exit()`, and Factory Reset so background saves never stall the UI or race disk state.
+    config_save_lock: Arc<std::sync::Mutex<()>>,
+    /// Monotonic epoch bumped on every foreground `save_config()` and Factory Reset so any
+    /// older queued background sidebar save aborts safely before touching disk.
+    config_save_epoch: Arc<AtomicU64>,
     /// Defers `ctx.clear_animations()` from tab switches until the closing sidebar finishes settling.
     pending_clear_animations: bool,
     /// Defers immediate post-paint working-set trims until ~250 ms after active UI motion settles.
@@ -1088,6 +1095,8 @@ impl MotlyApp {
             sidebar_animating: false,
             ui_animation_active: false,
             pending_sidebar_save: DeferredConfigSave::default(),
+            config_save_lock: Arc::new(std::sync::Mutex::new(())),
+            config_save_epoch: Arc::new(AtomicU64::new(0)),
             pending_clear_animations: false,
             pending_trim_after_motion: false,
             font_atlas_reclaim_armed: false,
@@ -1538,10 +1547,16 @@ impl MotlyApp {
         self.data_purged_clean = false;
         let ctx = self.egui_ctx.clone();
         let signed_in = self.config.oauth_token.is_some() || self.config.oauth_session_id.is_some();
-        match self
-            .config
-            .save_to_with_mode(&self.cfg_path, self.paths.mode)
-        {
+        let save_res = {
+            let _save_guard = self
+                .config_save_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.config_save_epoch.fetch_add(1, Ordering::AcqRel);
+            self.config
+                .save_to_with_mode(&self.cfg_path, self.paths.mode)
+        };
+        match save_res {
             Ok(None) => {
                 // Clean save: credentials and latest sidebar state persisted.
                 self.pending_sidebar_save.clear();
@@ -2182,6 +2197,7 @@ impl NativeApp for MotlyApp {
         }
         if !self.data_purged_clean
             && !self.migration_failed_read_only
+            && !self.token_pending_persist
             && self.pending_sidebar_save.take_pending_for_flush()
         {
             self.save_config();
@@ -2209,6 +2225,7 @@ impl NativeApp for MotlyApp {
     fn on_minimize_to_taskbar(&mut self, ctx: &egui::Context) {
         if !self.data_purged_clean
             && !self.migration_failed_read_only
+            && !self.token_pending_persist
             && self.pending_sidebar_save.take_pending_for_flush()
         {
             self.save_config();
@@ -2269,8 +2286,14 @@ impl NativeApp for MotlyApp {
     fn on_exit(&mut self, window: &Window) {
         if !self.data_purged_clean && !self.migration_failed_read_only {
             self.persist_window_geometry_on_exit(window);
-            if self.pending_sidebar_save.take_pending_for_flush() {
+            if !self.token_pending_persist && self.pending_sidebar_save.take_pending_for_flush() {
                 self.save_config();
+            } else {
+                // Fence any in-flight background sidebar save before tearing down the process.
+                let _save_guard = self
+                    .config_save_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
             }
             self.flush_progress_sync_on_exit();
         }
@@ -2956,6 +2979,13 @@ impl NativeApp for MotlyApp {
                     frameless: self.frameless,
                     player_bar_dock,
                     any_modal_open: self.shortcuts_open
+                        || self.changelog_open
+                        || self.reset_modal_open,
+                    any_overlay_open: self.quick_audio_open
+                        || self.queue_drawer_open
+                        || self.cast_popover_open
+                        || self.bookmarks_open
+                        || self.shortcuts_open
                         || self.changelog_open
                         || self.reset_modal_open,
                     enable_discover: self.config.enable_discover,
@@ -4374,12 +4404,29 @@ impl MotlyApp {
             self.pending_sidebar_save.clear();
             return;
         }
+        if self.token_pending_persist {
+            return;
+        }
         let now_inst = Instant::now();
         if self
             .pending_sidebar_save
             .poll_due(self.sidebar_animating, now_inst)
         {
-            self.save_config();
+            // Persist `sidebar_collapsed` durably (`sync_all`) on a background blocking thread
+            // so the UI main thread NEVER stalls on disk flush right before/after a toggle.
+            let cfg_snapshot = self.config.clone();
+            let cfg_path = self.cfg_path.clone();
+            let mode = self.paths.mode;
+            let save_lock = self.config_save_lock.clone();
+            let save_epoch = self.config_save_epoch.clone();
+            let expected_epoch = save_epoch.load(Ordering::Acquire);
+            self.rt.spawn_blocking(move || {
+                let _guard = save_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if save_epoch.load(Ordering::Acquire) != expected_epoch {
+                    return;
+                }
+                let _ = cfg_snapshot.save_to_with_mode(&cfg_path, mode);
+            });
         } else if let Some(due) = self.pending_sidebar_save.next_deadline() {
             ctx.request_repaint_after(due.saturating_duration_since(now_inst));
         }
@@ -4467,6 +4514,14 @@ impl MotlyApp {
         self.audio.stop();
         let progress_drained = self.progress_saver.begin_quiesce_and_drain();
         crate::wrapped::quiesce_and_drain_wrapped_writes(&self.wrapped_write_epoch);
+        {
+            let _save_guard = self
+                .config_save_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.config_save_epoch.fetch_add(1, Ordering::AcqRel);
+        }
+        self.pending_sidebar_save.clear();
         self.abort_inflight_lyrics();
         quiesce_and_drain_lyrics_cache_writes(&self.lyrics_cache_epoch);
 
