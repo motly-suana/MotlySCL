@@ -1275,7 +1275,9 @@ mod tests {
     fn sidebar_fixed_spine_and_inner_width_invariants_prevent_overlap() {
         assert_eq!(SIDEBAR_FULL_INNER_W, 236.0);
         assert_eq!(SIDEBAR_RAIL_ICON_X, 27.0);
-        assert!(SIDEBAR_LABEL_X > SIDEBAR_RAIL_ICON_X + 18.0);
-        assert!(SIDEBAR_FULL_INNER_W - SIDEBAR_LABEL_X >= 180.0);
+        const {
+            assert!(SIDEBAR_LABEL_X > SIDEBAR_RAIL_ICON_X + 18.0);
+            assert!(SIDEBAR_FULL_INNER_W - SIDEBAR_LABEL_X >= 180.0);
+        }
     }
 }

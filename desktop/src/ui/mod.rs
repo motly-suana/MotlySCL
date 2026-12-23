@@ -2967,7 +2967,7 @@ impl NativeApp for MotlyApp {
             );
             self.sidebar_animating = side_action.animating;
             if side_action.collapsed_changed {
-                self.pending_sidebar_save.mark_dirty();
+                self.mark_sidebar_state_dirty();
             }
             if let Some(tab) = side_action.tab_clicked {
                 self.collapse_sidebar_smoothly(ctx);
@@ -4349,10 +4349,18 @@ impl NativeApp for MotlyApp {
 }
 
 impl MotlyApp {
+    fn mark_sidebar_state_dirty(&mut self) {
+        if self.migration_failed_read_only {
+            return;
+        }
+        self.data_purged_clean = false;
+        self.pending_sidebar_save.mark_dirty();
+    }
+
     fn collapse_sidebar_smoothly(&mut self, ctx: &egui::Context) {
         if !self.config.sidebar_collapsed {
             self.config.sidebar_collapsed = true;
-            self.pending_sidebar_save.mark_dirty();
+            self.mark_sidebar_state_dirty();
             if crate::ui::theme::backdrop_effects_enabled() {
                 self.sidebar_animating = true;
                 spring::mark_active();

@@ -1389,10 +1389,18 @@ impl MotlyRunner {
                 AMBIENT_GPU_IDLE_RELEASE_FRAMES,
             );
             st.gl_state.swap_buffers();
-            let want_trim =
-                fbos_released || ambient_released || st.app.take_post_paint_trim_request();
-            if want_trim && !st.app.wants_smooth_lyrics_pacing() && !active_ui_anim {
+            let gpu_released = fbos_released || ambient_released;
+            let app_trim = st.app.take_post_paint_trim_request();
+            if (gpu_released || app_trim) && !st.app.wants_smooth_lyrics_pacing() && !active_ui_anim
+            {
                 crate::platform::trim_process_memory();
+            } else if gpu_released {
+                // Retain GPU-release cleanup until active animations settle instead of dropping it.
+                let deferred = Instant::now() + Duration::from_millis(250);
+                st.startup_trim_at = Some(
+                    st.startup_trim_at
+                        .map_or(deferred, |prev| prev.min(deferred)),
+                );
             }
 
             if !hidden.load(Ordering::Acquire)
@@ -1932,11 +1940,13 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
         }
 
         let now = Instant::now();
-        let active_ui_anim = st.app.wants_smooth_ui_animation();
+        let occluded = Self::is_gpu_occluded(st);
+        let active_ui_anim = st.app.wants_smooth_ui_animation() && !occluded;
+        let smooth_lyrics_visible = st.app.wants_smooth_lyrics_pacing() && !occluded;
         if let Some(trim_at) = st.startup_trim_at {
             if now >= trim_at {
-                if active_ui_anim {
-                    // Defer past the active sidebar/sheet animation so we never stall mid-slide
+                if active_ui_anim || smooth_lyrics_visible {
+                    // Defer past active visible animations so we never stall mid-slide
                     // AND never leave an expired `<= now` deadline in `compute_wait_deadline`.
                     st.startup_trim_at = Some(now + Duration::from_millis(250));
                 } else {
