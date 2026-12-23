@@ -4362,6 +4362,10 @@ impl MotlyApp {
     }
 
     fn poll_deferred_sidebar_save(&mut self, ctx: &egui::Context) {
+        if self.data_purged_clean || self.migration_failed_read_only {
+            self.pending_sidebar_save.clear();
+            return;
+        }
         let now_inst = Instant::now();
         if self
             .pending_sidebar_save

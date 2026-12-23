@@ -351,21 +351,21 @@ mod tests {
         for _ in 1..13 {
             s.step(0.0, dt, 320.0, 35.8, 0.002, 0.024);
             assert!(
-                s.pos >= 0.0 && s.pos <= 1.0,
+                (0.0..=1.0).contains(&s.pos),
                 "critically damped sidebar must not overshoot: {}",
                 s.pos
             );
         }
         let expand_217ms = 1.0 - s.pos;
         assert!(
-            expand_217ms >= 0.85 && expand_217ms <= 0.95,
+            (0.85..=0.95).contains(&expand_217ms),
             "expected ~90% near 220ms, got {expand_217ms}"
         );
         // Settles cleanly with zero residual velocity within 1 second.
         let mut moving = true;
         for _ in 0..60 {
             moving = s.step(0.0, dt, 320.0, 35.8, 0.002, 0.024);
-            assert!(s.pos >= 0.0 && s.pos <= 1.0);
+            assert!((0.0..=1.0).contains(&s.pos));
             if !moving {
                 break;
             }

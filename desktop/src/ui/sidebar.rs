@@ -116,7 +116,7 @@ fn resolve_sidebar_layer_and_pass(
 
 #[allow(clippy::too_many_arguments)]
 fn paint_clipped_elided(
-    ui: &Ui,
+    ui: &mut Ui,
     clip: Rect,
     pos: Pos2,
     text: &str,
@@ -786,7 +786,7 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
                     let upd_clip = ur.intersect(content_clip);
                     let fixed_upd_tw = (SIDEBAR_FULL_INNER_W - SIDEBAR_LABEL_X - 28.0).max(40.0);
                     paint_clipped_elided(
-                        &body,
+                        &mut body,
                         upd_clip,
                         pos2(ur.left() + SIDEBAR_LABEL_X, ur.top() + 7.0),
                         &title_txt,
@@ -795,7 +795,7 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
                         fixed_upd_tw,
                     );
                     paint_clipped_elided(
-                        &body,
+                        &mut body,
                         upd_clip,
                         pos2(ur.left() + SIDEBAR_LABEL_X, ur.top() + 24.0),
                         s.update_now_btn,
@@ -929,7 +929,7 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
                     None => (s.account_signin_tip, s.nav_settings),
                 };
                 paint_clipped_elided(
-                    &body,
+                    &mut body,
                     acc_clip,
                     pos2(tx, av_c.y - 14.5),
                     name,
@@ -938,7 +938,7 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
                     fixed_acc_tw,
                 );
                 paint_clipped_elided(
-                    &body,
+                    &mut body,
                     acc_clip,
                     pos2(tx, av_c.y + 1.5),
                     sub,
