@@ -1227,8 +1227,10 @@ impl AudioEngine {
             let mut active = lock_unpoisoned(&self.active);
             let mut player = lock_unpoisoned(&self.player);
             let gen_ok = self.load_gen.load(Ordering::Acquire) == generation;
-            let seek_ok =
-                expected_seek_gen.is_none_or(|sg| self.seek_gen.load(Ordering::Acquire) == sg);
+            let seek_ok = expected_seek_gen.is_none_or(|sg| {
+                self.seek_gen.load(Ordering::Acquire) == sg
+                    && self.active_load_gen.load(Ordering::Acquire) == generation
+            });
             if !gen_ok || !seek_ok {
                 drop(player);
                 drop(active);
@@ -1768,6 +1770,7 @@ impl AudioEngine {
             self.seek_gen.load(Ordering::Acquire),
             expected_seek_gen,
             self.load_gen.load(Ordering::Acquire),
+            self.active_load_gen.load(Ordering::Acquire),
             expected_load_gen,
             self.loading_gen.load(Ordering::Acquire),
         )
@@ -1974,6 +1977,7 @@ impl AudioEngine {
                 &self.seek_gen,
                 expected_seek_gen,
                 &self.load_gen,
+                &self.active_load_gen,
                 expected_load_gen,
                 &self.loading_gen,
             )?;
@@ -2025,6 +2029,7 @@ impl AudioEngine {
         generation: u64,
     ) {
         if self.load_gen.load(Ordering::Acquire) != generation {
+            self.clear_loading_if(generation);
             return;
         }
         let seeking_mid = start_offset_secs > 0.5;
@@ -3929,31 +3934,61 @@ fn should_evict_cached_file(err: &CachedOpenError) -> bool {
 }
 
 /// Pure guard verifying an asynchronous seek still targets the active track generation
-/// with no superseding seek or concurrent track load in flight.
+/// with no superseding seek, teardown, or concurrent track load in flight.
 #[inline]
 fn is_seek_still_valid(
     cur_seek_gen: u64,
     expected_seek_gen: u64,
     cur_load_gen: u64,
+    cur_active_load_gen: u64,
     expected_load_gen: u64,
     cur_loading_gen: u64,
 ) -> bool {
-    cur_seek_gen == expected_seek_gen && cur_load_gen == expected_load_gen && cur_loading_gen == 0
+    expected_load_gen != 0
+        && cur_seek_gen == expected_seek_gen
+        && cur_load_gen == expected_load_gen
+        && cur_active_load_gen == expected_load_gen
+        && cur_loading_gen == 0
 }
 
 /// Atomically advances `load_gen` from `expected_load_gen` -> `expected_load_gen + 1`
-/// for an uncached live seek only when no newer seek or track load has intervened.
+/// for an uncached live seek only when no newer seek, teardown, or track load has intervened.
 fn try_advance_seek_load_gen(
     seek_gen: &AtomicU64,
     expected_seek_gen: u64,
     load_gen: &AtomicU64,
+    active_load_gen: &AtomicU64,
     expected_load_gen: u64,
     loading_gen: &AtomicU64,
 ) -> Option<u64> {
+    try_advance_seek_load_gen_with(
+        seek_gen,
+        expected_seek_gen,
+        load_gen,
+        active_load_gen,
+        expected_load_gen,
+        loading_gen,
+        || {},
+    )
+}
+
+fn try_advance_seek_load_gen_with<F>(
+    seek_gen: &AtomicU64,
+    expected_seek_gen: u64,
+    load_gen: &AtomicU64,
+    active_load_gen: &AtomicU64,
+    expected_load_gen: u64,
+    loading_gen: &AtomicU64,
+    after_load_gen_cas: F,
+) -> Option<u64>
+where
+    F: FnOnce(),
+{
     if !is_seek_still_valid(
         seek_gen.load(Ordering::Acquire),
         expected_seek_gen,
         load_gen.load(Ordering::Acquire),
+        active_load_gen.load(Ordering::Acquire),
         expected_load_gen,
         loading_gen.load(Ordering::Acquire),
     ) {
@@ -3968,7 +4003,23 @@ fn try_advance_seek_load_gen(
             Ordering::Acquire,
         )
         .ok()?;
-    loading_gen.store(next_gen, Ordering::Release);
+    after_load_gen_cas();
+    // Claim `loading_gen` via CAS (`0 -> next_gen`) so a concurrent `play_track()` that
+    // already bumped `load_gen` and stored its own newer `loading_gen` is never overwritten
+    // with the stale `next_gen`.
+    if loading_gen
+        .compare_exchange(0, next_gen, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return None;
+    }
+    // Re-verify `load_gen` still belongs to `next_gen`: if a concurrent load/stop bumped
+    // `load_gen` and already returned `loading_gen` to `0` before our CAS above, roll back
+    // our stale `next_gen` mark so `loading_gen` can never remain permanently non-zero.
+    if load_gen.load(Ordering::Acquire) != next_gen {
+        let _ = loading_gen.compare_exchange(next_gen, 0, Ordering::AcqRel, Ordering::Relaxed);
+        return None;
+    }
     Some(next_gen)
 }
 
@@ -4291,41 +4342,122 @@ mod tests {
 
     #[test]
     fn seek_guard_rejects_stale_load_gen_and_in_flight_track_load() {
-        // Exact match with idle loader passes.
-        assert!(is_seek_still_valid(4, 4, 10, 10, 0));
-        // Stale seek_gen, superseded load_gen, or in-flight track load MUST be rejected.
-        assert!(!is_seek_still_valid(5, 4, 10, 10, 0));
-        assert!(!is_seek_still_valid(4, 4, 11, 10, 0));
-        assert!(!is_seek_still_valid(4, 4, 10, 10, 10));
+        // Exact match with active track and idle loader passes.
+        assert!(is_seek_still_valid(4, 4, 10, 10, 10, 0));
+        // Stale seek_gen, superseded load_gen, torn-down active_load_gen, zero expected_load_gen,
+        // or in-flight track load MUST be rejected.
+        assert!(!is_seek_still_valid(5, 4, 10, 10, 10, 0));
+        assert!(!is_seek_still_valid(4, 4, 11, 10, 10, 0));
+        assert!(!is_seek_still_valid(4, 4, 10, 0, 10, 0));
+        assert!(!is_seek_still_valid(4, 4, 0, 0, 0, 0));
+        assert!(!is_seek_still_valid(4, 4, 10, 10, 10, 10));
 
         // Atomic Path-B load_gen claim succeeds only for the exact matching track generation.
         let seek_gen = AtomicU64::new(3);
         let load_gen = AtomicU64::new(7);
+        let active_load_gen = AtomicU64::new(7);
         let loading_gen = AtomicU64::new(0);
 
         // Concurrent play_track() bumped load_gen to 8 (even after finishing with loading_gen=0):
         // a stale seek captured at load_gen=7 MUST fail CAS and leave load_gen untouched.
         load_gen.store(8, Ordering::Release);
+        active_load_gen.store(8, Ordering::Release);
         assert_eq!(
-            try_advance_seek_load_gen(&seek_gen, 3, &load_gen, 7, &loading_gen),
+            try_advance_seek_load_gen(&seek_gen, 3, &load_gen, &active_load_gen, 7, &loading_gen),
             None
         );
         assert_eq!(load_gen.load(Ordering::Acquire), 8);
         assert_eq!(loading_gen.load(Ordering::Acquire), 0);
 
-        // A valid seek against the current load_gen=8 advances atomically to 9.
+        // Torn-down active source (active_load_gen == 0) MUST reject even if load_gen matches.
+        active_load_gen.store(0, Ordering::Release);
         assert_eq!(
-            try_advance_seek_load_gen(&seek_gen, 3, &load_gen, 8, &loading_gen),
+            try_advance_seek_load_gen(&seek_gen, 3, &load_gen, &active_load_gen, 8, &loading_gen),
+            None
+        );
+        assert_eq!(load_gen.load(Ordering::Acquire), 8);
+        assert_eq!(loading_gen.load(Ordering::Acquire), 0);
+
+        // A valid seek against the current active load_gen=8 advances atomically to 9.
+        active_load_gen.store(8, Ordering::Release);
+        assert_eq!(
+            try_advance_seek_load_gen(&seek_gen, 3, &load_gen, &active_load_gen, 8, &loading_gen),
             Some(9)
         );
         assert_eq!(load_gen.load(Ordering::Acquire), 9);
         assert_eq!(loading_gen.load(Ordering::Acquire), 9);
 
         // While loading_gen is non-zero, a second seek cannot claim another generation.
+        active_load_gen.store(9, Ordering::Release);
         assert_eq!(
-            try_advance_seek_load_gen(&seek_gen, 3, &load_gen, 9, &loading_gen),
+            try_advance_seek_load_gen(&seek_gen, 3, &load_gen, &active_load_gen, 9, &loading_gen),
             None
         );
+    }
+
+    #[test]
+    fn seek_loading_gen_cas_never_clobbers_or_leaks_on_concurrent_track_load() {
+        // Race A: concurrent `play_track()` bumps `load_gen` (9 -> 10) and stores
+        // `loading_gen = 10` strictly AFTER our `load_gen` CAS (8 -> 9) and BEFORE our
+        // `loading_gen` CAS (`0 -> 9`). Our CAS MUST fail without clobbering `loading_gen = 10`.
+        {
+            let seek_gen = AtomicU64::new(1);
+            let load_gen = AtomicU64::new(8);
+            let active_load_gen = AtomicU64::new(8);
+            let loading_gen = AtomicU64::new(0);
+
+            let claimed = try_advance_seek_load_gen_with(
+                &seek_gen,
+                1,
+                &load_gen,
+                &active_load_gen,
+                8,
+                &loading_gen,
+                || {
+                    let newer = load_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                    loading_gen.store(newer, Ordering::Release);
+                },
+            );
+            assert_eq!(claimed, None);
+            assert_eq!(load_gen.load(Ordering::Acquire), 10);
+            assert_eq!(
+                loading_gen.load(Ordering::Acquire),
+                10,
+                "stale seek must never overwrite a newer load's loading_gen"
+            );
+        }
+
+        // Race B: concurrent `play_track()` bumps `load_gen` (9 -> 10), finishes fast, and
+        // clears `loading_gen` back to `0` BEFORE our `loading_gen` CAS (`0 -> 9`). Our CAS
+        // must detect `load_gen != 9` and roll `loading_gen` cleanly back to `0`.
+        {
+            let seek_gen = AtomicU64::new(2);
+            let load_gen = AtomicU64::new(8);
+            let active_load_gen = AtomicU64::new(8);
+            let loading_gen = AtomicU64::new(0);
+
+            let claimed = try_advance_seek_load_gen_with(
+                &seek_gen,
+                2,
+                &load_gen,
+                &active_load_gen,
+                8,
+                &loading_gen,
+                || {
+                    let newer = load_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                    loading_gen.store(newer, Ordering::Release);
+                    // Simulate fast cached commit clearing loading_gen back to 0.
+                    loading_gen.store(0, Ordering::Release);
+                },
+            );
+            assert_eq!(claimed, None);
+            assert_eq!(load_gen.load(Ordering::Acquire), 10);
+            assert_eq!(
+                loading_gen.load(Ordering::Acquire),
+                0,
+                "stale seek must roll back loading_gen to 0 instead of leaving it stuck non-zero"
+            );
+        }
     }
 
     #[test]
