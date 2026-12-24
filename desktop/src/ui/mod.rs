@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 pub mod ambient_gl;
+pub mod artist_links;
 pub mod audio_fx_view;
 mod auth_actions;
 pub mod backdrop;
@@ -2176,6 +2177,22 @@ impl MotlyApp {
         );
     }
 
+    fn scan_users_scripts(&mut self, users: &[UserProfile]) {
+        if !self.config.enable_cjk_fonts {
+            return;
+        }
+        let mut mask = 0u8;
+        for u in users {
+            mask |= detect_script_mask(&u.username) | detect_script_mask(&u.full_name);
+        }
+        ensure_script_fonts(
+            &self.egui_ctx,
+            &mut self.loaded_script_fonts,
+            mask,
+            self.config.language.prefers_chinese_font(),
+        );
+    }
+
     fn scan_lyrics_scripts(&mut self, lyr: &TrackLyrics) {
         if !self.config.enable_cjk_fonts {
             return;
@@ -2967,8 +2984,8 @@ impl NativeApp for MotlyApp {
         if bar_action.time_mode_toggled {
             self.save_config();
         }
-        if let Some(aid) = bar_action.open_artist {
-            self.open_profile(aid, false);
+        if let Some(target) = bar_action.open_artist {
+            self.open_artist_target(target);
         }
 
         // ── 3. Floating Rounded Liquid Glass Sidebar ─────────────────────────
@@ -3486,12 +3503,12 @@ impl NativeApp for MotlyApp {
             self.login_browser_tab = LoginBrowserTab::ChromiumAndAll;
             self.start_browser_oauth(ctx);
         }
-        if let Some(aid) = main_action
+        if let Some(target) = main_action
             .open_artist
             .or(main_action.now_playing.open_artist)
             .or(main_action.profile.open_artist)
         {
-            self.open_profile(aid, false);
+            self.open_artist_target(target);
         }
         if main_action.profile.back {
             self.profile_view_open = false;
@@ -4045,9 +4062,9 @@ impl NativeApp for MotlyApp {
             if let Some((tid, liked)) = qd.toggle_like {
                 self.toggle_like(ctx, tid, liked);
             }
-            if let Some(aid) = qd.open_artist {
+            if let Some(target) = qd.open_artist {
                 self.queue_drawer_open = false;
-                self.open_profile(aid, false);
+                self.open_artist_target(target);
             }
             if let Some(url) = qd.copy_link {
                 self.copy_track_url(ctx, url);

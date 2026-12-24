@@ -273,19 +273,7 @@ impl MotlyApp {
                     self.search_busy = false;
                     self.search_users_query = query;
                     self.search_users_has_more = has_more;
-                    if self.config.enable_cjk_fonts {
-                        let mut mask = 0u8;
-                        for u in &users {
-                            mask |=
-                                detect_script_mask(&u.username) | detect_script_mask(&u.full_name);
-                        }
-                        ensure_script_fonts(
-                            &self.egui_ctx,
-                            &mut self.loaded_script_fonts,
-                            mask,
-                            self.config.language.prefers_chinese_font(),
-                        );
-                    }
+                    self.scan_users_scripts(&users);
                     if append {
                         self.search_users.extend(users);
                     } else {
@@ -379,6 +367,43 @@ impl MotlyApp {
                         self.profile_busy = false;
                         self.profile_error = Some(error.clone());
                         self.show_toast(ctx, ToastKind::Error, error);
+                    }
+                }
+                AppEvent::ArtistLookupFallbackToSearch {
+                    gen,
+                    query,
+                    users,
+                    has_more,
+                } => {
+                    if gen == self.profile_load_gen {
+                        if !self.profile_view_open {
+                            // User already navigated away (e.g. into Settings) before lookup returned.
+                            self.profile_busy = false;
+                            continue;
+                        }
+                        let prev_tab = self.active_tab;
+                        self.active_tab = NavTab::Search;
+                        self.profile_view_open = false;
+                        self.now_playing_open = false;
+                        self.return_page = None;
+                        self.clear_profile_state();
+                        let _ = self.cleanup_on_tab_leave(prev_tab, NavTab::Search);
+                        self.post_paint_trim_requested = true;
+                        self.search_gen = self.search_gen.wrapping_add(1);
+                        self.search_mode = SearchMode::Users;
+                        self.search_query = query.clone();
+                        self.search_results.clear();
+                        self.search_results.shrink_to_fit();
+                        self.search_tracks_offset = 0;
+                        self.search_has_more = false;
+                        self.search_tracks_query.clear();
+                        self.search_tracks_query.shrink_to_fit();
+                        self.search_users_query = query;
+                        self.search_busy = false;
+                        self.search_error = None;
+                        self.search_users_has_more = has_more;
+                        self.scan_users_scripts(&users);
+                        self.search_users = users;
                     }
                 }
                 AppEvent::ProfileTracksPage {

@@ -132,6 +132,99 @@ impl MotlyApp {
         });
     }
 
+    fn clear_profile_lists_for_load(&mut self, clear_main: bool) {
+        if clear_main {
+            self.active_profile = None;
+            self.profile_tab = ProfileTab::Popular;
+            self.profile_popular.clear();
+            self.profile_popular.shrink_to_fit();
+            self.profile_popular_cleared = false;
+            self.profile_follow_busy = false;
+            self.profile_tracks.clear();
+            self.profile_tracks.shrink_to_fit();
+            self.profile_tracks_next = None;
+            self.profile_playlists.clear();
+            self.profile_playlists.shrink_to_fit();
+        }
+        self.profile_reposts.clear();
+        self.profile_reposts.shrink_to_fit();
+        self.profile_reposts_next = None;
+        self.profile_reposts_loaded = false;
+        self.profile_likes.clear();
+        self.profile_likes.shrink_to_fit();
+        self.profile_likes_next = None;
+        self.profile_likes_loaded = false;
+    }
+
+    pub(super) fn open_artist_target(&mut self, target: super::artist_links::ArtistTarget) {
+        match target {
+            super::artist_links::ArtistTarget::ById(user_id) => {
+                self.open_profile(user_id, false);
+            }
+            super::artist_links::ArtistTarget::ByName(name) => {
+                let trimmed = name.trim();
+                if trimmed.is_empty() {
+                    return;
+                }
+                self.now_playing_open = false;
+                // Already viewing this exact artist's profile: simply stay on it with 0 network calls.
+                if self
+                    .active_profile
+                    .as_ref()
+                    .is_some_and(|p| super::artist_links::profile_matches_artist_name(p, trimmed))
+                {
+                    self.profile_view_open = true;
+                    self.profile_selected_playlist = None;
+                    return;
+                }
+                self.profile_view_open = true;
+                self.profile_selected_playlist = None;
+                self.clear_profile_lists_for_load(true);
+                self.profile_busy = true;
+                self.profile_tracks_busy = false;
+                self.profile_reposts_busy = false;
+                self.profile_likes_busy = false;
+                self.profile_error = None;
+                self.profile_load_gen = self.profile_load_gen.wrapping_add(1);
+                let gen = self.profile_load_gen;
+                let confirmed_like_rev = self.confirmed_like_rev;
+                let query = trimmed.to_string();
+                let client = self.client.clone();
+                let tx = self.event_tx.clone();
+                let wake = self.wake_ui_closure();
+                self.rt.spawn(async move {
+                    match client.search_users(&query, SEARCH_PAGE_SIZE, 0).await {
+                        Ok((users, has_more)) => {
+                            if let Some(matched_id) =
+                                super::artist_links::pick_best_artist_match(&query, &users)
+                            {
+                                fetch_and_emit_profile(
+                                    &client,
+                                    &tx,
+                                    matched_id,
+                                    gen,
+                                    confirmed_like_rev,
+                                )
+                                .await;
+                            } else {
+                                let _ = tx.send(AppEvent::ArtistLookupFallbackToSearch {
+                                    gen,
+                                    query,
+                                    users,
+                                    has_more,
+                                });
+                            }
+                        }
+                        Err(error) => {
+                            let _ = tx.send(AppEvent::ProfileFailed { gen, error });
+                        }
+                    }
+                    wake();
+                });
+            }
+        }
+    }
+
     pub(super) fn open_profile(&mut self, user_id: u64, force_refresh: bool) {
         if user_id == 0 {
             return;
@@ -148,33 +241,15 @@ impl MotlyApp {
             return;
         }
         let switching = self.active_profile.as_ref().is_none_or(|p| p.id != user_id);
-        if switching {
-            self.active_profile = None;
-            self.profile_tab = ProfileTab::Popular;
-            self.profile_popular.clear();
-            self.profile_popular.shrink_to_fit();
-            self.profile_tracks.clear();
-            self.profile_tracks.shrink_to_fit();
-            self.profile_tracks_next = None;
-            self.profile_playlists.clear();
-            self.profile_playlists.shrink_to_fit();
-        }
         if switching || force_refresh {
-            self.profile_reposts.clear();
-            self.profile_reposts.shrink_to_fit();
-            self.profile_reposts_next = None;
-            self.profile_reposts_loaded = false;
-            self.profile_likes.clear();
-            self.profile_likes.shrink_to_fit();
-            self.profile_likes_next = None;
-            self.profile_likes_loaded = false;
+            self.clear_profile_lists_for_load(switching);
         }
         self.profile_busy = true;
         self.profile_tracks_busy = false;
         self.profile_reposts_busy = false;
         self.profile_likes_busy = false;
         self.profile_error = None;
-        self.profile_load_gen += 1;
+        self.profile_load_gen = self.profile_load_gen.wrapping_add(1);
         let gen = self.profile_load_gen;
         let confirmed_like_rev = self.confirmed_like_rev;
 
@@ -182,31 +257,7 @@ impl MotlyApp {
         let tx = self.event_tx.clone();
         let wake = self.wake_ui_closure();
         self.rt.spawn(async move {
-            let (prof_res, top_res, tracks_res, pls_res) = tokio::join!(
-                client.fetch_user_profile(user_id),
-                client.fetch_user_top_tracks(user_id),
-                client.fetch_user_tracks(user_id, None),
-                client.fetch_user_playlists(user_id),
-            );
-            match prof_res {
-                Ok(profile) => {
-                    let popular = top_res.unwrap_or_default();
-                    let (tracks, tracks_next) = tracks_res.unwrap_or_default();
-                    let playlists = pls_res.unwrap_or_default();
-                    let _ = tx.send(AppEvent::ProfileLoaded {
-                        gen,
-                        confirmed_like_rev,
-                        profile: Box::new(profile),
-                        popular,
-                        tracks,
-                        tracks_next,
-                        playlists,
-                    });
-                }
-                Err(error) => {
-                    let _ = tx.send(AppEvent::ProfileFailed { gen, error });
-                }
-            }
+            fetch_and_emit_profile(&client, &tx, user_id, gen, confirmed_like_rev).await;
             wake();
         });
     }
@@ -1008,5 +1059,39 @@ impl MotlyApp {
             }
             wake();
         });
+    }
+}
+
+async fn fetch_and_emit_profile(
+    client: &crate::api::SoundCloudClient,
+    tx: &crossbeam_channel::Sender<AppEvent>,
+    user_id: u64,
+    gen: u64,
+    confirmed_like_rev: u64,
+) {
+    let (prof_res, top_res, tracks_res, pls_res) = tokio::join!(
+        client.fetch_user_profile(user_id),
+        client.fetch_user_top_tracks(user_id),
+        client.fetch_user_tracks(user_id, None),
+        client.fetch_user_playlists(user_id),
+    );
+    match prof_res {
+        Ok(profile) => {
+            let popular = top_res.unwrap_or_default();
+            let (tracks, tracks_next) = tracks_res.unwrap_or_default();
+            let playlists = pls_res.unwrap_or_default();
+            let _ = tx.send(AppEvent::ProfileLoaded {
+                gen,
+                confirmed_like_rev,
+                profile: Box::new(profile),
+                popular,
+                tracks,
+                tracks_next,
+                playlists,
+            });
+        }
+        Err(error) => {
+            let _ = tx.send(AppEvent::ProfileFailed { gen, error });
+        }
     }
 }
