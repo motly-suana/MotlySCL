@@ -2537,6 +2537,9 @@ mod tests {
 
     #[test]
     fn web_discover_token_persists_separately_and_never_plaintext_on_disk() {
+        let _secret_guard = SECRET_CONFIG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
             "motly_web_boost_{}_{}",

@@ -2897,6 +2897,7 @@ impl AudioEngine {
         match prev {
             PrefetchState::Loading { cancel, .. } | PrefetchState::Promoting { cancel, .. } => {
                 cancel.store(true, Ordering::Release);
+                self.load_gen_notify.notify_waiters();
             }
             PrefetchState::Ready(prep) => {
                 if let Some(cancel) = prep.source.download_cancel {
@@ -3143,7 +3144,7 @@ impl AudioEngine {
                 let dl_prefer_hq = hint.prefer_hq;
                 let dl_cache_limit = hint.cache_limit_mb;
 
-                let dl_task = tokio::spawn(async move {
+                let mut dl_task = tokio::spawn(async move {
                     let res = dl_client
                         .stream_track_from_offset(
                             dl_track_id,
@@ -3191,21 +3192,29 @@ impl AudioEngine {
                                 Ok(true) => {}
                             }
                             if complete {
-                                // Keep ActiveSource / PreparedNext metadata up to date once committed.
-                                if let Some(ref mut act) = *lock_unpoisoned(&dl_active) {
-                                    if act.track_id == dl_track_id
-                                        && act
-                                            .live
-                                            .as_ref()
-                                            .is_some_and(|l| Arc::ptr_eq(l, &dl_live_check))
-                                    {
-                                        act.cached_path = Some(dl_final.clone());
-                                        act.part_path = None;
-                                        act.live = None;
-                                        act.download_cancel = None;
-                                        act.download_abort = None;
+                                // Keep ActiveSource / PreparedNext metadata up to date once committed,
+                                // and preserve BOTH the prefetched track and any currently active track
+                                // when enforcing the disk cache budget.
+                                let active_tid = {
+                                    let mut active_guard = lock_unpoisoned(&dl_active);
+                                    if let Some(ref mut act) = *active_guard {
+                                        if act.track_id == dl_track_id
+                                            && act
+                                                .live
+                                                .as_ref()
+                                                .is_some_and(|l| Arc::ptr_eq(l, &dl_live_check))
+                                        {
+                                            act.cached_path = Some(dl_final.clone());
+                                            act.part_path = None;
+                                            act.live = None;
+                                            act.download_cancel = None;
+                                            act.download_abort = None;
+                                        }
+                                        Some(act.track_id)
+                                    } else {
+                                        None
                                     }
-                                }
+                                };
                                 if let PrefetchState::Ready(ref mut prep) =
                                     *lock_unpoisoned(&dl_prefetch)
                                 {
@@ -3223,7 +3232,19 @@ impl AudioEngine {
                                     }
                                 }
                                 tokio::task::spawn_blocking(move || {
-                                    dl_cache.enforce_limit(dl_cache_limit, Some(dl_track_id));
+                                    let mut protected = [dl_track_id, dl_track_id];
+                                    let count = if let Some(active_id) =
+                                        active_tid.filter(|&id| id != dl_track_id)
+                                    {
+                                        protected[1] = active_id;
+                                        2
+                                    } else {
+                                        1
+                                    };
+                                    dl_cache.enforce_limit_preserving(
+                                        dl_cache_limit,
+                                        &protected[..count],
+                                    );
                                 });
                             }
                             Ok(outcome)
@@ -3240,10 +3261,19 @@ impl AudioEngine {
 
                 // Wait up to ~6s for complete download (fast networks get full file + AutoMix),
                 // or promote live streaming `.part` once >= STREAM_START_BYTES is buffered.
-                let deadline = Instant::now() + Duration::from_secs(6);
+                // Event-driven via `select!` on `&mut dl_task` + `Notify` + single deadline timer
+                // (zero 40ms timer polling; 0ms wakeup on download finish or cancellation).
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
                 let mut dl_finished_ok = None;
                 let mut dl_failed = false;
                 loop {
+                    let cancel_notified = engine.load_gen_notify.notified();
+                    tokio::pin!(cancel_notified);
+                    cancel_notified.as_mut().enable();
+                    let live_notified = live_ref.notified();
+                    tokio::pin!(live_notified);
+                    live_notified.as_mut().enable();
+
                     if cancel.load(Ordering::Acquire)
                         || engine.load_gen.load(Ordering::Acquire) != expected_load_gen
                         || live_ref.is_aborted()
@@ -3254,21 +3284,27 @@ impl AudioEngine {
                         let _ = engine.clear_prefetch_if_cancelled(&cancel);
                         return;
                     }
-                    if dl_task.is_finished() {
-                        match dl_task.await {
-                            Ok(Ok(outcome)) => {
-                                dl_finished_ok = Some(outcome);
+                    let past_deadline = tokio::time::Instant::now() >= deadline;
+                    if past_deadline && live_ref.written() >= STREAM_START_BYTES {
+                        break;
+                    }
+                    tokio::select! {
+                        biased;
+                        () = &mut cancel_notified => {}
+                        res = &mut dl_task => {
+                            match res {
+                                Ok(Ok(outcome)) => {
+                                    dl_finished_ok = Some(outcome);
+                                }
+                                _ => {
+                                    dl_failed = true;
+                                }
                             }
-                            _ => {
-                                dl_failed = true;
-                            }
+                            break;
                         }
-                        break;
+                        () = &mut live_notified, if past_deadline => {}
+                        () = tokio::time::sleep_until(deadline), if !past_deadline => {}
                     }
-                    if Instant::now() >= deadline && live_ref.written() >= STREAM_START_BYTES {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(40)).await;
                 }
 
                 if dl_failed {
