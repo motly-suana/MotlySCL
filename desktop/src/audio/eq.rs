@@ -9,8 +9,8 @@
 
 use std::f64::consts::PI;
 use std::num::NonZero;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{fence, AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rodio::source::SeekError;
@@ -140,21 +140,31 @@ pub fn response_db(gains: &Gains, f: f32) -> f32 {
 }
 
 /// Computes automatic pre-attenuation (dB <= 0) so boosted bands stay below 0 dBFS.
+///
+/// Uses a single geometric frequency step (`f *= step`) and computes `log10()` once on
+/// the peak power ratio instead of running 81× `powf()` + 81× `log10()` on the audio thread.
 fn headroom_db(gains: &Gains, rate: f64) -> f32 {
     if gains.iter().all(|g| *g <= 0.01) {
         return 0.0;
     }
     let coefs: [Coefs; 10] = std::array::from_fn(|i| design(i, gains[i], rate));
-    let mut peak = 0.0f64;
-    for k in 0..=80 {
-        let f = 20.0 * (rate * 0.45 / 20.0).powf(k as f64 / 80.0);
+    let step = (rate * 0.45 / 20.0).powf(1.0 / 80.0);
+    let mut f = 20.0_f64;
+    let mut max_prod = 1.0_f64;
+    for _ in 0..=80 {
         let p = phi(f, rate);
-        let prod: f64 = coefs.iter().map(|c| c.power(p)).product();
-        let db = 10.0 * prod.max(1e-12).log10();
-        if db > peak {
-            peak = db;
+        let mut prod = 1.0_f64;
+        for (c, &g) in coefs.iter().zip(gains.iter()) {
+            if g.abs() > 0.001 {
+                prod *= c.power(p);
+            }
         }
+        if prod > max_prod {
+            max_prod = prod;
+        }
+        f *= step;
     }
+    let peak = 10.0 * max_prod.max(1e-12).log10();
     if peak > 0.05 {
         -(peak as f32 + 0.25)
     } else {
@@ -163,7 +173,11 @@ fn headroom_db(gains: &Gains, rate: f64) -> f32 {
 }
 
 /// Lock-free atomic EQ parameters shared between UI and audio decoding threads.
+///
+/// Uses an even/odd seqlock on `version` so preset changes never expose torn band gains
+/// or mismatched `enabled`/`no_clip` flags on the real-time audio thread.
 pub struct EqParams {
+    write_lock: Mutex<()>,
     enabled: AtomicBool,
     no_clip: AtomicBool,
     gains: [AtomicU32; 10],
@@ -173,6 +187,7 @@ pub struct EqParams {
 impl Default for EqParams {
     fn default() -> Self {
         Self {
+            write_lock: Mutex::new(()),
             enabled: AtomicBool::new(false),
             no_clip: AtomicBool::new(true),
             gains: std::array::from_fn(|_| AtomicU32::new(0.0f32.to_bits())),
@@ -183,6 +198,10 @@ impl Default for EqParams {
 
 impl EqParams {
     pub fn set(&self, enabled: bool, gains: &Gains, no_clip: bool) {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let ver = self.version.load(Ordering::Relaxed);
+        self.version.store(ver.wrapping_add(1), Ordering::Release);
+        fence(Ordering::Release);
         self.enabled.store(enabled, Ordering::Relaxed);
         self.no_clip.store(no_clip, Ordering::Relaxed);
         for (slot, &g) in self.gains.iter().zip(gains.iter()) {
@@ -193,10 +212,45 @@ impl EqParams {
             };
             slot.store(clean.to_bits(), Ordering::Relaxed);
         }
-        self.version.fetch_add(1, Ordering::Release);
+        self.version.store(ver.wrapping_add(2), Ordering::Release);
+    }
+
+    #[inline]
+    fn load_fields_relaxed(&self) -> (Gains, bool) {
+        let on = self.enabled.load(Ordering::Relaxed);
+        let no_clip = self.no_clip.load(Ordering::Relaxed);
+        let gains = if on {
+            std::array::from_fn(|i| f32::from_bits(self.gains[i].load(Ordering::Relaxed)))
+        } else {
+            [0.0; 10]
+        };
+        (gains, no_clip)
+    }
+
+    /// Lock-free wait-free bounded seqlock read for the real-time audio callback.
+    #[inline]
+    fn try_read_snapshot(&self) -> Option<(u32, Gains, bool)> {
+        for _ in 0..8 {
+            let v1 = self.version.load(Ordering::Acquire);
+            if v1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let (gains, no_clip) = self.load_fields_relaxed();
+            fence(Ordering::Acquire);
+            let v2 = self.version.load(Ordering::Relaxed);
+            if v1 == v2 {
+                return Some((v1, gains, no_clip));
+            }
+            std::hint::spin_loop();
+        }
+        None
     }
 
     pub fn is_active(&self) -> bool {
+        if let Some((_, gains, _)) = self.try_read_snapshot() {
+            return gains.iter().any(|&g| g.abs() > 0.05);
+        }
         if !self.enabled.load(Ordering::Relaxed) {
             return false;
         }
@@ -208,6 +262,9 @@ impl EqParams {
     /// Returns `true` when EQ is enabled, auto-headroom (`no_clip`) is disabled, and at least
     /// one band applies a positive boost (`> 0.05 dB`) that could push peaks above `0 dBFS`.
     pub fn has_unclamped_boost(&self) -> bool {
+        if let Some((_, gains, no_clip)) = self.try_read_snapshot() {
+            return !no_clip && gains.iter().any(|&g| g > 0.05);
+        }
         if !self.enabled.load(Ordering::Relaxed) || self.no_clip.load(Ordering::Relaxed) {
             return false;
         }
@@ -217,15 +274,12 @@ impl EqParams {
     }
 
     fn read_snapshot(&self) -> (u32, Gains, bool) {
-        let ver = self.version.load(Ordering::Acquire);
-        let on = self.enabled.load(Ordering::Relaxed);
-        let no_clip = self.no_clip.load(Ordering::Relaxed);
-        let gains = if on {
-            std::array::from_fn(|i| f32::from_bits(self.gains[i].load(Ordering::Relaxed)))
-        } else {
-            [0.0; 10]
-        };
-        (ver, gains, no_clip)
+        loop {
+            if let Some(snap) = self.try_read_snapshot() {
+                return snap;
+            }
+            std::thread::yield_now();
+        }
     }
 }
 
@@ -274,15 +328,16 @@ impl EqFilter {
     fn update_block(&mut self) {
         let ver = self.params.version.load(Ordering::Acquire);
         if ver != self.seen_ver {
-            let (new_ver, gains, no_clip) = self.params.read_snapshot();
-            self.seen_ver = new_ver;
-            self.target_gains = gains;
-            self.target_pre = if no_clip {
-                headroom_db(&gains, self.rate)
-            } else {
-                0.0
-            };
-            self.active = true;
+            if let Some((new_ver, gains, no_clip)) = self.params.try_read_snapshot() {
+                self.seen_ver = new_ver;
+                self.target_gains = gains;
+                self.target_pre = if no_clip {
+                    headroom_db(&gains, self.rate)
+                } else {
+                    0.0
+                };
+                self.active = true;
+            }
         }
 
         if !self.active {
@@ -512,5 +567,66 @@ mod tests {
         let mut bypassed = EqFilter::new(flat_params, 48_000, 2);
         assert_eq!(bypassed.process(f32::NAN, 0), 0.0);
         assert_eq!(bypassed.process(f32::INFINITY, 1), 0.0);
+    }
+
+    #[test]
+    fn eq_params_read_snapshot_never_observes_torn_gains() {
+        let params = Arc::new(EqParams::default());
+        let a = PRESETS[1].1; // Bass Boost
+        let b = PRESETS[4].1; // Vocal
+        params.set(true, &a, true);
+
+        let writer_params = Arc::clone(&params);
+        let done = Arc::new(AtomicBool::new(false));
+        let done_w = Arc::clone(&done);
+        let handle = std::thread::spawn(move || {
+            for i in 0usize..4_000 {
+                if i.is_multiple_of(2) {
+                    writer_params.set(true, &b, false);
+                } else {
+                    writer_params.set(true, &a, true);
+                }
+            }
+            done_w.store(true, Ordering::Release);
+        });
+
+        let mut reads = 0usize;
+        while !done.load(Ordering::Acquire) || reads < 200 {
+            let (_, gains, no_clip) = params.read_snapshot();
+            let matches_a = gains == a && no_clip;
+            let matches_b = gains == b && !no_clip;
+            assert!(
+                matches_a || matches_b,
+                "observed torn EqParams snapshot: gains={gains:?}, no_clip={no_clip}"
+            );
+            reads += 1;
+        }
+        handle.join().expect("writer thread panicked");
+    }
+
+    #[test]
+    fn geometric_headroom_db_matches_reference_peak_across_presets() {
+        for &rate in &[44_100.0_f64, 48_000.0_f64] {
+            for &(name, gains) in &PRESETS {
+                let fast = headroom_db(&gains, rate);
+                let coefs: [Coefs; 10] = std::array::from_fn(|i| design(i, gains[i], rate));
+                let mut ref_peak = 0.0_f64;
+                for k in 0..=80 {
+                    let f = 20.0 * (rate * 0.45 / 20.0).powf(k as f64 / 80.0);
+                    let p = phi(f, rate);
+                    let prod: f64 = coefs.iter().map(|c| c.power(p)).product();
+                    ref_peak = ref_peak.max(10.0 * prod.max(1e-12).log10());
+                }
+                let expected = if gains.iter().all(|g| *g <= 0.01) || ref_peak <= 0.05 {
+                    0.0
+                } else {
+                    -(ref_peak as f32 + 0.25)
+                };
+                assert!(
+                    (fast - expected).abs() < 1e-4,
+                    "headroom_db drifted on preset {name} @ {rate}Hz: fast={fast} vs expected={expected}"
+                );
+            }
+        }
     }
 }

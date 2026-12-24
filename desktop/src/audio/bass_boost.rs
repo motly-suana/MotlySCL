@@ -19,17 +19,16 @@
 //!   4. Optional parallel low-band harmonic warmth (`300 Hz` LP + DC-blocked) adding punchy weight
 //!      without compressing transient peaks or clouding vocals,
 //!   5. Optional **Mono Bass** Mid/Side collapse on the low band for centered club-tight imaging,
-//!   6. **Vocal-Priority Piecewise Soft-Knee Low Clipper** + **Phase-Zero Harmonic Delta LP**
-//!      (`260 Hz` LP applied strictly to `clipped - low`, preserving `0°` LR4 crossover alignment
-//!      while keeping low-band saturation harmonics `~-39 dB` out of the vocal band and preventing
-//!      loud kicks from driving the downstream master limiter to pump vocals).
+//!   6. **Zero-Phase Stereo-Linked Low-Band Peak Limiter + Soft-Knee Cap**:
+//!      enforces the vocal-priority `low_ceil` strictly without phase-delayed overshoot so
+//!      boosted kicks stay clean, stereo image stays locked, and downstream vocals never pump.
 //! - Zero heap allocations (`0 B` heap when Off or On), bit-exact bypass when disabled,
 //!   64-frame block parameter gliding + per-sample wet crossfade (no zipper/click noise),
 //!   and portable anti-denormal + `NaN`/`Inf` protection.
 
 use std::f64::consts::{LN_10, PI, SQRT_2};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{fence, AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
@@ -175,7 +174,11 @@ impl BassBoostConfig {
 }
 
 /// Lock-free atomic parameters shared between UI and audio output threads.
+///
+/// Uses an even/odd seqlock on `version` so preset switches never expose a torn mix of
+/// old and new fields to the real-time audio callback.
 pub struct BassBoostParams {
+    write_lock: Mutex<()>,
     enabled: AtomicBool,
     intensity_bits: AtomicU32,
     freq_hz_bits: AtomicU32,
@@ -189,6 +192,7 @@ impl Default for BassBoostParams {
     fn default() -> Self {
         let cfg = BassBoostConfig::default();
         Self {
+            write_lock: Mutex::new(()),
             enabled: AtomicBool::new(cfg.enabled),
             intensity_bits: AtomicU32::new(cfg.intensity.to_bits()),
             freq_hz_bits: AtomicU32::new(cfg.freq_hz.to_bits()),
@@ -203,6 +207,10 @@ impl Default for BassBoostParams {
 impl BassBoostParams {
     pub fn set(&self, cfg: &BassBoostConfig) {
         let c = cfg.sanitized();
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let ver = self.version.load(Ordering::Relaxed);
+        self.version.store(ver.wrapping_add(1), Ordering::Release);
+        fence(Ordering::Release);
         self.enabled.store(c.enabled, Ordering::Relaxed);
         self.intensity_bits
             .store(c.intensity.to_bits(), Ordering::Relaxed);
@@ -213,12 +221,16 @@ impl BassBoostParams {
             .store(c.warmth.to_bits(), Ordering::Relaxed);
         self.mono_bass_bits
             .store(c.mono_bass.to_bits(), Ordering::Relaxed);
-        self.version.fetch_add(1, Ordering::Release);
+        self.version.store(ver.wrapping_add(2), Ordering::Release);
     }
 
     pub fn set_disabled(&self) {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let ver = self.version.load(Ordering::Relaxed);
+        self.version.store(ver.wrapping_add(1), Ordering::Release);
+        fence(Ordering::Release);
         self.enabled.store(false, Ordering::Relaxed);
-        self.version.fetch_add(1, Ordering::Release);
+        self.version.store(ver.wrapping_add(2), Ordering::Release);
     }
 
     #[inline]
@@ -226,7 +238,43 @@ impl BassBoostParams {
         self.version.load(Ordering::Acquire)
     }
 
+    #[inline]
+    fn load_fields_relaxed(&self) -> BassBoostConfig {
+        BassBoostConfig {
+            enabled: self.enabled.load(Ordering::Relaxed),
+            intensity: f32::from_bits(self.intensity_bits.load(Ordering::Relaxed)),
+            freq_hz: f32::from_bits(self.freq_hz_bits.load(Ordering::Relaxed)),
+            punch: f32::from_bits(self.punch_bits.load(Ordering::Relaxed)),
+            warmth: f32::from_bits(self.warmth_bits.load(Ordering::Relaxed)),
+            mono_bass: f32::from_bits(self.mono_bass_bits.load(Ordering::Relaxed)),
+        }
+        .sanitized()
+    }
+
+    /// Lock-free wait-free bounded seqlock read for the real-time audio callback.
+    #[inline]
+    fn try_read_snapshot(&self) -> Option<(u32, BassBoostConfig)> {
+        for _ in 0..8 {
+            let v1 = self.version.load(Ordering::Acquire);
+            if v1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let cfg = self.load_fields_relaxed();
+            fence(Ordering::Acquire);
+            let v2 = self.version.load(Ordering::Relaxed);
+            if v1 == v2 {
+                return Some((v1, cfg));
+            }
+            std::hint::spin_loop();
+        }
+        None
+    }
+
     pub fn is_active(&self) -> bool {
+        if let Some((_, cfg)) = self.try_read_snapshot() {
+            return cfg.is_effectively_active();
+        }
         if !self.enabled.load(Ordering::Relaxed) {
             return false;
         }
@@ -238,17 +286,12 @@ impl BassBoostParams {
     }
 
     fn read_snapshot(&self) -> (u32, BassBoostConfig) {
-        let ver = self.version.load(Ordering::Acquire);
-        let cfg = BassBoostConfig {
-            enabled: self.enabled.load(Ordering::Relaxed),
-            intensity: f32::from_bits(self.intensity_bits.load(Ordering::Relaxed)),
-            freq_hz: f32::from_bits(self.freq_hz_bits.load(Ordering::Relaxed)),
-            punch: f32::from_bits(self.punch_bits.load(Ordering::Relaxed)),
-            warmth: f32::from_bits(self.warmth_bits.load(Ordering::Relaxed)),
-            mono_bass: f32::from_bits(self.mono_bass_bits.load(Ordering::Relaxed)),
+        loop {
+            if let Some(snap) = self.try_read_snapshot() {
+                return snap;
+            }
+            std::thread::yield_now();
         }
-        .sanitized();
-        (ver, cfg)
     }
 }
 
@@ -643,20 +686,21 @@ impl PunchyBassProcessor {
     fn update_block(&mut self) {
         let ver = self.params.version();
         if ver != self.seen_ver {
-            let (new_ver, cfg) = self.params.read_snapshot();
-            self.seen_ver = new_ver;
-            self.target = cfg;
-            let want_on = cfg.is_effectively_active();
-            self.target_mix = if want_on { 1.0 } else { 0.0 };
-            if want_on && !self.active {
-                // Snap filter frequency before fade-in starts from 0.0 to avoid chirp.
-                self.cur = cfg;
-                self.recompute_coefs();
-                self.ch[0].reset();
-                self.ch[1].reset();
-                self.tracker.reset();
-                self.low_lim_env = 0.0;
-                self.active = true;
+            if let Some((new_ver, cfg)) = self.params.try_read_snapshot() {
+                self.seen_ver = new_ver;
+                self.target = cfg;
+                let want_on = cfg.is_effectively_active();
+                self.target_mix = if want_on { 1.0 } else { 0.0 };
+                if want_on && !self.active {
+                    // Snap filter frequency before fade-in starts from 0.0 to avoid chirp.
+                    self.cur = cfg;
+                    self.recompute_coefs();
+                    self.ch[0].reset();
+                    self.ch[1].reset();
+                    self.tracker.reset();
+                    self.low_lim_env = 0.0;
+                    self.active = true;
+                }
             }
         }
 
@@ -1186,5 +1230,34 @@ mod tests {
                 "{preset:?} mastered mix peak overshot due to low-band blowout: peak={mix_peak:.4}"
             );
         }
+    }
+
+    #[test]
+    fn bass_boost_params_read_snapshot_never_observes_torn_preset() {
+        let params = Arc::new(BassBoostParams::default());
+        let a = BassBoostPreset::Subtle.default_config().sanitized();
+        let b = BassBoostPreset::Basshead.default_config().sanitized();
+        params.set(&a);
+
+        let writer_params = Arc::clone(&params);
+        let done = Arc::new(AtomicBool::new(false));
+        let done_w = Arc::clone(&done);
+        let handle = std::thread::spawn(move || {
+            for i in 0usize..4_000 {
+                writer_params.set(if i.is_multiple_of(2) { &b } else { &a });
+            }
+            done_w.store(true, Ordering::Release);
+        });
+
+        let mut reads = 0usize;
+        while !done.load(Ordering::Acquire) || reads < 200 {
+            let (_, snap) = params.read_snapshot();
+            assert!(
+                snap == a || snap == b,
+                "observed torn BassBoostConfig snapshot: {snap:?}"
+            );
+            reads += 1;
+        }
+        handle.join().expect("writer thread panicked");
     }
 }

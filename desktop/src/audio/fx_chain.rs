@@ -211,19 +211,21 @@ impl MasterFxHandles {
     /// Off-thread: immediately frees attached reverb buffers on paused/idle players when
     /// Space Reverb is turned Off (e.g. Ultra-Lite while paused). Uses non-blocking
     /// `try_lock()` so a concurrently resuming audio thread is never stalled and instead
-    /// completes its normal smooth wet fade-out.
+    /// completes its normal smooth wet fade-out. Drops retired `Box<SpaceReverbState>`
+    /// strictly outside all mutex guards to keep lock hold times to a single pointer swap.
     pub fn retire_paused_reverb_buffers(&self) -> usize {
-        let mut freed = 0usize;
+        let mut to_drop: Vec<Box<SpaceReverbState>> = Vec::new();
         if let Ok(mut slots) = self.live_reverb_slots.lock() {
             slots.retain(|(_, s)| Arc::strong_count(s) > 1);
             for (_, slot) in slots.iter() {
-                if let Ok(mut guard) = slot.try_lock() {
-                    if guard.take().is_some() {
-                        freed += 1;
-                    }
+                let retired = slot.try_lock().ok().and_then(|mut guard| guard.take());
+                if let Some(buf) = retired {
+                    to_drop.push(buf);
                 }
             }
         }
+        let freed = to_drop.len();
+        drop(to_drop);
         freed
     }
 }
@@ -455,6 +457,10 @@ impl<S: Source> MasterFxSource<S> {
             (1.0 - (-1.0 / (GAIN_SMOOTH_SECS * sample_rate as f64)).exp()).clamp(1e-5, 1.0) as f32;
         let fade_in_total = ((SEEK_FADE_MS * 0.001 * sample_rate as f32).round() as u32).max(16);
 
+        // Mono & stereo both advance `LoudnessAgc` once per audio frame (stereo-linked),
+        // while rare >2ch fallback advances once per sample.
+        let agc_steps_per_frame = if supports_stereo_fx { 1 } else { channels };
+
         Self {
             inner,
             channels,
@@ -462,7 +468,7 @@ impl<S: Source> MasterFxSource<S> {
             handles,
             loudness_agc: LoudnessAgc::with_initial_enabled(
                 sample_rate,
-                channels,
+                agc_steps_per_frame,
                 loudness_enabled,
             ),
             bass_enabled_hint,
@@ -514,6 +520,7 @@ impl<S: Source> MasterFxSource<S> {
     fn sync_block(&mut self) {
         self.loudness_agc
             .set_enabled(self.handles.loudness.is_enabled());
+        self.loudness_agc.flush_denormals();
         self.bass_enabled_hint = self.handles.bass_boost.is_active();
         self.crossfade_active_cached = self.handles.crossfade_active.load(Ordering::Acquire);
         self.eq_unclamped_cached = self.handles.eq_params.has_unclamped_boost();
@@ -527,9 +534,10 @@ impl<S: Source> MasterFxSource<S> {
 
         let rev_ver = self.handles.space_reverb.version();
         if rev_ver != self.reverb_seen_ver {
-            let (new_ver, cfg) = self.handles.space_reverb.read_snapshot();
-            self.reverb_seen_ver = new_ver;
-            self.reverb_target = cfg;
+            if let Some((new_ver, cfg)) = self.handles.space_reverb.try_read_snapshot() {
+                self.reverb_seen_ver = new_ver;
+                self.reverb_target = cfg;
+            }
         }
 
         let want_reverb = self.reverb_target.is_effectively_active();
@@ -616,15 +624,14 @@ impl<S: Source> MasterFxSource<S> {
         let (mut l, mut r) = (in_l, in_r);
 
         // Stage 1: Smart Volume Normalization AGC with 25 ms click-free toggle ramp & hold gate.
-        // For mono sources, advance AGC strictly once per input sample to match its 1-ch time constants.
+        // Mono advances once per sample; stereo runs stereo-linked once per frame (exact L/R balance).
         if loudness_running {
             if mono_agc {
                 let s = self.loudness_agc.process_sample(l);
                 l = s;
                 r = s;
             } else {
-                l = self.loudness_agc.process_sample(l);
-                r = self.loudness_agc.process_sample(r);
+                (l, r) = self.loudness_agc.process_stereo(l, r);
             }
         }
 
