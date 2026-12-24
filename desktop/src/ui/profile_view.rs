@@ -276,14 +276,11 @@ pub fn render_profile_view(ui: &mut Ui, props: ProfileViewProps<'_>) -> ProfileV
         action.remove_track = d.remove_track_index.map(RemoveTrackTarget::ProfilePlaylist);
         action.copy_track_link = d.copy_track_link;
         if let Some(target) = d.open_artist {
-            let same_profile = match &target {
-                crate::ui::artist_links::ArtistTarget::ById(aid) => {
-                    props.profile.is_some_and(|p| p.id == *aid)
-                }
-                crate::ui::artist_links::ArtistTarget::ByName(name) => props
-                    .profile
-                    .is_some_and(|p| crate::ui::artist_links::profile_matches_artist_name(p, name)),
-            };
+            let same_profile = matches!(
+                target,
+                crate::ui::artist_links::ArtistTarget::ById(aid)
+                    if props.profile.is_some_and(|p| p.id == aid)
+            );
             if same_profile {
                 action.close_playlist = true;
             } else {

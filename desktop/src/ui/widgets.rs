@@ -1426,9 +1426,11 @@ pub(crate) fn render_track_context_menu_items(
         ui.close();
     }
     let segments = parse_artist_segments(&track.artist, track.uploader_name.as_deref());
+    let mut emitted_artist = false;
     if segments.len() > 1 {
-        for (idx, seg) in segments.iter().take(6).enumerate() {
-            if let Some(target) = resolve_segment_target(track, seg.name, idx, segments.len()) {
+        for seg in segments.iter().take(6) {
+            if let Some(target) = resolve_segment_target(track, seg.name, segments.len()) {
+                emitted_artist = true;
                 let lbl = display_text(&view_artist_profile_tip(lang, seg.name)).into_owned();
                 if ui.button(lbl).clicked() {
                     act.open_artist = Some(target);
@@ -1436,10 +1438,13 @@ pub(crate) fn render_track_context_menu_items(
                 }
             }
         }
-    } else if let Some(aid) = track.artist_id.filter(|&id| id > 0) {
-        if ui.button(s.ctx_view_artist).clicked() {
-            act.open_artist = Some(ArtistTarget::ById(aid));
-            ui.close();
+    }
+    if !emitted_artist {
+        if let Some(aid) = track.artist_id.filter(|&id| id > 0) {
+            if ui.button(s.ctx_view_artist).clicked() {
+                act.open_artist = Some(ArtistTarget::ById(aid));
+                ui.close();
+            }
         }
     }
     if track.permalink_url.as_deref().is_some_and(|u| !u.is_empty())

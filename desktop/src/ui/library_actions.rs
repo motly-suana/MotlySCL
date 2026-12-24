@@ -167,12 +167,14 @@ impl MotlyApp {
                     return;
                 }
                 self.now_playing_open = false;
-                // Already viewing this exact artist's profile: simply stay on it with 0 network calls.
-                if self
-                    .active_profile
-                    .as_ref()
-                    .is_some_and(|p| super::artist_links::profile_matches_artist_name(p, trimmed))
-                {
+                let norm_key = crate::artist_names::normalize_artist_strict(trimmed);
+                // Reuse the currently loaded profile without a request ONLY when an earlier
+                // resolution already confirmed this exact `(normalized_name, user_id)` pair.
+                if self.active_profile.as_ref().is_some_and(|p| {
+                    self.resolved_artist_alias
+                        .as_ref()
+                        .is_some_and(|(k, id)| *id == p.id && *k == norm_key)
+                }) {
                     self.profile_view_open = true;
                     self.profile_selected_playlist = None;
                     return;
@@ -180,6 +182,9 @@ impl MotlyApp {
                 self.profile_view_open = true;
                 self.profile_selected_playlist = None;
                 self.clear_profile_lists_for_load(true);
+                self.pending_profile_target =
+                    Some(super::artist_links::ArtistTarget::ByName(trimmed.to_string()));
+                self.resolved_artist_alias = None;
                 self.profile_busy = true;
                 self.profile_tracks_busy = false;
                 self.profile_reposts_busy = false;
@@ -244,6 +249,10 @@ impl MotlyApp {
         if switching || force_refresh {
             self.clear_profile_lists_for_load(switching);
         }
+        if switching {
+            self.resolved_artist_alias = None;
+        }
+        self.pending_profile_target = Some(super::artist_links::ArtistTarget::ById(user_id));
         self.profile_busy = true;
         self.profile_tracks_busy = false;
         self.profile_reposts_busy = false;

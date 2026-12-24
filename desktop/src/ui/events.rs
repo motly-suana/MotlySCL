@@ -322,6 +322,20 @@ impl MotlyApp {
                             incoming_profile.likes_count = existing_count;
                         }
                         self.active_profile = Some(incoming_profile);
+                        if let Some(artist_links::ArtistTarget::ByName(q)) =
+                            self.pending_profile_target.take()
+                        {
+                            self.resolved_artist_alias = Some((
+                                crate::artist_names::normalize_artist_strict(&q),
+                                prof_id,
+                            ));
+                        } else if self
+                            .resolved_artist_alias
+                            .as_ref()
+                            .is_some_and(|(_, id)| *id != prof_id)
+                        {
+                            self.resolved_artist_alias = None;
+                        }
                         self.profile_popular = popular;
                         self.profile_popular_cleared = false;
                         self.profile_tracks = tracks;
@@ -376,19 +390,33 @@ impl MotlyApp {
                     has_more,
                 } => {
                     if gen == self.profile_load_gen {
-                        if !self.profile_view_open {
-                            // User already navigated away (e.g. into Settings) before lookup returned.
+                        let pending_in_return = !self.profile_view_open
+                            && self
+                                .return_page
+                                .as_ref()
+                                .is_some_and(|rp| rp.profile_view_open);
+                        if !self.profile_view_open && !pending_in_return {
                             self.profile_busy = false;
+                            self.pending_profile_target = None;
                             continue;
                         }
                         let prev_tab = self.active_tab;
-                        self.active_tab = NavTab::Search;
-                        self.profile_view_open = false;
-                        self.now_playing_open = false;
-                        self.return_page = None;
                         self.clear_profile_state();
-                        let _ = self.cleanup_on_tab_leave(prev_tab, NavTab::Search);
-                        self.post_paint_trim_requested = true;
+                        if pending_in_return {
+                            // Keep Settings open; redirect its return destination to Search -> Artists
+                            // so closing Settings reveals the ready fallback results instead of an empty profile.
+                            if let Some(ref mut rp) = self.return_page {
+                                rp.profile_view_open = false;
+                                rp.tab = NavTab::Search;
+                            }
+                        } else {
+                            self.active_tab = NavTab::Search;
+                            self.profile_view_open = false;
+                            self.now_playing_open = false;
+                            self.return_page = None;
+                            let _ = self.cleanup_on_tab_leave(prev_tab, NavTab::Search);
+                            self.post_paint_trim_requested = true;
+                        }
                         self.search_gen = self.search_gen.wrapping_add(1);
                         self.search_mode = SearchMode::Users;
                         self.search_query = query.clone();

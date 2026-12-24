@@ -109,12 +109,6 @@ pub fn artist_names_match(a: &str, b: &str) -> bool {
     ca.chars().count() >= 3 && ca == cb
 }
 
-/// Returns `true` when `profile` already matches `name` by username or full name.
-pub fn profile_matches_artist_name(profile: &UserProfile, name: &str) -> bool {
-    artist_names_match(&profile.username, name)
-        || (!profile.full_name.is_empty() && artist_names_match(&profile.full_name, name))
-}
-
 fn starts_with_word_ci(s: &str, word: &str) -> bool {
     let s_bytes = s.as_bytes();
     let w_bytes = word.as_bytes();
@@ -355,6 +349,52 @@ pub fn has_explicit_multi_artist_separator(artist: &str) -> bool {
     })
 }
 
+/// Returns `true` when `name` contains characters that our multi-artist splitter could split,
+/// so `parse_artist_segments` only runs uploader-span protection when needed.
+fn uploader_could_split(name: &str) -> bool {
+    name.contains(',')
+        || name.contains(';')
+        || name.contains('&')
+        || name.contains('+')
+        || name.contains('/')
+        || name.contains('×')
+        || name.contains('(')
+        || name.contains(" x ")
+        || name.contains(" X ")
+}
+
+/// Checks if `trimmed[seg_start..]` begins with a full boundary-aligned span matching
+/// `uploader` (e.g. `"Earth, Wind & Fire"` inside `"Earth, Wind & Fire, Guest"` or
+/// `"Guest, Earth, Wind & Fire"`), returning the byte end offset of that span so the parser
+/// does not split inside the uploader's own name.
+fn find_uploader_span_end(
+    trimmed: &str,
+    seg_start: usize,
+    uploader: &str,
+    allow_contextual: bool,
+    feat_paren_depth: usize,
+) -> Option<usize> {
+    let bytes_len = trimmed.len();
+    let mut end = seg_start;
+    while end <= bytes_len {
+        if end > seg_start {
+            let at_boundary = end == bytes_len
+                || (feat_paren_depth == 1 && trimmed.as_bytes()[end] == b')')
+                || (feat_paren_depth == 0 && match_open_feat_paren(&trimmed[end..]).is_some())
+                || match_separator_at(trimmed, end, allow_contextual).is_some();
+            if at_boundary && artist_names_match(trimmed[seg_start..end].trim(), uploader) {
+                return Some(end);
+            }
+        }
+        if end == bytes_len {
+            break;
+        }
+        let ch_len = trimmed[end..].chars().next().map_or(1, char::len_utf8);
+        end += ch_len;
+    }
+    None
+}
+
 /// Splits a SoundCloud track artist display string into individual hoverable/clickable artist
 /// segments while keeping single-artist bands/handles intact (e.g. `"Tyler, The Creator"`,
 /// `"Above & Beyond"`, `"Earth, Wind & Fire"`, `"W/n"`, `"AC/DC"`).
@@ -367,8 +407,10 @@ pub fn parse_artist_segments<'a>(
         return Vec::new();
     }
 
+    let uploader = uploader_name.map(str::trim).filter(|s| !s.is_empty());
+
     // If the uploader's own account name matches the full artist string, never split.
-    if let Some(up) = uploader_name.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(up) = uploader {
         if artist_names_match(up, trimmed) {
             return vec![ArtistSegment {
                 sep_before: "",
@@ -378,10 +420,8 @@ pub fn parse_artist_segments<'a>(
         }
     }
 
-    let uploader_differs = uploader_name
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .is_some_and(|up| !artist_names_match(up, trimmed));
+    let uploader_differs = uploader.is_some_and(|up| !artist_names_match(up, trimmed));
+    let protect_uploader_span = uploader.filter(|up| uploader_could_split(up));
 
     let has_explicit_multi = has_explicit_multi_artist_separator(trimmed);
     let allow_contextual = uploader_differs || has_explicit_multi;
@@ -394,6 +434,25 @@ pub fn parse_artist_segments<'a>(
     let bytes_len = trimmed.len();
 
     while idx < bytes_len {
+        // Protect a known uploader name containing internal separators (e.g. `"Earth, Wind & Fire"`)
+        // when it appears as a segment inside a collaboration string.
+        if idx == seg_start {
+            if let Some(up) = protect_uploader_span {
+                if let Some(span_end) = find_uploader_span_end(
+                    trimmed,
+                    seg_start,
+                    up,
+                    allow_contextual,
+                    feat_paren_depth,
+                ) {
+                    idx = span_end;
+                    if idx >= bytes_len {
+                        break;
+                    }
+                    continue;
+                }
+            }
+        }
         let byte = trimmed.as_bytes()[idx];
         if feat_paren_depth > 0 {
             if byte == b'(' {
@@ -528,13 +587,13 @@ pub fn parse_artist_segments<'a>(
 /// Resolves the click target for an individual artist segment of `track`.
 ///
 /// - Single-artist tracks always open `track.artist_id` directly (`0` extra requests).
-/// - Multi-artist tracks map the token matching `track.uploader_name` (or token `0` when
-///   legacy cached tracks lack `uploader_name`) directly to `ById(artist_id)`, while every
-///   other co-artist resolves via `ByName(seg_name)` instead of wrongly opening artist #1.
+/// - Multi-artist tracks map the token matching `track.uploader_name` directly to
+///   `ById(artist_id)`, while every other co-artist (or any segment on legacy cached tracks
+///   lacking `uploader_name`) resolves via `ByName(seg_name)` instead of assuming segment 0
+///   owns `artist_id`.
 pub fn resolve_segment_target(
     track: &Track,
     seg_name: &str,
-    seg_index: usize,
     total_segments: usize,
 ) -> Option<ArtistTarget> {
     let trimmed = seg_name.trim();
@@ -557,10 +616,6 @@ pub fn resolve_segment_target(
             if artist_names_match(uploader, trimmed) {
                 return Some(ArtistTarget::ById(aid));
             }
-            return Some(ArtistTarget::ByName(trimmed.to_string()));
-        }
-        if seg_index == 0 {
-            return Some(ArtistTarget::ById(aid));
         }
     }
     Some(ArtistTarget::ByName(trimmed.to_string()))
@@ -907,48 +962,88 @@ mod tests {
     }
 
     #[test]
+    fn protects_uploader_band_name_with_internal_separators_inside_collaborations() {
+        let first =
+            parse_artist_segments("Earth, Wind & Fire, Guest", Some("Earth, Wind & Fire"));
+        assert_eq!(
+            first
+                .iter()
+                .map(|s| (s.sep_before, s.name, s.sep_after))
+                .collect::<Vec<_>>(),
+            vec![("", "Earth, Wind & Fire", ""), (", ", "Guest", "")]
+        );
+
+        let second =
+            parse_artist_segments("Guest, Earth, Wind & Fire", Some("Earth, Wind & Fire"));
+        assert_eq!(
+            second
+                .iter()
+                .map(|s| (s.sep_before, s.name, s.sep_after))
+                .collect::<Vec<_>>(),
+            vec![("", "Guest", ""), (", ", "Earth, Wind & Fire", "")]
+        );
+
+        let featured = parse_artist_segments(
+            "Guest (feat. Earth, Wind & Fire)",
+            Some("Earth, Wind & Fire"),
+        );
+        assert_eq!(
+            featured
+                .iter()
+                .map(|s| (s.sep_before, s.name, s.sep_after))
+                .collect::<Vec<_>>(),
+            vec![("", "Guest", ""), (" (feat. ", "Earth, Wind & Fire", ")")]
+        );
+    }
+
+    #[test]
     fn resolves_each_co_artist_to_exact_target_instead_of_always_first_artist() {
         // Uploader is artist #2 ("JustaTee"), NOT artist #1 ("Đen"):
         let t = mk_track("Đen, JustaTee", Some(777), Some("JustaTee"));
         assert_eq!(
-            resolve_segment_target(&t, "Đen", 0, 2),
+            resolve_segment_target(&t, "Đen", 2),
             Some(ArtistTarget::ByName("Đen".to_string()))
         );
         assert_eq!(
-            resolve_segment_target(&t, "JustaTee", 1, 2),
+            resolve_segment_target(&t, "JustaTee", 2),
             Some(ArtistTarget::ById(777))
         );
 
         // Label channel uploader ("88rising"): neither artist gets routed to label ID 888!
         let label_t = mk_track("Rich Brian, NIKI", Some(888), Some("88rising"));
         assert_eq!(
-            resolve_segment_target(&label_t, "Rich Brian", 0, 2),
+            resolve_segment_target(&label_t, "Rich Brian", 2),
             Some(ArtistTarget::ByName("Rich Brian".to_string()))
         );
         assert_eq!(
-            resolve_segment_target(&label_t, "NIKI", 1, 2),
+            resolve_segment_target(&label_t, "NIKI", 2),
             Some(ArtistTarget::ByName("NIKI".to_string()))
         );
 
-        // Legacy cached track (`uploader_name == None`): artist #1 uses `artist_id`, co-artist #2 resolves by name.
+        // Legacy cached track (`uploader_name == None`): do NOT infer uploader from segment 0
+        // because `artist_id` could belong to artist #2 or a label; resolve both safely by name.
         let legacy = mk_track("Đen, JustaTee", Some(555), None);
         assert_eq!(
-            resolve_segment_target(&legacy, "Đen", 0, 2),
-            Some(ArtistTarget::ById(555))
+            resolve_segment_target(&legacy, "Đen", 2),
+            Some(ArtistTarget::ByName("Đen".to_string()))
         );
         assert_eq!(
-            resolve_segment_target(&legacy, "JustaTee", 1, 2),
+            resolve_segment_target(&legacy, "JustaTee", 2),
             Some(ArtistTarget::ByName("JustaTee".to_string()))
         );
+
+        // Single-artist track still routes directly via `ById` with 0 extra requests.
+        let solo = mk_track("Đen", Some(555), None);
+        assert_eq!(resolve_segment_target(&solo, "Đen", 1), Some(ArtistTarget::ById(555)));
 
         // Diacritic-folded uploader match ("Son Tung M-TP" <-> "Sơn Tùng M-TP").
         let vn_t = mk_track("Sơn Tùng M-TP, Snoop Dogg", Some(101), Some("Son Tung M-TP"));
         assert_eq!(
-            resolve_segment_target(&vn_t, "Sơn Tùng M-TP", 0, 2),
+            resolve_segment_target(&vn_t, "Sơn Tùng M-TP", 2),
             Some(ArtistTarget::ById(101))
         );
         assert_eq!(
-            resolve_segment_target(&vn_t, "Snoop Dogg", 1, 2),
+            resolve_segment_target(&vn_t, "Snoop Dogg", 2),
             Some(ArtistTarget::ByName("Snoop Dogg".to_string()))
         );
     }

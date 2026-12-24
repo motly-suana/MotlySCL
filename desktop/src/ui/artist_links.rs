@@ -10,8 +10,7 @@ use std::sync::Arc;
 use egui::{pos2, vec2, Color32, CursorIcon, FontId, Galley, Id, Pos2, Rect, Sense, Stroke, Ui};
 
 pub use crate::artist_names::{
-    parse_artist_segments, pick_best_artist_match, profile_matches_artist_name,
-    resolve_segment_target, ArtistTarget,
+    parse_artist_segments, pick_best_artist_match, resolve_segment_target, ArtistTarget,
 };
 use crate::i18n::{view_artist_profile_tip, Language};
 use crate::models::Track;
@@ -32,7 +31,7 @@ pub struct ArtistLinksStyle {
 }
 
 /// Result returned by [`render_artist_links`].
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ArtistLinksOutcome {
     pub clicked: Option<ArtistTarget>,
     pub rect: Rect,
@@ -77,6 +76,40 @@ fn layout_sep_galley(ctx: &egui::Context, sep: &str, font: &FontId, rtl: bool) -
 struct PreparedPiece<'a> {
     galley: Arc<Galley>,
     artist: Option<(usize, &'a str, Option<ArtistTarget>)>,
+    /// `Some(true)` for RTL artist tokens, `Some(false)` for LTR artist tokens, `None` for separators.
+    rtl_dir: Option<bool>,
+}
+
+/// Orders logical pieces into visual left-to-right display order for an RTL base line while
+/// preserving consecutive LTR artist runs (e.g. `"أحمد, DJ One, DJ Two"` renders visually as
+/// `DJ One, DJ Two ,أحمد` rather than reversing `DJ Two` before `DJ One`).
+fn reorder_rtl_visual_pieces<T>(pieces: &mut [T], dir_of: impl Fn(&T) -> Option<bool>) {
+    pieces.reverse();
+    let len = pieces.len();
+    let mut i = 0;
+    while i < len {
+        if dir_of(&pieces[i]) != Some(false) {
+            i += 1;
+            continue;
+        }
+        let run_start = i;
+        let mut run_end = i;
+        let mut j = i + 1;
+        while j < len {
+            match dir_of(&pieces[j]) {
+                Some(false) => {
+                    run_end = j;
+                    j += 1;
+                }
+                None => j += 1,
+                Some(true) => break,
+            }
+        }
+        if run_end > run_start {
+            pieces[run_start..=run_end].reverse();
+        }
+        i = run_end + 1;
+    }
 }
 
 /// Renders `track.artist` as individual per-artist hoverable/clickable links within `max_width`.
@@ -133,8 +166,13 @@ pub fn render_artist_links_with_menu(
     let mut line_h = style.font.size;
 
     for (idx, seg) in segments.iter().enumerate() {
+        let seg_is_rtl = rtl && is_rtl_base(seg.name);
         if !seg.sep_before.is_empty() {
-            let sep_g = layout_sep_galley(ctx, seg.sep_before, &style.font, rtl);
+            // Keep separators between two consecutive LTR artists inside an RTL line in LTR form
+            // (e.g. `", "` between `DJ One` and `DJ Two`), while mirroring RTL boundary separators.
+            let prev_is_ltr = idx > 0 && !is_rtl_base(segments[idx - 1].name);
+            let sep_is_rtl = rtl && !(prev_is_ltr && !seg_is_rtl);
+            let sep_g = layout_sep_galley(ctx, seg.sep_before, &style.font, sep_is_rtl);
             let sep_w = sep_g.size().x;
             // Require enough space for the separator plus a readable snippet of the next artist.
             if used_w + sep_w + 18.0 > max_w {
@@ -147,6 +185,7 @@ pub fn render_artist_links_with_menu(
                     pieces.push(PreparedPiece {
                         galley: ell,
                         artist: None,
+                        rtl_dir: None,
                     });
                 } else if let Some(last_artist) =
                     pieces.iter_mut().rev().find(|p| p.artist.is_some())
@@ -171,6 +210,7 @@ pub fn render_artist_links_with_menu(
             pieces.push(PreparedPiece {
                 galley: sep_g,
                 artist: None,
+                rtl_dir: None,
             });
         }
 
@@ -187,10 +227,11 @@ pub fn render_artist_links_with_menu(
         let tok_w = galley.size().x;
         line_h = line_h.max(galley.size().y);
         used_w += tok_w;
-        let target = resolve_segment_target(track, seg.name, idx, total_segments);
+        let target = resolve_segment_target(track, seg.name, total_segments);
         pieces.push(PreparedPiece {
             galley,
             artist: Some((idx, seg.name, target)),
+            rtl_dir: Some(seg_is_rtl),
         });
         if was_truncated {
             break;
@@ -203,13 +244,14 @@ pub fn render_artist_links_with_menu(
                 pieces.push(PreparedPiece {
                     galley: after_g,
                     artist: None,
+                    rtl_dir: None,
                 });
             }
         }
     }
 
     if rtl {
-        pieces.reverse();
+        reorder_rtl_visual_pieces(&mut pieces, |p| p.rtl_dir);
     }
 
     let start_x = if style.centered {
@@ -271,5 +313,55 @@ pub fn render_artist_links_with_menu(
     ArtistLinksOutcome {
         clicked,
         rect: Rect::from_min_size(pos2(start_x, pos.y), vec2(used_w, line_h)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rtl_reordering_preserves_consecutive_ltr_artist_runs() {
+        // Pure RTL: "أحمد, محمد" -> visual left-to-right: "محمد" " ," "أحمد"
+        let mut pure_rtl = vec![
+            ("أحمد", Some(true)),
+            (" ,", None),
+            ("محمد", Some(true)),
+        ];
+        reorder_rtl_visual_pieces(&mut pure_rtl, |p| p.1);
+        assert_eq!(
+            pure_rtl.iter().map(|p| p.0).collect::<Vec<_>>(),
+            vec!["محمد", " ,", "أحمد"]
+        );
+
+        // Mixed RTL + consecutive LTR artists: "أحمد, DJ One, DJ Two" -> "DJ One" ", " "DJ Two" " ," "أحمد"
+        let mut mixed = vec![
+            ("أحمد", Some(true)),
+            (" ,", None),
+            ("DJ One", Some(false)),
+            (", ", None),
+            ("DJ Two", Some(false)),
+        ];
+        reorder_rtl_visual_pieces(&mut mixed, |p| p.1);
+        assert_eq!(
+            mixed.iter().map(|p| p.0).collect::<Vec<_>>(),
+            vec!["DJ One", ", ", "DJ Two", " ,", "أحمد"]
+        );
+
+        // Mixed RTL + LTR run + trailing RTL: "أحمد, DJ One, DJ Two, محمد"
+        let mut sandwiched = vec![
+            ("أحمد", Some(true)),
+            (" ,", None),
+            ("DJ One", Some(false)),
+            (", ", None),
+            ("DJ Two", Some(false)),
+            (" ,", None),
+            ("محمد", Some(true)),
+        ];
+        reorder_rtl_visual_pieces(&mut sandwiched, |p| p.1);
+        assert_eq!(
+            sandwiched.iter().map(|p| p.0).collect::<Vec<_>>(),
+            vec!["محمد", " ,", "DJ One", ", ", "DJ Two", " ,", "أحمد"]
+        );
     }
 }

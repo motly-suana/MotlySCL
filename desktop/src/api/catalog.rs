@@ -629,11 +629,12 @@ impl SoundCloudClient {
             target.duration_ms = hydrated.duration_ms;
         }
         let same_uploader = target.artist_id.is_none() || target.artist_id == hydrated.artist_id;
-        if !hydrated.artist.is_empty()
+        if same_uploader
+            && !hydrated.artist.is_empty()
             && (hydrated.artist != "Unknown Artist" || target.artist.is_empty())
         {
             target.artist = hydrated.artist.clone();
-            if same_uploader && (hydrated.uploader_name.is_some() || hydrated.artist_id.is_some()) {
+            if hydrated.uploader_name.is_some() || hydrated.artist_id.is_some() {
                 target.uploader_name = hydrated.uploader_name.clone();
             }
         } else if same_uploader && target.uploader_name.is_none() && hydrated.uploader_name.is_some()

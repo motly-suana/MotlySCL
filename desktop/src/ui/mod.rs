@@ -387,6 +387,8 @@ pub struct MotlyApp {
 
     profile_view_open: bool,
     active_profile: Option<UserProfile>,
+    pending_profile_target: Option<artist_links::ArtistTarget>,
+    resolved_artist_alias: Option<(String, u64)>,
     profile_tab: ProfileTab,
     profile_popular: Vec<Track>,
     profile_popular_cleared: bool,
@@ -956,6 +958,8 @@ impl MotlyApp {
             search_error: None,
             profile_view_open: false,
             active_profile: None,
+            pending_profile_target: None,
+            resolved_artist_alias: None,
             profile_tab: ProfileTab::Popular,
             profile_popular: Vec::new(),
             profile_popular_cleared: false,
@@ -1411,6 +1415,8 @@ impl MotlyApp {
         self.profile_follow_busy = false;
         self.profile_error = None;
         self.active_profile = None;
+        self.pending_profile_target = None;
+        self.resolved_artist_alias = None;
         self.profile_selected_playlist = None;
         self.profile_tracks_next = None;
         self.profile_reposts_next = None;
@@ -2092,6 +2098,9 @@ impl MotlyApp {
         }
         for pl in &self.playlists {
             mask |= detect_script_mask(&pl.title) | detect_script_mask(&pl.creator);
+        }
+        for u in &self.search_users {
+            mask |= detect_script_mask(&u.username) | detect_script_mask(&u.full_name);
         }
         if let Some(ref lyr) = self.lyrics {
             for line in &lyr.synced {
@@ -3521,6 +3530,11 @@ impl NativeApp for MotlyApp {
         if main_action.profile.refresh {
             if let Some(uid) = self.active_profile.as_ref().map(|p| p.id) {
                 self.open_profile(uid, true);
+            } else if let Some(target) = self.pending_profile_target.clone() {
+                match target {
+                    artist_links::ArtistTarget::ById(uid) => self.open_profile(uid, true),
+                    artist_links::ArtistTarget::ByName(_) => self.open_artist_target(target),
+                }
             }
         }
         if let Some((uid, follow)) = main_action.profile.toggle_follow {
