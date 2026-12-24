@@ -251,6 +251,13 @@ fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+#[derive(Clone, Copy)]
+struct PendingSeek {
+    sgen: u64,
+    started_at: Instant,
+    committed_clock: PositionClock,
+}
+
 /// Atomic song/wall playback position anchor shared between `audio-watcher` and live UI snapshots.
 #[derive(Clone, Copy, Default)]
 struct PositionClock {
@@ -384,7 +391,7 @@ pub struct AudioEngine {
     automix_badge: Arc<Mutex<Option<AutoMixBadge>>>,
     active: Arc<Mutex<Option<ActiveSource>>>,
     position_clock: Arc<Mutex<PositionClock>>,
-    pending_seek: Arc<Mutex<Option<(u64, Instant)>>>,
+    pending_seek: Arc<Mutex<Option<PendingSeek>>>,
     has_track: Arc<AtomicBool>,
     ended_notified: Arc<AtomicBool>,
     suppress_ended_until_ms: Arc<AtomicU64>,
@@ -930,7 +937,7 @@ impl AudioEngine {
 
                     let seek_in_flight = lock_unpoisoned(&engine.pending_seek)
                         .as_ref()
-                        .is_some_and(|(_, at)| at.elapsed() < Duration::from_millis(900));
+                        .is_some_and(|p| p.started_at.elapsed() < Duration::from_millis(900));
                     if seek_in_flight {
                         active_sleep_interval = Duration::from_millis(WATCHER_INTERVAL_MS);
                         idle_since = None;
@@ -1366,9 +1373,7 @@ impl AudioEngine {
         volume: f32,
         rate_nudge_bits: Option<Arc<AtomicU32>>,
     ) -> Result<(ManagedPlayer, Option<f64>, f64, u64), CachedOpenError> {
-        let mut file = File::open(path).map_err(|e| {
-            CachedOpenError::Transient(format!("Failed to open {}: {e}", path.display()))
-        })?;
+        let mut file = File::open(path).map_err(|e| map_cached_open_io_err(path, e))?;
         let byte_len = file.metadata().map(|m| m.len()).unwrap_or(0);
         let mut head = [0u8; 64];
         let n = file.read(&mut head).map_err(|e| {
@@ -1870,16 +1875,15 @@ impl AudioEngine {
             return;
         }
         let sgen = self.seek_gen.fetch_add(1, Ordering::AcqRel) + 1;
-        let prev_clock = {
+        let committed_clock = {
             let _active_guard = lock_unpoisoned(&self.active);
             if !self.seek_still_valid(sgen, expected_load_gen) {
                 return;
             }
             self.suppress_ended();
-            *lock_unpoisoned(&self.pending_seek) = Some((sgen, Instant::now()));
+            let mut pending = lock_unpoisoned(&self.pending_seek);
             let mut clock = lock_unpoisoned(&self.position_clock);
-            let prev = *clock;
-            clock.reset(clamped);
+            let prev = arm_pending_seek(&mut pending, &mut clock, sgen, clamped, Instant::now());
             self.ended_notified.store(false, Ordering::Relaxed);
             prev
         };
@@ -1950,15 +1954,15 @@ impl AudioEngine {
                         }
                         return;
                     }
-                    Err(err) => {
-                        if !should_evict_cached_file(&err) {
+                    Err(err) => match decide_cached_seek_failure(&err) {
+                        CachedSeekFailureAction::PreserveLocal => {
                             // Transient OS/runtime error (e.g., AV lock or thread spawn failure):
                             // keep the cached file and active local player intact and restore the
-                            // pre-seek position clock instead of tearing down into Path B.
+                            // committed player's position clock instead of tearing down into Path B.
                             {
                                 let _active_guard = lock_unpoisoned(&engine.active);
                                 if engine.seek_still_valid(sgen, expected_load_gen) {
-                                    *lock_unpoisoned(&engine.position_clock) = prev_clock;
+                                    *lock_unpoisoned(&engine.position_clock) = committed_clock;
                                 }
                             }
                             engine.clear_pending_seek(sgen);
@@ -1967,10 +1971,22 @@ impl AudioEngine {
                             }
                             return;
                         }
-                        let _ = tokio::fs::remove_file(&path).await;
-                        let _ =
-                            tokio::fs::remove_file(engine.cache.quality_path(src.track_id)).await;
-                    }
+                        CachedSeekFailureAction::FallbackStream { evict_cache } => {
+                            // Cache miss (`NotFound`, e.g., LRU eviction) or corrupt file:
+                            // clear stale `cached_path` and fall through to streaming Path B.
+                            if let Some(ref mut act) = *lock_unpoisoned(&engine.active) {
+                                if act.track_id == src.track_id {
+                                    act.cached_path = None;
+                                }
+                            }
+                            if evict_cache {
+                                let _ = tokio::fs::remove_file(&path).await;
+                                let _ =
+                                    tokio::fs::remove_file(engine.cache.quality_path(src.track_id))
+                                        .await;
+                            }
+                        }
+                    },
                 }
             }
 
@@ -2056,7 +2072,7 @@ impl AudioEngine {
 
     fn clear_pending_seek(&self, sgen: u64) {
         let mut g = lock_unpoisoned(&self.pending_seek);
-        if g.is_some_and(|(id, _)| id == sgen) {
+        if g.is_some_and(|p| p.sgen == sgen) {
             *g = None;
         }
     }
@@ -3929,7 +3945,7 @@ impl AudioEngine {
         let seek_or_load = self.loading_gen.load(Ordering::Acquire) != 0
             || lock_unpoisoned(&self.pending_seek)
                 .as_ref()
-                .is_some_and(|(_, at)| at.elapsed() < Duration::from_millis(900));
+                .is_some_and(|p| p.started_at.elapsed() < Duration::from_millis(900));
         let position_secs = if is_playing && !seek_or_load {
             if let Some((wall_secs, underflow_secs)) = live_pos {
                 let speed = *lock_unpoisoned(&self.speed);
@@ -3972,6 +3988,9 @@ impl AudioEngine {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CachedOpenError {
+    /// Cached file was evicted or removed before open — treat as a cache miss and
+    /// fall back to streaming without deleting anything.
+    NotFound(String),
     /// Transient OS/runtime failure (e.g., antivirus file lock, seek I/O failure,
     /// prefetch thread spawn failure, or blocking-pool join error) — MUST NOT
     /// delete valid `.audio`/`.q` cache files.
@@ -3983,8 +4002,17 @@ enum CachedOpenError {
 impl CachedOpenError {
     fn into_message(self) -> String {
         match self {
-            Self::Transient(msg) | Self::Corrupt(msg) => msg,
+            Self::NotFound(msg) | Self::Transient(msg) | Self::Corrupt(msg) => msg,
         }
+    }
+}
+
+fn map_cached_open_io_err(path: &Path, err: std::io::Error) -> CachedOpenError {
+    let msg = format!("Failed to open {}: {err}", path.display());
+    if err.kind() == std::io::ErrorKind::NotFound {
+        CachedOpenError::NotFound(msg)
+    } else {
+        CachedOpenError::Transient(msg)
     }
 }
 
@@ -4005,6 +4033,45 @@ fn classify_cached_decode_error(msg: String) -> CachedOpenError {
 #[inline]
 fn should_evict_cached_file(err: &CachedOpenError) -> bool {
     matches!(err, CachedOpenError::Corrupt(_))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CachedSeekFailureAction {
+    PreserveLocal,
+    FallbackStream { evict_cache: bool },
+}
+
+#[inline]
+fn decide_cached_seek_failure(err: &CachedOpenError) -> CachedSeekFailureAction {
+    match err {
+        CachedOpenError::Transient(_) => CachedSeekFailureAction::PreserveLocal,
+        CachedOpenError::NotFound(_) => {
+            CachedSeekFailureAction::FallbackStream { evict_cache: false }
+        }
+        CachedOpenError::Corrupt(_) => {
+            CachedSeekFailureAction::FallbackStream { evict_cache: true }
+        }
+    }
+}
+
+/// Arms `pending_seek` while preserving the original committed player's `PositionClock`
+/// across rapid coalesced seeks so a transient rollback never restores an earlier seek's
+/// optimistic target.
+fn arm_pending_seek(
+    slot: &mut Option<PendingSeek>,
+    clock: &mut PositionClock,
+    sgen: u64,
+    target_secs: f64,
+    now: Instant,
+) -> PositionClock {
+    let committed_clock = slot.map_or(*clock, |prev| prev.committed_clock);
+    *slot = Some(PendingSeek {
+        sgen,
+        started_at: now,
+        committed_clock,
+    });
+    clock.reset(target_secs);
+    committed_clock
 }
 
 /// Pure guard verifying an asynchronous seek still targets the active track generation
@@ -4572,7 +4639,65 @@ mod tests {
                 should_evict_cached_file(&err),
                 "corrupt decode error `{msg}` should evict damaged cache file"
             );
+            assert_eq!(
+                decide_cached_seek_failure(&err),
+                CachedSeekFailureAction::FallbackStream { evict_cache: true }
+            );
         }
+
+        // Missing cached file (e.g., evicted by prefetch LRU) MUST be treated as a cache miss
+        // that falls back to streaming Path B without deleting anything.
+        let missing = map_cached_open_io_err(
+            Path::new("/tmp/track_missing.audio"),
+            std::io::Error::new(std::io::ErrorKind::NotFound, "no such file"),
+        );
+        assert!(matches!(missing, CachedOpenError::NotFound(_)));
+        assert!(!should_evict_cached_file(&missing));
+        assert_eq!(
+            decide_cached_seek_failure(&missing),
+            CachedSeekFailureAction::FallbackStream { evict_cache: false }
+        );
+
+        // Non-NotFound OS open errors (e.g., sharing violation / permission denied) MUST stay
+        // Transient and preserve the local player & cache file.
+        let locked = map_cached_open_io_err(
+            Path::new("/tmp/track_locked.audio"),
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "sharing violation"),
+        );
+        assert!(matches!(locked, CachedOpenError::Transient(_)));
+        assert!(!should_evict_cached_file(&locked));
+        assert_eq!(
+            decide_cached_seek_failure(&locked),
+            CachedSeekFailureAction::PreserveLocal
+        );
+    }
+
+    #[test]
+    fn coalesced_seek_rollback_preserves_original_committed_clock() {
+        let mut pending: Option<PendingSeek> = None;
+        let mut clock = PositionClock::default();
+        clock.reset(10.0);
+        let t0 = Instant::now();
+
+        // First rapid seek optimistically sets clock to 100s while preserving committed 10s.
+        let c1 = arm_pending_seek(&mut pending, &mut clock, 1, 100.0, t0);
+        assert!((c1.song_secs - 10.0).abs() < 1e-6);
+        assert!((clock.song_secs - 100.0).abs() < 1e-6);
+
+        // Second rapid seek within coalesce window MUST still preserve 10s (not 100s!).
+        let c2 = arm_pending_seek(&mut pending, &mut clock, 2, 120.0, t0);
+        assert!((c2.song_secs - 10.0).abs() < 1e-6);
+        assert!((clock.song_secs - 120.0).abs() < 1e-6);
+
+        // Simulated transient failure rolls back to the committed 10s position.
+        clock = c2;
+        pending = None;
+        assert!((clock.song_secs - 10.0).abs() < 1e-6);
+
+        // After a real seek commits at 65s, the next pending seek captures 65s.
+        clock.reset(65.0);
+        let c3 = arm_pending_seek(&mut pending, &mut clock, 3, 90.0, t0);
+        assert!((c3.song_secs - 65.0).abs() < 1e-6);
     }
 
     #[test]
