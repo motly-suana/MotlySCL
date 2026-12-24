@@ -1152,12 +1152,27 @@ impl AudioEngine {
                         continue;
                     };
                     active_playing = !is_empty && playing;
+                    // Suppress idle suspension and premature `AudioEnded` while a reset
+                    // candidate fallback is downloading OR finalized and decoding into a
+                    // replacement player (`act.live` is cleared once `commit_player` installs
+                    // Candidate B, or when Candidate B fails/aborts).
+                    let live_fallback_in_progress = is_empty
+                        && lock_unpoisoned(&engine.active).as_ref().is_some_and(|act| {
+                            act.live.as_ref().is_some_and(|live| {
+                                live.reset_epoch() != act.live_reset_epoch
+                                    && !live.is_aborted()
+                                    && !live.is_failed()
+                            })
+                        });
                     if should_keep_audio_awake(
                         true,
-                        playing && (!is_empty || engine.device_error.load(Ordering::Acquire)),
+                        playing
+                            && (!is_empty
+                                || live_fallback_in_progress
+                                || engine.device_error.load(Ordering::Acquire)),
                     ) {
                         // Never suspend the audio thread or allow macOS App Nap while playback
-                        // is active or recovering from a device glitch.
+                        // is active, falling back after a reset, or recovering from a device glitch.
                         set_platform_playback_activity(true);
                         idle_since = None;
                         if engine.device_suspended.load(Ordering::Acquire)
@@ -1199,19 +1214,6 @@ impl AudioEngine {
                     }
 
                     if is_empty {
-                        // Suppress premature `AudioEnded` while a reset candidate fallback is
-                        // downloading OR finalized and decoding into a replacement player
-                        // (`act.live` is cleared once `commit_player` installs Candidate B, or
-                        // when Candidate B fails/aborts).
-                        let live_fallback_in_progress = lock_unpoisoned(&engine.active)
-                            .as_ref()
-                            .is_some_and(|act| {
-                                act.live.as_ref().is_some_and(|live| {
-                                    live.reset_epoch() != act.live_reset_epoch
-                                        && !live.is_aborted()
-                                        && !live.is_failed()
-                                })
-                            });
                         let end_on_sleep = matches!(
                             *lock_unpoisoned(&engine.sleep_timer),
                             Some(SleepTimerState::EndOfTrack)
@@ -1391,13 +1393,13 @@ impl AudioEngine {
             meta,
             initial_pos_secs,
             mixer_gen,
-            false,
+            None,
         )
     }
 
-    /// Commits a reset-fallback replacement player, atomically synchronizing the latest
-    /// pause/play state (and any active crossfade fade-in gain) from the outgoing player
-    /// under the `player` lock so controls issued during blocking decode are never lost.
+    /// Commits a reset-fallback replacement player built paused (`start_paused = true`),
+    /// atomically applying the latest pause/play state from the outgoing player (falling back
+    /// to `fallback_paused` if no outgoing player remains) and waking output if suspended.
     #[allow(clippy::too_many_arguments)]
     fn commit_replacement_player(
         &self,
@@ -1407,6 +1409,7 @@ impl AudioEngine {
         meta: ActiveSource,
         initial_pos_secs: f64,
         mixer_gen: u64,
+        fallback_paused: bool,
     ) -> bool {
         self.commit_player_inner(
             generation,
@@ -1415,7 +1418,7 @@ impl AudioEngine {
             meta,
             initial_pos_secs,
             mixer_gen,
-            true,
+            Some(fallback_paused),
         )
     }
 
@@ -1428,9 +1431,9 @@ impl AudioEngine {
         mut meta: ActiveSource,
         initial_pos_secs: f64,
         mixer_gen: u64,
-        sync_pause_from_old: bool,
+        fallback_paused: Option<bool>,
     ) -> bool {
-        let (old_player, old_active, stale_part) = {
+        let (old_player, old_active, stale_part, wake_output) = {
             // Strict global lock order: `active` -> `player`. Re-verify `load_gen`
             // (and optional `seek_gen`) atomically under both locks so a stale load or
             // seek can never resurrect an older track or abort a newer download.
@@ -1458,7 +1461,8 @@ impl AudioEngine {
                 self.discard_active_source(meta);
                 return false;
             }
-            if sync_pause_from_old {
+            let mut wake_output = false;
+            if let Some(default_paused) = fallback_paused {
                 // Re-read current volume + fade-in gain under lock (`volume` is always a leaf
                 // lock) so mute/volume changes issued during blocking decode are never lost.
                 let base_vol = perceptual_volume_gain(*lock_unpoisoned(&self.volume));
@@ -1469,13 +1473,15 @@ impl AudioEngine {
                     base_vol
                 };
                 new_player.set_smooth_gain(eff_gain);
-                if let Some(old) = player.as_ref() {
-                    if old.is_paused() && !new_player.is_paused() {
-                        new_player.pause();
-                    } else if !old.is_paused() && new_player.is_paused() {
-                        new_player.resume_with_fade();
-                    }
+                let should_pause = player
+                    .as_ref()
+                    .map_or(default_paused, |old| old.is_paused());
+                if should_pause && !new_player.is_paused() {
+                    new_player.pause();
+                } else if !should_pause && new_player.is_paused() {
+                    new_player.resume_with_fade();
                 }
+                wake_output = !should_pause;
             }
             self.suppress_ended();
             let old_player = player.replace(new_player);
@@ -1492,7 +1498,7 @@ impl AudioEngine {
             self.has_track.store(true, Ordering::Release);
             self.ended_notified.store(false, Ordering::Relaxed);
             self.clear_loading_if(generation);
-            (old_player, old_active, stale_part)
+            (old_player, old_active, stale_part, wake_output)
         };
 
         // Run live-download aborts, audio teardown, and `.part` deletion strictly
@@ -1514,6 +1520,18 @@ impl AudioEngine {
         }
         if let Some(part) = stale_part {
             self.remove_part_file_with_retry(part);
+        }
+        if wake_output {
+            // Ensure an active reset replacement never remains stranded on a suspended
+            // output device or sleeping watcher if fallback exceeded idle-suspend grace.
+            self.wake_epoch.fetch_add(1, Ordering::SeqCst);
+            if self.device_error.load(Ordering::Acquire)
+                || self.device_suspended.load(Ordering::SeqCst)
+            {
+                self.suppress_ended();
+                let _ = self.audio_tx.send(AudioThreadCmd::Reconnect);
+            }
+            self.wake_watcher();
         }
         true
     }
@@ -2720,18 +2738,17 @@ impl AudioEngine {
                         part_path.clone()
                     };
                     let live_origin = live_ref.start_offset_secs();
-                    let reset_resume_pos = if stream_was_reset {
-                        lock_unpoisoned(&self.position_clock).song_secs
-                    } else {
-                        0.0
-                    };
-                    let effective_paused = if stream_was_reset {
-                        lock_unpoisoned(&self.player)
-                            .as_ref()
-                            .map_or(start_paused, |p| p.is_paused())
-                    } else {
-                        start_paused
-                    };
+                    let (expected_reset_sgen, reset_resume_pos, effective_paused) =
+                        if stream_was_reset {
+                            let sgen = self.seek_gen.load(Ordering::Acquire);
+                            let paused = lock_unpoisoned(&self.player)
+                                .as_ref()
+                                .map_or(start_paused, |p| p.is_paused());
+                            let pos = lock_unpoisoned(&self.position_clock).song_secs;
+                            (Some(sgen), pos, paused)
+                        } else {
+                            (None, 0.0, start_paused)
+                        };
                     let seek_to = compute_fallback_seek_target(
                         outcome.is_complete_from_zero,
                         seeking_mid,
@@ -2740,14 +2757,18 @@ impl AudioEngine {
                         reset_resume_pos,
                         live_origin,
                     );
+                    // Build reset replacements paused so a concurrent `pause()` between
+                    // mixer attach and commit cannot emit a brief audible blip;
+                    // `commit_replacement_player` applies the latest pause state atomically.
+                    let build_paused = if stream_was_reset {
+                        true
+                    } else {
+                        effective_paused
+                    };
                     let engine_clone = self.clone();
                     let built = tokio::task::spawn_blocking(move || {
                         engine_clone
-                            .build_player_from_file_at_offset(
-                                &decode_path,
-                                effective_paused,
-                                seek_to,
-                            )
+                            .build_player_from_file_at_offset(&decode_path, build_paused, seek_to)
                             .map_err(CachedOpenError::into_message)
                     })
                     .await
@@ -2803,7 +2824,13 @@ impl AudioEngine {
                             };
                             let committed = if stream_was_reset {
                                 self.commit_replacement_player(
-                                    generation, None, player, meta, origin, used_mgen,
+                                    generation,
+                                    expected_reset_sgen,
+                                    player,
+                                    meta,
+                                    origin,
+                                    used_mgen,
+                                    effective_paused,
                                 )
                             } else {
                                 self.commit_player(
@@ -3849,7 +3876,7 @@ impl AudioEngine {
                                         eng_blocking
                                             .build_player_from_file_with_params(
                                                 &path_blocking,
-                                                was_paused,
+                                                true,
                                                 seek_to,
                                                 init_vol,
                                                 None,
@@ -3877,6 +3904,7 @@ impl AudioEngine {
                                                 meta,
                                                 origin,
                                                 used_mgen,
+                                                was_paused,
                                             );
                                         }
                                         Err(err) => {
@@ -4330,7 +4358,17 @@ impl AudioEngine {
             let new_gen = {
                 let mut active_guard = lock_unpoisoned(&engine.active);
                 let mut guard = lock_unpoisoned(&engine.player);
-                let still_valid = !promote_cancel.load(Ordering::Acquire)
+                // Revalidate `reset_epoch` strictly under `active_guard` (the exact lock
+                // `spawn_prefetch_task` holds before inspecting `active`) to close the
+                // `Promoting` reset+completion TOCTOU gap.
+                let live_epoch_ok = opened_live_epoch.is_none_or(|ep| {
+                    prep.source
+                        .live
+                        .as_ref()
+                        .is_none_or(|l| l.reset_epoch() == ep)
+                });
+                let still_valid = live_epoch_ok
+                    && !promote_cancel.load(Ordering::Acquire)
                     && engine.transition_gen.load(Ordering::Acquire) == my_tgen
                     && !engine.device_error.load(Ordering::Acquire);
                 let bumped = if still_valid {

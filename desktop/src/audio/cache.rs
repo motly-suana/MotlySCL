@@ -7,7 +7,7 @@ use std::fs::{self, File, FileTimes, Metadata, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::api::stream::StreamSink;
@@ -309,13 +309,17 @@ pub fn get_live(track_id: u64) -> Option<Arc<LiveDownload>> {
         .cloned()
 }
 
-fn active_live_part_paths() -> Vec<PathBuf> {
+fn part_clear_lock() -> &'static RwLock<()> {
+    static LOCK: OnceLock<RwLock<()>> = OnceLock::new();
+    LOCK.get_or_init(|| RwLock::new(()))
+}
+
+fn is_live_part_path(path: &Path, fname: &OsStr) -> bool {
     live_registry()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .values()
-        .map(|live| live.part_path.clone())
-        .collect()
+        .any(|live| live.part_path == path || live.part_path.file_name() == Some(fname))
 }
 
 pub fn register_live(track_id: u64, part_path: PathBuf) -> LiveGuard {
@@ -530,6 +534,9 @@ impl DiskStreamSink {
         if let Some(parent) = part_path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("Failed to create cache dir: {e}"))?;
         }
+        // Hold shared read guard across `File::create` (after `register_live` already added
+        // `part_path` to `live_registry`) so `AudioCache::clear` cannot race check-then-unlink.
+        let _part_guard = part_clear_lock().read().unwrap_or_else(|e| e.into_inner());
         let file =
             File::create(&part_path).map_err(|e| format!("Failed to create part file: {e}"))?;
         Ok(Self {
@@ -976,11 +983,9 @@ impl AudioCache {
         protected_parts: &[PathBuf],
     ) -> Result<usize, String> {
         let protected_name = protected_track_id.map(track_filename);
-        let live_parts = active_live_part_paths();
-        let is_protected_part = |path: &Path, fname: &std::ffi::OsStr| {
+        let is_explicitly_protected = |path: &Path, fname: &OsStr| {
             protected_parts
                 .iter()
-                .chain(live_parts.iter())
                 .any(|p| p == path || p.file_name() == Some(fname))
         };
         let entries =
@@ -998,7 +1003,7 @@ impl AudioCache {
             if !is_audio && !is_tmp {
                 continue;
             }
-            if is_tmp && is_protected_part(&path, &fname) {
+            if is_tmp && is_explicitly_protected(&path, &fname) {
                 continue;
             }
             let Ok(meta) = entry.metadata() else {
@@ -1013,7 +1018,13 @@ impl AudioCache {
                     let _ = fs::remove_file(path.with_extension("q"));
                 }
             } else if is_tmp {
-                let _ = fs::remove_file(&path);
+                // Serialize temp-file check+unlink against `DiskStreamSink::create` (which
+                // always runs after `register_live`) so newly started downloads cannot be
+                // unlinked between `live_registry` inspection and `remove_file`.
+                let _part_guard = part_clear_lock().write().unwrap_or_else(|e| e.into_inner());
+                if !is_live_part_path(&path, &fname) {
+                    let _ = fs::remove_file(&path);
+                }
             }
         }
         self.estimated_bytes.store(
@@ -1315,9 +1326,12 @@ mod tests {
         );
 
         // Reset mid-buffer: discarded BufWriter bytes must NOT flush past the truncated end.
+        // Use a valid-size (`>= MIN_AUDIO_SIZE`) ID3 payload that is still much smaller than
+        // Candidate A's 144 KiB offset so any stale flush past EOF would immediately show up.
         sink.on_reset();
-        let candidate_b = b"ID3_clean_candidate_B_only";
-        sink.on_chunk(candidate_b).unwrap();
+        let mut candidate_b = vec![0x55u8; MIN_AUDIO_SIZE as usize + 512];
+        candidate_b[..4].copy_from_slice(b"ID3\x03");
+        sink.on_chunk(&candidate_b).unwrap();
         sink.flush_remaining().unwrap();
         sink.finalize_to(&final_path).unwrap();
         guard.complete();
