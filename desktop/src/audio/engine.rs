@@ -1232,6 +1232,9 @@ impl AudioEngine {
                     && self.active_load_gen.load(Ordering::Acquire) == generation
             });
             if !gen_ok || !seek_ok {
+                if expected_seek_gen.is_none() {
+                    self.clear_loading_if(generation);
+                }
                 drop(player);
                 drop(active);
                 new_player.stop();
@@ -1288,47 +1291,57 @@ impl AudioEngine {
             return;
         }
         self.cancel_transitions(false);
-        let (src_snapshot, resume_pos, was_paused) = {
-            let Some(src) = lock_unpoisoned(&self.active).clone() else {
-                return;
-            };
-            let paused = lock_unpoisoned(&self.player)
-                .as_ref()
-                .map(|pl| pl.is_paused())
-                .unwrap_or(false);
-            let pos = lock_unpoisoned(&self.position_clock).song_secs;
-            (src, pos, paused)
+        let Some((expected_load_gen, expected_seek_gen, src_snapshot, resume_pos, was_paused)) = ({
+            // Strict global lock order: `active` -> `player`.
+            let active_guard = lock_unpoisoned(&self.active);
+            let player_guard = lock_unpoisoned(&self.player);
+            let lgen = self.load_gen.load(Ordering::Acquire);
+            let active_lgen = self.active_load_gen.load(Ordering::Acquire);
+            if lgen == 0 || active_lgen != lgen || self.loading_gen.load(Ordering::Acquire) != 0 {
+                None
+            } else {
+                let sgen = self.seek_gen.load(Ordering::Acquire);
+                let paused = player_guard.as_ref().is_some_and(|pl| pl.is_paused());
+                let pos = lock_unpoisoned(&self.position_clock).song_secs;
+                active_guard.clone().map(|src| (lgen, sgen, src, pos, paused))
+            }
+        }) else {
+            return;
         };
 
         if let Some(ref path) = src_snapshot.cached_path {
             if let Ok((new_player, _, applied_seek, mgen)) =
                 self.build_player_from_file_at_offset(path, was_paused, resume_pos)
             {
-                self.suppress_ended();
-                if let Some(ref mut act) = *lock_unpoisoned(&self.active) {
-                    act.base_offset_secs = applied_seek;
-                }
-                lock_unpoisoned(&self.position_clock).reset(applied_seek);
-                let mut guard = lock_unpoisoned(&self.player);
-                if let Some(old) = guard.take() {
-                    old.stop();
-                }
-                *guard = Some(new_player);
-                self.player_mixer_gen.store(mgen, Ordering::Release);
+                let mut updated = src_snapshot.clone();
+                updated.base_offset_secs = applied_seek;
+                updated.part_path = None;
+                updated.live = None;
+                updated.download_cancel = None;
+                updated.download_abort = None;
+                // Route through `commit_player` so `load_gen` / `seek_gen` / `active_load_gen`
+                // are re-verified under `active -> player` and `old.stop()` runs outside locks.
+                let _ = self.commit_player(
+                    expected_load_gen,
+                    Some(expected_seek_gen),
+                    new_player,
+                    updated,
+                    applied_seek,
+                    mgen,
+                );
                 return;
             }
         }
 
-        // Uncached live-streaming track: spawn async recovery stream from `resume_pos`.
+        // Uncached live-streaming track: atomically advance `load_gen`, `active_load_gen`,
+        // and `loading_gen` under `active -> player` and stop the old player outside locks.
         let Some(client) = src_snapshot.client.clone() else {
             return;
         };
-        let generation = self.bump_load_gen();
-        self.loading_gen.store(generation, Ordering::Release);
-        self.abort_active_live();
-        if let Some(old) = lock_unpoisoned(&self.player).take() {
-            old.stop();
-        }
+        let Some(generation) = self.try_claim_seek_load_gen(expected_seek_gen, expected_load_gen)
+        else {
+            return;
+        };
         let eng = self.clone();
         self.rt.spawn(async move {
             eng.stream_from_offset_pipeline(
@@ -1680,6 +1693,7 @@ impl AudioEngine {
                     if let Ok((p, _, _, _)) = res {
                         p.stop();
                     }
+                    engine.clear_loading_if(generation);
                     return;
                 }
                 match res {
@@ -1743,6 +1757,7 @@ impl AudioEngine {
             // so an obsolete request never enters the streaming pipeline and clobbers a
             // newer request's live registry entry.
             if engine.load_gen.load(Ordering::Acquire) != generation {
+                engine.clear_loading_if(generation);
                 return;
             }
 
@@ -1855,16 +1870,19 @@ impl AudioEngine {
             return;
         }
         let sgen = self.seek_gen.fetch_add(1, Ordering::AcqRel) + 1;
-        {
+        let prev_clock = {
             let _active_guard = lock_unpoisoned(&self.active);
             if !self.seek_still_valid(sgen, expected_load_gen) {
                 return;
             }
             self.suppress_ended();
             *lock_unpoisoned(&self.pending_seek) = Some((sgen, Instant::now()));
-            lock_unpoisoned(&self.position_clock).reset(clamped);
+            let mut clock = lock_unpoisoned(&self.position_clock);
+            let prev = *clock;
+            clock.reset(clamped);
             self.ended_notified.store(false, Ordering::Relaxed);
-        }
+            prev
+        };
         self.wake_watcher();
 
         let engine = self.clone();
@@ -1904,32 +1922,55 @@ impl AudioEngine {
                     return;
                 }
 
-                if let Ok((new_player, _dur, applied_seek, used_mgen)) = built {
-                    let committed = engine.commit_player(
-                        expected_load_gen,
-                        Some(sgen),
-                        new_player,
-                        ActiveSource {
-                            track_id: src.track_id,
-                            cached_path: Some(path),
-                            part_path: None,
-                            duration_secs: src.duration_secs,
-                            base_offset_secs: applied_seek,
-                            prefer_hq: src.prefer_hq,
-                            cache_limit_mb: src.cache_limit_mb,
-                            client: Some(client),
-                            live: None,
-                            download_cancel: None,
-                            download_abort: None,
-                        },
-                        applied_seek,
-                        used_mgen,
-                    );
-                    engine.clear_pending_seek(sgen);
-                    if committed && !engine.window_hidden.load(Ordering::Acquire) {
-                        (engine.repaint_notify)();
+                match built {
+                    Ok((new_player, _dur, applied_seek, used_mgen)) => {
+                        let committed = engine.commit_player(
+                            expected_load_gen,
+                            Some(sgen),
+                            new_player,
+                            ActiveSource {
+                                track_id: src.track_id,
+                                cached_path: Some(path),
+                                part_path: None,
+                                duration_secs: src.duration_secs,
+                                base_offset_secs: applied_seek,
+                                prefer_hq: src.prefer_hq,
+                                cache_limit_mb: src.cache_limit_mb,
+                                client: Some(client),
+                                live: None,
+                                download_cancel: None,
+                                download_abort: None,
+                            },
+                            applied_seek,
+                            used_mgen,
+                        );
+                        engine.clear_pending_seek(sgen);
+                        if committed && !engine.window_hidden.load(Ordering::Acquire) {
+                            (engine.repaint_notify)();
+                        }
+                        return;
                     }
-                    return;
+                    Err(err) => {
+                        if !should_evict_cached_file(&err) {
+                            // Transient OS/runtime error (e.g., AV lock or thread spawn failure):
+                            // keep the cached file and active local player intact and restore the
+                            // pre-seek position clock instead of tearing down into Path B.
+                            {
+                                let _active_guard = lock_unpoisoned(&engine.active);
+                                if engine.seek_still_valid(sgen, expected_load_gen) {
+                                    *lock_unpoisoned(&engine.position_clock) = prev_clock;
+                                }
+                            }
+                            engine.clear_pending_seek(sgen);
+                            if !engine.window_hidden.load(Ordering::Acquire) {
+                                (engine.repaint_notify)();
+                            }
+                            return;
+                        }
+                        let _ = tokio::fs::remove_file(&path).await;
+                        let _ =
+                            tokio::fs::remove_file(engine.cache.quality_path(src.track_id)).await;
+                    }
                 }
             }
 
@@ -1981,7 +2022,11 @@ impl AudioEngine {
                 expected_load_gen,
                 &self.loading_gen,
             )?;
-            self.active_load_gen.store(0, Ordering::Release);
+            // Preserve retained `ActiveSource` ownership on `next_gen` so if the replacement
+            // stream fails before committing a player, clearing `loading_gen` restores seek
+            // retry eligibility once connectivity recovers (while `play_track`/`stop` still
+            // reset `active_load_gen = 0` via `teardown_active_player_and_fx`).
+            self.active_load_gen.store(next_gen, Ordering::Release);
             self.load_gen_notify.notify_waiters();
             let old_player = player_guard.take();
             let (old_cancel, old_abort, old_live) = match active_guard.as_mut() {
@@ -2057,6 +2102,7 @@ impl AudioEngine {
         };
 
         let dl_client = client.clone();
+        let dl_cache = self.cache.clone();
         let dl_final = final_path.clone();
         let dl_part = part_path.clone();
         let dl_task = tokio::spawn(async move {
@@ -2072,7 +2118,9 @@ impl AudioEngine {
             match res {
                 Ok(outcome) => {
                     let complete = outcome.is_complete_from_zero;
+                    let quality = outcome.quality;
                     let final_for_fin = dl_final.clone();
+                    let cache_for_fin = dl_cache.clone();
                     let fin_res = tokio::task::spawn_blocking(move || {
                         finalize_stream_download(
                             dl_sink.as_ref(),
@@ -2080,7 +2128,7 @@ impl AudioEngine {
                             complete,
                             &final_for_fin,
                             None,
-                            None,
+                            Some((&cache_for_fin, track_id, quality)),
                         )
                     })
                     .await
@@ -2286,13 +2334,11 @@ impl AudioEngine {
         match dl_task.await {
             Ok(Ok(outcome)) => {
                 if self.load_gen.load(Ordering::Acquire) != generation {
+                    self.clear_loading_if(generation);
                     self.remove_part_file_with_retry(part_path);
                     return;
                 }
                 active_quality = outcome.quality;
-                if outcome.is_complete_from_zero {
-                    self.cache.write_quality(track_id, outcome.quality);
-                }
 
                 if stream_started {
                     let resolved_dur = outcome
@@ -2354,6 +2400,7 @@ impl AudioEngine {
                             p.stop();
                             drop(p);
                         }
+                        self.clear_loading_if(generation);
                         if !outcome.is_complete_from_zero {
                             self.remove_part_file_with_retry(part_path);
                         }
@@ -3423,9 +3470,9 @@ impl AudioEngine {
                 .or_else(|| engine.cache.resolve_valid_cached(prep.hint.track_id));
             let live_opt = prep.source.live.clone();
             let from_cache = cached.is_some();
-            let used_growing_reader = cached.is_none() && live_opt.is_some();
+            let prep_in_start_secs = prep.plan.in_start_secs;
             let in_start_secs = if cached.is_some() {
-                prep.plan.in_start_secs
+                prep_in_start_secs
             } else {
                 0.0
             };
@@ -3437,10 +3484,11 @@ impl AudioEngine {
             };
             let nudge_for_build = crossfade_nudge.clone();
             let eng_build = engine.clone();
+            let pref_track_id = prep.hint.track_id;
 
             let built = tokio::task::spawn_blocking(move || {
                 if let Some(ref path) = cached {
-                    eng_build
+                    let (p, d, a, used_mgen) = eng_build
                         .build_player_from_file_with_params(
                             path,
                             false,
@@ -3448,33 +3496,56 @@ impl AudioEngine {
                             0.0,
                             nudge_for_build,
                         )
-                        .map_err(CachedOpenError::into_message)
+                        .map_err(CachedOpenError::into_message)?;
+                    Ok((p, d, a, used_mgen, false))
                 } else if let Some(live) = live_opt {
-                    let mut head = [0u8; 64];
-                    let n = File::open(&live.part_path)
-                        .and_then(|mut f| f.read(&mut head))
-                        .map_err(|e| format!("Open prefetch stream failed: {e}"))?;
-                    let opus = is_ogg_opus(&head[..n]);
                     let total = live.total();
-                    let reader = GrowingReader::open(live)
-                        .map_err(|e| format!("Prefetch GrowingReader failed: {e}"))?;
-                    let (mixer, output_sr, used_mgen) = eng_build.checkout_mixer();
-                    let (p, d, a) = create_player_from_reader(
-                        reader,
-                        total,
-                        false,
-                        opus,
-                        &mixer,
-                        output_sr,
-                        0.0,
-                        nudge_for_build,
-                        0.0,
-                        eng_build.eq_params.clone(),
-                        eng_build.time_pitch.clone(),
-                        eng_build.fx.clone(),
-                        false,
-                    )?;
-                    Ok((p, d, a, used_mgen))
+                    let open_live = (|| -> std::io::Result<(bool, GrowingReader)> {
+                        let mut head = [0u8; 64];
+                        let n = File::open(&live.part_path).and_then(|mut f| f.read(&mut head))?;
+                        let reader = GrowingReader::open(live)?;
+                        Ok((is_ogg_opus(&head[..n]), reader))
+                    })();
+                    match open_live {
+                        Ok((opus, reader)) => {
+                            let (mixer, output_sr, used_mgen) = eng_build.checkout_mixer();
+                            let (p, d, a) = create_player_from_reader(
+                                reader,
+                                total,
+                                false,
+                                opus,
+                                &mixer,
+                                output_sr,
+                                0.0,
+                                nudge_for_build,
+                                0.0,
+                                eng_build.eq_params.clone(),
+                                eng_build.time_pitch.clone(),
+                                eng_build.fx.clone(),
+                                false,
+                            )?;
+                            Ok((p, d, a, used_mgen, true))
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            // `finalize_stream_download` may have just renamed `part_path`
+                            // into `final_path` before `live_guard.complete()` ran.
+                            let final_path = eng_build
+                                .cache
+                                .resolve_valid_cached(pref_track_id)
+                                .ok_or_else(|| format!("Open prefetch stream failed: {e}"))?;
+                            let (p, d, a, used_mgen) = eng_build
+                                .build_player_from_file_with_params(
+                                    &final_path,
+                                    false,
+                                    prep_in_start_secs,
+                                    0.0,
+                                    nudge_for_build,
+                                )
+                                .map_err(CachedOpenError::into_message)?;
+                            Ok((p, d, a, used_mgen, false))
+                        }
+                        Err(e) => Err(format!("Open prefetch stream failed: {e}")),
+                    }
                 } else {
                     Err("No cached or streaming prefetch source".to_string())
                 }
@@ -3483,7 +3554,8 @@ impl AudioEngine {
             .map_err(|e| format!("Crossfade player join failed: {e}"))
             .and_then(|r| r);
 
-            let Ok((new_player, decoded_dur, applied_seek, used_mgen)) = built else {
+            let Ok((new_player, decoded_dur, applied_seek, used_mgen, used_growing_reader)) = built
+            else {
                 engine.clear_promoting_if_matches(&promote_cancel);
                 engine.discard_active_source(prep.source);
                 return;
@@ -3803,7 +3875,9 @@ impl AudioEngine {
             ev
         };
         let _ = self.event_tx.send(ev);
-        (self.repaint_notify)();
+        if !self.window_hidden.load(Ordering::Acquire) {
+            (self.repaint_notify)();
+        }
     }
 
     /// Returns `true` while audio playback, stream loading, crossfade, or Cast streaming is active.
@@ -4531,6 +4605,7 @@ mod tests {
 
             let live_wait = live.clone();
             let final_check = final_path.clone();
+            let cache_wait = cache.clone();
             let waiter = tokio::spawn(async move {
                 while live_wait.is_running() {
                     let notified = live_wait.notified();
@@ -4545,6 +4620,11 @@ mod tests {
                 assert!(
                     final_check.exists(),
                     "final cached file must already be committed before live_guard.complete()"
+                );
+                assert_eq!(
+                    cache_wait.read_quality(track_id),
+                    StreamQuality::Hq256,
+                    ".q quality sidecar must already be committed before live_guard.complete()"
                 );
             });
 
@@ -4625,6 +4705,54 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn seek_path_b_failure_restores_retry_eligibility_when_active_load_gen_tracks_next_gen() {
+        let seek_gen = AtomicU64::new(5);
+        let load_gen = AtomicU64::new(7);
+        let active_load_gen = AtomicU64::new(7);
+        let loading_gen = AtomicU64::new(0);
+
+        // 1. Path B claims generation 8 and transfers retained `ActiveSource` ownership to 8.
+        let claimed =
+            try_advance_seek_load_gen(&seek_gen, 5, &load_gen, &active_load_gen, 7, &loading_gen);
+        assert_eq!(claimed, Some(8));
+        active_load_gen.store(8, Ordering::Release);
+
+        // 2. While the replacement stream is in flight (`loading_gen == 8`), new seeks are blocked.
+        assert!(!is_seek_still_valid(
+            5,
+            5,
+            load_gen.load(Ordering::Acquire),
+            active_load_gen.load(Ordering::Acquire),
+            8,
+            loading_gen.load(Ordering::Acquire),
+        ));
+
+        // 3. Replacement stream fails before `commit_player` and clears `loading_gen` back to 0:
+        //    because `active_load_gen == 8 == load_gen`, the retained track can retry seeking.
+        let _ = loading_gen.compare_exchange(8, 0, Ordering::Release, Ordering::Relaxed);
+        assert!(is_seek_still_valid(
+            5,
+            5,
+            load_gen.load(Ordering::Acquire),
+            active_load_gen.load(Ordering::Acquire),
+            8,
+            loading_gen.load(Ordering::Acquire),
+        ));
+        let retry =
+            try_advance_seek_load_gen(&seek_gen, 5, &load_gen, &active_load_gen, 8, &loading_gen);
+        assert_eq!(retry, Some(9));
+
+        // 4. Conversely, if `stop()`/`play_track()` tears down the track (`active_load_gen = 0`),
+        //    seek eligibility MUST remain blocked.
+        active_load_gen.store(0, Ordering::Release);
+        loading_gen.store(0, Ordering::Release);
+        assert_eq!(
+            try_advance_seek_load_gen(&seek_gen, 5, &load_gen, &active_load_gen, 9, &loading_gen),
+            None
+        );
     }
 
     #[test]

@@ -1267,9 +1267,7 @@ impl AppConfig {
     fn load_rejected_fallback(path: &Path, mode: StorageMode, backup_bad: bool) -> Self {
         if backup_bad {
             let bad = path.with_extension("json.bad");
-            if !bad.exists() {
-                let _ = copy_private_file_opts(path, &bad, false);
-            }
+            let _ = copy_rejected_backup_once(path, &bad);
         }
         let mut fallback = Self::hydrate(Self::default(), path, mode);
         fallback.read_only_rejected_path = Some(path.to_path_buf());
@@ -1308,6 +1306,12 @@ impl AppConfig {
     /// defaults/window-geometry saves never overwrite the destination and block future retries).
     pub fn lock_read_only(&mut self, path: PathBuf) {
         self.read_only_rejected_path = Some(path);
+    }
+
+    /// Returns `true` when `path` is locked read-only for this session (load rejection or
+    /// failed startup migration) so callers avoid deleting backups or OS keyring entries.
+    pub fn is_read_only_for(&self, path: &Path) -> bool {
+        self.read_only_rejected_path.as_deref() == Some(path)
     }
 
     /// Returns `true` if any cached persisted credential envelope uses Linux Secret Service
@@ -1639,6 +1643,43 @@ pub(crate) fn write_atomic_private_opts(
             return Err("Failed to commit file".to_string());
         }
         let _ = fs::remove_file(&tmp);
+    }
+    Ok(())
+}
+
+const MAX_REJECTED_BACKUP_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Atomically creates a one-time `.json.bad` recovery backup (`create_new(true)` so an
+/// existing backup is never clobbered and dangling symlinks are never followed), enforcing
+/// `0o600` permissions on Unix and skipping unbounded copies above `MAX_REJECTED_BACKUP_BYTES`.
+fn copy_rejected_backup_once(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let meta = fs::metadata(src)?;
+    if meta.len() > MAX_REJECTED_BACKUP_BYTES {
+        return Ok(());
+    }
+    let reader = fs::File::open(src)?;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut writer = match opts.open(dst) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = writer.set_permissions(fs::Permissions::from_mode(0o600));
+    }
+    let mut limited = reader.take(MAX_REJECTED_BACKUP_BYTES);
+    if let Err(err) = std::io::copy(&mut limited, &mut writer) {
+        drop(writer);
+        let _ = fs::remove_file(dst);
+        return Err(err);
     }
     Ok(())
 }
@@ -2790,6 +2831,8 @@ mod tests {
 
         fs::write(&cfg_path, "{broken json v1").unwrap();
         let mut loaded = AppConfig::load_from(&cfg_path);
+        assert!(loaded.is_read_only_for(&cfg_path));
+        assert!(!loaded.is_read_only_for(&dir.join("other.json")));
         assert_eq!(fs::read_to_string(&bad_path).unwrap(), "{broken json v1");
 
         // Later autosave MUST refuse to overwrite the corrupt original with defaults.
@@ -2800,10 +2843,62 @@ mod tests {
         // A second failed load MUST NOT clobber the first preserved `.json.bad` backup.
         fs::write(&cfg_path, "{broken json v2").unwrap();
         let mut loaded2 = AppConfig::load_from(&cfg_path);
+        assert!(loaded2.is_read_only_for(&cfg_path));
         assert_eq!(fs::read_to_string(&bad_path).unwrap(), "{broken json v1");
         loaded2.volume = 0.33;
         assert!(loaded2.save_to(&cfg_path).is_err());
         assert_eq!(fs::read_to_string(&cfg_path).unwrap(), "{broken json v2");
+
+        #[cfg(unix)]
+        {
+            // A dangling symlink at `config.json.bad` MUST NOT be followed by `create_new(true)`.
+            let symlink_dir = std::env::temp_dir().join(format!(
+                "motly_corrupt_symlink_{}_{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&symlink_dir).unwrap();
+            let sym_cfg = symlink_dir.join("config.json");
+            let sym_bad = sym_cfg.with_extension("json.bad");
+            let dangling_target = symlink_dir.join("outside_target.txt");
+            fs::write(&sym_cfg, "{broken symlink test").unwrap();
+            std::os::unix::fs::symlink(&dangling_target, &sym_bad).unwrap();
+
+            let loaded_sym = AppConfig::load_from(&sym_cfg);
+            assert!(loaded_sym.is_read_only_for(&sym_cfg));
+            assert!(
+                !dangling_target.exists(),
+                "atomic create_new(true) must never follow a dangling .json.bad symlink"
+            );
+            let _ = fs::remove_dir_all(&symlink_dir);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejected_backup_skips_files_exceeding_4mib_cap_and_locks_read_only() {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "motly_huge_cfg_cap_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let bad_path = cfg_path.with_extension("json.bad");
+
+        let huge_bytes = vec![b'x'; (MAX_REJECTED_BACKUP_BYTES as usize) + 1024];
+        fs::write(&cfg_path, &huge_bytes).unwrap();
+
+        let mut loaded = AppConfig::load_from(&cfg_path);
+        assert!(loaded.is_read_only_for(&cfg_path));
+        assert!(
+            !bad_path.exists(),
+            "files larger than the 4 MiB safety cap must skip synchronous .json.bad copy"
+        );
+        loaded.volume = 0.1;
+        assert!(loaded.save_to(&cfg_path).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }
