@@ -129,6 +129,7 @@ pub struct LiveDownload {
     written: AtomicU64,
     total: AtomicU64,
     state: AtomicU8,
+    reset_epoch: AtomicU64,
     start_offset_ms: AtomicU64,
     resolved_duration_ms: AtomicU64,
     complete_from_zero: AtomicBool,
@@ -147,8 +148,16 @@ impl LiveDownload {
         self.total.load(Ordering::Acquire)
     }
 
+    pub fn reset_epoch(&self) -> u64 {
+        self.reset_epoch.load(Ordering::Acquire)
+    }
+
     pub fn start_offset_secs(&self) -> f64 {
         self.start_offset_ms.load(Ordering::Acquire) as f64 / 1000.0
+    }
+
+    pub fn complete_from_zero(&self) -> bool {
+        self.complete_from_zero.load(Ordering::Acquire)
     }
 
     pub fn set_resolved_duration(&self, secs: f64) {
@@ -202,6 +211,10 @@ impl LiveDownload {
         self.state.load(Ordering::Acquire) == STATE_ABORTED
     }
 
+    pub fn is_failed(&self) -> bool {
+        self.state.load(Ordering::Acquire) == STATE_FAILED
+    }
+
     /// Aborts the download immediately so any waiting `GrowingReader` wakes up in 0 ms.
     pub fn abort(&self) {
         self.state.store(STATE_ABORTED, Ordering::Release);
@@ -217,8 +230,17 @@ impl LiveDownload {
         self.wake();
     }
 
-    pub fn reset(&self) {
+    pub fn begin_reset(&self) {
+        self.reset_epoch.fetch_add(1, Ordering::AcqRel);
         self.written.store(0, Ordering::Release);
+        self.total.store(0, Ordering::Release);
+        self.start_offset_ms.store(0, Ordering::Release);
+        self.complete_from_zero.store(true, Ordering::Release);
+        self.wake();
+    }
+
+    pub fn finish_reset(&self) {
+        self.reset_epoch.fetch_add(1, Ordering::AcqRel);
         self.wake();
     }
 
@@ -287,12 +309,22 @@ pub fn get_live(track_id: u64) -> Option<Arc<LiveDownload>> {
         .cloned()
 }
 
+fn active_live_part_paths() -> Vec<PathBuf> {
+    live_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .map(|live| live.part_path.clone())
+        .collect()
+}
+
 pub fn register_live(track_id: u64, part_path: PathBuf) -> LiveGuard {
     let live = Arc::new(LiveDownload {
         part_path,
         written: AtomicU64::new(0),
         total: AtomicU64::new(0),
         state: AtomicU8::new(STATE_RUNNING),
+        reset_epoch: AtomicU64::new(0),
         start_offset_ms: AtomicU64::new(0),
         resolved_duration_ms: AtomicU64::new(0),
         complete_from_zero: AtomicBool::new(true),
@@ -317,18 +349,61 @@ pub struct GrowingReader {
     file: File,
     pos: u64,
     file_pos: u64,
+    epoch: u64,
     live: Arc<LiveDownload>,
 }
 
 impl GrowingReader {
+    #[cfg(test)]
     pub fn open(live: Arc<LiveDownload>) -> io::Result<Self> {
+        let epoch = live.reset_epoch();
         let file = File::open(&live.part_path)?;
+        if live.reset_epoch() != epoch {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "stream reset"));
+        }
         Ok(Self {
             file,
             pos: 0,
             file_pos: 0,
+            epoch,
             live,
         })
+    }
+
+    /// Opens `live.part_path` once, sniffs up to 64 header bytes, rewinds to offset 0, and
+    /// verifies `reset_epoch` remained unchanged across open+read so header sniffing and
+    /// subsequent decoding are guaranteed to belong to the exact same stream candidate and FD.
+    pub fn open_with_head(live: Arc<LiveDownload>) -> io::Result<(Self, [u8; 64], usize)> {
+        let epoch = live.reset_epoch();
+        let mut file = File::open(&live.part_path)?;
+        let mut head = [0u8; 64];
+        let n = file.read(&mut head)?;
+        file.seek(SeekFrom::Start(0))?;
+        if live.reset_epoch() != epoch {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "stream reset"));
+        }
+        Ok((
+            Self {
+                file,
+                pos: 0,
+                file_pos: 0,
+                epoch,
+                live,
+            },
+            head,
+            n,
+        ))
+    }
+
+    pub fn reset_epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    fn check_not_reset(&self) -> io::Result<()> {
+        if self.live.reset_epoch() != self.epoch {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "stream reset"));
+        }
+        Ok(())
     }
 
     fn wait_for(&self, want: u64) -> io::Result<u64> {
@@ -339,6 +414,7 @@ impl GrowingReader {
             if state == STATE_ABORTED {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "stream aborted"));
             }
+            self.check_not_reset()?;
             if have >= want {
                 return Ok(have);
             }
@@ -378,6 +454,7 @@ impl Read for GrowingReader {
             self.file_pos = self.pos;
         }
         let n = self.file.read(&mut buf[..max_read])?;
+        self.check_not_reset()?;
         self.pos += n as u64;
         self.file_pos = self.pos;
         Ok(n)
@@ -389,6 +466,7 @@ impl Seek for GrowingReader {
         if self.live.is_aborted() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "stream aborted"));
         }
+        self.check_not_reset()?;
         let target = match to {
             SeekFrom::Start(p) => p as i64,
             SeekFrom::Current(delta) => self.pos as i64 + delta,
@@ -585,6 +663,10 @@ impl StreamSink for DiskStreamSink {
             return;
         }
         let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        // Invalidate existing readers BEFORE truncating `part_path`, then bump `reset_epoch`
+        // again after reopening so any concurrent `GrowingReader::open` spanning `File::create`
+        // fails fast with `Interrupted` instead of reading spliced bytes from two candidates.
+        self.live.begin_reset();
         match File::create(&self.part_path) {
             Ok(file) => {
                 *guard = Some((BufWriter::with_capacity(WRITE_BUF_CAPACITY, file), 0));
@@ -595,7 +677,7 @@ impl StreamSink for DiskStreamSink {
         }
         self.written_bytes.store(0, Ordering::Release);
         self.sniff.lock().unwrap_or_else(|e| e.into_inner()).1 = 0;
-        self.live.reset();
+        self.live.finish_reset();
     }
 
     fn on_chunk(&self, bytes: &[u8]) -> Result<(), String> {
@@ -869,9 +951,22 @@ impl AudioCache {
         (total_bytes, count)
     }
 
-    /// Removes all cached audio files except an optional currently playing track.
-    pub fn clear(&self, protected_track_id: Option<u64>) -> Result<usize, String> {
+    /// Removes cached audio and stale temp files while preserving `protected_track_id`,
+    /// `protected_parts` (e.g., active/fading ranged seek `.part` files), and any `.part`
+    /// currently registered in the live download registry.
+    pub fn clear(
+        &self,
+        protected_track_id: Option<u64>,
+        protected_parts: &[PathBuf],
+    ) -> Result<usize, String> {
         let protected_name = protected_track_id.map(track_filename);
+        let live_parts = active_live_part_paths();
+        let is_protected_part = |path: &Path, fname: &std::ffi::OsStr| {
+            protected_parts
+                .iter()
+                .chain(live_parts.iter())
+                .any(|p| p == path || p.file_name() == Some(fname))
+        };
         let entries =
             fs::read_dir(&self.dir).map_err(|e| format!("Failed to read cache directory: {e}"))?;
         let mut removed = 0usize;
@@ -885,6 +980,9 @@ impl AudioCache {
             let is_audio = is_audio_file_name(&fname);
             let is_tmp = !is_audio && is_temp_file(&path);
             if !is_audio && !is_tmp {
+                continue;
+            }
+            if is_tmp && is_protected_part(&path, &fname) {
                 continue;
             }
             let Ok(meta) = entry.metadata() else {
@@ -1121,6 +1219,98 @@ mod tests {
         assert_eq!(read_back, blob);
         assert_eq!(fs::read(&final_path).unwrap(), blob);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn on_reset_aborts_stale_growing_reader_without_splicing_new_candidate_bytes() {
+        let _guard = WAITING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("reset_epoch");
+        let part = dir.join("track_901_g1.part");
+        let guard = register_live(901, part.clone());
+        let sink = DiskStreamSink::create(part, guard.live.clone()).unwrap();
+
+        sink.on_stream_origin(0.0, true);
+        assert!(guard.live.complete_from_zero());
+        sink.on_chunk(b"OggS_candidate_A_payload_123456").unwrap();
+        sink.flush_remaining().unwrap();
+
+        let mut stale_reader = GrowingReader::open(guard.live.clone()).unwrap();
+        let mut head = [0u8; 4];
+        stale_reader.read_exact(&mut head).unwrap();
+        assert_eq!(&head, b"OggS");
+
+        // Candidate A fails and candidate B calls `on_reset()` + writes MP3 bytes.
+        let epoch_before = guard.live.reset_epoch();
+        sink.on_stream_origin(45.0, false);
+        assert!(!guard.live.complete_from_zero());
+        sink.on_reset();
+        assert!(guard.live.reset_epoch() > epoch_before);
+        assert!(
+            guard.live.complete_from_zero(),
+            "begin_reset must restore default complete_from_zero=true before next candidate"
+        );
+        sink.on_stream_origin(45.0, false);
+        assert!(!guard.live.complete_from_zero());
+        sink.on_chunk(b"ID3_candidate_B_mp3_data").unwrap();
+        sink.flush_remaining().unwrap();
+
+        // Stale reader from candidate A MUST fail with Interrupted rather than reading MP3 bytes.
+        let mut buf = [0u8; 16];
+        let read_err = stale_reader.read(&mut buf).unwrap_err();
+        assert_eq!(read_err.kind(), io::ErrorKind::Interrupted);
+        let seek_err = stale_reader.seek(SeekFrom::Start(0)).unwrap_err();
+        assert_eq!(seek_err.kind(), io::ErrorKind::Interrupted);
+
+        // Fresh reader opened via single-FD `open_with_head` reads candidate B cleanly.
+        let (mut fresh_reader, sniffed, sniff_len) =
+            GrowingReader::open_with_head(guard.live.clone()).unwrap();
+        assert_eq!(fresh_reader.reset_epoch(), guard.live.reset_epoch());
+        assert_eq!(&sniffed[..4.min(sniff_len)], b"ID3_");
+        guard.complete();
+        let mut b_bytes = Vec::new();
+        fresh_reader.read_to_end(&mut b_bytes).unwrap();
+        assert_eq!(b_bytes, b"ID3_candidate_B_mp3_data");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_preserving_keeps_active_live_and_protected_part_files_but_prunes_stale_tmp() {
+        let dir = temp_dir("clear_preserve");
+        let cache = AudioCache::new(dir.clone());
+
+        let keep_audio = cache.track_path(10);
+        let prune_audio = cache.track_path(20);
+        let active_seek_part = cache.seek_part_path(10, 3);
+        let live_dl_part = cache.part_path(30, 1);
+        let stale_part = cache.part_path(99, 1);
+
+        fs::write(&keep_audio, b"keep-audio").unwrap();
+        fs::write(&prune_audio, b"prune-audio").unwrap();
+        fs::write(&active_seek_part, b"active-seek").unwrap();
+        fs::write(&live_dl_part, b"live-download").unwrap();
+        fs::write(&stale_part, b"stale-part").unwrap();
+
+        let _live_guard = register_live(30, live_dl_part.clone());
+        let removed = cache
+            .clear(Some(10), std::slice::from_ref(&active_seek_part))
+            .unwrap();
+
+        assert_eq!(removed, 1);
+        assert!(keep_audio.exists(), "protected track audio must stay");
+        assert!(!prune_audio.exists(), "unprotected track audio must be pruned");
+        assert!(
+            active_seek_part.exists(),
+            "protected active/fading .part must stay"
+        );
+        assert!(
+            live_dl_part.exists(),
+            "in-flight live_registry .part must stay"
+        );
+        assert!(!stale_part.exists(), "orphaned stale .part must be pruned");
+
+        drop(_live_guard);
         let _ = fs::remove_dir_all(&dir);
     }
 }
