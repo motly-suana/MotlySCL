@@ -56,28 +56,42 @@ impl Default for AaBiquadCoefs {
     }
 }
 
+/// Direct Form I biquad state: stores pure input/output samples (`x1, x2, y1, y2`)
+/// independent of filter coefficients, so both live pitch-slider cutoff updates and
+/// primed activation on non-zero signals remain click-free without DF-II state transients.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct AaBiquadState {
-    z1: f64,
-    z2: f64,
+    x1: f64,
+    x2: f64,
+    y1: f64,
+    y2: f64,
 }
 
 impl AaBiquadState {
     #[inline]
+    fn prime(&mut self, x: f64) {
+        self.x1 = x;
+        self.x2 = x;
+        self.y1 = x;
+        self.y2 = x;
+    }
+
+    #[inline]
     fn process(&mut self, x: f64, c: &AaBiquadCoefs) -> f64 {
-        let y = c.b0 * x + self.z1;
-        self.z1 = c.b1 * x - c.a1 * y + self.z2;
-        self.z2 = c.b2 * x - c.a2 * y;
+        let y = c.b0 * x + c.b1 * self.x1 + c.b2 * self.x2 - c.a1 * self.y1 - c.a2 * self.y2;
+        self.x2 = self.x1;
+        self.x1 = x;
+        self.y2 = self.y1;
+        self.y1 = y;
         y
     }
 
     #[inline]
     fn flush_denormals(&mut self) {
-        if self.z1.abs() < AA_DENORMAL_GUARD {
-            self.z1 = 0.0;
-        }
-        if self.z2.abs() < AA_DENORMAL_GUARD {
-            self.z2 = 0.0;
+        for v in [&mut self.x1, &mut self.x2, &mut self.y1, &mut self.y2] {
+            if v.abs() < AA_DENORMAL_GUARD {
+                *v = 0.0;
+            }
         }
     }
 }
@@ -339,6 +353,7 @@ pub struct TimePitchSource<S: Source> {
     aa_state: [[AaBiquadState; 2]; 2],
     aa_extra: Vec<[AaBiquadState; 2]>,
     aa_active: bool,
+    aa_primed: bool,
     aa_last_ratio: f32,
     resamp_ring: VecDeque<f32>,
     resamp_out: VecDeque<f32>,
@@ -405,6 +420,7 @@ impl<S: Source> TimePitchSource<S> {
             aa_state: [[AaBiquadState::default(); 2]; 2],
             aa_extra: Vec::new(),
             aa_active: false,
+            aa_primed: false,
             aa_last_ratio: 0.0,
             resamp_ring: VecDeque::new(),
             resamp_out: VecDeque::new(),
@@ -561,6 +577,7 @@ impl<S: Source> TimePitchSource<S> {
             *ch_st = [AaBiquadState::default(); 2];
         }
         self.aa_active = false;
+        self.aa_primed = false;
         self.aa_last_ratio = 0.0;
     }
 
@@ -587,10 +604,7 @@ impl<S: Source> TimePitchSource<S> {
         }
         if !self.aa_active || (resample_ratio - self.aa_last_ratio).abs() > 0.005 {
             if !self.aa_active {
-                self.aa_state = [[AaBiquadState::default(); 2]; 2];
-                for ch_st in &mut self.aa_extra {
-                    *ch_st = [AaBiquadState::default(); 2];
-                }
+                self.aa_primed = false;
             }
             let sr = f64::from(self.sample_rate.max(8_000));
             let fc = (0.40 * sr / f64::from(resample_ratio)).clamp(0.08 * sr, 0.44 * sr);
@@ -1029,6 +1043,7 @@ impl<S: Source> TimePitchSource<S> {
         }
         let c0 = self.aa_coefs[0];
         let c1 = self.aa_coefs[1];
+        let need_prime = !self.aa_primed;
         for (c, &raw) in self.frame_scratch[..ch].iter().enumerate() {
             let x = f64::from(raw);
             let st = if c < 2 {
@@ -1036,10 +1051,16 @@ impl<S: Source> TimePitchSource<S> {
             } else {
                 &mut self.aa_extra[c - 2]
             };
-            let y = st[1].process(st[0].process(x, &c0), &c1);
+            if need_prime {
+                st[0].prime(x);
+                st[1].prime(x);
+            }
+            let y1 = st[0].process(x, &c0);
+            let y = st[1].process(y1, &c1);
             let filtered = if y.is_finite() { y as f32 } else { 0.0 };
             self.resamp_ring.push_back(filtered);
         }
+        self.aa_primed = true;
         true
     }
 
@@ -1678,5 +1699,40 @@ mod tests {
             pass_db.abs() <= 0.5,
             "4 kHz passband tone at +12 st drifted unexpectedly: {pass_db:+.2} dB"
         );
+    }
+
+    #[test]
+    fn live_pitch_activation_and_step_change_stay_continuous_on_constant_pcm() {
+        let params = Arc::new(TimePitchParams::default());
+        let data = vec![0.5_f32; 4_096 * 2];
+        let mut src = TimePitchSource::new(
+            SamplesBuffer::new(nz!(2), nz!(48000), data),
+            params.clone(),
+        );
+
+        // Start in passthrough (0 st), then jump live to +12 st (2.0x) and then +1 st.
+        // Primed Direct Form I state must preserve constant 0.5 with zero cold-start or
+        // coefficient-change transient.
+        for _ in 0..128 {
+            assert!((src.next().unwrap() - 0.5).abs() < 1e-6);
+        }
+        params.set_speed(2.0);
+        params.set_pitch_semitones(12.0);
+        for k in 0..256 {
+            let s = src.next().unwrap();
+            assert!(
+                (s - 0.5).abs() < 1e-4,
+                "live 0 -> +12 st activation transient at sample {k}: got {s}"
+            );
+        }
+        params.set_speed(1.059_463);
+        params.set_pitch_semitones(1.0);
+        for k in 0..256 {
+            let s = src.next().unwrap();
+            assert!(
+                (s - 0.5).abs() < 1e-4,
+                "live +12 -> +1 st coefficient-change transient at sample {k}: got {s}"
+            );
+        }
     }
 }

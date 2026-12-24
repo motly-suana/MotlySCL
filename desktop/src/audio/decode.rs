@@ -7,7 +7,7 @@ use std::io::{BufReader, Read, Seek};
 use std::num::NonZero;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,6 +28,7 @@ use crate::audio::resampler::SincResamplerSource;
 pub struct ManagedPlayer {
     pub player: Player,
     pub gain: Arc<PlayerGainControl>,
+    underflow_tracker: Option<(Arc<AtomicU64>, u32)>,
 }
 
 impl std::ops::Deref for ManagedPlayer {
@@ -48,6 +49,18 @@ impl ManagedPlayer {
     pub fn resume_with_fade(&self) {
         self.gain.trigger_resume_fade();
         self.player.play();
+    }
+
+    /// Cumulative input-stream seconds of synthetic silence emitted during upstream
+    /// prefetch stalls (zero for cached direct-read streams).
+    #[inline]
+    pub fn underflow_song_secs(&self) -> f64 {
+        match self.underflow_tracker {
+            Some((ref frames, sr)) if sr > 0 => {
+                frames.load(Ordering::Relaxed) as f64 / f64::from(sr)
+            }
+            _ => 0.0,
+        }
     }
 }
 
@@ -711,6 +724,7 @@ fn attach_source_to_player<S>(
     time_pitch: Arc<TimePitchParams>,
     fx_handles: MasterFxHandles,
     start_paused: bool,
+    underflow_tracker: Option<(Arc<AtomicU64>, u32)>,
 ) -> ManagedPlayer
 where
     S: Source<Item = f32> + Send + 'static,
@@ -742,7 +756,11 @@ where
         resampled,
     ));
     mixer.add(queue_rx);
-    ManagedPlayer { player, gain }
+    ManagedPlayer {
+        player,
+        gain,
+        underflow_tracker,
+    }
 }
 
 /// Opens a lightweight standalone decoded `Source` (without EQ/pitch/Mixer) for bounded
@@ -804,7 +822,8 @@ where
         let (safe, dur, applied_seek) = open_opus_source(buffered, seekable, initial_seek_secs)?;
         // Always isolate Ogg Opus decoding off the real-time audio callback thread via the
         // 64 KiB SPSC prefetch ring (keeps packet decoding and upstream I/O strictly off RT).
-        let prefetched = PcmPrefetchSource::new(safe);
+        let prefetched = PcmPrefetchSource::try_new(safe)?;
+        let underflow = Some((prefetched.underflow_counter(), prefetched.sample_rate().get()));
         let player = attach_source_to_player(
             prefetched,
             mixer,
@@ -815,15 +834,18 @@ where
             time_pitch,
             fx_handles,
             start_paused,
+            underflow,
         );
         Ok((player, dur, applied_seek))
     } else {
         let enable_seek = seekable && byte_len > 0;
         let (safe, dur, applied_seek) =
             open_symphonia_source(buffered, byte_len, enable_seek, initial_seek_secs)?;
-        let player = if !seekable {
-            // Live unseekable streams (`GrowingReader`) decouple network waits off the RT thread.
-            let prefetched = PcmPrefetchSource::new(safe);
+        let player = if !enable_seek {
+            // Every effectively-unseekable live stream (`GrowingReader` or unknown-length
+            // stream) decouples decoder/network waits off the real-time audio callback thread.
+            let prefetched = PcmPrefetchSource::try_new(safe)?;
+            let underflow = Some((prefetched.underflow_counter(), prefetched.sample_rate().get()));
             attach_source_to_player(
                 prefetched,
                 mixer,
@@ -834,6 +856,7 @@ where
                 time_pitch,
                 fx_handles,
                 start_paused,
+                underflow,
             )
         } else {
             attach_source_to_player(
@@ -846,6 +869,7 @@ where
                 time_pitch,
                 fx_handles,
                 start_paused,
+                None,
             )
         };
         Ok((player, dur, applied_seek))
@@ -1291,8 +1315,18 @@ mod tests {
         let eq = Arc::new(EqParams::default());
         let tp = Arc::new(TimePitchParams::default());
         let fx = MasterFxHandles::default();
-        let player =
-            attach_source_to_player(safe, &mixer, 48_000, 1.0, None, eq, tp.clone(), fx, false);
+        let player = attach_source_to_player(
+            safe,
+            &mixer,
+            48_000,
+            1.0,
+            None,
+            eq,
+            tp.clone(),
+            fx,
+            false,
+            None,
+        );
 
         // Pull 0.25s at 0 st -> ~440 Hz
         let mut base_left = Vec::with_capacity(12_000);
@@ -1406,8 +1440,9 @@ mod tests {
         let eq = Arc::new(EqParams::default());
         let tp = Arc::new(TimePitchParams::default());
         let fx = MasterFxHandles::default();
-        let player =
-            attach_source_to_player(safe, &mixer, 48_000, 1.0, None, eq, tp, fx, false);
+        let player = attach_source_to_player(
+            safe, &mixer, 48_000, 1.0, None, eq, tp, fx, false, None,
+        );
 
         for frame in 0..600 {
             let l = out_mixer.next().expect("missing left sample");

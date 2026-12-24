@@ -15,7 +15,7 @@
 //!   zero premature EOF cutoffs).
 
 use std::num::NonZero;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -32,6 +32,8 @@ const PAUSED_SLEEP_MS: u64 = 60;
 const PAUSED_IDLE_TICKS: u32 = 32;
 const UNDERFLOW_FADE_MS: f32 = 4.0;
 const RESUME_PREFILL_MS: usize = 20;
+
+const MAX_HOLD_CHANNELS: usize = 8;
 
 struct PrefetchRing {
     slots: Box<[AtomicU32]>,
@@ -64,6 +66,7 @@ impl PrefetchRing {
 /// Real-time-safe SPSC PCM prefetch wrapper for live streams and Ogg Opus sources.
 pub struct PcmPrefetchSource {
     shared: Arc<PrefetchRing>,
+    underflow_frames: Arc<AtomicU64>,
     channels: NonZero<u16>,
     sample_rate: NonZero<u32>,
     total_duration: Option<Duration>,
@@ -75,20 +78,30 @@ pub struct PcmPrefetchSource {
     fade_gain: f32,
     fade_step: f32,
     resume_threshold: usize,
-    last_frame: [f32; 2],
+    last_frame: [f32; MAX_HOLD_CHANNELS],
 }
 
 impl PcmPrefetchSource {
     /// Wraps `source` behind a `64 KiB` lock-free SPSC ring buffer filled by a dedicated
     /// background decoder thread. Must be constructed off the real-time audio thread.
-    pub fn new<S>(source: S) -> Self
+    ///
+    /// Returns an error if the source channel count exceeds the ring capacity or if the
+    /// OS rejects spawning the background producer thread (never truncates into fake EOF).
+    pub fn try_new<S>(source: S) -> Result<Self, String>
     where
         S: Source<Item = f32> + Send + 'static,
     {
-        Self::with_preseed(source, DEFAULT_PRESEED_FRAMES)
+        Self::try_with_preseed(source, DEFAULT_PRESEED_FRAMES)
     }
 
-    fn with_preseed<S>(mut source: S, preseed_frames: usize) -> Self
+    /// Returns a lock-free counter of synthetic underflow frames emitted at `sample_rate()`
+    /// while waiting for a stalled upstream source, so playback position tracking can exclude
+    /// network stall silence without drifting ahead of decoded audio.
+    pub fn underflow_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.underflow_frames)
+    }
+
+    fn try_with_preseed<S>(mut source: S, preseed_frames: usize) -> Result<Self, String>
     where
         S: Source<Item = f32> + Send + 'static,
     {
@@ -96,13 +109,21 @@ impl PcmPrefetchSource {
         let sample_rate = source.sample_rate();
         let total_duration = source.total_duration();
         let ch_count = channels.get().max(1) as usize;
+        if ch_count > RING_CAP {
+            return Err(format!(
+                "Audio stream channel count ({ch_count}) exceeds prefetch ring capacity"
+            ));
+        }
         let sr = sample_rate.get().max(8_000);
 
         let shared = Arc::new(PrefetchRing::new());
 
         // Synchronously pre-seed a small initial burst off-thread so frame 0 plays
         // immediately without triggering a spurious startup underflow fade.
-        let max_preseed = (RING_CAP / 2 / ch_count).max(1) * ch_count;
+        let max_preseed = (RING_CAP / 2 / ch_count)
+            .max(1)
+            .saturating_mul(ch_count)
+            .min(RING_CAP);
         let preseed_target = preseed_frames.saturating_mul(ch_count).min(max_preseed);
         let mut written = 0usize;
         let mut hit_eof = false;
@@ -124,26 +145,28 @@ impl PcmPrefetchSource {
             shared.eof.store(true, Ordering::Release);
         } else {
             let prod_shared = Arc::clone(&shared);
-            let spawn_res = std::thread::Builder::new()
+            std::thread::Builder::new()
                 .name("audio-prefetch".to_string())
                 .spawn(move || {
                     run_producer(source, prod_shared, ch_count, written);
-                });
-            if spawn_res.is_err() {
-                shared.eof.store(true, Ordering::Release);
-            }
+                })
+                .map_err(|e| format!("Failed to spawn audio-prefetch thread: {e}"))?;
         }
 
         let fade_frames = (UNDERFLOW_FADE_MS * 0.001 * sr as f32).round().max(16.0);
         let fade_step = (1.0 / fade_frames).clamp(1e-4, 0.25);
-        let max_thresh = (RING_CAP / 2 / ch_count).max(1) * ch_count;
+        let max_thresh = (RING_CAP / 2 / ch_count)
+            .max(1)
+            .saturating_mul(ch_count)
+            .min(RING_CAP);
         let desired_thresh = (sr as usize * RESUME_PREFILL_MS / 1000)
             .max(1)
             .saturating_mul(ch_count);
-        let resume_threshold = desired_thresh.min(max_thresh).max(ch_count.min(RING_CAP));
+        let resume_threshold = desired_thresh.min(max_thresh).max(ch_count);
 
-        Self {
+        Ok(Self {
             shared,
+            underflow_frames: Arc::new(AtomicU64::new(0)),
             channels,
             sample_rate,
             total_duration,
@@ -155,8 +178,8 @@ impl PcmPrefetchSource {
             fade_gain: 1.0,
             fade_step,
             resume_threshold,
-            last_frame: [0.0; 2],
-        }
+            last_frame: [0.0; MAX_HOLD_CHANNELS],
+        })
     }
 }
 
@@ -234,9 +257,11 @@ where
 impl Drop for PcmPrefetchSource {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
-        // Never block the real-time audio callback thread: try_lock guarantees immediate
-        // visibility if the producer is already sleeping in `wait_timeout`, and if the
-        // producer currently holds the lock it will re-check `stop` before sleeping.
+        // Never block or join on the real-time audio callback thread: `try_lock` guarantees
+        // immediate visibility if the producer is already sleeping in `wait_timeout`, and if
+        // the producer holds the lock it re-checks `stop` before sleeping. Upstream live
+        // streams (`GrowingReader`) are cancelled by `AudioEngine` on stop/skip so any active
+        // `source.next()` unblocks within its bounded 80 ms timeout and frees the ring off-thread.
         let _guard = self.shared.wake_lock.try_lock().ok();
         self.shared.wake_cond.notify_all();
     }
@@ -300,6 +325,9 @@ impl Iterator for PcmPrefetchSource {
                     self.fade_gain = (self.fade_gain - self.fade_step).max(0.0);
                 }
             }
+            if !self.frame_from_ring {
+                self.underflow_frames.fetch_add(1, Ordering::Relaxed);
+            }
         }
 
         let out = if self.frame_from_ring {
@@ -307,7 +335,7 @@ impl Iterator for PcmPrefetchSource {
                 self.shared.slots[self.local_read_idx & RING_MASK].load(Ordering::Relaxed),
             );
             self.local_read_idx = self.local_read_idx.wrapping_add(1);
-            if self.ch_idx < 2 {
+            if self.ch_idx < MAX_HOLD_CHANNELS {
                 self.last_frame[self.ch_idx] = raw;
             }
             if self.fade_gain < 1.0 {
@@ -315,7 +343,7 @@ impl Iterator for PcmPrefetchSource {
             } else {
                 raw
             }
-        } else if self.ch_idx < 2 && self.fade_gain > 0.0 {
+        } else if self.ch_idx < MAX_HOLD_CHANNELS && self.fade_gain > 0.0 {
             self.last_frame[self.ch_idx] * self.fade_gain
         } else {
             0.0
@@ -379,22 +407,52 @@ mod tests {
             data.push(r);
         }
 
-        let mut src = PcmPrefetchSource::new(SamplesBuffer::new(
+        let mut src = PcmPrefetchSource::try_new(SamplesBuffer::new(
             nz!(2),
             nz!(48_000),
             data.clone(),
-        ));
-        // Let the producer fill ahead before draining tightly in the test loop.
-        std::thread::sleep(Duration::from_millis(20));
+        ))
+        .expect("prefetch construction must succeed");
+        let underflow = src.underflow_counter();
 
+        // Synchronize deterministically with producer progress before each burst so CI
+        // scheduling jitter never triggers a spurious underflow in this fidelity test.
         let mut out = Vec::with_capacity(data.len());
-        while let Some(s) = src.next() {
-            out.push(s);
-            // Yield occasionally on slow CI runners so producer keeps up with zero stall.
-            if out.len().is_multiple_of(8_192) {
-                std::thread::sleep(Duration::from_millis(2));
+        let burst = 2_048usize;
+        loop {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let eof = src.shared.eof.load(Ordering::Acquire);
+                let avail = src
+                    .shared
+                    .write_idx
+                    .load(Ordering::Acquire)
+                    .wrapping_sub(src.local_read_idx);
+                if avail >= burst || eof {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "prefetch producer stalled unexpectedly"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+
+            let mut pulled = 0usize;
+            while pulled < burst {
+                match src.next() {
+                    Some(s) => {
+                        out.push(s);
+                        pulled += 1;
+                    }
+                    None => break,
+                }
+            }
+            if pulled < burst {
+                break;
             }
         }
+        assert_eq!(underflow.load(Ordering::Relaxed), 0);
         assert_eq!(out.len(), data.len());
         for (idx, (a, b)) in out.iter().zip(data.iter()).enumerate() {
             assert_eq!(
@@ -465,7 +523,9 @@ mod tests {
             ch_idx: 0,
             release_gate: Arc::clone(&gate),
         };
-        let mut src = PcmPrefetchSource::with_preseed(inner, 32);
+        let mut src = PcmPrefetchSource::try_with_preseed(inner, 32)
+            .expect("prefetch construction must succeed");
+        let underflow = src.underflow_counter();
 
         // Drain past the 64 pre-stall frames into the stall: consumer MUST return immediately
         // (non-blocking) and decay smoothly to silence without swapping L/R polarity.
@@ -485,6 +545,11 @@ mod tests {
             t0.elapsed()
         );
         assert!(saw_silence, "expected smooth fade-out to silence during stall");
+        let stall_frames = underflow.load(Ordering::Relaxed);
+        assert!(
+            stall_frames >= 300,
+            "expected underflow frame counter to track stall duration, got {stall_frames}"
+        );
 
         // Unblock upstream producer and verify clean recovery with exact L=+0.5 / R=-0.5.
         {
@@ -523,7 +588,8 @@ mod tests {
             ch_idx: 0,
             release_gate: Arc::clone(&gate),
         };
-        let src = PcmPrefetchSource::with_preseed(inner, 0);
+        let src = PcmPrefetchSource::try_with_preseed(inner, 0)
+            .expect("prefetch construction must succeed");
         let shared = Arc::clone(&src.shared);
         // Wait briefly for producer to fill ring and enter wait_timeout.
         std::thread::sleep(Duration::from_millis(25));
