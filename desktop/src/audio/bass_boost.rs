@@ -27,10 +27,12 @@
 //!   and portable anti-denormal + `NaN`/`Inf` protection.
 
 use std::f64::consts::{LN_10, PI, SQRT_2};
-use std::sync::atomic::{fence, AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+
+use crate::audio::fx_chain::ParamSeqLock;
 
 pub const BASS_FREQ_MIN_HZ: f32 = 50.0;
 pub const BASS_FREQ_MAX_HZ: f32 = 180.0;
@@ -178,28 +180,26 @@ impl BassBoostConfig {
 /// Uses an even/odd seqlock on `version` so preset switches never expose a torn mix of
 /// old and new fields to the real-time audio callback.
 pub struct BassBoostParams {
-    write_lock: Mutex<()>,
+    seq: ParamSeqLock,
     enabled: AtomicBool,
     intensity_bits: AtomicU32,
     freq_hz_bits: AtomicU32,
     punch_bits: AtomicU32,
     warmth_bits: AtomicU32,
     mono_bass_bits: AtomicU32,
-    version: AtomicU32,
 }
 
 impl Default for BassBoostParams {
     fn default() -> Self {
         let cfg = BassBoostConfig::default();
         Self {
-            write_lock: Mutex::new(()),
+            seq: ParamSeqLock::default(),
             enabled: AtomicBool::new(cfg.enabled),
             intensity_bits: AtomicU32::new(cfg.intensity.to_bits()),
             freq_hz_bits: AtomicU32::new(cfg.freq_hz.to_bits()),
             punch_bits: AtomicU32::new(cfg.punch.to_bits()),
             warmth_bits: AtomicU32::new(cfg.warmth.to_bits()),
             mono_bass_bits: AtomicU32::new(cfg.mono_bass.to_bits()),
-            version: AtomicU32::new(0),
         }
     }
 }
@@ -207,35 +207,29 @@ impl Default for BassBoostParams {
 impl BassBoostParams {
     pub fn set(&self, cfg: &BassBoostConfig) {
         let c = cfg.sanitized();
-        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let ver = self.version.load(Ordering::Relaxed);
-        self.version.store(ver.wrapping_add(1), Ordering::Release);
-        fence(Ordering::Release);
-        self.enabled.store(c.enabled, Ordering::Relaxed);
-        self.intensity_bits
-            .store(c.intensity.to_bits(), Ordering::Relaxed);
-        self.freq_hz_bits
-            .store(c.freq_hz.to_bits(), Ordering::Relaxed);
-        self.punch_bits.store(c.punch.to_bits(), Ordering::Relaxed);
-        self.warmth_bits
-            .store(c.warmth.to_bits(), Ordering::Relaxed);
-        self.mono_bass_bits
-            .store(c.mono_bass.to_bits(), Ordering::Relaxed);
-        self.version.store(ver.wrapping_add(2), Ordering::Release);
+        self.seq.write(|| {
+            self.enabled.store(c.enabled, Ordering::Relaxed);
+            self.intensity_bits
+                .store(c.intensity.to_bits(), Ordering::Relaxed);
+            self.freq_hz_bits
+                .store(c.freq_hz.to_bits(), Ordering::Relaxed);
+            self.punch_bits.store(c.punch.to_bits(), Ordering::Relaxed);
+            self.warmth_bits
+                .store(c.warmth.to_bits(), Ordering::Relaxed);
+            self.mono_bass_bits
+                .store(c.mono_bass.to_bits(), Ordering::Relaxed);
+        });
     }
 
     pub fn set_disabled(&self) {
-        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let ver = self.version.load(Ordering::Relaxed);
-        self.version.store(ver.wrapping_add(1), Ordering::Release);
-        fence(Ordering::Release);
-        self.enabled.store(false, Ordering::Relaxed);
-        self.version.store(ver.wrapping_add(2), Ordering::Release);
+        self.seq.write(|| {
+            self.enabled.store(false, Ordering::Relaxed);
+        });
     }
 
     #[inline]
     pub fn version(&self) -> u32 {
-        self.version.load(Ordering::Acquire)
+        self.seq.version()
     }
 
     #[inline]
@@ -254,44 +248,22 @@ impl BassBoostParams {
     /// Lock-free wait-free bounded seqlock read for the real-time audio callback.
     #[inline]
     fn try_read_snapshot(&self) -> Option<(u32, BassBoostConfig)> {
-        for _ in 0..8 {
-            let v1 = self.version.load(Ordering::Acquire);
-            if v1 & 1 != 0 {
-                std::hint::spin_loop();
-                continue;
-            }
-            let cfg = self.load_fields_relaxed();
-            fence(Ordering::Acquire);
-            let v2 = self.version.load(Ordering::Relaxed);
-            if v1 == v2 {
-                return Some((v1, cfg));
-            }
-            std::hint::spin_loop();
-        }
-        None
+        self.seq.try_read(|| self.load_fields_relaxed())
+    }
+
+    /// Wait-free RT-safe activity check returning `None` if a UI write is in progress.
+    #[inline]
+    pub(crate) fn try_is_active(&self) -> Option<bool> {
+        self.try_read_snapshot()
+            .map(|(_, cfg)| cfg.is_effectively_active())
     }
 
     pub fn is_active(&self) -> bool {
-        if let Some((_, cfg)) = self.try_read_snapshot() {
-            return cfg.is_effectively_active();
-        }
-        if !self.enabled.load(Ordering::Relaxed) {
-            return false;
-        }
-        let intensity = f32::from_bits(self.intensity_bits.load(Ordering::Relaxed));
-        let punch = f32::from_bits(self.punch_bits.load(Ordering::Relaxed));
-        let warmth = f32::from_bits(self.warmth_bits.load(Ordering::Relaxed));
-        let mono_bass = f32::from_bits(self.mono_bass_bits.load(Ordering::Relaxed));
-        intensity > 0.005 || punch > 0.005 || warmth > 0.005 || mono_bass > 0.005
+        self.read_snapshot().1.is_effectively_active()
     }
 
     fn read_snapshot(&self) -> (u32, BassBoostConfig) {
-        loop {
-            if let Some(snap) = self.try_read_snapshot() {
-                return snap;
-            }
-            std::thread::yield_now();
-        }
+        self.seq.read_consistent(|| self.load_fields_relaxed())
     }
 }
 

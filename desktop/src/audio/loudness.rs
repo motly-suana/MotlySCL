@@ -132,7 +132,9 @@ impl LoudnessAgc {
                 (TARGET_RMS / rms).clamp(MIN_GAIN, MAX_GAIN)
             } else if self.fast_rms_sq >= MIN_SIGNAL_RMS_SQ || self.rms_sq >= MIN_SIGNAL_RMS_SQ {
                 // Quiet intro/outro hold gate: freeze current gain immediately via fast RMS
-                // detector so sudden loud->quiet drops never pump noise floor toward MAX_GAIN.
+                // detector so sudden loud->quiet drops never pump noise floor toward MAX_GAIN,
+                // and flush fast_rms_sq before it can decay into subnormals while slow rms_sq lingers.
+                self.flush_denormals();
                 self.gain
             } else {
                 // Silence floor: flush near-zero envelopes before they decay into x86 subnormals,
@@ -413,9 +415,10 @@ mod tests {
         }
         assert!(agc.rms_sq > 0.01 && agc.fast_rms_sq > 0.01);
 
-        // Feed 10 seconds of pure digital silence: envelopes must flush cleanly to 0.0
-        // instead of decaying into IEEE-754 subnormals (< f32::MIN_POSITIVE).
-        for _ in 0..(48_000 * 10) {
+        // Feed 15 seconds of pure digital silence (~50 slow time constants so slow rms_sq
+        // crosses DENORMAL_GUARD=1e-20 around 13.5s): neither envelope may ever enter
+        // IEEE-754 subnormal range (< f32::MIN_POSITIVE) and both must settle at exact 0.0.
+        for _ in 0..(48_000 * 15) {
             let (ol, or) = agc.process_stereo(0.0, 0.0);
             assert_eq!(ol, 0.0);
             assert_eq!(or, 0.0);

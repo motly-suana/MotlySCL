@@ -30,11 +30,12 @@
 
 use std::f32::consts::{FRAC_PI_2, TAU};
 use std::f64::consts::{PI, SQRT_2};
-use std::sync::atomic::{fence, AtomicBool, AtomicU32, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crossbeam_channel::{bounded, Receiver, Sender};
 use serde::{Deserialize, Serialize};
+
+use crate::audio::fx_chain::ParamSeqLock;
 
 const HADAMARD_NORM: f32 = 0.353_553_38; // 1.0 / sqrt(8.0)
 const MAX_FEEDBACK_GAIN: f32 = 0.9992;
@@ -396,7 +397,7 @@ impl SpaceReverbConfig {
 /// real-time audio readers 100% lock-free and wait-free bounded via `try_read_snapshot`)
 /// so preset switches never expose a torn mix of old and new fields.
 pub struct SpaceReverbParams {
-    write_lock: Mutex<()>,
+    seq: ParamSeqLock,
     enabled: AtomicBool,
     freeze: AtomicBool,
     mix_bits: AtomicU32,
@@ -413,14 +414,13 @@ pub struct SpaceReverbParams {
     mod_rate_bits: AtomicU32,
     mod_depth_bits: AtomicU32,
     width_bits: AtomicU32,
-    version: AtomicU32,
 }
 
 impl Default for SpaceReverbParams {
     fn default() -> Self {
         let c = SpaceReverbConfig::default();
         Self {
-            write_lock: Mutex::new(()),
+            seq: ParamSeqLock::default(),
             enabled: AtomicBool::new(c.enabled),
             freeze: AtomicBool::new(c.freeze),
             mix_bits: AtomicU32::new(c.mix.to_bits()),
@@ -437,7 +437,6 @@ impl Default for SpaceReverbParams {
             mod_rate_bits: AtomicU32::new(c.mod_rate_hz.to_bits()),
             mod_depth_bits: AtomicU32::new(c.mod_depth.to_bits()),
             width_bits: AtomicU32::new(c.stereo_width.to_bits()),
-            version: AtomicU32::new(0),
         }
     }
 }
@@ -445,53 +444,47 @@ impl Default for SpaceReverbParams {
 impl SpaceReverbParams {
     pub fn set(&self, cfg: &SpaceReverbConfig) {
         let c = cfg.sanitized();
-        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let ver = self.version.load(Ordering::Relaxed);
-        self.version.store(ver.wrapping_add(1), Ordering::Release);
-        fence(Ordering::Release);
-        self.enabled.store(c.enabled, Ordering::Relaxed);
-        self.freeze.store(c.freeze, Ordering::Relaxed);
-        self.mix_bits.store(c.mix.to_bits(), Ordering::Relaxed);
-        self.decay_bits
-            .store(c.decay_secs.to_bits(), Ordering::Relaxed);
-        self.size_bits.store(c.size.to_bits(), Ordering::Relaxed);
-        self.duck_bits.store(c.duck.to_bits(), Ordering::Relaxed);
-        self.pre_delay_bits
-            .store(c.pre_delay_ms.to_bits(), Ordering::Relaxed);
-        self.er_level_bits
-            .store(c.er_level.to_bits(), Ordering::Relaxed);
-        self.diffusion_bits
-            .store(c.diffusion.to_bits(), Ordering::Relaxed);
-        self.bass_decay_bits
-            .store(c.bass_decay.to_bits(), Ordering::Relaxed);
-        self.treble_decay_bits
-            .store(c.treble_decay.to_bits(), Ordering::Relaxed);
-        self.low_cut_bits
-            .store(c.low_cut_hz.to_bits(), Ordering::Relaxed);
-        self.high_cut_bits
-            .store(c.high_cut_hz.to_bits(), Ordering::Relaxed);
-        self.mod_rate_bits
-            .store(c.mod_rate_hz.to_bits(), Ordering::Relaxed);
-        self.mod_depth_bits
-            .store(c.mod_depth.to_bits(), Ordering::Relaxed);
-        self.width_bits
-            .store(c.stereo_width.to_bits(), Ordering::Relaxed);
-        self.version.store(ver.wrapping_add(2), Ordering::Release);
+        self.seq.write(|| {
+            self.enabled.store(c.enabled, Ordering::Relaxed);
+            self.freeze.store(c.freeze, Ordering::Relaxed);
+            self.mix_bits.store(c.mix.to_bits(), Ordering::Relaxed);
+            self.decay_bits
+                .store(c.decay_secs.to_bits(), Ordering::Relaxed);
+            self.size_bits.store(c.size.to_bits(), Ordering::Relaxed);
+            self.duck_bits.store(c.duck.to_bits(), Ordering::Relaxed);
+            self.pre_delay_bits
+                .store(c.pre_delay_ms.to_bits(), Ordering::Relaxed);
+            self.er_level_bits
+                .store(c.er_level.to_bits(), Ordering::Relaxed);
+            self.diffusion_bits
+                .store(c.diffusion.to_bits(), Ordering::Relaxed);
+            self.bass_decay_bits
+                .store(c.bass_decay.to_bits(), Ordering::Relaxed);
+            self.treble_decay_bits
+                .store(c.treble_decay.to_bits(), Ordering::Relaxed);
+            self.low_cut_bits
+                .store(c.low_cut_hz.to_bits(), Ordering::Relaxed);
+            self.high_cut_bits
+                .store(c.high_cut_hz.to_bits(), Ordering::Relaxed);
+            self.mod_rate_bits
+                .store(c.mod_rate_hz.to_bits(), Ordering::Relaxed);
+            self.mod_depth_bits
+                .store(c.mod_depth.to_bits(), Ordering::Relaxed);
+            self.width_bits
+                .store(c.stereo_width.to_bits(), Ordering::Relaxed);
+        });
     }
 
     pub fn set_disabled(&self) {
-        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let ver = self.version.load(Ordering::Relaxed);
-        self.version.store(ver.wrapping_add(1), Ordering::Release);
-        fence(Ordering::Release);
-        self.enabled.store(false, Ordering::Relaxed);
-        self.freeze.store(false, Ordering::Relaxed);
-        self.version.store(ver.wrapping_add(2), Ordering::Release);
+        self.seq.write(|| {
+            self.enabled.store(false, Ordering::Relaxed);
+            self.freeze.store(false, Ordering::Relaxed);
+        });
     }
 
     #[inline]
     pub fn version(&self) -> u32 {
-        self.version.load(Ordering::Acquire)
+        self.seq.version()
     }
 
     #[inline]
@@ -518,46 +511,18 @@ impl SpaceReverbParams {
     }
 
     /// Lock-free wait-free bounded seqlock read for the real-time audio callback.
-    /// Returns `None` if a concurrent UI write is still in progress after 8 attempts so the
-    /// audio callback keeps its prior consistent snapshot until the next 64-frame block.
     #[inline]
     pub(crate) fn try_read_snapshot(&self) -> Option<(u32, SpaceReverbConfig)> {
-        for _ in 0..8 {
-            let v1 = self.version.load(Ordering::Acquire);
-            if v1 & 1 != 0 {
-                std::hint::spin_loop();
-                continue;
-            }
-            let cfg = self.load_fields_relaxed();
-            fence(Ordering::Acquire);
-            let v2 = self.version.load(Ordering::Relaxed);
-            if v1 == v2 {
-                return Some((v1, cfg));
-            }
-            std::hint::spin_loop();
-        }
-        None
+        self.seq.try_read(|| self.load_fields_relaxed())
     }
 
     pub fn is_active(&self) -> bool {
-        if let Some((_, cfg)) = self.try_read_snapshot() {
-            return cfg.is_effectively_active();
-        }
-        if !self.enabled.load(Ordering::Relaxed) {
-            return false;
-        }
-        let mix = f32::from_bits(self.mix_bits.load(Ordering::Relaxed));
-        mix > 0.002 || self.freeze.load(Ordering::Relaxed)
+        self.read_snapshot().1.is_effectively_active()
     }
 
     /// Off-thread consistent snapshot read (never returns a torn preset).
     pub(crate) fn read_snapshot(&self) -> (u32, SpaceReverbConfig) {
-        loop {
-            if let Some(snap) = self.try_read_snapshot() {
-                return snap;
-            }
-            std::thread::yield_now();
-        }
+        self.seq.read_consistent(|| self.load_fields_relaxed())
     }
 }
 
