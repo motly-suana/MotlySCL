@@ -656,7 +656,7 @@ impl AudioEngine {
             }),
         ));
 
-        let fx = MasterFxHandles::with_eq_params(eq_params.clone());
+        let fx = MasterFxHandles::with_params(eq_params.clone(), time_pitch.clone());
         let engine = Self {
             rt,
             player: Arc::new(Mutex::new(None)),
@@ -1464,6 +1464,7 @@ impl AudioEngine {
             drop(old);
         }
         self.fx.crossfade_active.store(false, Ordering::Release);
+        self.fx.reset_crossfade_ceiling();
         self.fx.reverb_needs_supply.store(false, Ordering::Release);
         self.fx.reverb_exchange.drain_unused_supply();
         self.fx.prune_dead_reverb_slots();
@@ -2605,6 +2606,7 @@ impl AudioEngine {
 
     fn cleanup_fading_out(&self) {
         self.fx.crossfade_active.store(false, Ordering::Release);
+        self.fx.reset_crossfade_ceiling();
         if let Some(fading) = lock_unpoisoned(&self.fading_out).take() {
             fading.player.set_smooth_gain(0.0);
             fading.player.set_volume(0.0);
@@ -3385,6 +3387,7 @@ impl AudioEngine {
                         download_cancel,
                         download_abort,
                     });
+                    engine.fx.set_crossfade_ceiling_for_gains(1.0, 0.0);
                     engine.fx.crossfade_active.store(true, Ordering::Release);
                 } else if let Some(a) = old_active {
                     if let Some(c) = a.download_cancel {
@@ -3474,6 +3477,7 @@ impl AudioEngine {
                 elapsed += dt;
                 let t = (elapsed / fade_secs).clamp(0.0, 1.0);
                 let (out_gain, in_gain) = equal_power_gains(t);
+                engine.fx.set_crossfade_ceiling_for_gains(out_gain, in_gain);
                 let nudge = if beat_matched {
                     glide_speed_ratio(initial_nudge, t)
                 } else {
