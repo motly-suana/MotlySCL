@@ -359,7 +359,7 @@ impl GrowingReader {
         let epoch = live.reset_epoch();
         let file = File::open(&live.part_path)?;
         if live.reset_epoch() != epoch {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "stream reset"));
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "stream reset"));
         }
         Ok(Self {
             file,
@@ -380,7 +380,7 @@ impl GrowingReader {
         let n = file.read(&mut head)?;
         file.seek(SeekFrom::Start(0))?;
         if live.reset_epoch() != epoch {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "stream reset"));
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "stream reset"));
         }
         Ok((
             Self {
@@ -401,7 +401,10 @@ impl GrowingReader {
 
     fn check_not_reset(&self) -> io::Result<()> {
         if self.live.reset_epoch() != self.epoch {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "stream reset"));
+            // Must be non-retryable (NOT `ErrorKind::Interrupted`): `Read::read_exact`,
+            // `ogg::PacketReader`, and Symphonia retry `Interrupted` in a tight loop, which
+            // would spin at 100% CPU against a permanently invalidated `reset_epoch`.
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "stream reset"));
         }
         Ok(())
     }
@@ -412,7 +415,12 @@ impl GrowingReader {
             let have = self.live.written();
             let state = self.live.state.load(Ordering::Acquire);
             if state == STATE_ABORTED {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "stream aborted"));
+                // Non-retryable so `Read::read_exact` / Ogg / Symphonia exit in 1 call
+                // without spinning on a permanently aborted stream.
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "stream aborted",
+                ));
             }
             self.check_not_reset()?;
             if have >= want {
@@ -464,7 +472,10 @@ impl Read for GrowingReader {
 impl Seek for GrowingReader {
     fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
         if self.live.is_aborted() {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "stream aborted"));
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "stream aborted",
+            ));
         }
         self.check_not_reset()?;
         let target = match to {
@@ -663,10 +674,15 @@ impl StreamSink for DiskStreamSink {
             return;
         }
         let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-        // Invalidate existing readers BEFORE truncating `part_path`, then bump `reset_epoch`
-        // again after reopening so any concurrent `GrowingReader::open` spanning `File::create`
-        // fails fast with `Interrupted` instead of reading spliced bytes from two candidates.
+        // Invalidate existing readers BEFORE discarding the old writer and truncating
+        // `part_path`. Use `BufWriter::into_parts()` so any unflushed bytes from the failed
+        // candidate are discarded without flushing to the old FD offset after truncation,
+        // then bump `reset_epoch` again after reopening so any concurrent open spanning
+        // truncation fails fast with terminal `BrokenPipe`.
         self.live.begin_reset();
+        if let Some((old_writer, _)) = guard.take() {
+            let (_old_file, _discarded_buf) = old_writer.into_parts();
+        }
         match File::create(&self.part_path) {
             Ok(file) => {
                 *guard = Some((BufWriter::with_capacity(WRITE_BUF_CAPACITY, file), 0));
@@ -1168,7 +1184,7 @@ mod tests {
         let handle = std::thread::spawn(move || {
             let mut reader = GrowingReader::open(live_bg).unwrap();
             let mut buf = [0u8; 16];
-            reader.read(&mut buf)
+            reader.read_exact(&mut buf)
         });
 
         std::thread::sleep(Duration::from_millis(25));
@@ -1176,7 +1192,7 @@ mod tests {
         guard.live.abort();
         let res = handle.join().unwrap();
         assert!(res.is_err());
-        assert_eq!(res.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(res.unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
         assert!(t0.elapsed() < Duration::from_millis(150));
 
         drop(guard);
@@ -1255,12 +1271,15 @@ mod tests {
         sink.on_chunk(b"ID3_candidate_B_mp3_data").unwrap();
         sink.flush_remaining().unwrap();
 
-        // Stale reader from candidate A MUST fail with Interrupted rather than reading MP3 bytes.
+        // Stale reader from candidate A MUST fail with terminal `BrokenPipe` (not retryable
+        // `Interrupted`) so `Read::read_exact` / Ogg / Symphonia exit immediately without spinning.
         let mut buf = [0u8; 16];
         let read_err = stale_reader.read(&mut buf).unwrap_err();
-        assert_eq!(read_err.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(read_err.kind(), io::ErrorKind::BrokenPipe);
+        let exact_err = stale_reader.read_exact(&mut buf).unwrap_err();
+        assert_eq!(exact_err.kind(), io::ErrorKind::BrokenPipe);
         let seek_err = stale_reader.seek(SeekFrom::Start(0)).unwrap_err();
-        assert_eq!(seek_err.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(seek_err.kind(), io::ErrorKind::BrokenPipe);
 
         // Fresh reader opened via single-FD `open_with_head` reads candidate B cleanly.
         let (mut fresh_reader, sniffed, sniff_len) =
@@ -1271,6 +1290,41 @@ mod tests {
         let mut b_bytes = Vec::new();
         fresh_reader.read_to_end(&mut b_bytes).unwrap();
         assert_eq!(b_bytes, b"ID3_candidate_B_mp3_data");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn on_reset_discards_unflushed_candidate_bytes_without_corrupting_final_file() {
+        let _guard = WAITING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("reset_discard_buf");
+        let part = dir.join("track_902_g1.part");
+        let final_path = dir.join("track_902.audio");
+        let guard = register_live(902, part.clone());
+        let sink = DiskStreamSink::create(part.clone(), guard.live.clone()).unwrap();
+
+        // Advance past `STARTUP_FLUSH_BYTES` (192 KiB) so subsequent small chunks sit buffered
+        // inside `BufWriter` without flushing immediately.
+        let prefix = vec![0xAAu8; STARTUP_FLUSH_BYTES as usize + WRITE_BUF_CAPACITY];
+        sink.on_chunk(&prefix).unwrap();
+        let buffered_tail = vec![0xBBu8; 4096];
+        sink.on_chunk(&buffered_tail).unwrap();
+        assert!(
+            guard.live.written() < (prefix.len() + buffered_tail.len()) as u64,
+            "tail chunk must remain buffered inside BufWriter before on_reset"
+        );
+
+        // Reset mid-buffer: discarded BufWriter bytes must NOT flush past the truncated end.
+        sink.on_reset();
+        let candidate_b = b"ID3_clean_candidate_B_only";
+        sink.on_chunk(candidate_b).unwrap();
+        sink.flush_remaining().unwrap();
+        sink.finalize_to(&final_path).unwrap();
+        guard.complete();
+
+        let disk_bytes = fs::read(&final_path).unwrap();
+        assert_eq!(disk_bytes, candidate_b);
+        assert_eq!(disk_bytes.len(), candidate_b.len());
 
         let _ = fs::remove_dir_all(&dir);
     }

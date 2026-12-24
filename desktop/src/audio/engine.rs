@@ -193,6 +193,11 @@ fn can_recover_unattached_playback(
 }
 
 #[inline]
+fn should_seek_to_end(allow_seek_to_end: bool, target_secs: f64, duration_secs: f64) -> bool {
+    allow_seek_to_end && duration_secs.is_finite() && duration_secs > 0.0 && target_secs >= duration_secs - 0.75
+}
+
+#[inline]
 fn clamp_recovery_seek_pos(raw_pos: f64, duration_secs: f64) -> f64 {
     if !raw_pos.is_finite() || raw_pos <= 0.0 {
         return 0.0;
@@ -1379,6 +1384,52 @@ impl AudioEngine {
         initial_pos_secs: f64,
         mixer_gen: u64,
     ) -> bool {
+        self.commit_player_inner(
+            generation,
+            expected_seek_gen,
+            new_player,
+            meta,
+            initial_pos_secs,
+            mixer_gen,
+            false,
+        )
+    }
+
+    /// Commits a reset-fallback replacement player, atomically synchronizing the latest
+    /// pause/play state (and any active crossfade fade-in gain) from the outgoing player
+    /// under the `player` lock so controls issued during blocking decode are never lost.
+    #[allow(clippy::too_many_arguments)]
+    fn commit_replacement_player(
+        &self,
+        generation: u64,
+        expected_seek_gen: Option<u64>,
+        new_player: ManagedPlayer,
+        meta: ActiveSource,
+        initial_pos_secs: f64,
+        mixer_gen: u64,
+    ) -> bool {
+        self.commit_player_inner(
+            generation,
+            expected_seek_gen,
+            new_player,
+            meta,
+            initial_pos_secs,
+            mixer_gen,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_player_inner(
+        &self,
+        generation: u64,
+        expected_seek_gen: Option<u64>,
+        new_player: ManagedPlayer,
+        mut meta: ActiveSource,
+        initial_pos_secs: f64,
+        mixer_gen: u64,
+        sync_pause_from_old: bool,
+    ) -> bool {
         let (old_player, old_active, stale_part) = {
             // Strict global lock order: `active` -> `player`. Re-verify `load_gen`
             // (and optional `seek_gen`) atomically under both locks so a stale load or
@@ -1394,12 +1445,37 @@ impl AudioEngine {
                 if expected_seek_gen.is_none() {
                     self.clear_loading_if(generation);
                 }
+                // Preserve any `.part` path still referenced by the currently active source
+                // so a rejected replacement never deletes an in-use file.
+                if active.as_ref().and_then(|a| a.part_path.as_deref()) == meta.part_path.as_deref()
+                {
+                    meta.part_path = None;
+                }
                 drop(player);
                 drop(active);
                 new_player.stop();
                 drop(new_player);
                 self.discard_active_source(meta);
                 return false;
+            }
+            if sync_pause_from_old {
+                // Re-read current volume + fade-in gain under lock (`volume` is always a leaf
+                // lock) so mute/volume changes issued during blocking decode are never lost.
+                let base_vol = perceptual_volume_gain(*lock_unpoisoned(&self.volume));
+                let in_gain = f32::from_bits(self.fade_in_gain_bits.load(Ordering::Acquire));
+                let eff_gain = if in_gain.is_finite() {
+                    (base_vol * in_gain).clamp(0.0, 1.0)
+                } else {
+                    base_vol
+                };
+                new_player.set_smooth_gain(eff_gain);
+                if let Some(old) = player.as_ref() {
+                    if old.is_paused() && !new_player.is_paused() {
+                        new_player.pause();
+                    } else if !old.is_paused() && new_player.is_paused() {
+                        new_player.resume_with_fade();
+                    }
+                }
             }
             self.suppress_ended();
             let old_player = player.replace(new_player);
@@ -1976,6 +2052,15 @@ impl AudioEngine {
     /// Zero-deadlock asynchronous seek from ANY thread:
     /// seeks on `spawn_blocking` pre-append (cached) or streams from HLS/Range offset (uncached).
     pub fn seek_async(&self, client: SoundCloudClient, target_secs: f64) {
+        self.seek_async_inner(client, target_secs, true);
+    }
+
+    fn seek_async_inner(
+        &self,
+        client: SoundCloudClient,
+        target_secs: f64,
+        allow_seek_to_end: bool,
+    ) {
         if !target_secs.is_finite() {
             return;
         }
@@ -2012,8 +2097,8 @@ impl AudioEngine {
             target_secs.max(0.0)
         };
         // Seeking to (or past) the end finishes the track instead of streaming
-        // at an out-of-range offset.
-        if src.duration_secs > 0.0 && target_secs >= src.duration_secs - 0.75 {
+        // at an out-of-range offset (skipped during unattached short-track recovery).
+        if should_seek_to_end(allow_seek_to_end, target_secs, src.duration_secs) {
             let sgen = self.seek_gen.fetch_add(1, Ordering::AcqRel) + 1;
             let stopped_player = {
                 let _active_guard = lock_unpoisoned(&self.active);
@@ -2059,13 +2144,13 @@ impl AudioEngine {
             return;
         }
         let sgen = self.seek_gen.fetch_add(1, Ordering::AcqRel) + 1;
-        self.seek_to_end_gen.store(0, Ordering::Release);
         self.wake_epoch.fetch_add(1, Ordering::SeqCst);
         let committed_clock = {
             let _active_guard = lock_unpoisoned(&self.active);
             if !self.seek_still_valid(sgen, expected_load_gen) {
                 return;
             }
+            self.seek_to_end_gen.store(0, Ordering::Release);
             self.suppress_ended();
             let mut pending = lock_unpoisoned(&self.pending_seek);
             let mut clock = lock_unpoisoned(&self.position_clock);
@@ -2700,30 +2785,32 @@ impl AudioEngine {
                                     .max(outcome.resolved_duration_secs.unwrap_or(0.0))
                                     .max(live_ref.resolved_duration_secs().unwrap_or(0.0))
                             };
-                            if self.commit_player(
-                                generation,
-                                None,
-                                player,
-                                ActiveSource {
-                                    track_id,
-                                    cached_path: outcome
-                                        .is_complete_from_zero
-                                        .then_some(final_path),
-                                    part_path: (!outcome.is_complete_from_zero)
-                                        .then_some(part_path),
-                                    duration_secs: dur,
-                                    base_offset_secs: origin,
-                                    prefer_hq,
-                                    cache_limit_mb,
-                                    client: Some(client.clone()),
-                                    live: None,
-                                    live_reset_epoch: 0,
-                                    download_cancel: None,
-                                    download_abort: None,
-                                },
-                                origin,
-                                used_mgen,
-                            ) {
+                            let meta = ActiveSource {
+                                track_id,
+                                cached_path: outcome
+                                    .is_complete_from_zero
+                                    .then_some(final_path),
+                                part_path: (!outcome.is_complete_from_zero).then_some(part_path),
+                                duration_secs: dur,
+                                base_offset_secs: origin,
+                                prefer_hq,
+                                cache_limit_mb,
+                                client: Some(client.clone()),
+                                live: None,
+                                live_reset_epoch: 0,
+                                download_cancel: None,
+                                download_abort: None,
+                            };
+                            let committed = if stream_was_reset {
+                                self.commit_replacement_player(
+                                    generation, None, player, meta, origin, used_mgen,
+                                )
+                            } else {
+                                self.commit_player(
+                                    generation, None, player, meta, origin, used_mgen,
+                                )
+                            };
+                            if committed {
                                 if !stream_was_reset {
                                     self.spawn_play_report(client, track_id, dur, generation, true);
                                 }
@@ -2833,7 +2920,7 @@ impl AudioEngine {
             }
         };
         if let Some((client, pos)) = recovery {
-            self.seek_async(client, pos);
+            self.seek_async_inner(client, pos, false);
             true
         } else {
             false
@@ -3244,6 +3331,50 @@ impl AudioEngine {
         self.fx.reverb_exchange.drain_reclaimed();
     }
 
+    fn clear_promoted_reset_on_error(
+        &self,
+        track_id: u64,
+        live_check: &Arc<LiveDownload>,
+        removed_part: Option<&Path>,
+        error: &str,
+    ) {
+        let failed_lgen = {
+            let mut active_guard = lock_unpoisoned(&self.active);
+            if let Some(ref mut act) = *active_guard {
+                if act.track_id == track_id
+                    && act
+                        .live
+                        .as_ref()
+                        .is_some_and(|l| Arc::ptr_eq(l, live_check))
+                    && act.live_reset_epoch != live_check.reset_epoch()
+                {
+                    act.live = None;
+                    act.live_reset_epoch = 0;
+                    if removed_part.is_some() && act.part_path.as_deref() == removed_part {
+                        act.part_path = None;
+                    }
+                    let lgen = self.load_gen.load(Ordering::Acquire);
+                    let active_lgen = self.active_load_gen.load(Ordering::Acquire);
+                    // Only emit `TrackLoadFailed` when this promoted track still owns the
+                    // current `load_gen`, never misattributing its failure to a newer track load.
+                    (lgen != 0 && active_lgen == lgen).then_some(lgen)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(lgen) = failed_lgen {
+            if self.load_gen.load(Ordering::Acquire) == lgen {
+                self.emit_track_load_event(AppEvent::TrackLoadFailed {
+                    generation: lgen,
+                    error: error.to_string(),
+                });
+            }
+        }
+    }
+
     fn clear_prefetch(&self) {
         let prev = std::mem::replace(&mut *lock_unpoisoned(&self.prefetch), PrefetchState::Idle);
         match prev {
@@ -3488,6 +3619,7 @@ impl AudioEngine {
                 let dl_client = hint.client.clone();
                 let dl_final = final_path.clone();
                 let dl_part = part_path.clone();
+                let dl_engine = engine.clone();
                 let dl_cache = engine.cache.clone();
                 let dl_active = engine.active.clone();
                 let dl_prefetch = engine.prefetch.clone();
@@ -3540,35 +3672,105 @@ impl AudioEngine {
                                 }
                                 Err(err) => {
                                     let _ = tokio::fs::remove_file(&dl_part).await;
+                                    dl_engine.clear_promoted_reset_on_error(
+                                        dl_track_id,
+                                        &dl_live_check,
+                                        Some(dl_part.as_path()),
+                                        &err,
+                                    );
                                     return Err(err);
                                 }
                                 Ok(true) => {}
                             }
-                            if complete {
-                                // Keep ActiveSource / PreparedNext metadata up to date once committed,
-                                // and preserve BOTH the prefetched track and any currently active track
-                                // when enforcing the disk cache budget.
-                                let active_tid = {
-                                    let mut active_guard = lock_unpoisoned(&dl_active);
-                                    if let Some(ref mut act) = *active_guard {
-                                        if act.track_id == dl_track_id
-                                            && act
-                                                .live
+                            let resolved_dur = outcome
+                                .resolved_duration_secs
+                                .unwrap_or(0.0)
+                                .max(dl_live_check.resolved_duration_secs().unwrap_or(0.0));
+                            let live_epoch_now = dl_live_check.reset_epoch();
+                            // Inspect promoted `active` under strict `active -> player` order:
+                            // if the promoted live prefetch underwent a candidate reset after
+                            // promotion, its `GrowingReader` is permanently invalidated; keep
+                            // `act.live` intact while spawning a replacement rebuild from the
+                            // completed file so watcher does not fire premature `AudioEnded`.
+                            let (active_tid, promoted_rebuild) = {
+                                let mut active_guard = lock_unpoisoned(&dl_active);
+                                let player_guard = lock_unpoisoned(&dl_engine.player);
+                                if let Some(ref mut act) = *active_guard {
+                                    let matches_live = act.track_id == dl_track_id
+                                        && act
+                                            .live
+                                            .as_ref()
+                                            .is_some_and(|l| Arc::ptr_eq(l, &dl_live_check));
+                                    let rebuild = if matches_live
+                                        && act.live_reset_epoch != live_epoch_now
+                                    {
+                                        let expected_lgen =
+                                            dl_engine.load_gen.load(Ordering::Acquire);
+                                        let active_lgen =
+                                            dl_engine.active_load_gen.load(Ordering::Acquire);
+                                        if expected_lgen != 0 && active_lgen == expected_lgen {
+                                            let expected_sgen =
+                                                dl_engine.seek_gen.load(Ordering::Acquire);
+                                            let was_paused = player_guard
                                                 .as_ref()
-                                                .is_some_and(|l| Arc::ptr_eq(l, &dl_live_check))
-                                        {
+                                                .is_some_and(|p| p.is_paused());
+                                            let resume_pos =
+                                                lock_unpoisoned(&dl_engine.position_clock)
+                                                    .song_secs;
+                                            let mut meta = act.clone();
+                                            meta.cached_path = complete.then(|| dl_final.clone());
+                                            meta.part_path = (!complete).then(|| dl_part.clone());
+                                            meta.live = None;
+                                            meta.live_reset_epoch = 0;
+                                            meta.download_cancel = None;
+                                            meta.download_abort = None;
+                                            if resolved_dur > meta.duration_secs {
+                                                meta.duration_secs = resolved_dur;
+                                            }
+                                            Some((
+                                                expected_lgen,
+                                                expected_sgen,
+                                                meta,
+                                                resume_pos,
+                                                was_paused,
+                                            ))
+                                        } else {
+                                            // Another load already superseded `load_gen`: clear
+                                            // `act.live` so watcher cannot stay stuck suppressing
+                                            // `AudioEnded` if the concurrent load later fails.
+                                            if complete {
+                                                act.cached_path = Some(dl_final.clone());
+                                                act.part_path = None;
+                                            }
+                                            act.live = None;
+                                            act.live_reset_epoch = 0;
+                                            act.download_cancel = None;
+                                            act.download_abort = None;
+                                            None
+                                        }
+                                    } else {
+                                        if matches_live && complete {
                                             act.cached_path = Some(dl_final.clone());
                                             act.part_path = None;
                                             act.live = None;
                                             act.live_reset_epoch = 0;
                                             act.download_cancel = None;
                                             act.download_abort = None;
+                                            if resolved_dur > act.duration_secs {
+                                                act.duration_secs = resolved_dur;
+                                            }
                                         }
-                                        Some(act.track_id)
-                                    } else {
                                         None
-                                    }
-                                };
+                                    };
+                                    (Some(act.track_id), rebuild)
+                                } else {
+                                    (None, None)
+                                }
+                            };
+                            // Update `PrefetchState::Ready` and trigger cache eviction BEFORE
+                            // spawning `promoted_rebuild` so `commit_replacement_player` aborting
+                            // `old_active.download_abort` can never cancel `enforce_limit_preserving`.
+                            if complete {
                                 if let PrefetchState::Ready(ref mut prep) =
                                     *lock_unpoisoned(&dl_prefetch)
                                 {
@@ -3602,12 +3804,111 @@ impl AudioEngine {
                                     );
                                 });
                             }
+                            if let Some((
+                                expected_lgen,
+                                expected_sgen,
+                                mut meta,
+                                resume_pos,
+                                was_paused,
+                            )) = promoted_rebuild
+                            {
+                                // Spawn outside `dl_task` so `commit_replacement_player` tearing
+                                // down `old_active.download_abort` cannot self-abort this task.
+                                let rebuild_eng = dl_engine.clone();
+                                let decode_path = if complete {
+                                    dl_final.clone()
+                                } else {
+                                    dl_part.clone()
+                                };
+                                let live_for_err = dl_live_check.clone();
+                                let live_origin = dl_live_check.start_offset_secs();
+                                let seek_to = compute_fallback_seek_target(
+                                    complete,
+                                    false,
+                                    true,
+                                    0.0,
+                                    resume_pos,
+                                    live_origin,
+                                );
+                                dl_engine.rt.spawn(async move {
+                                    let eng_blocking = rebuild_eng.clone();
+                                    let path_blocking = decode_path.clone();
+                                    // Match current crossfade fade-in gain on frame 0 to prevent
+                                    // any brief volume pop when replacing mid-crossfade.
+                                    let base_vol =
+                                        perceptual_volume_gain(*lock_unpoisoned(&rebuild_eng.volume));
+                                    let in_gain = f32::from_bits(
+                                        rebuild_eng.fade_in_gain_bits.load(Ordering::Acquire),
+                                    );
+                                    let init_vol = if in_gain.is_finite() {
+                                        (base_vol * in_gain).clamp(0.0, 1.0)
+                                    } else {
+                                        base_vol
+                                    };
+                                    let built = tokio::task::spawn_blocking(move || {
+                                        eng_blocking
+                                            .build_player_from_file_with_params(
+                                                &path_blocking,
+                                                was_paused,
+                                                seek_to,
+                                                init_vol,
+                                                None,
+                                            )
+                                            .map_err(CachedOpenError::into_message)
+                                    })
+                                    .await
+                                    .map_err(|e| format!("Audio decode join failed: {e}"))
+                                    .and_then(|r| r);
+                                    match built {
+                                        Ok((new_player, decoded_dur, applied_seek, used_mgen)) => {
+                                            let origin = if complete {
+                                                applied_seek
+                                            } else {
+                                                live_origin + applied_seek
+                                            };
+                                            meta.base_offset_secs = origin;
+                                            if let Some(d) = decoded_dur {
+                                                meta.duration_secs = meta.duration_secs.max(d);
+                                            }
+                                            let _ = rebuild_eng.commit_replacement_player(
+                                                expected_lgen,
+                                                Some(expected_sgen),
+                                                new_player,
+                                                meta,
+                                                origin,
+                                                used_mgen,
+                                            );
+                                        }
+                                        Err(err) => {
+                                            let removed_part = if !complete {
+                                                let p = decode_path.clone();
+                                                rebuild_eng.remove_part_file_with_retry(decode_path);
+                                                Some(p)
+                                            } else {
+                                                None
+                                            };
+                                            rebuild_eng.clear_promoted_reset_on_error(
+                                                dl_track_id,
+                                                &live_for_err,
+                                                removed_part.as_deref(),
+                                                &err,
+                                            );
+                                        }
+                                    }
+                                });
+                            }
                             Ok(outcome)
                         }
                         Err(e) => {
                             drop(dl_sink);
                             drop(live_guard);
                             let _ = tokio::fs::remove_file(&dl_part).await;
+                            dl_engine.clear_promoted_reset_on_error(
+                                dl_track_id,
+                                &dl_live_check,
+                                Some(dl_part.as_path()),
+                                &e,
+                            );
                             Err(e)
                         }
                     }
@@ -5388,11 +5689,18 @@ mod tests {
             false, true, false, 0, 8, 8, false, true
         ));
 
-        // Clamp recovery seek position safely, including tracks <= 1.5s.
+        // Clamp recovery seek position safely, including tracks <= 1.5s and <= 0.75s,
+        // and verify recovery never triggers the explicit end-seek shortcut.
         assert!((clamp_recovery_seek_pos(42.0, 200.0) - 42.0).abs() < 1e-6);
         assert!((clamp_recovery_seek_pos(199.8, 200.0) - 198.5).abs() < 1e-6);
         assert_eq!(clamp_recovery_seek_pos(0.8, 1.0), 0.0);
+        assert_eq!(clamp_recovery_seek_pos(0.4, 0.5), 0.0);
         assert_eq!(clamp_recovery_seek_pos(f64::NAN, 100.0), 0.0);
+        assert!(!should_seek_to_end(false, 0.0, 0.5));
+        assert!(!should_seek_to_end(false, 0.0, 1.0));
+        assert!(should_seek_to_end(true, 0.0, 0.5));
+        assert!(should_seek_to_end(true, 199.5, 200.0));
+        assert!(!should_seek_to_end(true, 190.0, 200.0));
     }
 
     #[test]
