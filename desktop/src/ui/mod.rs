@@ -750,7 +750,7 @@ impl MotlyApp {
         }
         let wake_for_raise = wake_tray.clone();
         let raise_window: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            wake_for_raise(crate::platform::tray::TrayWakeIntent::Show);
+            wake_for_raise(crate::platform::tray::TrayWakeIntent::show());
         });
         let media = MediaController::start(
             hwnd_ptr,
@@ -760,7 +760,13 @@ impl MotlyApp {
             raise_window,
         );
         media.set_allow_cover_url(config.artwork_mode != ArtworkMode::Off);
-        let tray = TrayController::init(hwnd_isize, tray_tx, window_hidden.clone(), wake_tray);
+        let tray = TrayController::init(
+            hwnd_isize,
+            tray_tx,
+            window_hidden.clone(),
+            wake_tray,
+            rt.clone(),
+        );
         if let Some(ref t) = tray {
             t.set_language(config.language);
         }
@@ -1522,8 +1528,26 @@ impl MotlyApp {
         let _ = self.clear_cached_playlist_tracks(self.selected_playlist_id);
     }
 
+    fn forward_pending_tray_actions(&mut self) {
+        if forward_pending_tray_playback_actions(&self.tray_rx, &self.headless.tx) {
+            self.explicit_quit = true;
+        }
+    }
+
+    fn park_in_headless_tray_state(&mut self, ctx: &egui::Context) {
+        self.forward_pending_tray_actions();
+        self.release_idle_ui_resources(ctx);
+        if let Some(ref tray) = self.tray {
+            tray.hide_now();
+        }
+    }
+
     fn restore_visible_ui(&mut self) {
         self.hide_requested = false;
+        // Skip geometry snapshotting for the first 2 frames after restore/recreate so
+        // Wayland `xdg_toplevel.configure` (and DWM/AppKit unminimize bounds) settle
+        // before `track_window_geometry` updates `prev_window_size` / maximized state.
+        self.miniplayer_sync_grace_frames = self.miniplayer_sync_grace_frames.max(2);
         self.audio.wake_for_ui_restore();
         self.headless.release_queue_if_visible();
         if let Some(ref tray) = self.tray {
@@ -2228,17 +2252,17 @@ impl NativeApp for MotlyApp {
     }
 
     fn should_close_to_tray(&self) -> bool {
-        self.config.close_to_tray && self.tray.is_some()
+        self.config.close_to_tray && self.tray.as_ref().is_some_and(TrayController::is_available)
     }
 
     fn explicit_quit_requested(&self) -> bool {
         self.explicit_quit || self.tray.as_ref().is_some_and(|t| t.quit_requested())
     }
 
-    fn on_hide_to_tray(&mut self, ctx: &egui::Context, _window: &Window) {
-        if forward_pending_tray_playback_actions(&self.tray_rx, &self.headless.tx) {
-            self.explicit_quit = true;
-        }
+    fn on_hide_to_tray(&mut self, ctx: &egui::Context, window: &Window) {
+        // Capture the latest live window size/maximized state before a Wayland
+        // windowless tray teardown drops the native surface.
+        self.snapshot_normal_window_geometry(window);
         if !self.data_purged_clean
             && !self.is_config_read_only()
             && !self.token_pending_persist
@@ -2256,17 +2280,16 @@ impl NativeApp for MotlyApp {
                 false,
             );
         }
-        self.release_idle_ui_resources(ctx);
-        if let Some(ref tray) = self.tray {
-            tray.hide_now();
-        }
+        self.park_in_headless_tray_state(ctx);
     }
 
     fn on_restore_from_tray(&mut self) {
         self.restore_visible_ui();
     }
 
-    fn on_minimize_to_taskbar(&mut self, ctx: &egui::Context) {
+    fn on_minimize_to_taskbar(&mut self, ctx: &egui::Context, window: &Window) {
+        self.snapshot_normal_window_geometry(window);
+        self.forward_pending_tray_actions();
         if !self.data_purged_clean
             && !self.is_config_read_only()
             && !self.token_pending_persist
@@ -2282,6 +2305,10 @@ impl NativeApp for MotlyApp {
 
     fn on_restore_from_minimize(&mut self) {
         self.restore_visible_ui();
+    }
+
+    fn forward_pending_tray_actions_while_hidden(&mut self) {
+        self.forward_pending_tray_actions();
     }
 
     fn on_headless_tray_sync(&mut self, track: Option<(&str, &str)>, playing: bool) {
@@ -2327,7 +2354,39 @@ impl NativeApp for MotlyApp {
         self.audio.attach_hidden_trim(notify);
     }
 
-    fn on_exit(&mut self, window: &Window) {
+    fn is_miniplayer_active(&self) -> bool {
+        self.miniplayer_mode
+    }
+
+    fn recreate_min_inner_size(&self) -> Option<[f32; 2]> {
+        if !self.miniplayer_mode {
+            return None;
+        }
+        let show_mini_lyrics = self.config.enable_lyrics && self.config.miniplayer_show_lyrics;
+        let (min_sz, _) = self
+            .miniplayer_layout
+            .window_sizes_with_lyrics(show_mini_lyrics);
+        Some([min_sz.x, min_sz.y])
+    }
+
+    fn recreate_normal_inner_size(&self) -> Option<[f32; 2]> {
+        Some(self.prev_window_size)
+    }
+
+    fn on_before_window_recreate(&mut self, ctx: &egui::Context, live_window: Option<&Window>) {
+        if let Some(window) = live_window {
+            self.snapshot_normal_window_geometry(window);
+        }
+        self.artwork.release_gpu_textures();
+        self.backdrop.release_texture();
+        icons::clear_icon_cache(ctx);
+    }
+
+    fn on_windowless_recreate_failed(&mut self, ctx: &egui::Context) {
+        self.park_in_headless_tray_state(ctx);
+    }
+
+    fn on_exit(&mut self, window: Option<&Window>) {
         if !self.data_purged_clean && !self.migration_failed_read_only {
             if !self.is_config_read_only() {
                 self.persist_window_geometry_on_exit(window);

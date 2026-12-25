@@ -482,6 +482,27 @@ impl MotlyApp {
         self.sync_headless();
     }
 
+    pub(super) fn snapshot_normal_window_geometry(&mut self, window: &Window) {
+        if self.miniplayer_mode || window.is_minimized() == Some(true) {
+            return;
+        }
+        let is_max = crate::platform::window_geometry::is_window_actually_maximized(window);
+        self.was_maximized_before_minimize = is_max;
+        if !is_max {
+            let scale = window.scale_factor().max(1.0) as f32;
+            let inner = window.inner_size();
+            if let Some(sz) = crate::platform::window_geometry::sanitize_window_size([
+                inner.width as f32 / scale,
+                inner.height as f32 / scale,
+            ]) {
+                self.prev_window_size = sz;
+            }
+            if let Ok(pos) = window.outer_position() {
+                self.prev_window_pos = Some([pos.x, pos.y]);
+            }
+        }
+    }
+
     pub(super) fn track_window_geometry(&mut self, window: &Window) {
         if self.miniplayer_sync_grace_frames > 0 {
             self.miniplayer_sync_grace_frames -= 1;
@@ -499,31 +520,17 @@ impl MotlyApp {
                 }
             }
         } else {
-            let is_max = crate::platform::window_geometry::is_window_actually_maximized(window);
-            self.was_maximized_before_minimize = is_max;
-            if !is_max {
-                let scale = window.scale_factor().max(1.0) as f32;
-                let inner = window.inner_size();
-                if let Some(sz) = crate::platform::window_geometry::sanitize_window_size([
-                    inner.width as f32 / scale,
-                    inner.height as f32 / scale,
-                ]) {
-                    self.prev_window_size = sz;
-                }
-                if let Ok(pos) = window.outer_position() {
-                    self.prev_window_pos = Some([pos.x, pos.y]);
-                }
-            }
+            self.snapshot_normal_window_geometry(window);
         }
     }
 
-    pub(super) fn persist_window_geometry_on_exit(&mut self, window: &Window) {
+    pub(super) fn persist_window_geometry_on_exit(&mut self, window: Option<&Window>) {
         if self.data_purged_clean || self.migration_failed_read_only {
             return;
         }
         let (final_size, final_max) = if self.miniplayer_mode {
             (self.prev_window_size, self.prev_window_maximized)
-        } else {
+        } else if let Some(window) = window {
             let is_max = crate::platform::window_geometry::should_persist_maximized(
                 window,
                 self.was_maximized_before_minimize,
@@ -540,6 +547,10 @@ impl MotlyApp {
                 }
             }
             (size, is_max)
+        } else {
+            // Window was torn down while parked in Wayland windowless tray; rely on the
+            // last live geometry captured by `track_window_geometry`.
+            (self.prev_window_size, self.was_maximized_before_minimize)
         };
         if self.config.window_size != Some(final_size) || self.config.window_maximized != final_max
         {
