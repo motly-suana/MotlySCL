@@ -2746,7 +2746,7 @@ impl NativeApp for MotlyApp {
             let mini_toast_active = self.render_toast(ctx, now);
             self.ui_animation_active = spring::any_active_this_frame();
             self.poll_deferred_sidebar_save(ctx);
-            self.poll_deferred_trim(ctx);
+            self.poll_deferred_trim(ctx, false, None);
             track_anim::prune();
             if mini_toast_active {
                 ctx.request_repaint_after(Duration::from_millis(33));
@@ -4382,6 +4382,11 @@ impl NativeApp for MotlyApp {
             self.hidden_list_since = None;
             self.hidden_list_evicted = false;
             self.artwork.evict_offscreen(active_art_url);
+            if self.artwork.has_stale_offscreen_thumbs(active_art_url)
+                && (saw_user_input || self.open_idle_trim.next_deadline().is_none())
+            {
+                self.open_idle_trim.note_activity(Instant::now());
+            }
         } else {
             self.run_hidden_list_cache_eviction(ctx, active_art_url);
         }
@@ -4389,7 +4394,7 @@ impl NativeApp for MotlyApp {
         self.ui_animation_active =
             spring::any_active_this_frame() || sheet_animating || self.sidebar_animating;
         self.poll_deferred_sidebar_save(ctx);
-        self.poll_deferred_trim(ctx);
+        self.poll_deferred_trim(ctx, library_lists_visible, active_art_url);
         track_anim::prune();
 
         // ── 6. Ultra-Low-CPU Frame Pacing ────────────────────────────────────
@@ -4503,7 +4508,12 @@ impl MotlyApp {
         }
     }
 
-    fn poll_deferred_trim(&mut self, ctx: &egui::Context) {
+    fn poll_deferred_trim(
+        &mut self,
+        ctx: &egui::Context,
+        library_lists_visible: bool,
+        active_art_url: Option<&str>,
+    ) {
         let now_inst = Instant::now();
         if self.ui_animation_active {
             // Never clear animations or trim OS pages mid-slide; schedule a single trim
@@ -4535,6 +4545,11 @@ impl MotlyApp {
             }
         }
         if self.open_idle_trim.poll_due(now_inst) {
+            if library_lists_visible {
+                // In 0 Hz Library views, `frame_seq` stops advancing once scrolling stops;
+                // drop scrolled-away thumbnails cleanly while keeping 100% of visible covers.
+                let _ = self.artwork.evict_unseen_this_frame(active_art_url);
+            }
             self.post_paint_trim_requested = true;
         } else if let Some(due) = self.open_idle_trim.next_deadline() {
             ctx.request_repaint_after(due.saturating_duration_since(now_inst));
