@@ -571,7 +571,8 @@ fn render_ambient_callback(
     let blend = guard.eval_crossfade_mix(cmd.now);
     let dim_curr = compute_readable_dim(cmd.base_dim, guard.curr_light_p90, cmd.target_light);
     let dim_prev = compute_readable_dim(cmd.base_dim, guard.prev_light_p90, cmd.target_light);
-    // Keep monochrome/B&W covers strictly neutral (1.0x saturation, never amplifying JPEG tint).
+    // Keep monochrome/B&W covers strictly neutral (1.0x saturation, never amplifying JPEG tint)
+    // independently on both curr and prev textures throughout every frame of a crossfade.
     let prev_sat = if guard.prev_is_neutral {
         1.0
     } else {
@@ -582,7 +583,6 @@ fn render_ambient_callback(
     } else {
         cmd.saturation
     };
-    let eff_saturation = prev_sat + (curr_sat - prev_sat) * blend;
 
     let Some(ref gpu) = guard.gpu else {
         return;
@@ -618,7 +618,7 @@ fn render_ambient_callback(
         );
         gl.uniform_4_f32(
             gpu.u_grade.as_ref(),
-            eff_saturation,
+            curr_sat,
             cmd.contrast,
             cmd.user_brightness,
             cmd.lyrics_focus,
@@ -627,7 +627,7 @@ fn render_ambient_callback(
             gpu.u_light_alpha.as_ref(),
             cmd.light_blend,
             cmd.alpha,
-            0.0,
+            prev_sat,
             0.0,
         );
 
@@ -707,8 +707,8 @@ out vec4 frag_color;
 uniform sampler2D u_curr_tex;
 uniform sampler2D u_prev_tex;
 uniform vec4 u_dims;        // dim_curr, dim_prev, blend, scale
-uniform vec4 u_grade;       // saturation, contrast, user_brightness, lyrics_focus
-uniform vec4 u_light_alpha; // light_blend, alpha, unused, unused
+uniform vec4 u_grade;       // curr_saturation, contrast, user_brightness, lyrics_focus
+uniform vec4 u_light_alpha; // light_blend, alpha, prev_saturation, unused
 
 float ign(vec2 p) {
     return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
@@ -734,7 +734,7 @@ void main() {
     vec3 raw_mix = raw_curr;
     if (u_dims.z < 0.999) {
         vec3 raw_prev = texture(u_prev_tex, w).rgb;
-        vec3 prev_col = grade(raw_prev, vig, u_grade.x, u_grade.y) * u_dims.y;
+        vec3 prev_col = grade(raw_prev, vig, u_light_alpha.z, u_grade.y) * u_dims.y;
         col = mix(prev_col, curr_col, u_dims.z);
         raw_mix = mix(raw_prev, raw_curr, u_dims.z);
     }
@@ -770,8 +770,8 @@ mod tests {
         assert_eq!(bytes.len(), (GRID_INDEX_COUNT as usize) * 2);
         assert_eq!(bytes.len(), 64 * 64 * 6 * 2);
         let max_vert = ((GRID + 1) * (GRID + 1) - 1) as u16;
-        for chunk in bytes.chunks_exact(2) {
-            let idx = u16::from_ne_bytes([chunk[0], chunk[1]]);
+        for chunk in bytes.as_chunks::<2>().0 {
+            let idx = u16::from_ne_bytes(*chunk);
             assert!(idx <= max_vert);
         }
     }
@@ -784,6 +784,7 @@ mod tests {
         assert!(!KAWARP_FRAG_BODY.contains("pow("));
         assert!(KAWARP_VERT_BODY.contains("snoise("));
         assert!(KAWARP_FRAG_BODY.contains("ign("));
+        assert!(KAWARP_FRAG_BODY.contains("grade(raw_prev, vig, u_light_alpha.z"));
     }
 
     #[test]

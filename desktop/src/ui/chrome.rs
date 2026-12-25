@@ -62,9 +62,7 @@ impl MotlyApp {
         let in_now_playing = now_playing_t > 0.01 && !self.miniplayer_mode;
         let motion_scale =
             living_backdrop_motion_scale(self.config.backdrop_style, in_now_playing);
-        let animated = motion_scale > 0.0
-            && is_playing
-            && (window_focused || self.lyrics_smooth_pacing);
+        let animated = motion_scale > 0.0 && is_playing && window_focused;
         if animated {
             self.bg_time += dt * motion_scale;
         }

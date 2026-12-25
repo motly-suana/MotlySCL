@@ -365,10 +365,9 @@ impl ArtworkCache {
                 }
                 uploaded = uploaded.saturating_add(1);
                 if let Some(amb) = item.ambient_64 {
-                    if self.desired_ambient_compact.as_deref() == Some(item.url.as_str())
-                        || self.active_ambient.is_none()
-                    {
+                    if self.desired_ambient_compact.as_deref() == Some(item.url.as_str()) {
                         self.active_ambient = Some((item.url.clone(), amb));
+                        self.desired_ambient_compact = None;
                     }
                 }
                 self.record_color_meta(&item.url, item.accent, item.palette);
@@ -484,6 +483,9 @@ impl ArtworkCache {
         }
 
         let owned = url.into_owned();
+        if priority {
+            self.desired_ambient_compact = Some(owned.clone());
+        }
         self.inflight.insert(owned.clone());
         self.spawn_fetch(ctx.clone(), owned, self.thumb_size_px, false, priority);
         None
@@ -601,17 +603,21 @@ impl ArtworkCache {
             || self.window_hidden.load(Ordering::Acquire)
             || self.ambient_cover_for(Some(raw_url)).is_some()
         {
+            self.desired_ambient_compact = None;
             return;
         }
         if self.mode == ArtworkMode::NowPlayingOnly {
+            self.desired_ambient_compact = None;
             let _ = self.get_or_request_hero(ctx, raw_url);
             return;
         }
         let hero_url = hero_artwork_url(raw_url);
         if self.hero_inflight.as_deref() == Some(hero_url.as_str()) {
+            self.desired_ambient_compact = None;
             return;
         }
         let Some(compact) = compact_artwork_url(Some(raw_url)) else {
+            self.desired_ambient_compact = None;
             return;
         };
         let url = compact.into_owned();
@@ -1318,11 +1324,36 @@ mod tests {
 
         // Stable canonical key: compact -> hero upgrade for the same track keeps identical key.
         let cov = Arc::new(build_studio_mesh_64(ArtworkPalette::idle()));
-        cache.active_ambient = Some((compact, cov.clone()));
+        cache.active_ambient = Some((compact.clone(), cov.clone()));
         let key_from_compact = cache.ambient_cover_for(Some(raw)).unwrap().0;
-        cache.active_ambient = Some((hero, cov));
+        cache.active_ambient = Some((hero, cov.clone()));
         let key_from_hero = cache.ambient_cover_for(Some(raw)).unwrap().0;
         assert_eq!(key_from_compact, raw);
         assert_eq!(key_from_compact, key_from_hero);
+
+        // Switching A -> B (in-flight) -> A clears desired_ambient_compact so B's late
+        // completion cannot overwrite A's resident cover.
+        cache.set_mode(ArtworkMode::Full);
+        cache.active_ambient = Some((compact, cov.clone()));
+        let other_compact = compact_artwork_url(Some(
+            "https://i1.sndcdn.com/artworks-other999-large.jpg",
+        ))
+        .unwrap()
+        .into_owned();
+        cache.desired_ambient_compact = Some(other_compact.clone());
+        cache.ensure_active_ambient(&ctx, raw);
+        assert!(cache.desired_ambient_compact.is_none());
+        let _ = cache.tx.send(LoadedArtwork {
+            url: other_compact,
+            is_hero: false,
+            hero_gen: 0,
+            cancelled: false,
+            image: Some(ColorImage::new([2, 2], vec![Color32::WHITE; 4])),
+            accent: None,
+            palette: None,
+            ambient_64: Some(cov),
+        });
+        let _ = cache.drain_ready(&ctx);
+        assert_eq!(cache.ambient_cover_for(Some(raw)).unwrap().0, raw);
     }
 }

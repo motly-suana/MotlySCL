@@ -450,14 +450,70 @@ pub(crate) fn compute_light_p90_linear(linear_grid: &[[f32; 3]]) -> f32 {
     linear_to_srgb_f32(*p90_lin).clamp(0.0, 1.0)
 }
 
+fn clamp_neutral_srgb(rgb: [f32; 3]) -> [f32; 3] {
+    let max_c = rgb[0].max(rgb[1]).max(rgb[2]);
+    if max_c <= 1e-5 {
+        return [0.0, 0.0, 0.0];
+    }
+    let min_c = rgb[0].min(rgb[1]).min(rgb[2]);
+    let sat = (max_c - min_c) / max_c;
+    const MAX_NEUTRAL_SAT: f32 = 0.14;
+    if sat <= MAX_NEUTRAL_SAT {
+        return rgb;
+    }
+    let lum = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+    let denom = (max_c - min_c) - MAX_NEUTRAL_SAT * (max_c - lum);
+    let k = if denom > 1e-6 {
+        (MAX_NEUTRAL_SAT * lum / denom).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    [
+        (lum + (rgb[0] - lum) * k).clamp(0.0, 1.0),
+        (lum + (rgb[1] - lum) * k).clamp(0.0, 1.0),
+        (lum + (rgb[2] - lum) * k).clamp(0.0, 1.0),
+    ]
+}
+
 fn pack_linear_grid(linear_grid: &[[f32; 3]], is_neutral: bool) -> AmbientCover64 {
     let light_p90 = compute_light_p90_linear(linear_grid);
     let mut out = Box::new([0u8; AMBIENT_RGBA_LEN]);
     for (i, &p) in linear_grid.iter().enumerate() {
         let base = i * 4;
-        out[base] = linear_to_srgb_u8(p[0]);
-        out[base + 1] = linear_to_srgb_u8(p[1]);
-        out[base + 2] = linear_to_srgb_u8(p[2]);
+        let (mut r, mut g, mut b) = if is_neutral {
+            let c = clamp_neutral_srgb([
+                linear_to_srgb_f32(p[0]),
+                linear_to_srgb_f32(p[1]),
+                linear_to_srgb_f32(p[2]),
+            ]);
+            (
+                (c[0] * 255.0).round().clamp(0.0, 255.0) as u8,
+                (c[1] * 255.0).round().clamp(0.0, 255.0) as u8,
+                (c[2] * 255.0).round().clamp(0.0, 255.0) as u8,
+            )
+        } else {
+            (
+                linear_to_srgb_u8(p[0]),
+                linear_to_srgb_u8(p[1]),
+                linear_to_srgb_u8(p[2]),
+            )
+        };
+        if is_neutral {
+            let hi = r.max(g).max(b);
+            let lo = r.min(g).min(b);
+            // Guard u8 rounding at very dark values (e.g. 1 LSB out of 5 = 20% > 16%):
+            // snap to exact perceptual grey so every neutral pixel obeys <= 16% HSV saturation.
+            if hi > 0 && usize::from(hi - lo) * 100 > usize::from(hi) * 16 {
+                let gray = ((2126 * u32::from(r) + 7152 * u32::from(g) + 722 * u32::from(b) + 5000)
+                    / 10_000) as u8;
+                r = gray;
+                g = gray;
+                b = gray;
+            }
+        }
+        out[base] = r;
+        out[base + 1] = g;
+        out[base + 2] = b;
         out[base + 3] = 255;
     }
     AmbientCover64 {
@@ -467,9 +523,10 @@ fn pack_linear_grid(linear_grid: &[[f32; 3]], is_neutral: bool) -> AmbientCover6
     }
 }
 
-/// Downsamples any decoded cover art to `64×64`, applies bounded dark-pocket colour tinting
-/// (strictly `0` tint on greyscale/B&W covers), blurs 3 passes in **Linear Light** (`radius = 6`),
-/// and computes `light_p90` for per-cover readability dimming (`< 0.3 ms` once per track).
+/// Downsamples any decoded cover art to `64×64` directly in **Linear Light**, applies bounded
+/// dark-pocket colour tinting (strictly `0` tint on greyscale/B&W covers), blurs 3 passes in
+/// **Linear Light** (`radius = 6`), and computes `light_p90` for per-cover readability dimming
+/// (`< 0.3 ms` once per track).
 pub fn build_ambient_cover_64(img: &ColorImage) -> AmbientCover64 {
     let src_w = img.size[0];
     let src_h = img.size[1];
@@ -479,8 +536,14 @@ pub fn build_ambient_cover_64(img: &ColorImage) -> AmbientCover64 {
 
     let analysis = analyze_cover_colors(img);
     let len = AMBIENT_TEX_SIDE * AMBIENT_TEX_SIDE;
-    let mut srgb_grid = vec![[0.0_f32; 3]; len];
+    let mut srgb_lut = [0.0_f32; 256];
+    for (i, slot) in srgb_lut.iter_mut().enumerate() {
+        *slot = srgb_to_linear(i as f32 / 255.0);
+    }
 
+    // Average source blocks directly in Linear Light so fine complementary detail (e.g. red/green
+    // patterns) preserves physical luminance instead of collapsing into dark sRGB mud.
+    let mut cur = vec![[0.0_f32; 3]; len];
     for ty in 0..AMBIENT_TEX_SIDE {
         let y0 = (ty * src_h) / AMBIENT_TEX_SIDE;
         let y1 = (((ty + 1) * src_h) / AMBIENT_TEX_SIDE).clamp(y0 + 1, src_h);
@@ -492,15 +555,15 @@ pub fn build_ambient_cover_64(img: &ColorImage) -> AmbientCover64 {
             for sy in y0..y1 {
                 let row_off = sy * src_w;
                 for px in &img.pixels[row_off + x0..row_off + x1] {
-                    sum[0] += f32::from(px.r());
-                    sum[1] += f32::from(px.g());
-                    sum[2] += f32::from(px.b());
+                    sum[0] += srgb_lut[usize::from(px.r())];
+                    sum[1] += srgb_lut[usize::from(px.g())];
+                    sum[2] += srgb_lut[usize::from(px.b())];
                     count += 1.0;
                 }
             }
             if count > 0.0 {
                 let inv = 1.0 / count;
-                srgb_grid[ty * AMBIENT_TEX_SIDE + tx] = [sum[0] * inv, sum[1] * inv, sum[2] * inv];
+                cur[ty * AMBIENT_TEX_SIDE + tx] = [sum[0] * inv, sum[1] * inv, sum[2] * inv];
             }
         }
     }
@@ -508,36 +571,42 @@ pub fn build_ambient_cover_64(img: &ColorImage) -> AmbientCover64 {
     // Bounded dark-pocket tint (faithful to Kawarp / ytm-rs): pulls deep shadows gently toward
     // the cover's own hue without exceeding the cover's brightness level, and stays strictly 0
     // on greyscale/monochrome covers (`colour_strength == 0`).
-    let level = srgb_grid
-        .iter()
-        .map(|p| p[0].max(p[1]).max(p[2]))
-        .sum::<f32>()
-        / len as f32;
-    let tint_raw = analysis.accent_rgb;
-    let tint_luma = 0.299 * tint_raw[0] + 0.587 * tint_raw[1] + 0.114 * tint_raw[2];
-    let tint_max = tint_raw[0].max(tint_raw[1]).max(tint_raw[2]);
-    let tint_k = (TINT_MAX_LUMA / tint_luma.max(1.0))
-        .min(level / tint_max.max(1.0))
-        .min(1.0);
-    let tint = [
-        tint_raw[0] * tint_k,
-        tint_raw[1] * tint_k,
-        tint_raw[2] * tint_k,
-    ];
-
-    let mut cur = vec![[0.0_f32; 3]; len];
-    for (i, p) in srgb_grid.iter().enumerate() {
-        // Measure true darkness by max channel (value), not Rec.601 luma, so vivid saturated
-        // reds (255,0,0) and blues (0,0,255) keep 100% pure hue while genuine black shadow
-        // pockets receive a gentle bounded lift toward the cover's own accent.
-        let val = p[0].max(p[1]).max(p[2]) / 255.0;
-        let dark = 1.0 - smoothstep(0.0, 0.45, val);
-        let pull = dark * DARK_TINT_STRENGTH * analysis.colour_strength;
-        cur[i] = [
-            srgb_to_linear((p[0] + (tint[0] - p[0]) * pull) / 255.0),
-            srgb_to_linear((p[1] + (tint[1] - p[1]) * pull) / 255.0),
-            srgb_to_linear((p[2] + (tint[2] - p[2]) * pull) / 255.0),
+    if analysis.colour_strength > 0.0 {
+        let level = cur
+            .iter()
+            .map(|p| linear_to_srgb_f32(p[0].max(p[1]).max(p[2])) * 255.0)
+            .sum::<f32>()
+            / len as f32;
+        let tint_raw = analysis.accent_rgb;
+        let tint_luma = 0.299 * tint_raw[0] + 0.587 * tint_raw[1] + 0.114 * tint_raw[2];
+        let tint_max = tint_raw[0].max(tint_raw[1]).max(tint_raw[2]);
+        let tint_k = (TINT_MAX_LUMA / tint_luma.max(1.0))
+            .min(level / tint_max.max(1.0))
+            .min(1.0);
+        let tint = [
+            tint_raw[0] * tint_k,
+            tint_raw[1] * tint_k,
+            tint_raw[2] * tint_k,
         ];
+
+        for p in &mut cur {
+            // Measure true darkness by max channel (value), not Rec.601 luma, so vivid saturated
+            // reds (255,0,0) and blues (0,0,255) keep 100% pure hue while genuine black shadow
+            // pockets receive a gentle bounded lift toward the cover's own accent.
+            let val = linear_to_srgb_f32(p[0].max(p[1]).max(p[2]));
+            if val < 0.45 {
+                let dark = 1.0 - smoothstep(0.0, 0.45, val);
+                let pull = dark * DARK_TINT_STRENGTH * analysis.colour_strength;
+                let sr = linear_to_srgb_f32(p[0]) * 255.0;
+                let sg = linear_to_srgb_f32(p[1]) * 255.0;
+                let sb = linear_to_srgb_f32(p[2]) * 255.0;
+                *p = [
+                    srgb_to_linear((sr + (tint[0] - sr) * pull) / 255.0),
+                    srgb_to_linear((sg + (tint[1] - sg) * pull) / 255.0),
+                    srgb_to_linear((sb + (tint[2] - sb) * pull) / 255.0),
+                ];
+            }
+        }
     }
 
     let mut scratch = vec![[0.0_f32; 3]; len];
@@ -666,6 +735,32 @@ mod tests {
         // 3-pass box blur smoothly removes the hard step edge across adjacent pixels.
         let left_adj = (32 * AMBIENT_TEX_SIDE + 31) * 4;
         assert!(amb.rgba[seam].abs_diff(amb.rgba[left_adj]) < 24);
+
+        // 128x128 red/green checkerboard must downsample in Linear Light (~188,188,0; p90 ~0.71)
+        // rather than collapsing into muddy sRGB (~128,128,0; p90 ~0.48).
+        let mut checker = Vec::with_capacity(128 * 128);
+        for y in 0..128 {
+            for x in 0..128 {
+                checker.push(if (x + y) % 2 == 0 {
+                    Color32::from_rgb(255, 0, 0)
+                } else {
+                    Color32::from_rgb(0, 255, 0)
+                });
+            }
+        }
+        let amb_chk = build_ambient_cover_64(&ColorImage::new([128, 128], checker));
+        let mid = (32 * AMBIENT_TEX_SIDE + 32) * 4;
+        assert!(
+            amb_chk.rgba[mid] >= 180 && amb_chk.rgba[mid + 1] >= 180,
+            "expected linear-light downsample (~188,188), got ({}, {})",
+            amb_chk.rgba[mid],
+            amb_chk.rgba[mid + 1]
+        );
+        assert!(
+            amb_chk.light_p90 > 0.65,
+            "expected linear-light p90 > 0.65, got {}",
+            amb_chk.light_p90
+        );
     }
 
     #[test]
@@ -683,10 +778,19 @@ mod tests {
         let amb_black = build_ambient_cover_64(&near_black);
         assert!(amb_black.is_neutral);
         assert!(amb_black.light_p90 < 0.08);
-        assert!(amb_black
-            .rgba
-            .chunks_exact(4)
-            .all(|px| px[0].max(px[1]).max(px[2]) - px[0].min(px[1]).min(px[2]) <= 4));
+        assert!(amb_black.rgba.as_chunks::<4>().0.iter().all(|px| {
+            hsv_saturation(Color32::from_rgb(px[0], px[1], px[2])) <= 0.16
+        }));
+
+        // Near-black tinted cover (8, 8, 20) classified as neutral must clamp every packed pixel
+        // to <= 16% HSV saturation rather than leaking 60% dark blue saturation.
+        let tinted_dark =
+            ColorImage::new([32, 32], vec![Color32::from_rgb(8, 8, 20); 32 * 32]);
+        let amb_tinted_dark = build_ambient_cover_64(&tinted_dark);
+        assert!(amb_tinted_dark.is_neutral);
+        assert!(amb_tinted_dark.rgba.as_chunks::<4>().0.iter().all(|px| {
+            hsv_saturation(Color32::from_rgb(px[0], px[1], px[2])) <= 0.16
+        }));
 
         // B&W photo gradient (dark charcoal to bright white) must remain strictly neutral.
         let mut bw = Vec::with_capacity(64 * 64);
@@ -707,10 +811,10 @@ mod tests {
         }
         let amb_bw = build_ambient_cover_64(&bw_img);
         assert!(amb_bw.is_neutral);
-        assert!(amb_bw
-            .rgba
-            .chunks_exact(4)
-            .all(|px| px[0].max(px[1]).max(px[2]) - px[0].min(px[1]).min(px[2]) <= 2));
+        assert!(amb_bw.rgba.as_chunks::<4>().0.iter().all(|px| {
+            px[0].max(px[1]).max(px[2]) - px[0].min(px[1]).min(px[2]) <= 2
+                && hsv_saturation(Color32::from_rgb(px[0], px[1], px[2])) <= 0.16
+        }));
     }
 
     #[test]

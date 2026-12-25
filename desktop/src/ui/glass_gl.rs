@@ -1401,7 +1401,7 @@ mod tests {
 
     #[test]
     fn dark_glass_keeps_micro_frost_and_gates_white_wash_to_light_mode_only() {
-        assert!(GLASS_FRAG_BODY.contains("sample_micro_soft("));
+        assert!(GLASS_FRAG_BODY.contains("vec3 soft_sharp = sample_micro_soft(refract_uv"));
         assert!(GLASS_FRAG_BODY.contains("0.025 * is_light"));
         assert!(!GLASS_FRAG_BODY.contains("vec3(1.0), 0.025)"));
     }
