@@ -137,7 +137,7 @@ const SEARCH_PAGE_SIZE: usize = 25;
 const HIDDEN_LIST_EVICT_DELAY: Duration = Duration::from_secs(7);
 const LIBRARY_KAWARP_IDLE_DELAY: Duration = Duration::from_secs(6);
 const NOW_PLAYING_IDLE_DELAY: Duration = Duration::from_secs(30);
-const OPEN_IDLE_TRIM_DELAY: Duration = Duration::from_secs(20);
+const OPEN_IDLE_TRIM_DELAY: Duration = Duration::from_secs(8);
 const SIDEBAR_SAVE_DEBOUNCE: Duration = Duration::from_millis(1200);
 const POST_ANIM_TRIM_DELAY: Duration = Duration::from_millis(250);
 const OVERLAY_SPRING_KEYS: [&str; 7] = [
@@ -765,7 +765,7 @@ impl MotlyApp {
             t.set_language(config.language);
         }
 
-        let presence = PresenceController::new(rt.clone(), &config);
+        let presence = PresenceController::new(rt.clone(), &config, window_hidden.clone());
 
         let initial_progress = if config.enable_playback_progress {
             PlaybackProgressStore::load(&cfg_path)
@@ -4858,7 +4858,7 @@ impl MotlyApp {
             self.hidden_list_evicted = true;
             return;
         }
-        // Debounce 28s before evicting offscreen library thumbnails so quick visits never
+        // Debounce 7s (`HIDDEN_LIST_EVICT_DELAY`) before evicting offscreen library thumbnails so quick visits never
         // flash white on return, while scheduling one exact wakeup so paused/idle views
         // still reclaim ~2–4 MB of hidden GPU textures cleanly at 0% CPU.
         let started = *self.hidden_list_since.get_or_insert_with(Instant::now);
@@ -4998,7 +4998,7 @@ fn compute_repaint_delay(p: FramePacingInput) -> Option<Duration> {
         // so high-refresh displays (144–240 Hz) stay cool; `runner.rs` pauses GPU work
         // completely when minimized, hidden in Tray, or fully covered.
         if p.window_focused {
-            Some(Duration::from_millis(16))
+            Some(Duration::from_millis(13))
         } else {
             Some(Duration::from_millis(33))
         }
@@ -5155,7 +5155,8 @@ mod tests {
         });
         assert_eq!(library_kawarp_idle, Some(Duration::from_millis(333)));
 
-        // Focused playing Lyrics is capped at <= 60 FPS (16ms) instead of burning 144-240 Hz
+        // Focused playing Lyrics uses 13ms pacing (locks 60 Hz VSync & stays inside one
+        // 15.625ms Windows OS tick on 120-240 Hz displays instead of dropping to 32 FPS)
         let lyrics_live = compute_repaint_delay(FramePacingInput {
             window_focused: true,
             is_playing: true,
@@ -5167,7 +5168,7 @@ mod tests {
             synced_lyrics_active: true,
             user_idle: true,
         });
-        assert_eq!(lyrics_live, Some(Duration::from_millis(16)));
+        assert_eq!(lyrics_live, Some(Duration::from_millis(13)));
 
         // Unfocused visible playing Lyrics is capped at <= 30 FPS (33ms);
         // runner.rs drops to 0% GPU whenever minimized, hidden in Tray, or fully covered.
@@ -5370,12 +5371,12 @@ mod tests {
         assert_eq!(sched.next_deadline(), None);
         assert!(!sched.poll_due(t0));
 
-        // Burst activity pushes the single trim deadline out by OPEN_IDLE_TRIM_DELAY (20s).
+        // Burst activity pushes the single trim deadline out by OPEN_IDLE_TRIM_DELAY (8s).
         sched.note_activity(t0);
         assert_eq!(sched.next_deadline(), Some(t0 + OPEN_IDLE_TRIM_DELAY));
-        assert!(!sched.poll_due(t0 + Duration::from_secs(10)));
+        assert!(!sched.poll_due(t0 + Duration::from_secs(4)));
 
-        let t_burst2 = t0 + Duration::from_secs(12);
+        let t_burst2 = t0 + Duration::from_secs(5);
         sched.note_activity(t_burst2);
         assert_eq!(sched.next_deadline(), Some(t_burst2 + OPEN_IDLE_TRIM_DELAY));
         assert!(!sched.poll_due(t0 + OPEN_IDLE_TRIM_DELAY));

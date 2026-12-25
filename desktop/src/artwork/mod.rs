@@ -22,7 +22,7 @@ use tokio::sync::Semaphore;
 use crate::api::catalog::compact_artwork_url;
 use crate::config::ArtworkMode;
 
-pub const ARTWORK_LRU_CAPACITY: usize = 48;
+pub const ARTWORK_LRU_CAPACITY: usize = 32;
 pub const THUMB_SIZE_LIST_PX: u32 = 96;
 pub const THUMB_SIZE_GRID_PX: u32 = 128;
 const HERO_SIZE_PX: u32 = 320;
