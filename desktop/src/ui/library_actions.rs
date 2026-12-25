@@ -588,7 +588,7 @@ impl MotlyApp {
             }
         }
         self.retain_single_cached_playlist(playlist_id);
-        if self.imported_playlists.iter().any(|p| p.id == playlist_id) {
+        if self.is_imported_playlist(playlist_id) {
             self.playlists_busy = false;
             return;
         }

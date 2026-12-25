@@ -69,7 +69,16 @@ pub fn load_imported_playlists(cfg_path: &Path) -> Result<Vec<Playlist>, String>
         .map_err(|e| format!("Failed to parse imported playlists JSON: {e}"))
 }
 
+#[cfg(test)]
 pub fn save_imported_playlists(cfg_path: &Path, playlists: &[Playlist]) -> Result<(), String> {
+    let refs: Vec<&Playlist> = playlists.iter().collect();
+    save_imported_playlists_refs(cfg_path, &refs)
+}
+
+pub fn save_imported_playlists_refs(
+    cfg_path: &Path,
+    playlists: &[&Playlist],
+) -> Result<(), String> {
     let path = imported_playlists_path(cfg_path);
     let json = serde_json::to_vec_pretty(playlists)
         .map_err(|e| format!("Failed to serialize imported playlists: {e}"))?;

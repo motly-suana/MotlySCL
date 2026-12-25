@@ -53,7 +53,7 @@ use crate::api::catalog::{
 use crate::api::feed::{append_dedup_capped, MAX_FEED_ITEMS};
 use crate::api::importer::{
     extract_playlist_seeds, load_imported_playlists, match_seeds_on_soundcloud,
-    save_imported_playlists,
+    save_imported_playlists_refs,
 };
 use crate::api::lyrics::{
     clear_lyrics_cache_dir, fetch_lyrics_for_track_with_options, lyrics_cache_stats,
@@ -265,13 +265,13 @@ fn plan_tab_leave_cleanup(prev_tab: NavTab, next_tab: NavTab) -> TabLeaveCleanup
 
 fn evict_non_imported_playlist_tracks(
     playlists: &mut [Playlist],
-    imported_playlists: &[Playlist],
+    imported_playlist_ids: &HashSet<u64>,
     keep_playlist_id: Option<u64>,
 ) -> usize {
     let mut cleared_playlists = 0usize;
     for pl in playlists {
         if keep_playlist_id != Some(pl.id)
-            && !imported_playlists.iter().any(|ip| ip.id == pl.id)
+            && !imported_playlist_ids.contains(&pl.id)
             && !pl.tracks.is_empty()
         {
             pl.tracks.clear();
@@ -289,11 +289,22 @@ fn evict_non_imported_playlist_tracks(
 pub(super) fn should_cache_loaded_library_playlist(
     active_tab: NavTab,
     selected_playlist_id: Option<u64>,
-    imported_playlists: &[Playlist],
+    imported_playlist_ids: &HashSet<u64>,
     playlist_id: u64,
 ) -> bool {
     (active_tab == NavTab::Playlists && selected_playlist_id == Some(playlist_id))
-        || imported_playlists.iter().any(|ip| ip.id == playlist_id)
+        || imported_playlist_ids.contains(&playlist_id)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ScriptScanViewKey {
+    active_tab: NavTab,
+    profile_view_open: bool,
+    profile_tab: ProfileTab,
+    selected_playlist_id: Option<u64>,
+    queue_drawer_open: bool,
+    queue_recent_visible: bool,
+    lyrics_visible: bool,
 }
 
 pub(super) struct PendingLikeToggle {
@@ -422,7 +433,9 @@ pub struct MotlyApp {
     likes_error: Option<String>,
 
     playlists: Vec<Playlist>,
-    imported_playlists: Vec<Playlist>,
+    /// Tracks which playlist IDs inside `self.playlists` are locally imported (single-copy
+    /// ownership — eliminates cloning an entire parallel `Vec<Playlist>` at startup/sync).
+    imported_playlist_ids: HashSet<u64>,
     imported_playlists_read_only: bool,
     selected_playlist_id: Option<u64>,
     pending_play_playlist_id: Option<u64>,
@@ -600,6 +613,9 @@ pub struct MotlyApp {
     font_atlas_reclaim_armed: bool,
     /// One-shot debounced open-window heap trim (~20s after artwork decodes or closing overlays).
     open_idle_trim: OpenIdleTrimSchedule,
+    /// Tracks the last visible view tuple scanned for lazy script fonts so view/tab switches
+    /// trigger on-demand CJK/Arabic loading without eagerly scanning offscreen libraries.
+    last_script_scan_view: Option<ScriptScanViewKey>,
     /// Tracks whether any floating overlay/drawer/modal was open on the prior frame.
     had_overlay_open: bool,
     /// Last genuine pointer/scroll/keyboard interaction timestamp for idle Library `Kawarp` pacing.
@@ -859,10 +875,16 @@ impl MotlyApp {
         } else {
             None
         };
-        let mut initial_playlists = imported_playlists.clone();
+        let imported_playlist_ids: HashSet<u64> = imported_playlists.iter().map(|p| p.id).collect();
+        let mut initial_playlists = imported_playlists;
         let (initial_user, initial_likes) = match cached_library {
             Some(cached) => {
-                initial_playlists.extend(cached.playlists);
+                initial_playlists.extend(
+                    cached
+                        .playlists
+                        .into_iter()
+                        .filter(|p| !imported_playlist_ids.contains(&p.id)),
+                );
                 (cached.user, cached.likes_tracks)
             }
             None => (None, Vec::new()),
@@ -995,7 +1017,7 @@ impl MotlyApp {
             likes_busy: false,
             likes_error: None,
             playlists: initial_playlists,
-            imported_playlists,
+            imported_playlist_ids,
             imported_playlists_read_only,
             selected_playlist_id: None,
             pending_play_playlist_id: None,
@@ -1125,6 +1147,7 @@ impl MotlyApp {
             pending_trim_after_motion: false,
             font_atlas_reclaim_armed: false,
             open_idle_trim: OpenIdleTrimSchedule::default(),
+            last_script_scan_view: None,
             had_overlay_open: false,
             last_user_input_at: Instant::now(),
             toast: None,
@@ -1458,12 +1481,25 @@ impl MotlyApp {
         });
     }
 
+    pub(super) fn is_imported_playlist(&self, playlist_id: u64) -> bool {
+        self.imported_playlist_ids.contains(&playlist_id)
+    }
+
+    pub(super) fn save_current_imported_playlists(&self) -> Result<(), String> {
+        let imported: Vec<&Playlist> = self
+            .playlists
+            .iter()
+            .filter(|p| self.imported_playlist_ids.contains(&p.id))
+            .collect();
+        save_imported_playlists_refs(&self.cfg_path, &imported)
+    }
+
     /// Releases tracks of non-imported SoundCloud playlists (optionally keeping one open
     /// playlist by ID) so closing a playlist or leaving Playlists frees track buffers cleanly.
     pub(super) fn clear_cached_playlist_tracks(&mut self, keep_playlist_id: Option<u64>) -> bool {
         evict_non_imported_playlist_tracks(
             &mut self.playlists,
-            &self.imported_playlists,
+            &self.imported_playlist_ids,
             keep_playlist_id,
         ) > 0
     }
@@ -1897,7 +1933,7 @@ impl MotlyApp {
         }
 
         if !self.config.enable_cjk_fonts {
-            let req = self.config.language.required_script_mask();
+            let req = self.compute_needed_script_mask();
             if req == 0 {
                 reset_heavy_script_fonts(ctx, &mut self.loaded_script_fonts);
             } else {
@@ -1908,6 +1944,7 @@ impl MotlyApp {
                     self.config.language.prefers_chinese_font(),
                 );
             }
+            self.last_script_scan_view = Some(self.current_script_scan_view());
         } else {
             self.scan_loaded_scripts();
         }
@@ -2104,37 +2141,145 @@ impl MotlyApp {
         });
     }
 
-    fn compute_needed_script_mask(&self) -> u8 {
-        let mut mask = self.config.language.required_script_mask();
-        if !self.config.enable_cjk_fonts {
-            return mask;
+    fn current_script_scan_view(&self) -> ScriptScanViewKey {
+        let queue_recent_visible = (self.queue_drawer_open && self.queue_drawer_recent_tab)
+            || (self.active_tab == NavTab::Queue && self.queue_page_recent_tab);
+        let lyrics_visible = (self.now_playing_open && self.show_lyrics)
+            || (self.miniplayer_mode && self.config.miniplayer_show_lyrics);
+        ScriptScanViewKey {
+            active_tab: self.active_tab,
+            profile_view_open: self.profile_view_open,
+            profile_tab: self.profile_tab,
+            selected_playlist_id: self.selected_playlist_id,
+            queue_drawer_open: self.queue_drawer_open,
+            queue_recent_visible,
+            lyrics_visible,
         }
-        for t in self
-            .queue
-            .iter()
-            .chain(self.recent_history.iter())
-            .chain(self.likes_tracks.iter())
-            .chain(self.discover_tracks.iter())
-            .chain(self.feed_items.iter().map(|it| &it.track))
-            .chain(self.search_results.iter())
-        {
+    }
+
+    fn filter_script_mask(&self, raw: u8) -> u8 {
+        let ui_req = self.config.language.required_script_mask();
+        if self.config.enable_cjk_fonts {
+            raw | ui_req
+        } else {
+            (raw & crate::ui::theme::SCRIPT_ARABIC) | ui_req
+        }
+    }
+
+    fn track_slice_script_mask(tracks: &[Track]) -> u8 {
+        let mut mask = 0u8;
+        for t in tracks {
             mask |= detect_script_mask(&t.title) | detect_script_mask(&t.artist);
-        }
-        for pl in &self.playlists {
-            mask |= detect_script_mask(&pl.title) | detect_script_mask(&pl.creator);
-        }
-        for u in &self.search_users {
-            mask |= detect_script_mask(&u.username) | detect_script_mask(&u.full_name);
-        }
-        if let Some(ref lyr) = self.lyrics {
-            for line in &lyr.synced {
-                mask |= detect_script_mask(&line.text);
-            }
-            if let Some(ref plain) = lyr.plain {
-                mask |= detect_script_mask(plain);
+            if mask == crate::ui::theme::ALL_SCRIPT_MASKS {
+                break;
             }
         }
         mask
+    }
+
+    fn compute_needed_script_mask(&self) -> u8 {
+        let mut mask = self.config.language.required_script_mask();
+        if let Some(t) = self.current_track() {
+            mask |= detect_script_mask(&t.title) | detect_script_mask(&t.artist);
+        }
+        let lyrics_visible = (self.now_playing_open && self.show_lyrics)
+            || (self.miniplayer_mode && self.config.miniplayer_show_lyrics);
+        if lyrics_visible {
+            if let Some(ref lyr) = self.lyrics {
+                for line in &lyr.synced {
+                    mask |= detect_script_mask(&line.text);
+                }
+                if let Some(ref plain) = lyr.plain {
+                    mask |= detect_script_mask(plain);
+                }
+            }
+        }
+        if self.queue_drawer_open {
+            if self.queue_drawer_recent_tab {
+                mask |= Self::track_slice_script_mask(&self.recent_history);
+            } else {
+                mask |= Self::track_slice_script_mask(&self.queue);
+            }
+        }
+        if self.profile_view_open {
+            if let Some(ref u) = self.active_profile {
+                mask |= detect_script_mask(&u.username) | detect_script_mask(&u.full_name);
+            }
+            match self.profile_tab {
+                ProfileTab::Popular => mask |= Self::track_slice_script_mask(&self.profile_popular),
+                ProfileTab::Tracks => mask |= Self::track_slice_script_mask(&self.profile_tracks),
+                ProfileTab::Reposts => mask |= Self::track_slice_script_mask(&self.profile_reposts),
+                ProfileTab::Likes => mask |= Self::track_slice_script_mask(&self.profile_likes),
+                ProfileTab::Playlists => {
+                    for pl in &self.profile_playlists {
+                        mask |= detect_script_mask(&pl.title) | detect_script_mask(&pl.creator);
+                    }
+                    if let Some(ref pl) = self.profile_selected_playlist {
+                        mask |= detect_script_mask(&pl.title)
+                            | detect_script_mask(&pl.creator)
+                            | Self::track_slice_script_mask(&pl.tracks);
+                    }
+                }
+            }
+        } else {
+            match self.active_tab {
+                NavTab::Likes => mask |= Self::track_slice_script_mask(&self.likes_tracks),
+                NavTab::Discover => {
+                    mask |= Self::track_slice_script_mask(&self.discover_tracks)
+                        | Self::track_slice_script_mask(&self.recent_history);
+                    for pl in &self.discover_playlists {
+                        mask |= detect_script_mask(&pl.title) | detect_script_mask(&pl.creator);
+                    }
+                    for shelf in &self.discover_system_shelves {
+                        mask |= detect_script_mask(&shelf.title);
+                        if let Some(ref sub) = shelf.subtitle {
+                            mask |= detect_script_mask(sub);
+                        }
+                        for item in &shelf.items {
+                            mask |= detect_script_mask(&item.title)
+                                | detect_script_mask(&item.subtitle);
+                        }
+                    }
+                    if let Some(ref pl) = self.selected_discover_playlist {
+                        mask |= detect_script_mask(&pl.title)
+                            | detect_script_mask(&pl.creator)
+                            | Self::track_slice_script_mask(&pl.tracks);
+                    }
+                }
+                NavTab::Following => {
+                    for it in &self.feed_items {
+                        mask |= detect_script_mask(&it.track.title)
+                            | detect_script_mask(&it.track.artist);
+                        if mask == crate::ui::theme::ALL_SCRIPT_MASKS {
+                            break;
+                        }
+                    }
+                }
+                NavTab::Search => {
+                    mask |= Self::track_slice_script_mask(&self.search_results);
+                    for u in &self.search_users {
+                        mask |= detect_script_mask(&u.username) | detect_script_mask(&u.full_name);
+                    }
+                }
+                NavTab::Playlists => {
+                    for pl in &self.playlists {
+                        mask |= detect_script_mask(&pl.title) | detect_script_mask(&pl.creator);
+                        if self.selected_playlist_id == Some(pl.id) {
+                            mask |= Self::track_slice_script_mask(&pl.tracks);
+                        }
+                    }
+                }
+                NavTab::Queue => {
+                    if self.queue_page_recent_tab {
+                        mask |= Self::track_slice_script_mask(&self.recent_history);
+                    } else {
+                        mask |= Self::track_slice_script_mask(&self.queue);
+                    }
+                }
+                NavTab::Settings => {}
+            }
+        }
+        self.filter_script_mask(mask)
     }
 
     fn sync_language_fonts(&mut self, ctx: &egui::Context) {
@@ -2145,25 +2290,16 @@ impl MotlyApp {
             target,
             self.config.language.prefers_chinese_font(),
         );
+        self.last_script_scan_view = Some(self.current_script_scan_view());
         ctx.clear_animations();
         crate::platform::trim_process_memory();
     }
 
     fn scan_loaded_scripts(&mut self) {
-        let ui_req = self.config.language.required_script_mask();
+        self.last_script_scan_view = Some(self.current_script_scan_view());
         let prefer_cn = self.config.language.prefers_chinese_font();
-        if !self.config.enable_cjk_fonts {
-            if ui_req != 0 {
-                ensure_script_fonts(
-                    &self.egui_ctx,
-                    &mut self.loaded_script_fonts,
-                    ui_req,
-                    prefer_cn,
-                );
-            }
-            return;
-        }
-        if self.loaded_script_fonts == crate::ui::theme::ALL_SCRIPT_MASKS {
+        let max_possible = self.filter_script_mask(crate::ui::theme::ALL_SCRIPT_MASKS);
+        if (self.loaded_script_fonts & max_possible) == max_possible {
             return;
         }
         let mask = self.compute_needed_script_mask();
@@ -2176,12 +2312,9 @@ impl MotlyApp {
     }
 
     fn scan_tracks_scripts(&mut self, tracks: &[Track]) {
-        if !self.config.enable_cjk_fonts {
+        let mask = self.filter_script_mask(Self::track_slice_script_mask(tracks));
+        if mask == 0 {
             return;
-        }
-        let mut mask = 0u8;
-        for t in tracks {
-            mask |= detect_script_mask(&t.title) | detect_script_mask(&t.artist);
         }
         ensure_script_fonts(
             &self.egui_ctx,
@@ -2192,15 +2325,18 @@ impl MotlyApp {
     }
 
     fn scan_playlists_scripts(&mut self, pls: &[Playlist]) {
-        if !self.config.enable_cjk_fonts {
-            return;
-        }
-        let mut mask = 0u8;
+        let mut raw = 0u8;
         for pl in pls {
-            mask |= detect_script_mask(&pl.title) | detect_script_mask(&pl.creator);
-            for t in &pl.tracks {
-                mask |= detect_script_mask(&t.title) | detect_script_mask(&t.artist);
+            raw |= detect_script_mask(&pl.title)
+                | detect_script_mask(&pl.creator)
+                | Self::track_slice_script_mask(&pl.tracks);
+            if raw == crate::ui::theme::ALL_SCRIPT_MASKS {
+                break;
             }
+        }
+        let mask = self.filter_script_mask(raw);
+        if mask == 0 {
+            return;
         }
         ensure_script_fonts(
             &self.egui_ctx,
@@ -2211,12 +2347,16 @@ impl MotlyApp {
     }
 
     fn scan_users_scripts(&mut self, users: &[UserProfile]) {
-        if !self.config.enable_cjk_fonts {
-            return;
-        }
-        let mut mask = 0u8;
+        let mut raw = 0u8;
         for u in users {
-            mask |= detect_script_mask(&u.username) | detect_script_mask(&u.full_name);
+            raw |= detect_script_mask(&u.username) | detect_script_mask(&u.full_name);
+            if raw == crate::ui::theme::ALL_SCRIPT_MASKS {
+                break;
+            }
+        }
+        let mask = self.filter_script_mask(raw);
+        if mask == 0 {
+            return;
         }
         ensure_script_fonts(
             &self.egui_ctx,
@@ -2227,15 +2367,16 @@ impl MotlyApp {
     }
 
     fn scan_lyrics_scripts(&mut self, lyr: &TrackLyrics) {
-        if !self.config.enable_cjk_fonts {
-            return;
-        }
-        let mut mask = 0u8;
+        let mut raw = 0u8;
         for line in &lyr.synced {
-            mask |= detect_script_mask(&line.text);
+            raw |= detect_script_mask(&line.text);
         }
         if let Some(ref plain) = lyr.plain {
-            mask |= detect_script_mask(plain);
+            raw |= detect_script_mask(plain);
+        }
+        let mask = self.filter_script_mask(raw);
+        if mask == 0 {
+            return;
         }
         ensure_script_fonts(
             &self.egui_ctx,
@@ -2439,6 +2580,10 @@ impl NativeApp for MotlyApp {
         self.drain_events(ctx);
         if self.hide_requested || self.explicit_quit_requested() {
             return;
+        }
+        let view_key = self.current_script_scan_view();
+        if self.last_script_scan_view != Some(view_key) {
+            self.scan_loaded_scripts();
         }
         let saw_user_input = ctx.input(|i| {
             i.events.iter().any(|ev| {
@@ -3194,7 +3339,7 @@ impl NativeApp for MotlyApp {
             .and_then(|id| self.playlists.iter().find(|p| p.id == id));
         let can_delete_selected_playlist = self
             .selected_playlist_id
-            .is_some_and(|id| self.imported_playlists.iter().any(|p| p.id == id));
+            .is_some_and(|id| self.is_imported_playlist(id));
 
         let main_action = render_main_view(
             ctx,
@@ -3532,17 +3677,25 @@ impl NativeApp for MotlyApp {
                 );
                 self.show_toast(ctx, ToastKind::Error, warn);
             } else {
-                let prev_imported = self.imported_playlists.clone();
-                self.imported_playlists.retain(|p| p.id != pid);
-                if let Err(e) = save_imported_playlists(&self.cfg_path, &self.imported_playlists) {
-                    self.imported_playlists = prev_imported;
+                let removed = self
+                    .playlists
+                    .iter()
+                    .position(|p| p.id == pid)
+                    .map(|idx| (idx, self.playlists.remove(idx)));
+                let was_imported = self.imported_playlist_ids.remove(&pid);
+                if let Err(e) = self.save_current_imported_playlists() {
+                    if let Some((idx, pl)) = removed {
+                        self.playlists.insert(idx, pl);
+                    }
+                    if was_imported {
+                        self.imported_playlist_ids.insert(pid);
+                    }
                     let warn = format!(
                         "{} ({e})",
                         tr(self.config.language).toast_import_save_failed
                     );
                     self.show_toast(ctx, ToastKind::Error, warn);
                 } else {
-                    self.playlists.retain(|p| p.id != pid);
                     if self.selected_playlist_id == Some(pid) {
                         self.selected_playlist_id = None;
                     }
@@ -4772,8 +4925,8 @@ impl MotlyApp {
 
         self.playlists.clear();
         self.playlists.shrink_to_fit();
-        self.imported_playlists.clear();
-        self.imported_playlists.shrink_to_fit();
+        self.imported_playlist_ids.clear();
+        self.imported_playlist_ids.shrink_to_fit();
         self.imported_playlists_read_only = false;
         self.selected_playlist_id = None;
         self.pending_play_playlist_id = None;
@@ -5554,6 +5707,7 @@ mod tests {
             tracks,
         };
         let imported = mk_playlist(9001, "Imported", vec![mk_track(1), mk_track(2)]);
+        let imported_ids: HashSet<u64> = HashSet::from([imported.id]);
         let mut playlists = vec![
             mk_playlist(10, "Remote A", vec![mk_track(10), mk_track(11)]),
             mk_playlist(20, "Remote B", vec![mk_track(20)]),
@@ -5562,11 +5716,7 @@ mod tests {
 
         // Keeping playlist 10 clears only Remote B while preserving Remote A and Imported.
         assert_eq!(
-            evict_non_imported_playlist_tracks(
-                &mut playlists,
-                std::slice::from_ref(&imported),
-                Some(10)
-            ),
+            evict_non_imported_playlist_tracks(&mut playlists, &imported_ids, Some(10)),
             1
         );
         assert_eq!(playlists[0].tracks.len(), 2);
@@ -5576,11 +5726,7 @@ mod tests {
 
         // Closing playlist (`None`) clears remaining remote tracks while keeping Imported intact.
         assert_eq!(
-            evict_non_imported_playlist_tracks(
-                &mut playlists,
-                std::slice::from_ref(&imported),
-                None
-            ),
+            evict_non_imported_playlist_tracks(&mut playlists, &imported_ids, None),
             1
         );
         assert!(playlists[0].tracks.is_empty());
@@ -5592,25 +5738,25 @@ mod tests {
         assert!(should_cache_loaded_library_playlist(
             NavTab::Playlists,
             Some(10),
-            std::slice::from_ref(&imported),
+            &imported_ids,
             10,
         ));
         assert!(!should_cache_loaded_library_playlist(
             NavTab::Playlists,
             None,
-            std::slice::from_ref(&imported),
+            &imported_ids,
             10,
         ));
         assert!(!should_cache_loaded_library_playlist(
             NavTab::Likes,
             Some(10),
-            std::slice::from_ref(&imported),
+            &imported_ids,
             10,
         ));
         assert!(should_cache_loaded_library_playlist(
             NavTab::Likes,
             None,
-            std::slice::from_ref(&imported),
+            &imported_ids,
             imported.id,
         ));
     }

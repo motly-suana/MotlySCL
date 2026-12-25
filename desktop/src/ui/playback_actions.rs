@@ -261,15 +261,7 @@ impl MotlyApp {
                 start_offset_secs,
             },
         );
-        if self.config.enable_cjk_fonts {
-            let mask = detect_script_mask(&track.title) | detect_script_mask(&track.artist);
-            ensure_script_fonts(
-                &self.egui_ctx,
-                &mut self.loaded_script_fonts,
-                mask,
-                self.config.language.prefers_chinese_font(),
-            );
-        }
+        self.scan_tracks_scripts(std::slice::from_ref(&track));
 
         self.reset_lyrics_state();
         crate::ui::lyrics_view::clear_lyrics_cache(&self.egui_ctx);
@@ -318,7 +310,7 @@ impl MotlyApp {
         let sc_playlists: Vec<&Playlist> = self
             .playlists
             .iter()
-            .filter(|pl| !self.imported_playlists.iter().any(|ip| ip.id == pl.id))
+            .filter(|pl| !self.is_imported_playlist(pl.id))
             .collect();
         let _ = save_library_cache_refs_at(
             &self.paths.library_cache_path,
@@ -869,7 +861,6 @@ impl MotlyApp {
         }
         self.playlists
             .iter()
-            .chain(self.imported_playlists.iter())
             .chain(self.discover_playlists.iter())
             .chain(self.selected_discover_playlist.iter())
             .chain(self.profile_playlists.iter())
@@ -1008,19 +999,14 @@ impl MotlyApp {
                     .iter_mut()
                     .find(|p| p.id == playlist_id)
                     .and_then(|pl| remove_track_from_playlist(pl, index));
-                let imported_changed = self
-                    .imported_playlists
-                    .iter_mut()
-                    .find(|p| p.id == playlist_id)
-                    .and_then(|ip| remove_track_from_playlist(ip, index))
-                    .is_some();
-                if let Some(tid) = removed_tid.filter(|_| !imported_changed) {
+                let is_imported = self.is_imported_playlist(playlist_id);
+                if let Some(tid) = removed_tid.filter(|_| !is_imported) {
                     self.record_hydrating_playlist_removal(playlist_id, tid);
                 }
-                if !imported_changed || self.migration_failed_read_only {
+                if !is_imported || removed_tid.is_none() || self.migration_failed_read_only {
                     return;
                 }
-                if let Err(e) = save_imported_playlists(&self.cfg_path, &self.imported_playlists) {
+                if let Err(e) = self.save_current_imported_playlists() {
                     let warn = format!(
                         "{} ({e})",
                         tr(self.config.language).toast_import_save_failed
@@ -1088,7 +1074,6 @@ impl MotlyApp {
         for pl in self
             .playlists
             .iter_mut()
-            .chain(self.imported_playlists.iter_mut())
             .chain(self.discover_playlists.iter_mut())
             .chain(self.selected_discover_playlist.iter_mut())
             .chain(self.profile_playlists.iter_mut())
