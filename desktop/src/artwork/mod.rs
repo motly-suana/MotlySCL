@@ -602,12 +602,19 @@ impl ArtworkCache {
     pub fn accent_for(&mut self, raw_url: Option<&str>) -> Option<Color32> {
         let raw = raw_url?;
         if let Some(compact) = compact_artwork_url(Some(raw)) {
-            if let Some(c) = self.color_meta.get(compact.as_ref()).and_then(|m| m.accent) {
+            if let Some(c) = self
+                .color_meta
+                .peek(compact.as_ref())
+                .and_then(|m| m.accent)
+            {
+                self.color_meta.promote(compact.as_ref());
                 return Some(c);
             }
         }
         let hero = hero_artwork_url(raw);
-        self.color_meta.get(&hero).and_then(|m| m.accent)
+        let accent = self.color_meta.peek(&hero).and_then(|m| m.accent)?;
+        self.color_meta.promote(&hero);
+        Some(accent)
     }
 
     /// Returns the 3-color k-means palette for the moving cover-color backdrop if decoded.
@@ -616,14 +623,17 @@ impl ArtworkCache {
         if let Some(compact) = compact_artwork_url(Some(raw)) {
             if let Some(p) = self
                 .color_meta
-                .get(compact.as_ref())
+                .peek(compact.as_ref())
                 .and_then(|m| m.palette)
             {
+                self.color_meta.promote(compact.as_ref());
                 return Some(p);
             }
         }
         let hero = hero_artwork_url(raw);
-        self.color_meta.get(&hero).and_then(|m| m.palette)
+        let palette = self.color_meta.peek(&hero).and_then(|m| m.palette)?;
+        self.color_meta.promote(&hero);
+        Some(palette)
     }
 
     /// Returns the single-slot `64×64` Linear-Light pre-blurred cover (`16 KB`) for the
@@ -1477,5 +1487,50 @@ mod tests {
         assert!(cache.textures.contains(&visible_key));
         assert!(cache.textures.contains(&active_key));
         assert!(!cache.has_stale_offscreen_thumbs(Some(active_raw)));
+    }
+
+    #[test]
+    fn color_meta_preserves_palette_on_accent_clear_and_skips_miss_promotion() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let hidden = Arc::new(AtomicBool::new(false));
+        let mut cache = ArtworkCache::new(rt.handle().clone(), reqwest::Client::new(), hidden);
+
+        let raw_a = "https://i1.sndcdn.com/artworks-meta-a-large.jpg";
+        let raw_b = "https://i1.sndcdn.com/artworks-meta-b-large.jpg";
+        let key_a = compact_artwork_url(Some(raw_a)).unwrap().into_owned();
+        let key_b = compact_artwork_url(Some(raw_b)).unwrap().into_owned();
+        let accent_a = Color32::from_rgb(255, 85, 0);
+        let accent_b = Color32::from_rgb(48, 130, 246);
+        let pal_a = ArtworkPalette {
+            dominant: accent_a,
+            secondary: Color32::from_rgb(200, 60, 20),
+            tertiary: Color32::from_rgb(120, 40, 10),
+            is_neutral: false,
+        };
+
+        cache.record_color_meta(&key_a, Some(accent_a), Some(pal_a));
+        cache.record_color_meta(&key_b, Some(accent_b), None);
+
+        // Simulate thumb eviction of key_a: accent is cleared while palette survives.
+        if let Some(meta) = cache.color_meta.peek_mut(&key_a) {
+            meta.accent = None;
+        }
+        assert_eq!(cache.palette_for(Some(raw_a)), Some(pal_a));
+        // Now key_a is MRU and key_b is LRU; move key_b back to MRU first.
+        assert_eq!(cache.accent_for(Some(raw_b)), Some(accent_b));
+        assert_eq!(
+            cache.color_meta.peek_lru().map(|(k, _)| k.as_str()),
+            Some(key_a.as_str())
+        );
+
+        // Missing accent on key_a must NOT promote key_a ahead of key_b.
+        assert_eq!(cache.accent_for(Some(raw_a)), None);
+        assert_eq!(
+            cache.color_meta.peek_lru().map(|(k, _)| k.as_str()),
+            Some(key_a.as_str())
+        );
     }
 }

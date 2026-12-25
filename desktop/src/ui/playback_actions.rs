@@ -994,24 +994,49 @@ impl MotlyApp {
                 }
             }
             RemoveTrackTarget::Playlist { playlist_id, index } => {
+                let is_imported = self.is_imported_playlist(playlist_id);
+                if is_imported {
+                    if self.imported_playlists_read_only || self.migration_failed_read_only {
+                        let warn = format!(
+                            "{} (existing imported_playlists.json exceeds safety cap or could not be parsed; preserved on disk)",
+                            tr(self.config.language).toast_import_save_failed
+                        );
+                        self.show_toast(ctx, ToastKind::Error, warn);
+                        return;
+                    }
+                    let removed = self
+                        .playlists
+                        .iter_mut()
+                        .find(|p| p.id == playlist_id)
+                        .and_then(|pl| {
+                            let prev_count = pl.track_count;
+                            remove_track_from_playlist_returning(pl, index)
+                                .map(|track| (track, prev_count))
+                        });
+                    let Some((removed_track, prev_count)) = removed else {
+                        return;
+                    };
+                    if let Err(e) = self.save_current_imported_playlists() {
+                        if let Some(pl) = self.playlists.iter_mut().find(|p| p.id == playlist_id) {
+                            let restore_idx = index.min(pl.tracks.len());
+                            pl.tracks.insert(restore_idx, removed_track);
+                            pl.track_count = prev_count;
+                        }
+                        let warn = format!(
+                            "{} ({e})",
+                            tr(self.config.language).toast_import_save_failed
+                        );
+                        self.show_toast(ctx, ToastKind::Error, warn);
+                    }
+                    return;
+                }
                 let removed_tid = self
                     .playlists
                     .iter_mut()
                     .find(|p| p.id == playlist_id)
                     .and_then(|pl| remove_track_from_playlist(pl, index));
-                let is_imported = self.is_imported_playlist(playlist_id);
-                if let Some(tid) = removed_tid.filter(|_| !is_imported) {
+                if let Some(tid) = removed_tid {
                     self.record_hydrating_playlist_removal(playlist_id, tid);
-                }
-                if !is_imported || removed_tid.is_none() || self.migration_failed_read_only {
-                    return;
-                }
-                if let Err(e) = self.save_current_imported_playlists() {
-                    let warn = format!(
-                        "{} ({e})",
-                        tr(self.config.language).toast_import_save_failed
-                    );
-                    self.show_toast(ctx, ToastKind::Error, warn);
                 }
             }
             RemoveTrackTarget::FollowingFeed(idx) => {
@@ -1377,14 +1402,18 @@ fn remove_and_shrink<T>(list: &mut Vec<T>, idx: usize) -> bool {
     true
 }
 
-fn remove_track_from_playlist(pl: &mut Playlist, idx: usize) -> Option<u64> {
+fn remove_track_from_playlist_returning(pl: &mut Playlist, idx: usize) -> Option<Track> {
     if idx >= pl.tracks.len() {
         return None;
     }
-    let removed_id = pl.tracks.remove(idx).id;
+    let removed = pl.tracks.remove(idx);
     shrink_excess_capacity(&mut pl.tracks);
     pl.track_count = pl.track_count.saturating_sub(1).max(pl.tracks.len());
-    Some(removed_id)
+    Some(removed)
+}
+
+fn remove_track_from_playlist(pl: &mut Playlist, idx: usize) -> Option<u64> {
+    remove_track_from_playlist_returning(pl, idx).map(|t| t.id)
 }
 
 #[cfg(test)]
@@ -1442,6 +1471,18 @@ mod tests {
         assert_eq!(pl.tracks.len(), 1);
         assert_eq!(pl.tracks[0].id, 2);
         assert_eq!(remove_track_from_playlist(&mut pl, 5), None);
+
+        // Removing with rollback preserves track identity and original track_count on save failure.
+        let prev_count = pl.track_count;
+        let removed = remove_track_from_playlist_returning(&mut pl, 0).expect("track 2 removed");
+        assert_eq!(removed.id, 2);
+        assert!(pl.tracks.is_empty());
+        assert_eq!(pl.track_count, 0);
+        pl.tracks.insert(0, removed);
+        pl.track_count = prev_count;
+        assert_eq!(pl.tracks.len(), 1);
+        assert_eq!(pl.tracks[0].id, 2);
+        assert_eq!(pl.track_count, 1);
 
         // Partial preview playlist preserves hydration completeness (track_count > tracks.len()).
         pl.track_count = 50;

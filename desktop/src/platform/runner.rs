@@ -516,18 +516,17 @@ impl GlState {
                 #[cfg(target_os = "macos")]
                 {
                     use glutin::context::{AsRawContext as _, RawContext};
-                    if let RawContext::Cgl(raw_ctx) = ctx.raw_context() {
-                        if !raw_ctx.is_null() {
-                            // `glutin`'s CGL `make_not_current` only clears the thread-local
-                            // context and leaves `NSOpenGLContext` bound to the `NSView`
-                            // drawable (pinning full-resolution Retina backing stores).
-                            // Detaching the drawable releases it cleanly; `make_current()`
-                            // re-attaches the `NSView` automatically upon wake.
-                            objc2::rc::autoreleasepool(|_pool| unsafe {
-                                let obj = raw_ctx.cast::<objc2::runtime::AnyObject>();
-                                let _: () = objc2::msg_send![obj, clearDrawable];
-                            });
-                        }
+                    let RawContext::Cgl(raw_ctx) = ctx.raw_context();
+                    if !raw_ctx.is_null() {
+                        // `glutin`'s CGL `make_not_current` only clears the thread-local
+                        // context and leaves `NSOpenGLContext` bound to the `NSView`
+                        // drawable (pinning full-resolution Retina backing stores).
+                        // Detaching the drawable releases it cleanly; `make_current()`
+                        // re-attaches the `NSView` automatically upon wake.
+                        objc2::rc::autoreleasepool(|_pool| unsafe {
+                            let obj = raw_ctx.cast::<objc2::runtime::AnyObject>();
+                            let _: () = objc2::msg_send![obj, clearDrawable];
+                        });
                     }
                 }
                 if ctx.make_not_current_in_place().is_ok() {
@@ -1060,8 +1059,16 @@ impl MotlyRunner {
                 _ => None,
             })
             .unwrap_or(false);
-        let uncovered_now = st.covered_by_foreground && !covered;
+        let was_covered = st.covered_by_foreground;
+        let uncovered_now = was_covered && !covered;
         st.covered_by_foreground = covered;
+        if covered && !was_covered {
+            st.occluded_since.get_or_insert(now);
+            st.gpu_idle_release_at = None;
+        } else if uncovered_now && !st.occluded {
+            st.occluded_since = None;
+            st.occluded_gpu_released = false;
+        }
         uncovered_now
     }
 
@@ -2060,32 +2067,28 @@ impl MotlyRunner {
                     &textures_delta,
                 );
                 let now_post = Instant::now();
-                let fbos_released = glass_frame_id.is_some_and(|fid| {
-                    crate::ui::glass_gl::release_unused_fbos_after(
-                        &sess.gl_state.gl,
-                        fid,
-                        now_post,
-                        GPU_IDLE_RELEASE_DELAY,
-                    )
-                });
-                let ambient_released = crate::ui::ambient_gl::release_unused_gpu_after(
+                let (fbos_released, glass_idle_due) = match glass_frame_id {
+                    Some(fid) => {
+                        st.last_glass_frame_id = fid;
+                        crate::ui::glass_gl::poll_unused_fbos(
+                            &sess.gl_state.gl,
+                            fid,
+                            now_post,
+                            GPU_IDLE_RELEASE_DELAY,
+                        )
+                    }
+                    None => {
+                        st.last_glass_frame_id = 0;
+                        (false, None)
+                    }
+                };
+                st.last_ambient_frame_id = ambient_frame_id;
+                let (ambient_released, ambient_idle_due) = crate::ui::ambient_gl::poll_unused_gpu(
                     &sess.gl_state.gl,
                     ambient_frame_id,
                     now_post,
                     GPU_IDLE_RELEASE_DELAY,
                 );
-                let glass_idle_due = glass_frame_id.and_then(|fid| {
-                    crate::ui::glass_gl::unused_fbo_deadline(fid, now_post, GPU_IDLE_RELEASE_DELAY)
-                });
-                let ambient_idle_due = crate::ui::ambient_gl::unused_gpu_deadline(
-                    ambient_frame_id,
-                    now_post,
-                    GPU_IDLE_RELEASE_DELAY,
-                );
-                if let Some(fid) = glass_frame_id {
-                    st.last_glass_frame_id = fid;
-                }
-                st.last_ambient_frame_id = ambient_frame_id;
                 st.gpu_idle_release_at = [glass_idle_due, ambient_idle_due]
                     .into_iter()
                     .flatten()
@@ -2332,6 +2335,8 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
                 .is_some_and(|s| s.gl_state.window.has_focus());
             if focused {
                 st.covered_by_foreground = false;
+                st.occluded_since = None;
+                st.occluded_gpu_released = false;
                 if st.occluded {
                     st.occluded = false;
                     st.redraw_queued_at = None;
@@ -2347,13 +2352,15 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
                 st.next_repaint = Some(now);
                 st.redraw_queued_at = None;
             }
+            let smooth_lyrics_visible =
+                st.app.wants_smooth_lyrics_pacing() && !Self::is_gpu_occluded(st);
             let trim_only = Self::next_maintenance_deadline(st)
                 .is_some_and(|t| t <= now + Duration::from_millis(5))
                 && st
                     .next_repaint
                     .is_none_or(|r| r > now + Duration::from_millis(5))
                 && st.redraw_queued_at.is_none()
-                && !st.app.wants_smooth_lyrics_pacing();
+                && !smooth_lyrics_visible;
             if !trim_only {
                 if Self::is_gpu_occluded(st) {
                     // Occluded / fully covered windows skip GPU frames: only step non-GPU
@@ -2594,6 +2601,8 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
                 st.minimized_sleep_since = None;
                 st.occluded = false;
                 st.covered_by_foreground = false;
+                st.occluded_since = None;
+                st.occluded_gpu_released = false;
                 st.hidden_trim.clear();
                 if let Some(ref mut sess) = st.session {
                     if sess.gl_state.ensure_current() {
@@ -2704,20 +2713,35 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             if !st.occluded_gpu_released
                 && now.saturating_duration_since(since) >= OCCLUDED_GPU_RELEASE_DELAY
             {
-                st.occluded_gpu_released = true;
                 st.gpu_idle_release_at = None;
-                if let Some(ref mut sess) = st.session {
-                    if sess.gl_state.ensure_current() {
-                        let released_glass =
-                            crate::ui::glass_gl::release_fbos_only(&sess.gl_state.gl);
-                        let released_ambient =
-                            crate::ui::ambient_gl::release_gpu_resources(&sess.gl_state.gl);
-                        if released_glass || released_ambient {
-                            unsafe {
-                                sess.gl_state.gl.finish();
+                if !crate::ui::glass_gl::has_fbos() && !crate::ui::ambient_gl::has_gpu_resources() {
+                    st.occluded_gpu_released = true;
+                } else {
+                    let acquired = if let Some(ref mut sess) = st.session {
+                        if sess.gl_state.ensure_current() {
+                            let released_glass =
+                                crate::ui::glass_gl::release_fbos_only(&sess.gl_state.gl);
+                            let released_ambient =
+                                crate::ui::ambient_gl::release_gpu_resources(&sess.gl_state.gl);
+                            if released_glass || released_ambient {
+                                unsafe {
+                                    sess.gl_state.gl.finish();
+                                }
+                                crate::platform::trim_process_memory();
                             }
-                            crate::platform::trim_process_memory();
+                            true
+                        } else {
+                            false
                         }
+                    } else {
+                        false
+                    };
+                    if acquired {
+                        st.occluded_gpu_released = true;
+                    } else {
+                        // Retry after a bounded backoff instead of leaving an expired deadline
+                        // that would wake `about_to_wait` at the 8 ms wait floor.
+                        st.occluded_since = Some(now);
                     }
                 }
             }
@@ -2726,34 +2750,47 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             st.occluded_gpu_released = false;
             if let Some(due) = st.gpu_idle_release_at {
                 if now >= due {
-                    if active_ui_anim || smooth_lyrics_visible {
+                    if !crate::ui::glass_gl::has_fbos()
+                        && !crate::ui::ambient_gl::has_gpu_resources()
+                    {
+                        st.gpu_idle_release_at = None;
+                    } else if active_ui_anim || smooth_lyrics_visible {
                         st.gpu_idle_release_at = Some(now + Duration::from_millis(250));
+                    } else if let Some(ref mut sess) = st.session {
+                        if sess.gl_state.ensure_current() {
+                            let (released_glass, glass_next) = if st.last_glass_frame_id != 0 {
+                                crate::ui::glass_gl::poll_unused_fbos(
+                                    &sess.gl_state.gl,
+                                    st.last_glass_frame_id,
+                                    now,
+                                    GPU_IDLE_RELEASE_DELAY,
+                                )
+                            } else {
+                                (false, None)
+                            };
+                            let (released_ambient, ambient_next) =
+                                crate::ui::ambient_gl::poll_unused_gpu(
+                                    &sess.gl_state.gl,
+                                    st.last_ambient_frame_id,
+                                    now,
+                                    GPU_IDLE_RELEASE_DELAY,
+                                );
+                            // Re-arm any remaining renderer whose idle deadline has not arrived.
+                            st.gpu_idle_release_at = [glass_next, ambient_next]
+                                .into_iter()
+                                .flatten()
+                                .min();
+                            if released_glass || released_ambient {
+                                unsafe {
+                                    sess.gl_state.gl.finish();
+                                }
+                                crate::platform::trim_process_memory();
+                            }
+                        } else {
+                            st.gpu_idle_release_at = Some(now + Duration::from_secs(2));
+                        }
                     } else {
                         st.gpu_idle_release_at = None;
-                        if let Some(ref mut sess) = st.session {
-                            if sess.gl_state.ensure_current() {
-                                let released_glass =
-                                    crate::ui::glass_gl::release_unused_fbos_after(
-                                        &sess.gl_state.gl,
-                                        st.last_glass_frame_id,
-                                        now,
-                                        GPU_IDLE_RELEASE_DELAY,
-                                    );
-                                let released_ambient =
-                                    crate::ui::ambient_gl::release_unused_gpu_after(
-                                        &sess.gl_state.gl,
-                                        st.last_ambient_frame_id,
-                                        now,
-                                        GPU_IDLE_RELEASE_DELAY,
-                                    );
-                                if released_glass || released_ambient {
-                                    unsafe {
-                                        sess.gl_state.gl.finish();
-                                    }
-                                    crate::platform::trim_process_memory();
-                                }
-                            }
-                        }
                     }
                 }
             }
@@ -2778,6 +2815,8 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
         if st.app.wants_smooth_lyrics_pacing() {
             if focused {
                 st.covered_by_foreground = false;
+                st.occluded_since = None;
+                st.occluded_gpu_released = false;
                 if st.occluded {
                     st.occluded = false;
                     st.redraw_queued_at = None;
@@ -2842,6 +2881,8 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
         st.last_smooth_lyrics_paint = None;
         if focused {
             st.covered_by_foreground = false;
+            st.occluded_since = None;
+            st.occluded_gpu_released = false;
             if st.occluded {
                 st.occluded = false;
                 st.redraw_queued_at = None;

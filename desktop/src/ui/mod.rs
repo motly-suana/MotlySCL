@@ -302,9 +302,16 @@ struct ScriptScanViewKey {
     profile_view_open: bool,
     profile_tab: ProfileTab,
     selected_playlist_id: Option<u64>,
+    selected_discover_playlist_id: Option<u64>,
+    profile_selected_playlist_id: Option<u64>,
+    sidebar_collapsed: bool,
     queue_drawer_open: bool,
-    queue_recent_visible: bool,
+    queue_drawer_recent_tab: bool,
+    queue_page_recent_tab: bool,
     lyrics_visible: bool,
+    import_open: bool,
+    bookmarks_open: bool,
+    bookmarks_track_id: Option<u64>,
 }
 
 pub(super) struct PendingLikeToggle {
@@ -2142,8 +2149,6 @@ impl MotlyApp {
     }
 
     fn current_script_scan_view(&self) -> ScriptScanViewKey {
-        let queue_recent_visible = (self.queue_drawer_open && self.queue_drawer_recent_tab)
-            || (self.active_tab == NavTab::Queue && self.queue_page_recent_tab);
         let lyrics_visible = (self.now_playing_open && self.show_lyrics)
             || (self.miniplayer_mode && self.config.miniplayer_show_lyrics);
         ScriptScanViewKey {
@@ -2151,9 +2156,20 @@ impl MotlyApp {
             profile_view_open: self.profile_view_open,
             profile_tab: self.profile_tab,
             selected_playlist_id: self.selected_playlist_id,
+            selected_discover_playlist_id: self.selected_discover_playlist.as_ref().map(|p| p.id),
+            profile_selected_playlist_id: self.profile_selected_playlist.as_ref().map(|p| p.id),
+            sidebar_collapsed: self.config.sidebar_collapsed,
             queue_drawer_open: self.queue_drawer_open,
-            queue_recent_visible,
+            queue_drawer_recent_tab: self.queue_drawer_open && self.queue_drawer_recent_tab,
+            queue_page_recent_tab: self.active_tab == NavTab::Queue && self.queue_page_recent_tab,
             lyrics_visible,
+            import_open: self.import_open,
+            bookmarks_open: self.bookmarks_open,
+            bookmarks_track_id: if self.bookmarks_open {
+                self.current_track().map(|t| t.id)
+            } else {
+                None
+            },
         }
     }
 
@@ -2179,8 +2195,33 @@ impl MotlyApp {
 
     fn compute_needed_script_mask(&self) -> u8 {
         let mut mask = self.config.language.required_script_mask();
+        mask |= detect_script_mask(&self.search_query);
+        if let Some(ref u) = self.user {
+            mask |= detect_script_mask(&u.username);
+        }
         if let Some(t) = self.current_track() {
             mask |= detect_script_mask(&t.title) | detect_script_mask(&t.artist);
+        }
+        if !self.config.sidebar_collapsed {
+            for pl in &self.playlists {
+                mask |= detect_script_mask(&pl.title);
+                if mask == crate::ui::theme::ALL_SCRIPT_MASKS {
+                    break;
+                }
+            }
+        }
+        if self.import_open {
+            mask |= detect_script_mask(&self.import_name) | detect_script_mask(&self.import_input);
+        }
+        if self.bookmarks_open {
+            mask |= detect_script_mask(&self.bookmarks_ui.label_input)
+                | detect_script_mask(&self.bookmarks_ui.paste_input)
+                | detect_script_mask(&self.bookmarks_ui.edit_buf);
+            if let Some(tid) = self.current_track().map(|t| t.id) {
+                for bm in self.bookmarks.bookmarks_for(tid) {
+                    mask |= detect_script_mask(&bm.label);
+                }
+            }
         }
         let lyrics_visible = (self.now_playing_open && self.show_lyrics)
             || (self.miniplayer_mode && self.config.miniplayer_show_lyrics);
@@ -2204,6 +2245,12 @@ impl MotlyApp {
         if self.profile_view_open {
             if let Some(ref u) = self.active_profile {
                 mask |= detect_script_mask(&u.username) | detect_script_mask(&u.full_name);
+                if let Some(ref desc) = u.description {
+                    mask |= detect_script_mask(desc);
+                }
+                if let Some(ref city) = u.city {
+                    mask |= detect_script_mask(city);
+                }
             }
             match self.profile_tab {
                 ProfileTab::Popular => mask |= Self::track_slice_script_mask(&self.profile_popular),
@@ -2223,7 +2270,10 @@ impl MotlyApp {
             }
         } else {
             match self.active_tab {
-                NavTab::Likes => mask |= Self::track_slice_script_mask(&self.likes_tracks),
+                NavTab::Likes => {
+                    mask |= detect_script_mask(&self.likes_filter)
+                        | Self::track_slice_script_mask(&self.likes_tracks);
+                }
                 NavTab::Discover => {
                     mask |= Self::track_slice_script_mask(&self.discover_tracks)
                         | Self::track_slice_script_mask(&self.recent_history);
@@ -2276,10 +2326,24 @@ impl MotlyApp {
                         mask |= Self::track_slice_script_mask(&self.queue);
                     }
                 }
-                NavTab::Settings => {}
+                NavTab::Settings => {
+                    mask |= detect_script_mask(&self.eq_preset_name);
+                }
             }
         }
         self.filter_script_mask(mask)
+    }
+
+    pub(super) fn scan_text_script(&mut self, text: &str) {
+        let mask = self.filter_script_mask(detect_script_mask(text));
+        if mask != 0 {
+            ensure_script_fonts(
+                &self.egui_ctx,
+                &mut self.loaded_script_fonts,
+                mask,
+                self.config.language.prefers_chinese_font(),
+            );
+        }
     }
 
     fn sync_language_fonts(&mut self, ctx: &egui::Context) {
@@ -2585,19 +2649,38 @@ impl NativeApp for MotlyApp {
         if self.last_script_scan_view != Some(view_key) {
             self.scan_loaded_scripts();
         }
-        let saw_user_input = ctx.input(|i| {
-            i.events.iter().any(|ev| {
-                matches!(
-                    ev,
+        let (saw_user_input, typed_script_mask) = ctx.input(|i| {
+            let mut saw = false;
+            let mut typed_mask = 0u8;
+            for ev in &i.events {
+                match ev {
+                    egui::Event::Text(text) | egui::Event::Paste(text) => {
+                        saw = true;
+                        typed_mask |= detect_script_mask(text);
+                    }
                     egui::Event::PointerMoved(_)
-                        | egui::Event::PointerButton { .. }
-                        | egui::Event::MouseWheel { .. }
-                        | egui::Event::Key { .. }
-                        | egui::Event::Text(_)
-                        | egui::Event::Touch { .. }
-                )
-            })
+                    | egui::Event::PointerButton { .. }
+                    | egui::Event::MouseWheel { .. }
+                    | egui::Event::Key { .. }
+                    | egui::Event::Touch { .. } => {
+                        saw = true;
+                    }
+                    _ => {}
+                }
+            }
+            (saw, typed_mask)
         });
+        if typed_script_mask != 0 {
+            let needed = self.filter_script_mask(typed_script_mask);
+            if needed != 0 {
+                ensure_script_fonts(
+                    &self.egui_ctx,
+                    &mut self.loaded_script_fonts,
+                    needed,
+                    self.config.language.prefers_chinese_font(),
+                );
+            }
+        }
         if saw_user_input {
             self.last_user_input_at = Instant::now();
         }

@@ -269,17 +269,26 @@ pub fn detect_script_mask(text: &str) -> u8 {
             | '\u{0370}'..='\u{03FF}' // Greek
             | '\u{0400}'..='\u{04FF}' // Cyrillic
             | '\u{1E00}'..='\u{1EFF}' // Latin Extended Additional (Vietnamese)
-            | '\u{2000}'..='\u{206F}' => {} // General Punctuation (—, –, …)
+            | '\u{2000}'..='\u{206F}' // General Punctuation (—, –, …)
+            | '\u{FEFF}' => {} // Zero Width No-Break Space / UTF-8 BOM (non-printing)
             '\u{0600}'..='\u{06FF}'
             | '\u{0750}'..='\u{077F}'
-            | '\u{08A0}'..='\u{08FF}'
+            | '\u{0870}'..='\u{08FF}' // Arabic Extended-B (0870..=089F) + Extended-A (08A0..=08FF)
             | '\u{FB50}'..='\u{FDFF}'
-            | '\u{FE70}'..='\u{FEFF}' => mask |= SCRIPT_ARABIC,
-            '\u{3040}'..='\u{30FF}' | '\u{31F0}'..='\u{31FF}' => mask |= SCRIPT_JP,
+            | '\u{FE70}'..='\u{FEFC}' => mask |= SCRIPT_ARABIC,
+            '\u{3040}'..='\u{30FF}'
+            | '\u{31F0}'..='\u{31FF}'
+            | '\u{FF61}'..='\u{FF9F}' => mask |= SCRIPT_JP,
             '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}' | '\u{AC00}'..='\u{D7AF}' => {
                 mask |= SCRIPT_KR;
             }
-            '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' => {
+            '\u{3000}'..='\u{303F}' // CJK Symbols & Punctuation (「」『』【】)
+            | '\u{3100}'..='\u{312F}' // Bopomofo
+            | '\u{31A0}'..='\u{31BF}' // Bopomofo Extended
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{FF01}'..='\u{FF60}' => {
                 mask |= SCRIPT_CN;
             }
             '\u{2600}'..='\u{27BF}' | '\u{1F000}'..='\u{1FAFF}' => mask |= SCRIPT_SYM,
@@ -796,6 +805,18 @@ fn apply_system_fonts(
     true
 }
 
+/// Returns `true` when loading the secondary CJK font pack would duplicate coverage
+/// already provided by the primary CJK pack (JP fonts include Kanji; SC fonts include Kana).
+fn should_skip_redundant_cjk_pack(
+    prefer_cn: bool,
+    bit: u8,
+    loaded_jp_cjk: bool,
+    loaded_cn_cjk: bool,
+) -> bool {
+    (!prefer_cn && bit == SCRIPT_CN && loaded_jp_cjk)
+        || (prefer_cn && bit == SCRIPT_JP && loaded_cn_cjk)
+}
+
 fn build_font_definitions(
     script_mask: u8,
     include_ui_symbols: bool,
@@ -957,9 +978,7 @@ fn build_font_definitions(
             // CJK Unified Ideographs (Kanji), and Simplified Chinese system fonts
             // (msyh.ttc, PingFang.ttc, NotoSansCJK) include Hiragana/Katakana. Skip loading
             // a second 20–45 MB CJK TTC in either direction.
-            if (!prefer_cn && bit == SCRIPT_CN && loaded_jp_cjk)
-                || (prefer_cn && bit == SCRIPT_JP && loaded_cn_cjk)
-            {
+            if should_skip_redundant_cjk_pack(prefer_cn, bit, loaded_jp_cjk, loaded_cn_cjk) {
                 continue;
             }
             if let Some(fb_key) = insert_deduped_font(&mut defs, &mut seen_paths, key, paths) {
@@ -1253,6 +1272,22 @@ mod tests {
             SCRIPT_SYM
         );
         assert_eq!(detect_script_mask("بَت سلام"), SCRIPT_ARABIC);
+        assert_eq!(detect_script_mask("Arabic \u{0886}"), SCRIPT_ARABIC);
+        assert_eq!(detect_script_mask("\u{FEFF}"), 0);
+        assert_eq!(detect_script_mask("ㄅㄆㄇ"), SCRIPT_CN);
+        assert_eq!(detect_script_mask("【Demo】「Test」"), SCRIPT_CN);
+        assert_eq!(detect_script_mask("ｱｲｳ"), SCRIPT_JP);
+    }
+
+    #[test]
+    fn should_skip_redundant_cjk_pack_covers_both_directions() {
+        assert!(should_skip_redundant_cjk_pack(false, SCRIPT_CN, true, false));
+        assert!(!should_skip_redundant_cjk_pack(false, SCRIPT_CN, false, false));
+        assert!(!should_skip_redundant_cjk_pack(false, SCRIPT_JP, true, false));
+        assert!(should_skip_redundant_cjk_pack(true, SCRIPT_JP, false, true));
+        assert!(!should_skip_redundant_cjk_pack(true, SCRIPT_JP, false, false));
+        assert!(!should_skip_redundant_cjk_pack(true, SCRIPT_CN, false, true));
+        assert!(!should_skip_redundant_cjk_pack(true, SCRIPT_KR, true, true));
     }
 
     #[test]
