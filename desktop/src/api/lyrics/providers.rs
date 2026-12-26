@@ -17,13 +17,14 @@ use serde::Deserialize;
 
 use super::breaker::{self, LyricsProviderId};
 use super::engine::pick_better;
+use super::lyricsplus::parse_lyricsplus_json;
 use super::normalize::{
     candidate_passes_identity_gate, score_lyrics_candidate, synced_drift_limit_secs,
     synced_lines_fit_track_duration,
 };
 use super::parsers::{
-    clean_netease_lines, detect_word_precision, parse_lrc, parse_lyricsfile, parse_lyricsplus_json,
-    parse_netease_yrc, NetEaseCleanOutcome,
+    clean_netease_lines, detect_word_precision, parse_lrc, parse_lyricsfile, parse_netease_yrc,
+    NetEaseCleanOutcome,
 };
 use super::query::LyricsQueryPlan;
 use super::url_guard::{

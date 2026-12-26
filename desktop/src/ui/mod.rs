@@ -18,6 +18,7 @@ pub mod glass_gl;
 pub mod icons;
 mod library_actions;
 pub mod login_view;
+mod lyrics_stage;
 pub mod lyrics_view;
 pub mod main_view;
 pub mod miniplayer;

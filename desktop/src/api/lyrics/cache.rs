@@ -26,10 +26,10 @@ use crate::paths::is_motly_lyrics_cache_file;
 const MAX_LYRICS_CACHE_FILES: usize = 128;
 const MAX_LYRICS_CACHE_BYTES: u64 = 4 * 1024 * 1024;
 const NEGATIVE_CACHE_TTL_SECS: u64 = 24 * 60 * 60;
-// Bumped to v3 to automatically invalidate legacy v1/v2 cache files that could store
-// wrong single-word/generic matches (e.g. wrong artist at similar duration) or unstripped
-// NetEase metadata credit lines before tiered specificity gating and NetEase credit cleanup.
-const CACHE_SCHEMA_VERSION: u8 = 3;
+// Bumped to v4 to automatically invalidate legacy v1/v2/v3 cache files written before
+// KPOE `v1000`/line-level `isBackground`/`oppositeAligned`/credit-strip handling and
+// explicit LRC duet/background tag parsing.
+const CACHE_SCHEMA_VERSION: u8 = 4;
 
 static LYRICS_CACHE_IO_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
@@ -615,10 +615,10 @@ mod tests {
             CacheLookup::Miss
         ));
 
-        // Legacy v1 & v2 cache files must miss so previously mismatched lyrics or unstripped
-        // NetEase credits are refreshed automatically without manual cache clearing.
+        // Legacy v1..=v3 cache files must miss so previously mismatched lyrics, unstripped
+        // credits, or pre-duet/bg-tag parses are refreshed automatically without manual clearing.
         let legacy_path = cache_file_path(&dir, 777, "Trăng Hoa Mây Mưa", "Bình Gold", 194.0);
-        for legacy_ver in [1u8, 2u8] {
+        for legacy_ver in [1u8, 2u8, 3u8] {
             let legacy_json = serde_json::json!({
                 "v": legacy_ver,
                 "cached_at_secs": now_epoch_secs(),
