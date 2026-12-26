@@ -415,6 +415,7 @@ pub struct TimePitchSource<S: Source> {
     ola_slot: PitchOlaSlot,
     ola_attached: bool,
     pending_seek_clear: bool,
+    contended_zero_samples: usize,
     out_buf: VecDeque<f32>,
     in_eof: bool,
     next_nominal_in: f64,
@@ -485,6 +486,7 @@ impl<S: Source> TimePitchSource<S> {
             ola_slot: Arc::new(Mutex::new(None)),
             ola_attached: false,
             pending_seek_clear: false,
+            contended_zero_samples: 0,
             out_buf: VecDeque::new(),
             in_eof: false,
             next_nominal_in: 0.0,
@@ -1151,9 +1153,19 @@ impl<S: Source> TimePitchSource<S> {
         GrainOutcome::Ready
     }
 
+    #[inline]
+    fn emit_contended_silence_frame(&mut self) -> Option<f32> {
+        self.contended_zero_samples = self.channels.saturating_sub(1);
+        Some(0.0)
+    }
+
     /// Pulls a single sample from Stage 1 (WSOLA or bypassed `in_buf`/`inner`), executing a
     /// phase-aligned exit grain when returning from stretched WSOLA back to 1.0× passthrough.
     fn next_stage1_sample(&mut self) -> Option<f32> {
+        if self.contended_zero_samples > 0 {
+            self.contended_zero_samples -= 1;
+            return Some(0.0);
+        }
         if let Some(s) = self.out_buf.pop_front() {
             return Some(s);
         }
@@ -1169,7 +1181,18 @@ impl<S: Source> TimePitchSource<S> {
                         if ola.has_overlap_tail && self.produce_passthrough_exit_bridge(ola) {
                             self.out_buf.pop_front()
                         } else {
-                            ola.in_buf.pop_front()
+                            // Transfer one complete frame atomically under the single lock
+                            // acquisition so channel interleaving stays aligned if the next
+                            // frame contends on `ola_slot`.
+                            let first = ola.in_buf.pop_front();
+                            if first.is_some() {
+                                for _ in 1..self.channels {
+                                    if let Some(ch_s) = ola.in_buf.pop_front() {
+                                        self.out_buf.push_back(ch_s);
+                                    }
+                                }
+                            }
+                            first
                         }
                     } else {
                         // WSOLA scratch was retired off-thread while paused.
@@ -1179,8 +1202,9 @@ impl<S: Source> TimePitchSource<S> {
                         None
                     }
                 } else {
-                    // Never skip unread `in_buf` samples or advance `inner` during brief contention.
-                    return Some(0.0);
+                    // Emit a complete silence frame without advancing `inner` so unread
+                    // `in_buf` samples are preserved and stereo L/R alignment never shifts.
+                    return self.emit_contended_silence_frame();
                 };
                 if let Some(s) = buffered_sample {
                     return Some(s);
@@ -1201,9 +1225,9 @@ impl<S: Source> TimePitchSource<S> {
             let stretch = self.params.stretch_ratio();
             match self.produce_grain(stretch) {
                 GrainOutcome::Ready => self.out_buf.pop_front(),
-                // Emit silence without advancing `inner` so unread `ola.in_buf` samples are never
-                // skipped and EOF is never signaled prematurely if paused retirement contends.
-                GrainOutcome::Contended => Some(0.0),
+                // Emit a complete silence frame without advancing `inner` so unread `ola.in_buf`
+                // samples are preserved, EOF is never premature, and L/R channels stay aligned.
+                GrainOutcome::Contended => self.emit_contended_silence_frame(),
                 GrainOutcome::Eof => {
                     self.release_ola_buffers();
                     None
@@ -1414,7 +1438,8 @@ impl<S: Source> Drop for TimePitchSource<S> {
                     }
                 }
             }
-            self.out_buf.clear();
+            self.contended_zero_samples = 0;
+        self.out_buf.clear();
             self.ola_reclaim_deferred = false;
             self.release_ola_buffers();
             self.resamp_ring.clear();
@@ -1456,6 +1481,7 @@ impl<S: Source> Source for TimePitchSource<S> {
                 self.pending_seek_clear = true;
             }
         }
+        self.contended_zero_samples = 0;
         self.out_buf.clear();
         self.resamp_out.clear();
         self.resamp_ring.clear();
@@ -2069,5 +2095,105 @@ mod tests {
         }
         assert!(src.has_ola_scratch());
         assert!(max_abs > 0.1);
+    }
+
+    #[test]
+    fn contention_emits_complete_frames_and_preserves_stereo_channel_alignment() {
+        let reclaimer = PitchBufferReclaimer::new();
+        let params = Arc::new(TimePitchParams::default());
+        params.set_speed(1.25);
+
+        // Distinct L (+0.75) vs R (-0.25) stereo signal so any channel swap is immediately visible.
+        let frames = 48_000usize;
+        let mut samples = Vec::with_capacity(frames * 2);
+        for _ in 0..frames {
+            samples.push(0.75_f32);
+            samples.push(-0.25_f32);
+        }
+
+        // Case A: contention right at start of active WSOLA `produce_grain` (GrainOutcome::Contended).
+        let mut active_src = TimePitchSource::with_nudge_and_reclaimer(
+            SamplesBuffer::new(nz!(2), nz!(48000), samples.clone()),
+            params.clone(),
+            None,
+            Some(reclaimer.sender()),
+        );
+        let active_slot = active_src.ola_slot();
+        // Pull 1 complete grain (hop_out = 960 stereo frames = 1920 samples) so `out_buf` is empty
+        // on a clean frame boundary and the very next sample triggers `produce_grain`.
+        let hop_samples = active_src.hop_out * 2;
+        for _ in 0..hop_samples {
+            assert!(active_src.next().is_some());
+        }
+        assert!(active_src.out_buf.is_empty());
+
+        let guard = active_slot.lock().unwrap();
+        let l0 = active_src.next().expect("contended L");
+        drop(guard);
+        let r0 = active_src.next().expect("contended R after lock released");
+        assert_eq!((l0, r0), (0.0, 0.0), "contention must emit a full silent stereo frame");
+        for f in 0..512 {
+            let l = active_src.next().expect("post-contention L");
+            let r = active_src.next().expect("post-contention R");
+            assert!(
+                l > 0.25 && r < -0.05,
+                "active WSOLA stereo channels swapped at frame {f}: L={l}, R={r}"
+            );
+        }
+
+        // Case B: contention during bypass exit bridge AND mid-frame lock during `ola.in_buf` drain.
+        let mut bypass_src = TimePitchSource::with_nudge_and_reclaimer(
+            SamplesBuffer::new(nz!(2), nz!(48000), samples),
+            params.clone(),
+            None,
+            Some(reclaimer.sender()),
+        );
+        let bypass_slot = bypass_src.ola_slot();
+        for _ in 0..hop_samples {
+            assert!(bypass_src.next().is_some());
+        }
+        assert!(bypass_src.out_buf.is_empty());
+
+        params.set_speed(1.0);
+        // Contend on first bypass sample (when exit bridge would run).
+        let guard = bypass_slot.lock().unwrap();
+        let bl0 = bypass_src.next().expect("bypass contended L");
+        drop(guard);
+        let br0 = bypass_src.next().expect("bypass contended R");
+        assert_eq!(
+            (bl0, br0),
+            (0.0, 0.0),
+            "bypass contention must emit a full silent stereo frame"
+        );
+
+        // Drain exit bridge (`hop_out` frames) so `ola.in_buf` still holds buffered stereo frames.
+        for f in 0..bypass_src.hop_out {
+            let l = bypass_src.next().expect("bridge L");
+            let r = bypass_src.next().expect("bridge R");
+            assert!(
+                l > 0.25 && r < -0.05,
+                "exit bridge stereo channels swapped at frame {f}: L={l}, R={r}"
+            );
+        }
+        assert!(bypass_src.out_buf.is_empty());
+
+        // Pull 1 sample (L) from `ola.in_buf`, then lock `bypass_slot` BEFORE pulling R:
+        // frame-atomic transfer into `out_buf` guarantees R is paired with L and never swaps.
+        let il0 = bypass_src.next().expect("in_buf L");
+        let guard = bypass_slot.lock().unwrap();
+        let ir0 = bypass_src.next().expect("in_buf R under lock");
+        drop(guard);
+        assert!(
+            il0 > 0.25 && ir0 < -0.05,
+            "mid-frame lock during in_buf drain broke stereo pair: L={il0}, R={ir0}"
+        );
+        for f in 0..512 {
+            let l = bypass_src.next().expect("post-in_buf L");
+            let r = bypass_src.next().expect("post-in_buf R");
+            assert!(
+                l > 0.25 && r < -0.05,
+                "post-in_buf stereo channels swapped at frame {f}: L={l}, R={r}"
+            );
+        }
     }
 }

@@ -343,25 +343,46 @@ fn extract_spotify_playlist_id(path: &str) -> Option<&str> {
     None
 }
 
+enum MetaTagScan<'a> {
+    Title(&'a str),
+    Closed(usize),
+    UnterminatedQuote,
+    NoClosingGt,
+}
+
 /// Scans a single `<meta ...>` tag's attributes respecting quoted `'...'` and `"..."` values
 /// (so `>` or fake attribute names inside another attribute's value are never misparsed).
-/// Returns `(og_title_content, bytes_consumed)`.
-fn parse_meta_og_title_tag(after_open: &str) -> (Option<&str>, usize) {
+/// Memoizes EOF-unterminated quotes in `no_quote_eof` (`[single, double]`) so malformed HTML
+/// recovers to subsequent `<meta>` tags while preserving strict `O(N)` worst-case time.
+fn parse_meta_og_title_tag<'a>(
+    after_open: &'a str,
+    no_quote_eof: &mut [bool; 2],
+) -> MetaTagScan<'a> {
     let bytes = after_open.as_bytes();
     let mut i = 0;
     let mut is_og_title = false;
-    let mut content_val: Option<&str> = None;
+    let mut content_val: Option<&'a str> = None;
 
     while i < bytes.len() {
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
         if i >= bytes.len() {
-            return (None, bytes.len());
+            return MetaTagScan::NoClosingGt;
         }
         if bytes[i] == b'>' {
             i += 1;
-            break;
+            return if is_og_title {
+                match content_val {
+                    Some(v) => MetaTagScan::Title(v),
+                    None => MetaTagScan::Closed(i),
+                }
+            } else {
+                MetaTagScan::Closed(i)
+            };
+        }
+        if bytes[i] == b'<' {
+            return MetaTagScan::Closed(i);
         }
         if bytes[i] == b'/' {
             i += 1;
@@ -390,16 +411,21 @@ fn parse_meta_og_title_tag(after_open: &str) -> (Option<&str>, usize) {
             i += 1;
         }
         let Some(&first) = bytes.get(i) else {
-            return (None, bytes.len());
+            return MetaTagScan::NoClosingGt;
         };
         let val = if first == b'"' || first == b'\'' {
+            let q_idx = usize::from(first == b'"');
+            if no_quote_eof[q_idx] {
+                return MetaTagScan::UnterminatedQuote;
+            }
             i += 1;
             let val_start = i;
             while i < bytes.len() && bytes[i] != first {
                 i += 1;
             }
             if i >= bytes.len() {
-                return (None, bytes.len());
+                no_quote_eof[q_idx] = true;
+                return MetaTagScan::UnterminatedQuote;
             }
             let v = &after_open[val_start..i];
             i += 1; // skip closing quote
@@ -420,12 +446,13 @@ fn parse_meta_og_title_tag(after_open: &str) -> (Option<&str>, usize) {
         }
     }
 
-    (if is_og_title { content_val } else { None }, i)
+    MetaTagScan::NoClosingGt
 }
 
 fn extract_og_title(html: &str) -> Option<&str> {
     const OPEN: &str = "<meta";
     let mut scan = html;
+    let mut no_quote_eof = [false; 2];
     while let Some(pos) = scan.find(OPEN) {
         let after_open = &scan[pos + OPEN.len()..];
         if !after_open
@@ -436,11 +463,12 @@ fn extract_og_title(html: &str) -> Option<&str> {
             scan = after_open;
             continue;
         }
-        let (title, consumed) = parse_meta_og_title_tag(after_open);
-        if let Some(t) = title {
-            return Some(t);
+        match parse_meta_og_title_tag(after_open, &mut no_quote_eof) {
+            MetaTagScan::Title(t) => return Some(t),
+            MetaTagScan::Closed(consumed) => scan = &after_open[consumed..],
+            MetaTagScan::UnterminatedQuote => scan = after_open,
+            MetaTagScan::NoClosingGt => break,
         }
-        scan = &after_open[consumed..];
     }
     None
 }
@@ -1091,6 +1119,24 @@ mod tests {
         assert_eq!(
             extract_og_title(r#"<meta property="og:title" content="Unclosed"#),
             None
+        );
+        assert_eq!(
+            extract_og_title(
+                "<meta name='broken>\n<meta property=\"og:title\" content=\"Correct\">"
+            ),
+            Some("Correct")
+        );
+        assert_eq!(
+            extract_og_title(
+                r#"<meta name="desc" content="<meta property='og:title' content='Fake'>"><meta property="og:title" content="Real">"#
+            ),
+            Some("Real")
+        );
+        assert_eq!(
+            extract_og_title(
+                "<meta name=\"a\" content=\"1\"\n<meta property=\"og:title\" content=\"Recovered\">"
+            ),
+            Some("Recovered")
         );
 
         let json_html = r#"
