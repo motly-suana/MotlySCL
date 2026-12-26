@@ -298,7 +298,9 @@ pub(super) fn should_cache_loaded_library_playlist(
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ScriptScanViewKey {
+    miniplayer_mode: bool,
     active_tab: NavTab,
+    settings_tab: SettingsTab,
     profile_view_open: bool,
     profile_tab: ProfileTab,
     selected_playlist_id: Option<u64>,
@@ -312,6 +314,7 @@ struct ScriptScanViewKey {
     import_open: bool,
     bookmarks_open: bool,
     bookmarks_track_id: Option<u64>,
+    reset_modal_open: bool,
 }
 
 pub(super) struct PendingLikeToggle {
@@ -2148,11 +2151,17 @@ impl MotlyApp {
         });
     }
 
+    fn is_lyrics_panel_visible(&self) -> bool {
+        self.config.enable_lyrics
+            && ((self.now_playing_open && self.show_lyrics && !self.miniplayer_mode)
+                || (self.miniplayer_mode && self.config.miniplayer_show_lyrics))
+    }
+
     fn current_script_scan_view(&self) -> ScriptScanViewKey {
-        let lyrics_visible = (self.now_playing_open && self.show_lyrics)
-            || (self.miniplayer_mode && self.config.miniplayer_show_lyrics);
         ScriptScanViewKey {
+            miniplayer_mode: self.miniplayer_mode,
             active_tab: self.active_tab,
+            settings_tab: self.settings_tab,
             profile_view_open: self.profile_view_open,
             profile_tab: self.profile_tab,
             selected_playlist_id: self.selected_playlist_id,
@@ -2162,7 +2171,7 @@ impl MotlyApp {
             queue_drawer_open: self.queue_drawer_open,
             queue_drawer_recent_tab: self.queue_drawer_open && self.queue_drawer_recent_tab,
             queue_page_recent_tab: self.active_tab == NavTab::Queue && self.queue_page_recent_tab,
-            lyrics_visible,
+            lyrics_visible: self.is_lyrics_panel_visible(),
             import_open: self.import_open,
             bookmarks_open: self.bookmarks_open,
             bookmarks_track_id: if self.bookmarks_open {
@@ -2170,6 +2179,7 @@ impl MotlyApp {
             } else {
                 None
             },
+            reset_modal_open: self.reset_modal_open,
         }
     }
 
@@ -2195,12 +2205,25 @@ impl MotlyApp {
 
     fn compute_needed_script_mask(&self) -> u8 {
         let mut mask = self.config.language.required_script_mask();
+        if let Some(t) = self.current_track() {
+            mask |= detect_script_mask(&t.title) | detect_script_mask(&t.artist);
+        }
+        if self.is_lyrics_panel_visible() {
+            if let Some(ref lyr) = self.lyrics {
+                for line in &lyr.synced {
+                    mask |= detect_script_mask(&line.text);
+                }
+                if let Some(ref plain) = lyr.plain {
+                    mask |= detect_script_mask(plain);
+                }
+            }
+        }
+        if self.miniplayer_mode {
+            return self.filter_script_mask(mask);
+        }
         mask |= detect_script_mask(&self.search_query);
         if let Some(ref u) = self.user {
             mask |= detect_script_mask(&u.username);
-        }
-        if let Some(t) = self.current_track() {
-            mask |= detect_script_mask(&t.title) | detect_script_mask(&t.artist);
         }
         if !self.config.sidebar_collapsed {
             for pl in &self.playlists {
@@ -2223,17 +2246,8 @@ impl MotlyApp {
                 }
             }
         }
-        let lyrics_visible = (self.now_playing_open && self.show_lyrics)
-            || (self.miniplayer_mode && self.config.miniplayer_show_lyrics);
-        if lyrics_visible {
-            if let Some(ref lyr) = self.lyrics {
-                for line in &lyr.synced {
-                    mask |= detect_script_mask(&line.text);
-                }
-                if let Some(ref plain) = lyr.plain {
-                    mask |= detect_script_mask(plain);
-                }
-            }
+        if self.reset_modal_open {
+            mask |= detect_script_mask(&self.data_dir_str);
         }
         if self.queue_drawer_open {
             if self.queue_drawer_recent_tab {
@@ -2326,12 +2340,59 @@ impl MotlyApp {
                         mask |= Self::track_slice_script_mask(&self.queue);
                     }
                 }
-                NavTab::Settings => {
-                    mask |= detect_script_mask(&self.eq_preset_name);
-                }
+                NavTab::Settings => match self.settings_tab {
+                    SettingsTab::Audio => {
+                        if let Some(ref dev) = self.config.output_device {
+                            mask |= detect_script_mask(dev);
+                        }
+                        for dev in &self.output_devices {
+                            mask |= detect_script_mask(dev);
+                        }
+                    }
+                    SettingsTab::Equalizer => {
+                        mask |= detect_script_mask(&self.eq_preset_name);
+                        for preset in &self.config.custom_eq_presets {
+                            mask |= detect_script_mask(&preset.name);
+                        }
+                    }
+                    SettingsTab::Storage => {
+                        mask |= detect_script_mask(&self.data_dir_str)
+                            | detect_script_mask(&self.cache_dir_str);
+                    }
+                    SettingsTab::About => {
+                        mask |= detect_script_mask(&self.cfg_path_str)
+                            | detect_script_mask(&self.data_dir_str)
+                            | detect_script_mask(&self.cache_dir_str)
+                            | detect_script_mask(&self.crash_log_path_str);
+                    }
+                    SettingsTab::Appearance
+                    | SettingsTab::Lyrics
+                    | SettingsTab::Performance
+                    | SettingsTab::Account => {}
+                },
             }
         }
         self.filter_script_mask(mask)
+    }
+
+    pub(super) fn scan_output_devices_scripts(&mut self) {
+        let mut raw = self
+            .config
+            .output_device
+            .as_deref()
+            .map_or(0, detect_script_mask);
+        for dev in &self.output_devices {
+            raw |= detect_script_mask(dev);
+        }
+        let mask = self.filter_script_mask(raw);
+        if mask != 0 {
+            ensure_script_fonts(
+                &self.egui_ctx,
+                &mut self.loaded_script_fonts,
+                mask,
+                self.config.language.prefers_chinese_font(),
+            );
+        }
     }
 
     pub(super) fn scan_text_script(&mut self, text: &str) {
@@ -4309,6 +4370,9 @@ impl NativeApp for MotlyApp {
                     self.settings_tab = target_tab;
                 }
                 self.output_devices = list_output_devices();
+                if self.settings_tab == SettingsTab::Audio {
+                    self.scan_output_devices_scripts();
+                }
             }
             if qa.open_shortcuts {
                 self.quick_audio_open = false;

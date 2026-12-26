@@ -667,11 +667,13 @@ impl MotlyApp {
                         continue;
                     }
                     self.playlists_busy = false;
-                    if self.active_tab == NavTab::Playlists {
-                        self.scan_playlists_scripts(&playlists);
-                    } else if !self.config.sidebar_collapsed {
-                        for pl in &playlists {
-                            self.scan_text_script(&pl.title);
+                    if !self.miniplayer_mode {
+                        if self.active_tab == NavTab::Playlists {
+                            self.scan_playlists_scripts(&playlists);
+                        } else if !self.config.sidebar_collapsed {
+                            for pl in &playlists {
+                                self.scan_text_script(&pl.title);
+                            }
                         }
                     }
                     self.playlists
@@ -1100,13 +1102,12 @@ impl MotlyApp {
                         );
                         self.show_toast(ctx, ToastKind::Error, warn);
                     } else {
-                        while playlist.id == 0
-                            || self.imported_playlist_ids.contains(&playlist.id)
-                            || self.playlists.iter().any(|p| p.id == playlist.id)
-                        {
-                            playlist.id = playlist.id.wrapping_add(1);
-                        }
-                        let pid = playlist.id;
+                        let pid = crate::api::importer::ensure_unique_imported_playlist_id(
+                            playlist.id,
+                            &self.imported_playlist_ids,
+                            &self.playlists,
+                        );
+                        playlist.id = pid;
                         self.playlists.insert(0, playlist);
                         let newly_inserted = self.imported_playlist_ids.insert(pid);
                         if let Err(e) = self.save_current_imported_playlists() {
@@ -1363,6 +1364,9 @@ impl MotlyApp {
                 AppEvent::OutputDevicesLoaded { gen, devices } => {
                     if gen == self.output_devices_gen && self.active_tab == NavTab::Settings {
                         self.output_devices = devices;
+                        if !self.miniplayer_mode && self.settings_tab == SettingsTab::Audio {
+                            self.scan_output_devices_scripts();
+                        }
                     }
                 }
                 AppEvent::CacheStatsLoaded { gen, bytes, tracks } => {
