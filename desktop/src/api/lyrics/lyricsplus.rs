@@ -176,6 +176,7 @@ fn build_lyricsplus_segment(
     let mut pending_prefix = String::new();
     let mut min_start = f64::INFINITY;
     let mut max_end = 0.0_f64;
+    let mut exceeded_word_cap = false;
 
     for &(s, space_before) in active_sylls {
         let Some(ref raw_txt) = s.text else {
@@ -190,25 +191,30 @@ fn build_lyricsplus_segment(
             && !raw_txt.starts_with(char::is_whitespace)
             && !raw_txt.starts_with(is_closing_punct)
         {
-            full_text.push(' ');
-            if let Some(last) = words.last_mut() {
-                last.text.push(' ');
-            } else {
-                pending_prefix.push(' ');
+            if full_text.len() < 8_192 {
+                full_text.push(' ');
+            }
+            if !exceeded_word_cap {
+                if let Some(last) = words.last_mut() {
+                    last.text.push(' ');
+                } else {
+                    pending_prefix.push(' ');
+                }
             }
         }
         let Some(start_ms) = s.time.filter(|t| t.is_finite() && *t >= 0.0) else {
-            full_text.push_str(raw_txt);
-            if let Some(last) = words.last_mut() {
-                last.text.push_str(raw_txt);
-            } else {
-                pending_prefix.push_str(raw_txt);
+            if full_text.len().saturating_add(raw_txt.len()) <= 8_192 {
+                full_text.push_str(raw_txt);
+            }
+            if !exceeded_word_cap {
+                if let Some(last) = words.last_mut() {
+                    last.text.push_str(raw_txt);
+                } else {
+                    pending_prefix.push_str(raw_txt);
+                }
             }
             continue;
         };
-        if words.len() >= MAX_WORDS_PER_LINE {
-            break;
-        }
         let dur_ms = s
             .duration
             .filter(|d| d.is_finite() && *d > 0.0)
@@ -217,7 +223,13 @@ fn build_lyricsplus_segment(
         let d_s = (dur_ms / 1000.0).clamp(0.04, 15.0);
         min_start = min_start.min(t_s);
         max_end = max_end.max(t_s + d_s);
-        full_text.push_str(raw_txt);
+        if full_text.len().saturating_add(raw_txt.len()) <= 8_192 {
+            full_text.push_str(raw_txt);
+        }
+        if exceeded_word_cap || words.len() >= MAX_WORDS_PER_LINE {
+            exceeded_word_cap = true;
+            continue;
+        }
         let word_text = if pending_prefix.is_empty() {
             raw_txt.clone()
         } else {
@@ -230,6 +242,12 @@ fn build_lyricsplus_segment(
             duration_secs: d_s,
             text: word_text,
         });
+    }
+
+    if exceeded_word_cap {
+        // Retain complete text and line timing as a clean line-timed fallback rather than
+        // truncating lyrics or desynchronizing word-level karaoke past MAX_WORDS_PER_LINE.
+        words.clear();
     }
 
     let trimmed = full_text.trim().to_string();
@@ -335,17 +353,24 @@ pub fn parse_lyricsplus_json(bytes: &[u8]) -> Result<ParsedLyricsPlus, String> {
             let mut lead: Vec<(&LyricsPlusSyllable, bool)> = Vec::new();
             let mut bg_runs: Vec<Vec<(&LyricsPlusSyllable, bool)>> = Vec::new();
             let mut current_bg: Vec<(&LyricsPlusSyllable, bool)> = Vec::new();
-            let mut saw_bg_since_lead = false;
             for s in &item.syllabus {
                 if s.is_background {
                     current_bg.push((s, false));
-                    saw_bg_since_lead = true;
                 } else {
+                    let mut bg_carried_space = false;
                     if !current_bg.is_empty() {
+                        let first_ws = current_bg
+                            .first()
+                            .and_then(|(b, _)| b.text.as_deref())
+                            .is_some_and(|t| t.starts_with(char::is_whitespace));
+                        let last_ws = current_bg
+                            .last()
+                            .and_then(|(b, _)| b.text.as_deref())
+                            .is_some_and(|t| t.ends_with(char::is_whitespace));
+                        bg_carried_space = first_ws || last_ws;
                         bg_runs.push(std::mem::take(&mut current_bg));
                     }
-                    lead.push((s, saw_bg_since_lead && !lead.is_empty()));
-                    saw_bg_since_lead = false;
+                    lead.push((s, bg_carried_space && !lead.is_empty()));
                 }
             }
             if !current_bg.is_empty() {
@@ -808,5 +833,47 @@ mod tests {
         assert_eq!(lu.lines[0].text, "\"Hello\"");
         assert_eq!(lu.lines[0].words.len(), 1);
         assert_eq!(lu.lines[0].words[0].text, "\"Hello\"");
+
+        // CJK / intra-word syllables interrupted by a non-whitespace bg run stay joined (no fake space)
+        let cjk_interrupted = r#"{
+            "lyrics": [
+                {
+                    "time": 10000,
+                    "duration": 2500,
+                    "text": "你(oh yeah)好",
+                    "syllabus": [
+                        {"time": 10000, "duration": 600, "text": "你"},
+                        {"time": 10300, "duration": 300, "text": "(oh ", "isBackground": true},
+                        {"time": 10600, "duration": 300, "text": "yeah)", "isBackground": true},
+                        {"time": 11000, "duration": 700, "text": "好"}
+                    ]
+                }
+            ]
+        }"#
+        .as_bytes();
+        let cjk = parse_lyricsplus_json(cjk_interrupted).expect("cjk bg interruption");
+        assert_eq!(cjk.lines[0].text, "你好");
+        assert_eq!(cjk.lines[1].text, "(oh yeah)");
+
+        // Segment exceeding MAX_WORDS_PER_LINE preserves full text & end_secs via line-timed fallback
+        let mut sylls_json =
+            String::from(r#"{"lyrics":[{"time":1000,"duration":30000,"text":"long","syllabus":["#);
+        for i in 0..=MAX_WORDS_PER_LINE {
+            if i > 0 {
+                sylls_json.push(',');
+            }
+            let t = 1000 + i * 100;
+            if i == MAX_WORDS_PER_LINE {
+                sylls_json.push_str(&format!(r#"{{"time":{t},"duration":100,"text":"FINAL"}}"#));
+            } else {
+                sylls_json.push_str(&format!(r#"{{"time":{t},"duration":100,"text":"w{i} "}}"#));
+            }
+        }
+        sylls_json.push_str("]}]}");
+        let over = parse_lyricsplus_json(sylls_json.as_bytes()).expect("over word cap");
+        assert_eq!(over.lines.len(), 1);
+        assert!(over.lines[0].text.ends_with("FINAL"));
+        assert!(over.lines[0].words.is_empty());
+        assert!(over.lines[0].end_secs.unwrap() > 26.0);
     }
 }

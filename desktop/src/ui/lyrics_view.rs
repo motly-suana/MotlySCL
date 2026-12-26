@@ -168,6 +168,8 @@ fn synced_lyrics_content_sig(lyr: &TrackLyrics) -> u64 {
         h = fnv1a_update(h, &(line.words.len() as u32).to_le_bytes());
         for w in &line.words {
             h = fnv1a_update(h, &(w.text.len() as u32).to_le_bytes());
+            h = fnv1a_update(h, &w.time_secs.to_bits().to_le_bytes());
+            h = fnv1a_update(h, &w.duration_secs.to_bits().to_le_bytes());
         }
         h = fnv1a_update(h, line.text.as_bytes());
     }
@@ -432,7 +434,14 @@ fn karaoke_line_progress_cached(
     let end = next_time
         .filter(|&t| t > line.time_secs + 0.15)
         .map(|t| t.min(line.time_secs + natural_cap))
-        .unwrap_or(line.time_secs + natural_cap.min(4.5));
+        .unwrap_or(
+            line.time_secs
+                + if line.is_background {
+                    natural_cap
+                } else {
+                    natural_cap.min(4.5)
+                },
+        );
     ((pos - line.time_secs) / (end - line.time_secs).max(0.25)).clamp(0.0, 1.0) as f32
 }
 
@@ -1846,7 +1855,7 @@ mod tests {
         let mid_bg = active_interlude_progress(&with_bg, 17.5).expect("interlude past bg");
         assert_eq!(mid_bg.0, 2);
 
-        // Short untimed bg and short explicit end_secs stay aligned with finite_line_end_secs
+        // Short & long untimed bg rows stay aligned with finite_line_end_secs (no 4.5s premature cap)
         let short_bg = LyricLine {
             time_secs: 10.0,
             end_secs: None,
@@ -1857,6 +1866,19 @@ mod tests {
         };
         let bg_end = finite_line_end_secs(&short_bg);
         assert!((karaoke_line_progress(&short_bg, None, bg_end) - 1.0).abs() < 1e-4);
+
+        let long_bg = LyricLine {
+            time_secs: 10.0,
+            end_secs: None,
+            text: "(backing vocal line spanning forty characters)".into(),
+            words: Vec::new(),
+            is_background: true,
+            singer: None,
+        };
+        let long_bg_end = finite_line_end_secs(&long_bg);
+        assert!(long_bg_end > 14.9);
+        assert!(karaoke_line_progress(&long_bg, None, 14.5) < 0.95);
+        assert!((karaoke_line_progress(&long_bg, None, long_bg_end) - 1.0).abs() < 1e-4);
 
         let brief_explicit = LyricLine {
             time_secs: 10.0,
@@ -1908,6 +1930,13 @@ mod tests {
         assert_ne!(
             synced_lyrics_content_sig(&lyr_w1),
             synced_lyrics_content_sig(&lyr_w2)
+        );
+        // Word timing-only changes also invalidate layout cache (affecting row spacing)
+        let mut lyr_w3 = lyr_w1.clone();
+        lyr_w3.synced[0].words[1].duration_secs = 2.0;
+        assert_ne!(
+            synced_lyrics_content_sig(&lyr_w1),
+            synced_lyrics_content_sig(&lyr_w3)
         );
 
         // Smooth clock re-anchors cleanly onto fresh snapshot after a scheduled sparse sleep

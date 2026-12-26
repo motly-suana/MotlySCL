@@ -177,15 +177,22 @@ pub(crate) fn finite_line_end_secs(line: &LyricLine) -> f64 {
 }
 
 /// Resolves the primary focal line index for auto-scroll targeting (prefers lead vocals,
-/// falling back to any started line if only background vocals have begun).
+/// falling back to the eligible background line with the greatest timestamp if only
+/// background vocals have begun).
 pub(crate) fn resolve_focal_index(lines: &[LyricLine], effective_pos: f64) -> Option<usize> {
     lines
         .iter()
         .rposition(|l| !l.is_background && l.time_secs <= effective_pos + LEAD_IN_SECS)
         .or_else(|| {
-            lines
-                .iter()
-                .rposition(|l| l.time_secs <= effective_pos + LEAD_IN_SECS)
+            let mut best: Option<(usize, f64)> = None;
+            for (idx, line) in lines.iter().enumerate() {
+                if line.time_secs <= effective_pos + LEAD_IN_SECS
+                    && best.is_none_or(|(_, best_t)| line.time_secs >= best_t)
+                {
+                    best = Some((idx, line.time_secs));
+                }
+            }
+            best.map(|(idx, _)| idx)
         })
 }
 
@@ -669,6 +676,16 @@ mod tests {
             singer: Some(1),
         };
         assert!((explicit_line_end_secs(&word_line).unwrap() - 13.5).abs() < 1e-6);
+
+        // Background fallback picks the eligible bg line with the greatest timestamp even when
+        // parent-child ordering places an earlier-timed bg child after a later-timed bg child.
+        let non_mono_intro = vec![
+            make_line(10.0, Some(12.0), "Lead 1", false, Some(1)),
+            make_line(9.5, Some(10.5), "(bg at 9.5)", true, Some(1)),
+            make_line(12.0, Some(14.0), "Lead 2", false, Some(2)),
+            make_line(9.0, Some(10.0), "(bg at 9.0)", true, Some(2)),
+        ];
+        assert_eq!(resolve_focal_index(&non_mono_intro, 9.6), Some(1));
     }
 
     #[test]
