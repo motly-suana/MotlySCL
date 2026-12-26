@@ -125,9 +125,7 @@ use crate::ui::theme::{
     TEXT_PRIMARY,
 };
 use crate::ui::titlebar::{handle_resize_edges, render_window_controls};
-use crate::ui::widgets::{
-    soft_shadow, FrameLikeOverlayGuard, FrameProgressGuard,
-};
+use crate::ui::widgets::{soft_shadow, FrameLikeOverlayGuard, FrameProgressGuard};
 use crate::updater::{
     check_latest_release_once, detect_install_channel, InstallChannel, UpdateInfo,
 };
@@ -3088,6 +3086,11 @@ impl NativeApp for MotlyApp {
             {
                 self.post_paint_trim_requested = true;
             }
+            if !show_mini_lyrics
+                && (self.lyrics.is_some() || self.lyrics_busy || self.lyrics_error.is_some())
+            {
+                self.reset_lyrics_state();
+            }
             lyrics_view::clear_lyrics_cache(ctx);
             self.reclaim_lyrics_font_atlas_if_left(ctx);
             let mini_active_art = current_track_cloned
@@ -4718,7 +4721,9 @@ impl NativeApp for MotlyApp {
             lyrics_active && self.lyrics.as_ref().is_some_and(|l| !l.synced.is_empty());
         if lyrics_active || self.profile_view_open {
             self.font_atlas_reclaim_armed = true;
-        } else if !self.now_playing_open && now_playing_t <= 0.01 {
+        } else if (!self.now_playing_open && now_playing_t <= 0.01)
+            || (self.now_playing_open && now_playing_t >= 0.99 && !self.show_lyrics)
+        {
             self.reclaim_lyrics_font_atlas_if_left(ctx);
         }
         if self.active_tab != NavTab::Likes && self.likes_filtered_cache.is_some() {
@@ -4923,11 +4928,23 @@ impl MotlyApp {
             return;
         }
         self.font_atlas_reclaim_armed = false;
-        if reclaim_bloated_font_atlas_if_needed(
-            ctx,
-            self.loaded_script_fonts,
-            self.config.language.prefers_chinese_font(),
-        ) {
+        let prefer_cn = self.config.language.prefers_chinese_font();
+        let shrunk_scripts = self.loaded_script_fonts & self.compute_needed_script_mask();
+        let dropped_unused_script = shrunk_scripts != self.loaded_script_fonts;
+        let rebuilt = if dropped_unused_script {
+            // Unload heavy CJK/Arabic script packs loaded solely for the now-closed Lyrics/Profile
+            // view and rebuild a fresh compact font atlas in one shot (strictly monotonic shrink).
+            sync_script_fonts(
+                ctx,
+                &mut self.loaded_script_fonts,
+                shrunk_scripts,
+                prefer_cn,
+            );
+            true
+        } else {
+            reclaim_bloated_font_atlas_if_needed(ctx, self.loaded_script_fonts, prefer_cn)
+        };
+        if rebuilt {
             // `ctx.set_fonts(...)` drops the old `epaint::Fonts` atlas on the next pass;
             // request one immediate repaint and trim reclaimed pages ~60ms afterward.
             ctx.request_repaint();
