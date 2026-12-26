@@ -1802,11 +1802,11 @@ impl AudioEngine {
     fn service_fx_buffers(&self) {
         self.fx.prune_dead_reverb_slots();
         self.fx.prune_dead_pitch_slots();
-        self.fx.reverb_exchange.drain_reclaimed();
-        self.fx.pitch_reclaimer.drain_reclaimed();
         if self.time_pitch.is_passthrough() && !self.any_player_running() {
             self.fx.retire_paused_pitch_buffers();
         }
+        self.fx.reverb_exchange.drain_reclaimed();
+        self.fx.pitch_reclaimer.drain_reclaimed();
         if self.fx.space_reverb.is_active() {
             if self.fx.reverb_needs_supply.swap(false, Ordering::AcqRel)
                 && self.has_track.load(Ordering::Acquire)

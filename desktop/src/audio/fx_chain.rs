@@ -361,13 +361,15 @@ impl MasterFxHandles {
                     dead.push(slots.swap_remove(i).1);
                 } else {
                     if !slots[i].0 {
-                        if let Some(buf) = slots[i]
-                            .1
-                            .try_lock()
-                            .ok()
-                            .and_then(|mut guard| guard.take())
-                        {
-                            to_drop.push(buf);
+                        if let Ok(mut guard) = slots[i].1.try_lock() {
+                            if guard
+                                .as_ref()
+                                .is_some_and(|ola| ola.can_retire_when_paused())
+                            {
+                                if let Some(buf) = guard.take() {
+                                    to_drop.push(buf);
+                                }
+                            }
                         }
                     }
                     i += 1;
@@ -1257,12 +1259,22 @@ mod tests {
         assert!(normal_src.has_ola_scratch());
         assert!(nudged_src.has_ola_scratch());
 
-        // Reset to 1.0x while paused: only non-nudged slot is retired; nudged slot stays intact.
+        // Reset to 1.0x while paused: only idle non-nudged slot is retired; nudged slot stays intact.
         handles.time_pitch.set_speed(1.0);
         assert_eq!(handles.retire_paused_pitch_buffers(), 1);
         assert!(!normal_src.has_ola_scratch());
         assert!(nudged_src.has_ola_scratch());
         assert!(normal_src.next().is_some());
+
+        // Mid-grain paused source with unread input + overlap tail must NOT lose buffered audio.
+        handles.time_pitch.set_speed(1.25);
+        for _ in 0..2048 {
+            assert!(normal_src.next().is_some());
+        }
+        assert!(normal_src.has_ola_scratch());
+        handles.time_pitch.set_speed(1.0);
+        assert_eq!(handles.retire_paused_pitch_buffers(), 0);
+        assert!(normal_src.has_ola_scratch());
 
         drop(normal_src);
         drop(nudged_src);

@@ -343,30 +343,84 @@ fn extract_spotify_playlist_id(path: &str) -> Option<&str> {
     None
 }
 
-fn extract_html_attr<'a>(tag_attrs: &'a str, attr: &str) -> Option<&'a str> {
-    let mut scan = tag_attrs;
-    while let Some(pos) = scan.find(attr) {
-        let boundary_ok = pos > 0 && scan.as_bytes()[pos - 1].is_ascii_whitespace();
-        let after = &scan[pos + attr.len()..];
-        scan = after;
-        if !boundary_ok {
+/// Scans a single `<meta ...>` tag's attributes respecting quoted `'...'` and `"..."` values
+/// (so `>` or fake attribute names inside another attribute's value are never misparsed).
+/// Returns `(og_title_content, bytes_consumed)`.
+fn parse_meta_og_title_tag(after_open: &str) -> (Option<&str>, usize) {
+    let bytes = after_open.as_bytes();
+    let mut i = 0;
+    let mut is_og_title = false;
+    let mut content_val: Option<&str> = None;
+
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return (None, bytes.len());
+        }
+        if bytes[i] == b'>' {
+            i += 1;
+            break;
+        }
+        if bytes[i] == b'/' {
+            i += 1;
             continue;
         }
-        let Some(after_eq) = after.trim_ascii_start().strip_prefix('=') else {
-            continue;
-        };
-        let val = after_eq.trim_ascii_start();
-        let Some(&quote) = val.as_bytes().first() else {
-            continue;
-        };
-        if quote != b'"' && quote != b'\'' {
+
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && !matches!(bytes[i], b'=' | b'>' | b'/')
+        {
+            i += 1;
+        }
+        let name = &after_open[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b'=') {
+            if name.is_empty() {
+                i += 1;
+            }
             continue;
         }
-        let inner = &val[1..];
-        let end = inner.find(quote as char)?;
-        return Some(&inner[..end]);
+        i += 1; // skip '='
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let Some(&first) = bytes.get(i) else {
+            return (None, bytes.len());
+        };
+        let val = if first == b'"' || first == b'\'' {
+            i += 1;
+            let val_start = i;
+            while i < bytes.len() && bytes[i] != first {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                return (None, bytes.len());
+            }
+            let v = &after_open[val_start..i];
+            i += 1; // skip closing quote
+            v
+        } else {
+            let val_start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                i += 1;
+            }
+            &after_open[val_start..i]
+        };
+
+        if name.eq_ignore_ascii_case("property") && val == "og:title" {
+            is_og_title = true;
+        } else if name.eq_ignore_ascii_case("content") && !val.is_empty() && content_val.is_none()
+        {
+            content_val = Some(val);
+        }
     }
-    None
+
+    (if is_og_title { content_val } else { None }, i)
 }
 
 fn extract_og_title(html: &str) -> Option<&str> {
@@ -374,21 +428,19 @@ fn extract_og_title(html: &str) -> Option<&str> {
     let mut scan = html;
     while let Some(pos) = scan.find(OPEN) {
         let after_open = &scan[pos + OPEN.len()..];
-        let Some(gt) = after_open.find('>') else {
-            break;
-        };
-        let attrs = &after_open[..gt];
-        scan = &after_open[gt + 1..];
-        if !attrs.as_bytes().first().is_some_and(u8::is_ascii_whitespace) {
+        if !after_open
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_whitespace)
+        {
+            scan = after_open;
             continue;
         }
-        if extract_html_attr(attrs, "property") == Some("og:title") {
-            if let Some(content) = extract_html_attr(attrs, "content") {
-                if !content.is_empty() {
-                    return Some(content);
-                }
-            }
+        let (title, consumed) = parse_meta_og_title_tag(after_open);
+        if let Some(t) = title {
+            return Some(t);
         }
+        scan = &after_open[consumed..];
     }
     None
 }
@@ -1017,7 +1069,27 @@ mod tests {
             Some("Reversed Order")
         );
         assert_eq!(
+            extract_og_title(r#"<meta property="og:title" content="Rock > Pop">"#),
+            Some("Rock > Pop")
+        );
+        assert_eq!(
+            extract_og_title(
+                r#"<meta property="og:title" data-note="use content='Wrong'" content="Correct" />"#
+            ),
+            Some("Correct")
+        );
+        assert_eq!(
+            extract_og_title(
+                r#"<meta data-note="property='og:title'" content="Wrong"><meta property="og:title" content="Nhạc Việt > US-UK">"#
+            ),
+            Some("Nhạc Việt > US-UK")
+        );
+        assert_eq!(
             extract_og_title(r#"<meta property="og:title" content="">"#),
+            None
+        );
+        assert_eq!(
+            extract_og_title(r#"<meta property="og:title" content="Unclosed"#),
             None
         );
 

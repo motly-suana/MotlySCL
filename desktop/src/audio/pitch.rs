@@ -123,6 +123,7 @@ pub(crate) struct PitchOlaScratch {
     in_mono: Vec<f32>,
     pref_sq: Vec<f32>,
     in_buf: VecDeque<f32>,
+    has_overlap_tail: bool,
 }
 
 impl PitchOlaScratch {
@@ -134,6 +135,7 @@ impl PitchOlaScratch {
             in_mono: Vec::new(),
             pref_sq: Vec::new(),
             in_buf: VecDeque::new(),
+            has_overlap_tail: false,
         };
         scratch.ensure_populated(win_frames, hop_out, seek_radius, channels);
         scratch
@@ -162,12 +164,28 @@ impl PitchOlaScratch {
         }
     }
 
+    /// Returns `true` only when no unread WSOLA input or pending overlap tail remains,
+    /// ensuring off-thread paused retirement never discards buffered audio or breaks the
+    /// phase-aligned passthrough exit bridge on resume.
+    #[inline]
+    pub(crate) fn can_retire_when_paused(&self) -> bool {
+        self.in_buf.is_empty() && !self.has_overlap_tail
+    }
+
+    fn clear_signal_state(&mut self) {
+        self.in_buf.clear();
+        self.overlap.fill(0.0);
+        self.ref_tail_mono.fill(0.0);
+        self.has_overlap_tail = false;
+    }
+
     fn clear_working_vecs(&mut self) {
         self.window.clear();
         self.overlap.clear();
         self.ref_tail_mono.clear();
         self.in_mono.clear();
         self.pref_sq.clear();
+        self.has_overlap_tail = false;
     }
 }
 
@@ -396,7 +414,7 @@ pub struct TimePitchSource<S: Source> {
     seek_radius: usize,
     ola_slot: PitchOlaSlot,
     ola_attached: bool,
-    has_overlap_tail: bool,
+    pending_seek_clear: bool,
     out_buf: VecDeque<f32>,
     in_eof: bool,
     next_nominal_in: f64,
@@ -466,7 +484,7 @@ impl<S: Source> TimePitchSource<S> {
             seek_radius,
             ola_slot: Arc::new(Mutex::new(None)),
             ola_attached: false,
-            has_overlap_tail: false,
+            pending_seek_clear: false,
             out_buf: VecDeque::new(),
             in_eof: false,
             next_nominal_in: 0.0,
@@ -551,6 +569,10 @@ impl<S: Source> TimePitchSource<S> {
         self.ola_reclaim_deferred = false;
         if let Ok(mut guard) = self.ola_slot.try_lock() {
             if let Some(ola) = guard.as_mut() {
+                if self.pending_seek_clear {
+                    ola.clear_signal_state();
+                    self.pending_seek_clear = false;
+                }
                 ola.ensure_populated(
                     self.win_frames,
                     self.hop_out,
@@ -558,7 +580,7 @@ impl<S: Source> TimePitchSource<S> {
                     self.channels,
                 );
             } else {
-                self.has_overlap_tail = false;
+                self.pending_seek_clear = false;
                 self.next_nominal_in = 0.0;
                 *guard = Some(Box::new(PitchOlaScratch::new(
                     self.win_frames,
@@ -574,21 +596,10 @@ impl<S: Source> TimePitchSource<S> {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     fn has_ola_capacity(&self) -> bool {
         self.out_buf.capacity() > 0 || self.ola_slot.try_lock().ok().is_some_and(|g| g.is_some())
-    }
-
-    fn restore_ola_packet(&mut self, packet: PitchReclaimPacket) {
-        if let PitchReclaimPacket::Ola { scratch, out_buf } = packet {
-            self.out_buf = out_buf;
-            if let Some(s) = scratch {
-                if let Ok(mut guard) = self.ola_slot.try_lock() {
-                    *guard = Some(s);
-                    self.ola_attached = true;
-                }
-            }
-        }
     }
 
     fn release_ola_buffers(&mut self) {
@@ -600,20 +611,24 @@ impl<S: Source> TimePitchSource<S> {
             if self.ola_attached {
                 if let Ok(mut guard) = self.ola_slot.try_lock() {
                     if let Some(ola) = guard.as_mut() {
-                        if !ola.in_buf.is_empty() {
+                        if self.pending_seek_clear {
+                            ola.clear_signal_state();
+                            self.pending_seek_clear = false;
+                        }
+                        if !ola.can_retire_when_paused() {
                             return;
                         }
                         if !ola.window.is_empty() {
                             ola.clear_working_vecs();
                         }
                     } else {
+                        self.pending_seek_clear = false;
                         self.ola_attached = false;
                     }
                 } else {
                     return;
                 }
             }
-            self.has_overlap_tail = false;
             self.next_nominal_in = 0.0;
             return;
         };
@@ -621,18 +636,28 @@ impl<S: Source> TimePitchSource<S> {
             return;
         }
 
-        let scratch = if self.ola_attached {
+        // Hold the non-blocking slot guard across `tx.try_send(...)` so any Full/Disconnected
+        // rejection restores `scratch` directly into `*guard` without dropping/freeing on RT.
+        let mut slot_guard = if self.ola_attached {
             let Ok(mut guard) = self.ola_slot.try_lock() else {
                 return;
             };
-            if guard.as_ref().is_some_and(|ola| !ola.in_buf.is_empty()) {
-                return;
+            if let Some(ola) = guard.as_mut() {
+                if self.pending_seek_clear {
+                    ola.clear_signal_state();
+                    self.pending_seek_clear = false;
+                }
+                if !ola.can_retire_when_paused() {
+                    return;
+                }
+            } else {
+                self.pending_seek_clear = false;
             }
-            guard.take()
+            Some(guard)
         } else {
             None
         };
-        self.has_overlap_tail = false;
+        let scratch = slot_guard.as_mut().and_then(|g| g.take());
         self.next_nominal_in = 0.0;
 
         if scratch.is_none() && self.out_buf.capacity() == 0 {
@@ -650,22 +675,27 @@ impl<S: Source> TimePitchSource<S> {
                 self.ola_attached = false;
                 self.ola_reclaim_deferred = false;
             }
-            Err(TrySendError::Full(pkt)) => {
-                // Reclaim queue temporarily full: park buffers back without dropping/freeing
-                // on the RT audio thread and retry periodically once the watcher drains it.
-                self.restore_ola_packet(pkt);
+            Err(TrySendError::Full(PitchReclaimPacket::Ola { scratch, out_buf })) => {
+                // Reclaim queue temporarily full: restore buffers under the held guard
+                // without dropping/freeing on the RT audio thread and retry periodically.
+                self.out_buf = out_buf;
+                if let (Some(s), Some(guard)) = (scratch, slot_guard.as_mut()) {
+                    **guard = Some(s);
+                    self.ola_attached = true;
+                }
                 self.ola_reclaim_deferred = true;
             }
-            Err(TrySendError::Disconnected(pkt)) => {
-                self.restore_ola_packet(pkt);
-                if let Ok(mut guard) = self.ola_slot.try_lock() {
-                    if let Some(ola) = guard.as_mut() {
-                        ola.clear_working_vecs();
-                    }
+            Err(TrySendError::Disconnected(PitchReclaimPacket::Ola { scratch, out_buf })) => {
+                self.out_buf = out_buf;
+                if let (Some(mut s), Some(guard)) = (scratch, slot_guard.as_mut()) {
+                    s.clear_working_vecs();
+                    **guard = Some(s);
+                    self.ola_attached = true;
                 }
                 self.reclaim_tx = None;
                 self.ola_reclaim_deferred = false;
             }
+            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {}
         }
     }
 
@@ -924,7 +954,7 @@ impl<S: Source> TimePitchSource<S> {
                 0.0
             };
         }
-        self.has_overlap_tail = true;
+        ola.has_overlap_tail = true;
     }
 
     fn flush_remaining_tail(&mut self, ola: &mut PitchOlaScratch, avail_frames: usize) -> bool {
@@ -944,7 +974,7 @@ impl<S: Source> TimePitchSource<S> {
         }
         ola.in_buf.clear();
         ola.overlap.fill(0.0);
-        self.has_overlap_tail = false;
+        ola.has_overlap_tail = false;
         self.next_nominal_in = 0.0;
         !self.out_buf.is_empty()
     }
@@ -952,7 +982,7 @@ impl<S: Source> TimePitchSource<S> {
     /// Emits one phase-aligned grain matching `ola.overlap`'s tail into `self.out_buf` and
     /// drains `ola.in_buf` right up to `best_f + hop_out`, so passthrough resumes at exact phase.
     fn produce_passthrough_exit_bridge(&mut self, ola: &mut PitchOlaScratch) -> bool {
-        if !self.has_overlap_tail {
+        if !ola.has_overlap_tail {
             return false;
         }
         let ch = self.channels;
@@ -983,7 +1013,7 @@ impl<S: Source> TimePitchSource<S> {
         }
         ola.in_buf.drain(..(best_f + self.hop_out) * ch);
         ola.overlap.fill(0.0);
-        self.has_overlap_tail = false;
+        ola.has_overlap_tail = false;
         self.next_nominal_in = 0.0;
         true
     }
@@ -998,6 +1028,10 @@ impl<S: Source> TimePitchSource<S> {
             return GrainOutcome::Contended;
         };
         let ola = if let Some(existing) = guard.as_mut() {
+            if self.pending_seek_clear {
+                existing.clear_signal_state();
+                self.pending_seek_clear = false;
+            }
             existing.ensure_populated(
                 self.win_frames,
                 self.hop_out,
@@ -1006,7 +1040,7 @@ impl<S: Source> TimePitchSource<S> {
             );
             existing
         } else {
-            self.has_overlap_tail = false;
+            self.pending_seek_clear = false;
             self.next_nominal_in = 0.0;
             *guard = Some(Box::new(PitchOlaScratch::new(
                 self.win_frames,
@@ -1022,7 +1056,7 @@ impl<S: Source> TimePitchSource<S> {
 
         // First grain entering WSOLA from passthrough/start: emit `hop_out` at unity gain so
         // amplitude never dips toward 0.0 against an empty overlap buffer.
-        if !self.has_overlap_tail {
+        if !ola.has_overlap_tail {
             self.fill_input(ola, self.win_frames * ch);
             let avail_frames = ola.in_buf.len() / ch;
             if avail_frames == 0 {
@@ -1062,7 +1096,7 @@ impl<S: Source> TimePitchSource<S> {
                 }
             }
             ola.overlap.fill(0.0);
-            self.has_overlap_tail = false;
+            ola.has_overlap_tail = false;
             self.next_nominal_in = 0.0;
             return if self.out_buf.is_empty() {
                 GrainOutcome::Eof
@@ -1128,20 +1162,25 @@ impl<S: Source> TimePitchSource<S> {
                 let ola_slot = Arc::clone(&self.ola_slot);
                 let buffered_sample = if let Ok(mut guard) = ola_slot.try_lock() {
                     if let Some(ola) = guard.as_mut() {
-                        if self.has_overlap_tail && self.produce_passthrough_exit_bridge(ola) {
+                        if self.pending_seek_clear {
+                            ola.clear_signal_state();
+                            self.pending_seek_clear = false;
+                        }
+                        if ola.has_overlap_tail && self.produce_passthrough_exit_bridge(ola) {
                             self.out_buf.pop_front()
                         } else {
                             ola.in_buf.pop_front()
                         }
                     } else {
                         // WSOLA scratch was retired off-thread while paused.
-                        self.has_overlap_tail = false;
+                        self.pending_seek_clear = false;
                         self.next_nominal_in = 0.0;
                         self.ola_attached = false;
                         None
                     }
                 } else {
-                    None
+                    // Never skip unread `in_buf` samples or advance `inner` during brief contention.
+                    return Some(0.0);
                 };
                 if let Some(s) = buffered_sample {
                     return Some(s);
@@ -1162,18 +1201,9 @@ impl<S: Source> TimePitchSource<S> {
             let stretch = self.params.stretch_ratio();
             match self.produce_grain(stretch) {
                 GrainOutcome::Ready => self.out_buf.pop_front(),
-                GrainOutcome::Contended => {
-                    if self.in_eof {
-                        return None;
-                    }
-                    match self.inner.next() {
-                        Some(s) => Some(sanitize_sample(s)),
-                        None => {
-                            self.in_eof = true;
-                            None
-                        }
-                    }
-                }
+                // Emit silence without advancing `inner` so unread `ola.in_buf` samples are never
+                // skipped and EOF is never signaled prematurely if paused retirement contends.
+                GrainOutcome::Contended => Some(0.0),
                 GrainOutcome::Eof => {
                     self.release_ola_buffers();
                     None
@@ -1380,7 +1410,7 @@ impl<S: Source> Drop for TimePitchSource<S> {
             if self.ola_attached {
                 if let Ok(mut guard) = self.ola_slot.try_lock() {
                     if let Some(ola) = guard.as_mut() {
-                        ola.in_buf.clear();
+                        ola.clear_signal_state();
                     }
                 }
             }
@@ -1414,21 +1444,22 @@ impl<S: Source> Source for TimePitchSource<S> {
 
     fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
         if self.ola_attached {
-            if let Ok(mut guard) = self.ola_slot.lock() {
+            if let Ok(mut guard) = self.ola_slot.try_lock() {
                 if let Some(ola) = guard.as_mut() {
-                    ola.in_buf.clear();
-                    ola.overlap.fill(0.0);
-                    ola.ref_tail_mono.fill(0.0);
+                    ola.clear_signal_state();
                 } else {
                     self.ola_attached = false;
                 }
+                self.pending_seek_clear = false;
+            } else {
+                // Never block on the audio thread; defer clearing until next RT slot lock.
+                self.pending_seek_clear = true;
             }
         }
         self.out_buf.clear();
         self.resamp_out.clear();
         self.resamp_ring.clear();
         self.reset_aa_filter();
-        self.has_overlap_tail = false;
         self.in_eof = false;
         self.next_nominal_in = 0.0;
         self.resamp_pos = 0.0;
@@ -1979,7 +2010,7 @@ mod tests {
     }
 
     #[test]
-    fn paused_ola_slot_retirement_frees_scratch_immediately_and_recovers_cleanly() {
+    fn paused_ola_slot_retirement_preserves_buffered_audio_and_frees_idle_scratch() {
         let reclaimer = PitchBufferReclaimer::new();
         let params = Arc::new(TimePitchParams::default());
         params.set_speed(1.25);
@@ -1994,28 +2025,41 @@ mod tests {
         );
         let slot = src.ola_slot();
 
-        // Pull some stretched samples, then pause (stop calling `next()`).
-        for _ in 0..2048 {
-            assert!(src.next().is_some());
-        }
+        // 1. Freshly constructed paused source has no unread audio -> immediately retirable.
         assert!(src.has_ola_scratch());
-
-        // Reset to 1.0x / 0 st while paused and retire slot off-thread without polling `next()`.
-        params.set_speed(1.0);
+        assert!(slot
+            .try_lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .can_retire_when_paused());
         let retired = slot.try_lock().unwrap().take();
         assert!(retired.is_some());
         drop(retired);
         assert!(!src.has_ola_scratch());
 
-        // Resuming at 1.0x settles cleanly into passthrough and releases remaining `out_buf`.
-        for _ in 0..4096 {
-            let s = src.next().expect("passthrough sample after paused retirement");
+        // 2. Active WSOLA buffers unread input + overlap tail -> MUST NOT be discarded while paused.
+        for _ in 0..2048 {
+            assert!(src.next().is_some());
+        }
+        assert!(src.has_ola_scratch());
+        assert!(!slot
+            .try_lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .can_retire_when_paused());
+
+        // 3. Reset to 1.0x and resume: drains exit bridge + buffered input cleanly, then reclaims.
+        params.set_speed(1.0);
+        for _ in 0..8192 {
+            let s = src.next().expect("seamless passthrough sample");
             assert!(s.is_finite());
         }
         assert!(!src.has_ola_capacity());
         assert_eq!(reclaimer.drain_reclaimed(), 1);
 
-        // Re-enabling speed shift later transparently re-allocates WSOLA scratch and produces audio.
+        // 4. Re-enabling speed shift later transparently re-allocates WSOLA scratch and produces audio.
         params.set_speed(1.25);
         let mut max_abs = 0.0_f32;
         for _ in 0..4096 {
