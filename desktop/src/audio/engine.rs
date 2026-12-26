@@ -1708,11 +1708,21 @@ impl AudioEngine {
             }
         }
         self.time_pitch.set_speed(clamped);
+        if self.time_pitch.is_passthrough() && !self.any_player_running() {
+            self.fx.retire_paused_pitch_buffers();
+            self.fx.prune_dead_pitch_slots();
+            self.fx.pitch_reclaimer.drain_reclaimed();
+        }
         self.wake_watcher();
     }
 
     pub fn set_pitch_semitones(&self, semitones: f32) {
         self.time_pitch.set_pitch_semitones(semitones);
+        if self.time_pitch.is_passthrough() && !self.any_player_running() {
+            self.fx.retire_paused_pitch_buffers();
+            self.fx.prune_dead_pitch_slots();
+            self.fx.pitch_reclaimer.drain_reclaimed();
+        }
         self.wake_watcher();
     }
 
@@ -1791,8 +1801,12 @@ impl AudioEngine {
 
     fn service_fx_buffers(&self) {
         self.fx.prune_dead_reverb_slots();
+        self.fx.prune_dead_pitch_slots();
         self.fx.reverb_exchange.drain_reclaimed();
         self.fx.pitch_reclaimer.drain_reclaimed();
+        if self.time_pitch.is_passthrough() && !self.any_player_running() {
+            self.fx.retire_paused_pitch_buffers();
+        }
         if self.fx.space_reverb.is_active() {
             if self.fx.reverb_needs_supply.swap(false, Ordering::AcqRel)
                 && self.has_track.load(Ordering::Acquire)
@@ -1829,6 +1843,7 @@ impl AudioEngine {
         self.fx.reverb_needs_supply.store(false, Ordering::Release);
         self.fx.reverb_exchange.drain_unused_supply();
         self.fx.prune_dead_reverb_slots();
+        self.fx.prune_dead_pitch_slots();
         self.fx.reverb_exchange.drain_reclaimed();
         self.fx.pitch_reclaimer.drain_reclaimed();
         if let Some(old) = old_active {
@@ -3355,7 +3370,9 @@ impl AudioEngine {
             }
         }
         self.fx.prune_dead_reverb_slots();
+        self.fx.prune_dead_pitch_slots();
         self.fx.reverb_exchange.drain_reclaimed();
+        self.fx.pitch_reclaimer.drain_reclaimed();
     }
 
     fn clear_promoted_reset_on_error(

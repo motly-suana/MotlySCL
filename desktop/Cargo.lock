@@ -2045,7 +2045,6 @@ dependencies = [
  "ogg",
  "opus-decoder",
  "raw-window-handle",
- "regex",
  "reqwest",
  "ring",
  "rodio",

@@ -67,27 +67,52 @@ pub fn load_library_cache(cfg_path: &Path) -> Option<CachedLibrary> {
     load_library_cache_at(&library_cache_path(cfg_path), cfg_path)
 }
 
-/// Atomically persists a bounded library snapshot to `cache_path`.
+#[derive(Serialize)]
+struct BorrowedPlaylist<'a> {
+    id: u64,
+    title: &'a str,
+    creator: &'a str,
+    creator_id: Option<u64>,
+    is_album: bool,
+    artwork_url: Option<&'a str>,
+    track_count: usize,
+    tracks: &'a [Track],
+}
+
+#[derive(Serialize)]
+struct BorrowedCachedLibrary<'a> {
+    user: Option<&'a User>,
+    likes_tracks: &'a [Track],
+    playlists: Vec<BorrowedPlaylist<'a>>,
+}
+
+/// Atomically persists a bounded library snapshot to `cache_path` without cloning
+/// `User`, liked tracks, or playlist track vectors.
 pub fn save_library_cache_refs_at(
     cache_path: &Path,
     user: Option<&User>,
     likes: &[Track],
     playlists: &[&Playlist],
 ) -> Result<(), String> {
-    let likes_tracks = likes[..likes.len().min(MAX_CACHED_LIKES)].to_vec();
-    let playlists = playlists
+    let likes_tracks = &likes[..likes.len().min(MAX_CACHED_LIKES)];
+    let borrowed_playlists: Vec<BorrowedPlaylist<'_>> = playlists
         .iter()
         .take(MAX_CACHED_PLAYLISTS)
-        .map(|pl| {
-            let mut copy = (*pl).clone();
-            copy.tracks.truncate(MAX_CACHED_TRACKS_PER_PLAYLIST);
-            copy
+        .map(|pl| BorrowedPlaylist {
+            id: pl.id,
+            title: &pl.title,
+            creator: &pl.creator,
+            creator_id: pl.creator_id,
+            is_album: pl.is_album,
+            artwork_url: pl.artwork_url.as_deref(),
+            track_count: pl.track_count,
+            tracks: &pl.tracks[..pl.tracks.len().min(MAX_CACHED_TRACKS_PER_PLAYLIST)],
         })
         .collect();
-    let payload = CachedLibrary {
-        user: user.cloned(),
+    let payload = BorrowedCachedLibrary {
+        user,
         likes_tracks,
-        playlists,
+        playlists: borrowed_playlists,
     };
     let bytes = serde_json::to_vec(&payload)
         .map_err(|e| format!("Failed to serialize library cache: {e}"))?;
@@ -182,5 +207,55 @@ mod tests {
         assert!(load_library_cache(&cfg_path).is_none());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn borrowed_serialization_matches_owned_schema_byte_for_byte() {
+        let user = User {
+            id: 7,
+            urn: Some("soundcloud:users:7".to_string()),
+            username: "ParityUser".to_string(),
+            avatar_url: Some("https://i1.sndcdn.com/avatars-7.jpg".to_string()),
+            permalink_url: None,
+            subscription_plan: Some("Go+".to_string()),
+            is_go_plus: true,
+        };
+        let likes: Vec<Track> = (1..=3).map(sample_track).collect();
+        let playlist = Playlist {
+            id: 101,
+            title: "Parity Playlist".to_string(),
+            creator: "ParityUser".to_string(),
+            creator_id: Some(7),
+            is_album: true,
+            artwork_url: Some("https://i1.sndcdn.com/artworks-101.jpg".to_string()),
+            track_count: 2,
+            tracks: (10..=11).map(sample_track).collect(),
+        };
+
+        let owned = CachedLibrary {
+            user: Some(user.clone()),
+            likes_tracks: likes.clone(),
+            playlists: vec![playlist.clone()],
+        };
+        let borrowed = BorrowedCachedLibrary {
+            user: Some(&user),
+            likes_tracks: &likes,
+            playlists: vec![BorrowedPlaylist {
+                id: playlist.id,
+                title: &playlist.title,
+                creator: &playlist.creator,
+                creator_id: playlist.creator_id,
+                is_album: playlist.is_album,
+                artwork_url: playlist.artwork_url.as_deref(),
+                track_count: playlist.track_count,
+                tracks: &playlist.tracks,
+            }],
+        };
+
+        assert_eq!(
+            serde_json::to_vec(&borrowed).expect("borrowed json"),
+            serde_json::to_vec(&owned).expect("owned json"),
+            "zero-clone borrowed serializer must emit byte-identical JSON to CachedLibrary"
+        );
     }
 }

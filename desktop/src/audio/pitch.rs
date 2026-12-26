@@ -112,17 +112,74 @@ fn design_aa_lowpass(fc_hz: f64, q: f64, sample_rate: f64) -> AaBiquadCoefs {
     }
 }
 
+/// Lazily allocated WSOLA grain-synthesis scratch buffers (~61 KiB at 48 kHz stereo),
+/// held inside an `Arc<Mutex<Option<Box<PitchOlaScratch>>>>` slot so `AudioEngine` can
+/// reclaim them off-thread immediately when Speed/Pitch is reset to `1.0x / 0 st` while
+/// paused (zero locks on the `1.0x / 0 st` passthrough path and zero `free()` on RT threads).
+pub(crate) struct PitchOlaScratch {
+    window: Vec<f32>,
+    overlap: Vec<f32>,
+    ref_tail_mono: Vec<f32>,
+    in_mono: Vec<f32>,
+    pref_sq: Vec<f32>,
+    in_buf: VecDeque<f32>,
+}
+
+impl PitchOlaScratch {
+    fn new(win_frames: usize, hop_out: usize, seek_radius: usize, channels: usize) -> Self {
+        let mut scratch = Self {
+            window: Vec::new(),
+            overlap: Vec::new(),
+            ref_tail_mono: Vec::new(),
+            in_mono: Vec::new(),
+            pref_sq: Vec::new(),
+            in_buf: VecDeque::new(),
+        };
+        scratch.ensure_populated(win_frames, hop_out, seek_radius, channels);
+        scratch
+    }
+
+    fn ensure_populated(
+        &mut self,
+        win_frames: usize,
+        hop_out: usize,
+        seek_radius: usize,
+        channels: usize,
+    ) {
+        if self.window.is_empty() {
+            self.window = (0..win_frames)
+                .map(|i| 0.5 * (1.0 - (TAU * i as f32 / win_frames as f32).cos()))
+                .collect();
+            self.overlap.resize(hop_out * channels, 0.0);
+            self.ref_tail_mono.resize(hop_out, 0.0);
+            let max_span_frames = seek_radius * 2 + hop_out;
+            self.in_mono.reserve(max_span_frames);
+            self.pref_sq.reserve(max_span_frames + 1);
+            // +2 frames headroom absorbs fractional `next_nominal_in >= 0.5` rounding to
+            // `seek_radius + 1` in `produce_grain` so `fill_input` never reallocates on RT thread.
+            self.in_buf
+                .reserve((win_frames + seek_radius * 2 + 2) * channels);
+        }
+    }
+
+    fn clear_working_vecs(&mut self) {
+        self.window.clear();
+        self.overlap.clear();
+        self.ref_tail_mono.clear();
+        self.in_mono.clear();
+        self.pref_sq.clear();
+    }
+}
+
+/// Shared slot letting `AudioEngine` retire paused WSOLA scratch buffers off-thread.
+pub(crate) type PitchOlaSlot = Arc<Mutex<Option<Box<PitchOlaScratch>>>>;
+
 /// Retired WSOLA or resampler scratch buffers moved off the real-time audio thread
 /// via a bounded `std::sync::mpsc::sync_channel(16)` so `free()` never runs inside
 /// the CPAL/WASAPI/CoreAudio callback.
 pub(crate) enum PitchReclaimPacket {
     Ola {
-        window: Vec<f32>,
-        overlap: Vec<f32>,
-        ref_tail_mono: Vec<f32>,
-        in_mono: Vec<f32>,
-        pref_sq: Vec<f32>,
-        in_buf: VecDeque<f32>,
+        scratch: Option<Box<PitchOlaScratch>>,
         out_buf: VecDeque<f32>,
     },
     Resamp {
@@ -337,12 +394,8 @@ pub struct TimePitchSource<S: Source> {
     win_frames: usize,
     hop_out: usize,
     seek_radius: usize,
-    window: Vec<f32>,
-    in_buf: VecDeque<f32>,
-    overlap: Vec<f32>,
-    ref_tail_mono: Vec<f32>,
-    in_mono: Vec<f32>,
-    pref_sq: Vec<f32>,
+    ola_slot: PitchOlaSlot,
+    ola_attached: bool,
     has_overlap_tail: bool,
     out_buf: VecDeque<f32>,
     in_eof: bool,
@@ -368,6 +421,12 @@ pub struct TimePitchSource<S: Source> {
     reclaim_tx: Option<SyncSender<PitchReclaimPacket>>,
     ola_reclaim_deferred: bool,
     resamp_reclaim_deferred: bool,
+}
+
+enum GrainOutcome {
+    Ready,
+    Contended,
+    Eof,
 }
 
 impl<S: Source> TimePitchSource<S> {
@@ -405,12 +464,8 @@ impl<S: Source> TimePitchSource<S> {
             win_frames,
             hop_out,
             seek_radius,
-            window: Vec::new(),
-            in_buf: VecDeque::new(),
-            overlap: Vec::new(),
-            ref_tail_mono: Vec::new(),
-            in_mono: Vec::new(),
-            pref_sq: Vec::new(),
+            ola_slot: Arc::new(Mutex::new(None)),
+            ola_attached: false,
             has_overlap_tail: false,
             out_buf: VecDeque::new(),
             in_eof: false,
@@ -446,6 +501,16 @@ impl<S: Source> TimePitchSource<S> {
             src.ensure_resamp_buffers();
         }
         src
+    }
+
+    /// Off-thread: returns a co-owned handle to the WSOLA scratch slot for paused retirement.
+    pub(crate) fn ola_slot(&self) -> PitchOlaSlot {
+        Arc::clone(&self.ola_slot)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_ola_scratch(&self) -> bool {
+        self.ola_slot.try_lock().ok().is_some_and(|g| g.is_some())
     }
 
     #[inline]
@@ -484,87 +549,105 @@ impl<S: Source> TimePitchSource<S> {
 
     fn ensure_ola_buffers(&mut self) {
         self.ola_reclaim_deferred = false;
-        if self.window.is_empty() {
-            self.window = (0..self.win_frames)
-                .map(|i| 0.5 * (1.0 - (TAU * i as f32 / self.win_frames as f32).cos()))
-                .collect();
-            self.overlap.resize(self.hop_out * self.channels, 0.0);
-            self.ref_tail_mono.resize(self.hop_out, 0.0);
-            let max_span_frames = self.seek_radius * 2 + self.hop_out;
-            self.in_mono.reserve(max_span_frames);
-            self.pref_sq.reserve(max_span_frames + 1);
-            // +2 frames headroom absorbs fractional `next_nominal_in >= 0.5` rounding to
-            // `seek_radius + 1` in `produce_grain` so `fill_input` never reallocates on RT thread.
-            self.in_buf
-                .reserve((self.win_frames + self.seek_radius * 2 + 2) * self.channels);
+        if let Ok(mut guard) = self.ola_slot.try_lock() {
+            if let Some(ola) = guard.as_mut() {
+                ola.ensure_populated(
+                    self.win_frames,
+                    self.hop_out,
+                    self.seek_radius,
+                    self.channels,
+                );
+            } else {
+                self.has_overlap_tail = false;
+                self.next_nominal_in = 0.0;
+                *guard = Some(Box::new(PitchOlaScratch::new(
+                    self.win_frames,
+                    self.hop_out,
+                    self.seek_radius,
+                    self.channels,
+                )));
+            }
+            self.ola_attached = true;
+        }
+        if self.out_buf.capacity() == 0 {
             self.out_buf.reserve(self.hop_out * self.channels * 2);
         }
     }
 
     #[inline]
     fn has_ola_capacity(&self) -> bool {
-        self.window.capacity() > 0
-            || self.overlap.capacity() > 0
-            || self.ref_tail_mono.capacity() > 0
-            || self.in_mono.capacity() > 0
-            || self.pref_sq.capacity() > 0
-            || self.in_buf.capacity() > 0
-            || self.out_buf.capacity() > 0
+        self.out_buf.capacity() > 0 || self.ola_slot.try_lock().ok().is_some_and(|g| g.is_some())
     }
 
     fn restore_ola_packet(&mut self, packet: PitchReclaimPacket) {
-        if let PitchReclaimPacket::Ola {
-            window,
-            overlap,
-            ref_tail_mono,
-            in_mono,
-            pref_sq,
-            in_buf,
-            out_buf,
-        } = packet
-        {
-            self.window = window;
-            self.overlap = overlap;
-            self.ref_tail_mono = ref_tail_mono;
-            self.in_mono = in_mono;
-            self.pref_sq = pref_sq;
-            self.in_buf = in_buf;
+        if let PitchReclaimPacket::Ola { scratch, out_buf } = packet {
             self.out_buf = out_buf;
+            if let Some(s) = scratch {
+                if let Ok(mut guard) = self.ola_slot.try_lock() {
+                    *guard = Some(s);
+                    self.ola_attached = true;
+                }
+            }
         }
     }
 
     fn release_ola_buffers(&mut self) {
-        if !self.in_buf.is_empty() || !self.out_buf.is_empty() || !self.has_ola_capacity() {
+        if !self.out_buf.is_empty() || (!self.ola_attached && self.out_buf.capacity() == 0) {
             return;
         }
-        self.has_overlap_tail = false;
-        self.next_nominal_in = 0.0;
 
         let Some(ref tx) = self.reclaim_tx else {
-            if !self.window.is_empty() {
-                self.window.clear();
-                self.overlap.clear();
-                self.ref_tail_mono.clear();
-                self.in_mono.clear();
-                self.pref_sq.clear();
+            if self.ola_attached {
+                if let Ok(mut guard) = self.ola_slot.try_lock() {
+                    if let Some(ola) = guard.as_mut() {
+                        if !ola.in_buf.is_empty() {
+                            return;
+                        }
+                        if !ola.window.is_empty() {
+                            ola.clear_working_vecs();
+                        }
+                    } else {
+                        self.ola_attached = false;
+                    }
+                } else {
+                    return;
+                }
             }
+            self.has_overlap_tail = false;
+            self.next_nominal_in = 0.0;
             return;
         };
         if self.ola_reclaim_deferred && self.check_counter != 0 {
             return;
         }
 
+        let scratch = if self.ola_attached {
+            let Ok(mut guard) = self.ola_slot.try_lock() else {
+                return;
+            };
+            if guard.as_ref().is_some_and(|ola| !ola.in_buf.is_empty()) {
+                return;
+            }
+            guard.take()
+        } else {
+            None
+        };
+        self.has_overlap_tail = false;
+        self.next_nominal_in = 0.0;
+
+        if scratch.is_none() && self.out_buf.capacity() == 0 {
+            self.ola_attached = false;
+            self.ola_reclaim_deferred = false;
+            return;
+        }
+
         let packet = PitchReclaimPacket::Ola {
-            window: std::mem::take(&mut self.window),
-            overlap: std::mem::take(&mut self.overlap),
-            ref_tail_mono: std::mem::take(&mut self.ref_tail_mono),
-            in_mono: std::mem::take(&mut self.in_mono),
-            pref_sq: std::mem::take(&mut self.pref_sq),
-            in_buf: std::mem::take(&mut self.in_buf),
+            scratch,
             out_buf: std::mem::take(&mut self.out_buf),
         };
         match tx.try_send(packet) {
             Ok(()) => {
+                self.ola_attached = false;
                 self.ola_reclaim_deferred = false;
             }
             Err(TrySendError::Full(pkt)) => {
@@ -575,11 +658,11 @@ impl<S: Source> TimePitchSource<S> {
             }
             Err(TrySendError::Disconnected(pkt)) => {
                 self.restore_ola_packet(pkt);
-                self.window.clear();
-                self.overlap.clear();
-                self.ref_tail_mono.clear();
-                self.in_mono.clear();
-                self.pref_sq.clear();
+                if let Ok(mut guard) = self.ola_slot.try_lock() {
+                    if let Some(ola) = guard.as_mut() {
+                        ola.clear_working_vecs();
+                    }
+                }
                 self.reclaim_tx = None;
                 self.ola_reclaim_deferred = false;
             }
@@ -719,25 +802,25 @@ impl<S: Source> TimePitchSource<S> {
         }
     }
 
-    fn fill_input(&mut self, needed_samples: usize) {
-        while !self.in_eof && self.in_buf.len() < needed_samples {
+    fn fill_input(&mut self, ola: &mut PitchOlaScratch, needed_samples: usize) {
+        while !self.in_eof && ola.in_buf.len() < needed_samples {
             match self.inner.next() {
-                Some(s) => self.in_buf.push_back(sanitize_sample(s)),
+                Some(s) => ola.in_buf.push_back(sanitize_sample(s)),
                 None => self.in_eof = true,
             }
         }
     }
 
-    fn advance_input_window(&mut self) {
+    fn advance_input_window(&mut self, ola: &mut PitchOlaScratch) {
         let ch = self.channels;
         let keep_from =
             (self.next_nominal_in.floor() as isize - self.seek_radius as isize).max(0) as usize;
         if keep_from == 0 {
             return;
         }
-        let avail_frames = self.in_buf.len() / ch;
+        let avail_frames = ola.in_buf.len() / ch;
         let drain_frames = keep_from.min(avail_frames);
-        self.in_buf.drain(..drain_frames * ch);
+        ola.in_buf.drain(..drain_frames * ch);
         let mut remaining_skip_samples = (keep_from - drain_frames) * ch;
         while remaining_skip_samples > 0 && !self.in_eof {
             if self.inner.next().is_some() {
@@ -750,9 +833,10 @@ impl<S: Source> TimePitchSource<S> {
     }
 
     /// Coarse-to-fine energy-normalized cross-correlation locating the frame start in
-    /// `[lo..=hi]` that best matches `self.ref_tail_mono` over `cmp_frames`.
+    /// `[lo..=hi]` that best matches `ola.ref_tail_mono` over `cmp_frames`.
     fn find_best_offset(
-        &mut self,
+        &self,
+        ola: &mut PitchOlaScratch,
         lo: usize,
         hi: usize,
         target: usize,
@@ -762,7 +846,7 @@ impl<S: Source> TimePitchSource<S> {
             return lo;
         }
         let mut e_ref = 0.0f32;
-        for &r in &self.ref_tail_mono[..cmp_frames] {
+        for &r in &ola.ref_tail_mono[..cmp_frames] {
             e_ref += r * r;
         }
         if e_ref <= 1e-8 {
@@ -771,24 +855,24 @@ impl<S: Source> TimePitchSource<S> {
 
         let ch = self.channels;
         let span_frames = (hi - lo) + cmp_frames;
-        let slice = self.in_buf.make_contiguous();
-        self.in_mono.clear();
-        self.in_mono.reserve(span_frames);
-        self.pref_sq.clear();
-        self.pref_sq.reserve(span_frames + 1);
-        self.pref_sq.push(0.0);
+        let slice = ola.in_buf.make_contiguous();
+        ola.in_mono.clear();
+        ola.in_mono.reserve(span_frames);
+        ola.pref_sq.clear();
+        ola.pref_sq.reserve(span_frames + 1);
+        ola.pref_sq.push(0.0);
         let mut acc = 0.0f32;
         for f in 0..span_frames {
             let m = frame_mono(slice, lo + f, ch);
-            self.in_mono.push(m);
+            ola.in_mono.push(m);
             acc += m * m;
-            self.pref_sq.push(acc);
+            ola.pref_sq.push(acc);
         }
 
         let radius = self.seek_radius.max(1) as f32;
-        let ref_slice = &self.ref_tail_mono[..cmp_frames];
-        let in_mono = &self.in_mono;
-        let pref_sq = &self.pref_sq;
+        let ref_slice = &ola.ref_tail_mono[..cmp_frames];
+        let in_mono = &ola.in_mono;
+        let pref_sq = &ola.pref_sq;
 
         let mut best_coarse = target.clamp(lo, hi);
         let mut best_score = f32::NEG_INFINITY;
@@ -824,17 +908,17 @@ impl<S: Source> TimePitchSource<S> {
         best_f
     }
 
-    fn store_tail(&mut self, tail_start: usize, cmp_frames: usize) {
+    fn store_tail(&mut self, ola: &mut PitchOlaScratch, tail_start: usize, cmp_frames: usize) {
         let ch = self.channels;
-        let slice = self.in_buf.make_contiguous();
+        let slice = ola.in_buf.make_contiguous();
         for f in 0..self.hop_out {
-            let w = self.window[self.hop_out + f];
+            let w = ola.window[self.hop_out + f];
             let src_f = tail_start + f;
             for c in 0..ch {
                 let sample = slice.get(src_f * ch + c).copied().unwrap_or(0.0);
-                self.overlap[f * ch + c] = sample * w;
+                ola.overlap[f * ch + c] = sample * w;
             }
-            self.ref_tail_mono[f] = if f < cmp_frames && (src_f + 1) * ch <= slice.len() {
+            ola.ref_tail_mono[f] = if f < cmp_frames && (src_f + 1) * ch <= slice.len() {
                 frame_mono(slice, src_f, ch)
             } else {
                 0.0
@@ -843,31 +927,31 @@ impl<S: Source> TimePitchSource<S> {
         self.has_overlap_tail = true;
     }
 
-    fn flush_remaining_tail(&mut self, avail_frames: usize) -> bool {
+    fn flush_remaining_tail(&mut self, ola: &mut PitchOlaScratch, avail_frames: usize) -> bool {
         let ch = self.channels;
         let overlap_n = avail_frames.min(self.hop_out);
         for f in 0..overlap_n {
-            let w = self.window[f];
+            let w = ola.window[f];
             for c in 0..ch {
-                let s = self.in_buf.pop_front().unwrap_or(0.0);
-                self.out_buf.push_back(self.overlap[f * ch + c] + s * w);
+                let s = ola.in_buf.pop_front().unwrap_or(0.0);
+                self.out_buf.push_back(ola.overlap[f * ch + c] + s * w);
             }
         }
         for f in overlap_n..self.hop_out {
             for c in 0..ch {
-                self.out_buf.push_back(self.overlap[f * ch + c]);
+                self.out_buf.push_back(ola.overlap[f * ch + c]);
             }
         }
-        self.in_buf.clear();
-        self.overlap.fill(0.0);
+        ola.in_buf.clear();
+        ola.overlap.fill(0.0);
         self.has_overlap_tail = false;
         self.next_nominal_in = 0.0;
         !self.out_buf.is_empty()
     }
 
-    /// Emits one phase-aligned grain matching `self.overlap`'s tail into `self.out_buf` and
-    /// drains `in_buf` right up to `best_f + hop_out`, so passthrough resumes at exact phase.
-    fn produce_passthrough_exit_bridge(&mut self) -> bool {
+    /// Emits one phase-aligned grain matching `ola.overlap`'s tail into `self.out_buf` and
+    /// drains `ola.in_buf` right up to `best_f + hop_out`, so passthrough resumes at exact phase.
+    fn produce_passthrough_exit_bridge(&mut self, ola: &mut PitchOlaScratch) -> bool {
         if !self.has_overlap_tail {
             return false;
         }
@@ -875,122 +959,162 @@ impl<S: Source> TimePitchSource<S> {
         let target_f = self.next_nominal_in.round().max(0.0) as isize;
         let search_lo = (target_f - self.seek_radius as isize).max(0) as usize;
         let search_hi = (target_f + self.seek_radius as isize).max(0) as usize;
-        self.fill_input((search_hi + self.hop_out) * ch);
+        self.fill_input(ola, (search_hi + self.hop_out) * ch);
 
-        let avail_frames = self.in_buf.len() / ch;
+        let avail_frames = ola.in_buf.len() / ch;
         if avail_frames < self.hop_out {
-            return self.flush_remaining_tail(avail_frames);
+            return self.flush_remaining_tail(ola, avail_frames);
         }
 
         let hi = search_hi.min(avail_frames - self.hop_out);
         let lo = search_lo.min(hi);
         let target = (target_f as usize).clamp(lo, hi);
-        let best_f = self.find_best_offset(lo, hi, target, self.hop_out);
+        let best_f = self.find_best_offset(ola, lo, hi, target, self.hop_out);
 
         {
-            let slice = self.in_buf.make_contiguous();
+            let slice = ola.in_buf.make_contiguous();
             for f in 0..self.hop_out {
-                let w = self.window[f];
+                let w = ola.window[f];
                 for c in 0..ch {
                     let s = slice[(best_f + f) * ch + c];
-                    self.out_buf.push_back(self.overlap[f * ch + c] + s * w);
+                    self.out_buf.push_back(ola.overlap[f * ch + c] + s * w);
                 }
             }
         }
-        self.in_buf.drain(..(best_f + self.hop_out) * ch);
-        self.overlap.fill(0.0);
+        ola.in_buf.drain(..(best_f + self.hop_out) * ch);
+        ola.overlap.fill(0.0);
         self.has_overlap_tail = false;
         self.next_nominal_in = 0.0;
         true
     }
 
-    fn produce_grain(&mut self, stretch: f32) -> bool {
-        self.ensure_ola_buffers();
+    fn produce_grain(&mut self, stretch: f32) -> GrainOutcome {
+        self.ola_reclaim_deferred = false;
+        if self.out_buf.capacity() == 0 {
+            self.out_buf.reserve(self.hop_out * self.channels * 2);
+        }
+        let ola_slot = Arc::clone(&self.ola_slot);
+        let Ok(mut guard) = ola_slot.try_lock() else {
+            return GrainOutcome::Contended;
+        };
+        let ola = if let Some(existing) = guard.as_mut() {
+            existing.ensure_populated(
+                self.win_frames,
+                self.hop_out,
+                self.seek_radius,
+                self.channels,
+            );
+            existing
+        } else {
+            self.has_overlap_tail = false;
+            self.next_nominal_in = 0.0;
+            *guard = Some(Box::new(PitchOlaScratch::new(
+                self.win_frames,
+                self.hop_out,
+                self.seek_radius,
+                self.channels,
+            )));
+            self.ola_attached = true;
+            guard.as_mut().expect("just populated PitchOlaScratch")
+        };
+
         let ch = self.channels;
 
         // First grain entering WSOLA from passthrough/start: emit `hop_out` at unity gain so
         // amplitude never dips toward 0.0 against an empty overlap buffer.
         if !self.has_overlap_tail {
-            self.fill_input(self.win_frames * ch);
-            let avail_frames = self.in_buf.len() / ch;
+            self.fill_input(ola, self.win_frames * ch);
+            let avail_frames = ola.in_buf.len() / ch;
             if avail_frames == 0 {
-                return false;
+                return GrainOutcome::Eof;
             }
             if avail_frames < self.win_frames && self.in_eof {
-                while let Some(s) = self.in_buf.pop_front() {
+                while let Some(s) = ola.in_buf.pop_front() {
                     self.out_buf.push_back(s);
                 }
-                return !self.out_buf.is_empty();
+                return if self.out_buf.is_empty() {
+                    GrainOutcome::Eof
+                } else {
+                    GrainOutcome::Ready
+                };
             }
 
             {
-                let slice = self.in_buf.make_contiguous();
+                let slice = ola.in_buf.make_contiguous();
                 self.out_buf.extend(&slice[..self.hop_out * ch]);
             }
-            self.store_tail(self.hop_out, self.hop_out);
+            self.store_tail(ola, self.hop_out, self.hop_out);
             self.next_nominal_in = f64::from(self.hop_out as u32) * f64::from(stretch);
-            self.advance_input_window();
-            return true;
+            self.advance_input_window(ola);
+            return GrainOutcome::Ready;
         }
 
         let target_f = self.next_nominal_in.round().max(0.0) as isize;
         let search_lo = (target_f - self.seek_radius as isize).max(0) as usize;
         let search_hi = (target_f + self.seek_radius as isize).max(0) as usize;
-        self.fill_input((search_hi + self.win_frames) * ch);
+        self.fill_input(ola, (search_hi + self.win_frames) * ch);
 
-        let avail_frames = self.in_buf.len() / ch;
+        let avail_frames = ola.in_buf.len() / ch;
         if avail_frames == 0 {
             for f in 0..self.hop_out {
                 for c in 0..ch {
-                    self.out_buf.push_back(self.overlap[f * ch + c]);
+                    self.out_buf.push_back(ola.overlap[f * ch + c]);
                 }
             }
-            self.overlap.fill(0.0);
+            ola.overlap.fill(0.0);
             self.has_overlap_tail = false;
             self.next_nominal_in = 0.0;
-            return !self.out_buf.is_empty();
+            return if self.out_buf.is_empty() {
+                GrainOutcome::Eof
+            } else {
+                GrainOutcome::Ready
+            };
         }
         if avail_frames < self.hop_out && self.in_eof {
-            return self.flush_remaining_tail(avail_frames);
+            return if self.flush_remaining_tail(ola, avail_frames) {
+                GrainOutcome::Ready
+            } else {
+                GrainOutcome::Eof
+            };
         }
         if avail_frames < self.win_frames && self.in_eof {
             // Final partial grain (< win_frames, >= hop_out): blend 0..hop_out and taper remainder
             // smoothly via the falling half of `window` into `overlap` for clean EOF decay.
             {
-                let slice = self.in_buf.make_contiguous();
+                let slice = ola.in_buf.make_contiguous();
                 for f in 0..self.hop_out {
-                    let w = self.window[f];
+                    let w = ola.window[f];
                     for c in 0..ch {
                         let s = slice[f * ch + c];
-                        self.out_buf.push_back(self.overlap[f * ch + c] + s * w);
+                        self.out_buf.push_back(ola.overlap[f * ch + c] + s * w);
                     }
                 }
             }
-            self.store_tail(self.hop_out, self.hop_out);
-            self.in_buf.clear();
+            self.store_tail(ola, self.hop_out, self.hop_out);
+            ola.in_buf.clear();
             self.next_nominal_in = 0.0;
-            return true;
+            return GrainOutcome::Ready;
         }
 
         let hi = search_hi.min(avail_frames - self.win_frames);
         let lo = search_lo.min(hi);
         let target = (target_f as usize).clamp(lo, hi);
-        let best_f = self.find_best_offset(lo, hi, target, self.hop_out);
+        let best_f = self.find_best_offset(ola, lo, hi, target, self.hop_out);
 
         {
-            let slice = self.in_buf.make_contiguous();
+            let slice = ola.in_buf.make_contiguous();
             for f in 0..self.hop_out {
-                let w = self.window[f];
+                let w = ola.window[f];
                 for c in 0..ch {
                     let s = slice[(best_f + f) * ch + c];
-                    self.out_buf.push_back(self.overlap[f * ch + c] + s * w);
+                    self.out_buf.push_back(ola.overlap[f * ch + c] + s * w);
                 }
             }
         }
-        self.store_tail(best_f + self.hop_out, self.hop_out);
+        self.store_tail(ola, best_f + self.hop_out, self.hop_out);
         self.next_nominal_in += f64::from(self.hop_out as u32) * f64::from(stretch);
-        self.advance_input_window();
-        true
+        self.advance_input_window(ola);
+        GrainOutcome::Ready
     }
 
     /// Pulls a single sample from Stage 1 (WSOLA or bypassed `in_buf`/`inner`), executing a
@@ -1000,11 +1124,28 @@ impl<S: Source> TimePitchSource<S> {
             return Some(s);
         }
         if self.cached_wsola_bypass {
-            if self.has_overlap_tail && self.produce_passthrough_exit_bridge() {
-                return self.out_buf.pop_front();
-            }
-            if let Some(s) = self.in_buf.pop_front() {
-                return Some(s);
+            if self.ola_attached {
+                let ola_slot = Arc::clone(&self.ola_slot);
+                let buffered_sample = if let Ok(mut guard) = ola_slot.try_lock() {
+                    if let Some(ola) = guard.as_mut() {
+                        if self.has_overlap_tail && self.produce_passthrough_exit_bridge(ola) {
+                            self.out_buf.pop_front()
+                        } else {
+                            ola.in_buf.pop_front()
+                        }
+                    } else {
+                        // WSOLA scratch was retired off-thread while paused.
+                        self.has_overlap_tail = false;
+                        self.next_nominal_in = 0.0;
+                        self.ola_attached = false;
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(s) = buffered_sample {
+                    return Some(s);
+                }
             }
             self.release_ola_buffers();
             if self.in_eof {
@@ -1019,11 +1160,24 @@ impl<S: Source> TimePitchSource<S> {
             }
         } else {
             let stretch = self.params.stretch_ratio();
-            if self.produce_grain(stretch) {
-                self.out_buf.pop_front()
-            } else {
-                self.release_ola_buffers();
-                None
+            match self.produce_grain(stretch) {
+                GrainOutcome::Ready => self.out_buf.pop_front(),
+                GrainOutcome::Contended => {
+                    if self.in_eof {
+                        return None;
+                    }
+                    match self.inner.next() {
+                        Some(s) => Some(sanitize_sample(s)),
+                        None => {
+                            self.in_eof = true;
+                            None
+                        }
+                    }
+                }
+                GrainOutcome::Eof => {
+                    self.release_ola_buffers();
+                    None
+                }
             }
         }
     }
@@ -1223,7 +1377,13 @@ impl<S: Source> Iterator for TimePitchSource<S> {
 impl<S: Source> Drop for TimePitchSource<S> {
     fn drop(&mut self) {
         if self.reclaim_tx.is_some() {
-            self.in_buf.clear();
+            if self.ola_attached {
+                if let Ok(mut guard) = self.ola_slot.try_lock() {
+                    if let Some(ola) = guard.as_mut() {
+                        ola.in_buf.clear();
+                    }
+                }
+            }
             self.out_buf.clear();
             self.ola_reclaim_deferred = false;
             self.release_ola_buffers();
@@ -1253,12 +1413,20 @@ impl<S: Source> Source for TimePitchSource<S> {
     }
 
     fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
-        self.in_buf.clear();
+        if self.ola_attached {
+            if let Ok(mut guard) = self.ola_slot.lock() {
+                if let Some(ola) = guard.as_mut() {
+                    ola.in_buf.clear();
+                    ola.overlap.fill(0.0);
+                    ola.ref_tail_mono.fill(0.0);
+                } else {
+                    self.ola_attached = false;
+                }
+            }
+        }
         self.out_buf.clear();
         self.resamp_out.clear();
         self.resamp_ring.clear();
-        self.overlap.fill(0.0);
-        self.ref_tail_mono.fill(0.0);
         self.reset_aa_filter();
         self.has_overlap_tail = false;
         self.in_eof = false;
@@ -1358,16 +1526,14 @@ mod tests {
         for _ in 0..128 {
             assert!(src.next().is_some());
         }
-        assert_eq!(src.window.capacity(), 0);
-        assert_eq!(src.overlap.capacity(), 0);
-        assert_eq!(src.in_buf.capacity(), 0);
+        assert!(!src.has_ola_scratch());
         assert_eq!(src.out_buf.capacity(), 0);
 
         params.set_speed(1.5);
         for _ in 0..256 {
             assert!(src.next().is_some());
         }
-        assert!(!src.window.is_empty());
+        assert!(src.has_ola_scratch());
 
         params.set_speed(1.0);
         // Drain beyond the cached 64-sample passthrough check & buffered grain tail.
@@ -1376,9 +1542,7 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(src.window.capacity(), 0);
-        assert_eq!(src.overlap.capacity(), 0);
-        assert_eq!(src.in_buf.capacity(), 0);
+        assert!(!src.has_ola_scratch());
         assert_eq!(src.out_buf.capacity(), 0);
         assert!(
             reclaimer.drain_reclaimed() >= 1,
@@ -1783,10 +1947,16 @@ mod tests {
         );
         assert!(active_src.has_ola_capacity());
         assert!(active_src.has_resamp_capacity());
-        let cap_in_buf = active_src.in_buf.capacity();
+        let (cap_in_buf, cap_in_mono, cap_pref_sq) = {
+            let guard = active_src.ola_slot.lock().unwrap();
+            let ola = guard.as_ref().expect("preallocated PitchOlaScratch");
+            (
+                ola.in_buf.capacity(),
+                ola.in_mono.capacity(),
+                ola.pref_sq.capacity(),
+            )
+        };
         let cap_out_buf = active_src.out_buf.capacity();
-        let cap_in_mono = active_src.in_mono.capacity();
-        let cap_pref_sq = active_src.pref_sq.capacity();
         let cap_resamp_ring = active_src.resamp_ring.capacity();
         let cap_resamp_out = active_src.resamp_out.capacity();
         assert!(cap_in_mono >= active_src.seek_radius * 2 + active_src.hop_out);
@@ -1796,11 +1966,64 @@ mod tests {
         // verify no buffer grew on the audio callback path.
         let pulled: Vec<f32> = active_src.by_ref().take(16_384).collect();
         assert_eq!(pulled.len(), 16_384);
-        assert_eq!(active_src.in_buf.capacity(), cap_in_buf);
+        {
+            let guard = active_src.ola_slot.lock().unwrap();
+            let ola = guard.as_ref().expect("PitchOlaScratch still attached");
+            assert_eq!(ola.in_buf.capacity(), cap_in_buf);
+            assert_eq!(ola.in_mono.capacity(), cap_in_mono);
+            assert_eq!(ola.pref_sq.capacity(), cap_pref_sq);
+        }
         assert_eq!(active_src.out_buf.capacity(), cap_out_buf);
-        assert_eq!(active_src.in_mono.capacity(), cap_in_mono);
-        assert_eq!(active_src.pref_sq.capacity(), cap_pref_sq);
         assert_eq!(active_src.resamp_ring.capacity(), cap_resamp_ring);
         assert_eq!(active_src.resamp_out.capacity(), cap_resamp_out);
+    }
+
+    #[test]
+    fn paused_ola_slot_retirement_frees_scratch_immediately_and_recovers_cleanly() {
+        let reclaimer = PitchBufferReclaimer::new();
+        let params = Arc::new(TimePitchParams::default());
+        params.set_speed(1.25);
+
+        let sr = 48_000u32;
+        let samples = stereo_sine(440.0, 0.5, sr, 1.0);
+        let mut src = TimePitchSource::with_nudge_and_reclaimer(
+            SamplesBuffer::new(nz!(2), nz!(48000), samples),
+            params.clone(),
+            None,
+            Some(reclaimer.sender()),
+        );
+        let slot = src.ola_slot();
+
+        // Pull some stretched samples, then pause (stop calling `next()`).
+        for _ in 0..2048 {
+            assert!(src.next().is_some());
+        }
+        assert!(src.has_ola_scratch());
+
+        // Reset to 1.0x / 0 st while paused and retire slot off-thread without polling `next()`.
+        params.set_speed(1.0);
+        let retired = slot.try_lock().unwrap().take();
+        assert!(retired.is_some());
+        drop(retired);
+        assert!(!src.has_ola_scratch());
+
+        // Resuming at 1.0x settles cleanly into passthrough and releases remaining `out_buf`.
+        for _ in 0..4096 {
+            let s = src.next().expect("passthrough sample after paused retirement");
+            assert!(s.is_finite());
+        }
+        assert!(!src.has_ola_capacity());
+        assert_eq!(reclaimer.drain_reclaimed(), 1);
+
+        // Re-enabling speed shift later transparently re-allocates WSOLA scratch and produces audio.
+        params.set_speed(1.25);
+        let mut max_abs = 0.0_f32;
+        for _ in 0..4096 {
+            let s = src.next().expect("stretched sample after re-enable");
+            assert!(s.is_finite());
+            max_abs = max_abs.max(s.abs());
+        }
+        assert!(src.has_ola_scratch());
+        assert!(max_abs > 0.1);
     }
 }

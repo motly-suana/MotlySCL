@@ -127,8 +127,10 @@ pub struct MainViewProps<'a> {
     pub search_query: &'a mut String,
     pub search_mode: &'a mut SearchMode,
     pub search_results: &'a [Track],
+    pub search_tracks_reset_scroll: &'a mut bool,
     pub search_has_more: bool,
     pub search_users: &'a [UserProfile],
+    pub search_users_reset_scroll: &'a mut bool,
     pub search_users_has_more: bool,
     pub search_busy: bool,
     pub search_error: Option<&'a str>,
@@ -594,8 +596,10 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                     props.search_query,
                     props.search_mode,
                     props.search_results,
+                    props.search_tracks_reset_scroll,
                     props.search_has_more,
                     props.search_users,
+                    props.search_users_reset_scroll,
                     props.search_users_has_more,
                     props.recent_history,
                     props.search_busy,
@@ -743,8 +747,10 @@ fn render_search_tab(
     search_query: &mut String,
     mode: &mut SearchMode,
     results: &[Track],
+    tracks_reset_scroll: &mut bool,
     has_more: bool,
     user_results: &[UserProfile],
+    users_reset_scroll: &mut bool,
     user_has_more: bool,
     recent_history: &[Track],
     busy: bool,
@@ -907,10 +913,15 @@ fn render_search_tab(
         );
         ui.add_space(10.0);
 
-        ScrollArea::vertical()
-            .id_salt("motly_search_users_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
+        let users_sa = reset_vertical_scroll_if_needed(
+            ui,
+            "motly_search_users_scroll",
+            users_reset_scroll,
+            ScrollArea::vertical()
+                .id_salt("motly_search_users_scroll")
+                .auto_shrink([false, false]),
+        );
+        users_sa.show(ui, |ui| {
                 let gap = 14.0;
                 let avail = ui.available_width().max(220.0);
                 let cols = ((avail + gap) / 186.0).floor().max(1.0) as usize;
@@ -1041,10 +1052,15 @@ fn render_search_tab(
     });
     ui.add_space(10.0);
 
-    ScrollArea::vertical()
-        .id_salt("motly_search_scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
+    let tracks_sa = reset_vertical_scroll_if_needed(
+        ui,
+        "motly_search_scroll",
+        tracks_reset_scroll,
+        ScrollArea::vertical()
+            .id_salt("motly_search_scroll")
+            .auto_shrink([false, false]),
+    );
+    tracks_sa.show(ui, |ui| {
             if let Some((i, r)) = render_tracks_in_layout(
                 ui,
                 "sr",
@@ -2312,6 +2328,23 @@ fn render_queue_tab(
         });
 }
 
+fn reset_vertical_scroll_if_needed(
+    ui: &Ui,
+    id_salt: &'static str,
+    reset: &mut bool,
+    sa: ScrollArea,
+) -> ScrollArea {
+    if std::mem::take(reset) {
+        // Clear persisted offset, kinetic velocity, and any in-flight target animation so a
+        // fresh search immediately lands at the top and stays there on subsequent frames.
+        let sa_id = ui.make_persistent_id(Id::new(id_salt));
+        egui::scroll_area::State::default().store(ui.ctx(), sa_id);
+        sa.vertical_scroll_offset(0.0)
+    } else {
+        sa
+    }
+}
+
 fn matches_filter(field: &str, needle_lower: &str, needle_ascii: bool) -> bool {
     if needle_ascii && field.is_ascii() {
         contains_ascii_icase(field, needle_lower)
@@ -2329,4 +2362,100 @@ fn contains_ascii_icase(haystack: &str, needle_lower_ascii: &str) -> bool {
         .as_bytes()
         .windows(n.len())
         .any(|w| w.eq_ignore_ascii_case(n))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reset_vertical_scroll_if_needed_resets_once_and_preserves_load_more_offset() {
+        let ctx = egui::Context::default();
+        let salt = "motly_search_scroll_test";
+        let mut reset_flag = false;
+        let mut observed_offset = -1.0_f32;
+        let frame_input = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+            ..Default::default()
+        };
+
+        // Frame 1: user has scrolled halfway down (offset y = 320).
+        let _ = ctx.run(frame_input(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let out = reset_vertical_scroll_if_needed(
+                    ui,
+                    salt,
+                    &mut reset_flag,
+                    ScrollArea::vertical()
+                        .id_salt(salt)
+                        .vertical_scroll_offset(320.0)
+                        .auto_shrink([false, false]),
+                )
+                .show(ui, |ui| {
+                    ui.allocate_exact_size(vec2(200.0, 2000.0), Sense::hover());
+                });
+                observed_offset = out.state.offset.y;
+            });
+        });
+        assert!((observed_offset - 320.0).abs() < 1.0);
+
+        // Frame 2 (Load More / append): reset_flag is false -> stays at 320.
+        let _ = ctx.run(frame_input(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let out = reset_vertical_scroll_if_needed(
+                    ui,
+                    salt,
+                    &mut reset_flag,
+                    ScrollArea::vertical()
+                        .id_salt(salt)
+                        .auto_shrink([false, false]),
+                )
+                .show(ui, |ui| {
+                    ui.allocate_exact_size(vec2(200.0, 2400.0), Sense::hover());
+                });
+                observed_offset = out.state.offset.y;
+            });
+        });
+        assert!((observed_offset - 320.0).abs() < 1.0);
+
+        // Frame 3 (New Search): reset_flag is true -> jumps to 0 and consumes flag.
+        reset_flag = true;
+        let _ = ctx.run(frame_input(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let out = reset_vertical_scroll_if_needed(
+                    ui,
+                    salt,
+                    &mut reset_flag,
+                    ScrollArea::vertical()
+                        .id_salt(salt)
+                        .auto_shrink([false, false]),
+                )
+                .show(ui, |ui| {
+                    ui.allocate_exact_size(vec2(200.0, 2000.0), Sense::hover());
+                });
+                observed_offset = out.state.offset.y;
+            });
+        });
+        assert!(!reset_flag);
+        assert!(observed_offset.abs() < 0.01);
+
+        // Frame 4: stays at top (0.0) after flag was consumed.
+        let _ = ctx.run(frame_input(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let out = reset_vertical_scroll_if_needed(
+                    ui,
+                    salt,
+                    &mut reset_flag,
+                    ScrollArea::vertical()
+                        .id_salt(salt)
+                        .auto_shrink([false, false]),
+                )
+                .show(ui, |ui| {
+                    ui.allocate_exact_size(vec2(200.0, 2000.0), Sense::hover());
+                });
+                observed_offset = out.state.offset.y;
+            });
+        });
+        assert!(observed_offset.abs() < 0.01);
+    }
 }

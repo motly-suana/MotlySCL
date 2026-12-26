@@ -1,8 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::sync::OnceLock;
-
 use futures_util::stream::FuturesUnordered;
 use futures_util::StreamExt;
 use reqwest::{Client, Method};
@@ -74,41 +72,101 @@ fn collect_product_value(
     }
 }
 
+#[inline]
+fn skip_ascii_json_ws(s: &str) -> &str {
+    s.trim_start_matches([' ', '\t', '\r', '\n'])
+}
+
 /// Pulls SoundCloud's public web `client_id` from `window.__sc_hydration` HTML.
 pub fn extract_client_id_from_hydration(html: &str) -> Option<String> {
-    static RE: OnceLock<regex::Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        regex::Regex::new(
-            r#""hydratable"[ \t\r\n]*:[ \t\r\n]*"apiClient"[ \t\r\n]*,[ \t\r\n]*"data"[ \t\r\n]*:[ \t\r\n]*\{[ \t\r\n]*"id"[ \t\r\n]*:[ \t\r\n]*"([^"]+)""#,
-        )
-        .expect("static regex")
-    });
-    let caps = re.captures(html)?;
-    caps.get(1).map(|m| m.as_str().to_string())
+    const NEEDLE: &str = r#""hydratable""#;
+    let mut scan = html;
+    while let Some(pos) = scan.find(NEEDLE) {
+        let after = &scan[pos + NEEDLE.len()..];
+        scan = after;
+        let Some(rest) = skip_ascii_json_ws(after).strip_prefix(':') else {
+            continue;
+        };
+        let Some(rest) = skip_ascii_json_ws(rest).strip_prefix(r#""apiClient""#) else {
+            continue;
+        };
+        let Some(rest) = skip_ascii_json_ws(rest).strip_prefix(',') else {
+            continue;
+        };
+        let Some(rest) = skip_ascii_json_ws(rest).strip_prefix(r#""data""#) else {
+            continue;
+        };
+        let Some(rest) = skip_ascii_json_ws(rest).strip_prefix(':') else {
+            continue;
+        };
+        let Some(rest) = skip_ascii_json_ws(rest).strip_prefix('{') else {
+            continue;
+        };
+        let Some(rest) = skip_ascii_json_ws(rest).strip_prefix(r#""id""#) else {
+            continue;
+        };
+        let Some(rest) = skip_ascii_json_ws(rest).strip_prefix(':') else {
+            continue;
+        };
+        let Some(rest) = skip_ascii_json_ws(rest).strip_prefix('"') else {
+            continue;
+        };
+        if let Some(end) = rest.find('"') {
+            if end > 0 {
+                return Some(rest[..end].to_string());
+            }
+        }
+    }
+    None
 }
 
 /// Fallback: extracts SoundCloud asset script URLs from the homepage HTML.
 fn extract_asset_script_urls(html: &str) -> Vec<String> {
-    static RE: OnceLock<regex::Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        regex::Regex::new(r#"src="(https://a-v2\.sndcdn\.com/assets/[^"]+\.js)""#)
-            .expect("static regex")
-    });
-    re.captures_iter(html)
-        .filter_map(|cap| cap.get(1).map(|m| m.as_str().to_string()))
-        .collect()
+    const PREFIX: &str = r#"src="https://a-v2.sndcdn.com/assets/"#;
+    const URL_OFFSET: usize = r#"src=""#.len();
+    let mut out = Vec::new();
+    let mut scan = html;
+    while let Some(pos) = scan.find(PREFIX) {
+        let after_prefix = &scan[pos + PREFIX.len()..];
+        let Some(quote_end) = after_prefix.find('"') else {
+            break;
+        };
+        let suffix = &after_prefix[..quote_end];
+        if suffix.len() > ".js".len() && suffix.ends_with(".js") {
+            out.push(scan[pos + URL_OFFSET..pos + PREFIX.len() + quote_end].to_string());
+        }
+        scan = &after_prefix[quote_end + 1..];
+    }
+    out
 }
 
 /// Fallback: extracts `client_id:"..."` from a SoundCloud JS asset bundle.
 pub fn extract_client_id_from_js(js: &str) -> Option<String> {
-    static RE: OnceLock<regex::Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        regex::Regex::new(r#"client_id[ \t\r\n]*:[ \t\r\n]*["']([a-zA-Z0-9]{24,40})["']"#)
-            .expect("static regex")
-    });
-    re.captures(js)
-        .and_then(|c| c.get(1))
-        .map(|m| m.as_str().to_string())
+    const NEEDLE: &str = "client_id";
+    let mut scan = js;
+    while let Some(pos) = scan.find(NEEDLE) {
+        let after = &scan[pos + NEEDLE.len()..];
+        scan = after;
+        let Some(rest) = skip_ascii_json_ws(after).strip_prefix(':') else {
+            continue;
+        };
+        let rest = skip_ascii_json_ws(rest);
+        let Some(&open_quote) = rest.as_bytes().first() else {
+            continue;
+        };
+        if open_quote != b'"' && open_quote != b'\'' {
+            continue;
+        }
+        let value = &rest[1..];
+        let len = value
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric())
+            .count();
+        if (24..=40).contains(&len) && value.as_bytes().get(len) == Some(&open_quote) {
+            return Some(value[..len].to_string());
+        }
+    }
+    None
 }
 
 const SCRAPE_CLIENT_ID_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
@@ -518,6 +576,60 @@ mod tests {
         assert!(
             max_seen.load(Ordering::Acquire) <= MAX_CONCURRENT_JS_FETCHES,
             "concurrency must stay capped at MAX_CONCURRENT_JS_FETCHES"
+        );
+    }
+
+    #[test]
+    fn pure_rust_client_id_and_asset_extractors_match_edge_cases() {
+        let html = r#"
+            <script>window.__sc_hydration = [
+                {"hydratable":"other","data":{"id":"nope"}},
+                {"hydratable" : "apiClient" , "data" : { "id" : "HydrationClientId1234567890" }}
+            ];</script>
+            <script src="https://a-v2.sndcdn.com/assets/.js"></script>
+            <script src="https://a-v2.sndcdn.com/assets/0-abc123.js"></script>
+            <script src="https://a-v2.sndcdn.com/assets/styles.css"></script>
+            <script src="https://a-v2.sndcdn.com/assets/49-def456.js"></script>
+        "#;
+        assert_eq!(
+            extract_client_id_from_hydration(html).as_deref(),
+            Some("HydrationClientId1234567890")
+        );
+        assert_eq!(
+            extract_client_id_from_hydration(r#"{"hydratable":"apiClient","data":{"id":""}}"#),
+            None
+        );
+        assert_eq!(
+            extract_asset_script_urls(html),
+            vec![
+                "https://a-v2.sndcdn.com/assets/0-abc123.js".to_string(),
+                "https://a-v2.sndcdn.com/assets/49-def456.js".to_string(),
+            ]
+        );
+
+        let too_short = "a".repeat(23);
+        let exact_min = "b".repeat(24);
+        let exact_max = "c".repeat(40);
+        let too_long = "d".repeat(41);
+        assert_eq!(
+            extract_client_id_from_js(&format!(r#"client_id:"{too_short}""#)),
+            None
+        );
+        assert_eq!(
+            extract_client_id_from_js(&format!(r#"client_id : '{exact_min}'"#)).as_deref(),
+            Some(exact_min.as_str())
+        );
+        assert_eq!(
+            extract_client_id_from_js(&format!(r#"foo,client_id:"{exact_max}""#)).as_deref(),
+            Some(exact_max.as_str())
+        );
+        assert_eq!(
+            extract_client_id_from_js(&format!(r#"client_id:"{too_long}""#)),
+            None
+        );
+        assert_eq!(
+            extract_client_id_from_js(&format!(r#"client_id:"{exact_min}'"#)),
+            None
         );
     }
 }

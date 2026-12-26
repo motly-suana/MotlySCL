@@ -20,7 +20,7 @@ use rodio::Source;
 use crate::audio::bass_boost::{BassBoostParams, PunchyBassProcessor};
 use crate::audio::eq::EqParams;
 use crate::audio::loudness::{LoudnessAgc, LoudnessParams};
-use crate::audio::pitch::{PitchBufferReclaimer, TimePitchParams};
+use crate::audio::pitch::{PitchBufferReclaimer, PitchOlaScratch, PitchOlaSlot, TimePitchParams};
 use crate::audio::space_reverb::{
     ReverbBufferExchange, SpaceReverbConfig, SpaceReverbParams, SpaceReverbState,
 };
@@ -176,6 +176,9 @@ pub struct MasterFxHandles {
     /// paused players can release reverb buffers immediately, and buffer pre-allocation always
     /// sizes for the highest sample rate among genuinely alive players.
     live_reverb_slots: Arc<Mutex<Vec<(u32, ReverbSlot)>>>,
+    /// Co-owned `(has_nudge, PitchOlaSlot)` entries for currently alive `TimePitchSource`
+    /// players so paused tracks immediately free WSOLA scratch when speed/pitch returns to 1.0x.
+    live_pitch_slots: Arc<Mutex<Vec<(bool, PitchOlaSlot)>>>,
 }
 
 impl Default for MasterFxHandles {
@@ -192,6 +195,7 @@ impl Default for MasterFxHandles {
             crossfade_active: Arc::new(AtomicBool::new(false)),
             crossfade_ceiling_bits: Arc::new(AtomicU32::new(CROSSFADE_CEILING.to_bits())),
             live_reverb_slots: Arc::new(Mutex::new(Vec::new())),
+            live_pitch_slots: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -304,6 +308,75 @@ impl MasterFxHandles {
         let freed = to_drop.len();
         drop(to_drop);
         drop(dead_slots);
+        freed
+    }
+
+    /// Off-thread: registers a newly constructed `TimePitchSource`'s WSOLA scratch slot and
+    /// drops any slots whose owning source was already dropped on the audio thread.
+    pub(crate) fn register_pitch_slot(&self, slot: PitchOlaSlot, has_nudge: bool) {
+        let mut dead: Vec<PitchOlaSlot> = Vec::new();
+        if let Ok(mut slots) = self.live_pitch_slots.lock() {
+            let mut i = 0;
+            while i < slots.len() {
+                if Arc::strong_count(&slots[i].1) <= 1 {
+                    dead.push(slots.swap_remove(i).1);
+                } else {
+                    i += 1;
+                }
+            }
+            slots.push((has_nudge, slot));
+        }
+        drop(dead);
+    }
+
+    /// Off-thread: drops WSOLA scratch slots belonging to sources already retired on the
+    /// audio thread (`Arc::strong_count == 1`). Returns how many dead slots were collected.
+    pub fn prune_dead_pitch_slots(&self) -> usize {
+        let mut dead: Vec<PitchOlaSlot> = Vec::new();
+        if let Ok(mut slots) = self.live_pitch_slots.lock() {
+            let mut i = 0;
+            while i < slots.len() {
+                if Arc::strong_count(&slots[i].1) <= 1 {
+                    dead.push(slots.swap_remove(i).1);
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        let dropped = dead.len();
+        drop(dead);
+        dropped
+    }
+
+    /// Off-thread: immediately frees attached WSOLA scratch buffers on paused/idle players
+    /// when Speed/Pitch is reset to `1.0x / 0 st` (skipping AutoMix beat-nudged slots).
+    /// Drops retired `Box<PitchOlaScratch>` and dead slots strictly outside all mutex guards.
+    pub fn retire_paused_pitch_buffers(&self) -> usize {
+        let mut to_drop: Vec<Box<PitchOlaScratch>> = Vec::new();
+        let mut dead: Vec<PitchOlaSlot> = Vec::new();
+        if let Ok(mut slots) = self.live_pitch_slots.lock() {
+            let mut i = 0;
+            while i < slots.len() {
+                if Arc::strong_count(&slots[i].1) <= 1 {
+                    dead.push(slots.swap_remove(i).1);
+                } else {
+                    if !slots[i].0 {
+                        if let Some(buf) = slots[i]
+                            .1
+                            .try_lock()
+                            .ok()
+                            .and_then(|mut guard| guard.take())
+                        {
+                            to_drop.push(buf);
+                        }
+                    }
+                    i += 1;
+                }
+            }
+        }
+        let freed = to_drop.len();
+        drop(to_drop);
+        drop(dead);
         freed
     }
 }
@@ -1157,6 +1230,44 @@ mod tests {
         drop(src_44);
         assert_eq!(handles.prune_dead_reverb_slots(), 1);
         assert_eq!(handles.prune_dead_reverb_slots(), 0);
+    }
+
+    #[test]
+    fn retire_paused_pitch_buffers_skips_nudged_slots_and_prunes_dead_sources() {
+        use crate::audio::pitch::TimePitchSource;
+
+        let handles = MasterFxHandles::default();
+        handles.time_pitch.set_speed(1.25);
+
+        let mut normal_src = TimePitchSource::with_nudge_and_reclaimer(
+            SamplesBuffer::new(nz!(2), nz!(48_000), vec![0.2_f32; 4096]),
+            handles.time_pitch.clone(),
+            None,
+            Some(handles.pitch_reclaimer.sender()),
+        );
+        let nudge_bits = Arc::new(AtomicU32::new(1.03_f32.to_bits()));
+        let nudged_src = TimePitchSource::with_nudge_and_reclaimer(
+            SamplesBuffer::new(nz!(2), nz!(48_000), vec![0.2_f32; 4096]),
+            handles.time_pitch.clone(),
+            Some(nudge_bits),
+            Some(handles.pitch_reclaimer.sender()),
+        );
+        handles.register_pitch_slot(normal_src.ola_slot(), false);
+        handles.register_pitch_slot(nudged_src.ola_slot(), true);
+        assert!(normal_src.has_ola_scratch());
+        assert!(nudged_src.has_ola_scratch());
+
+        // Reset to 1.0x while paused: only non-nudged slot is retired; nudged slot stays intact.
+        handles.time_pitch.set_speed(1.0);
+        assert_eq!(handles.retire_paused_pitch_buffers(), 1);
+        assert!(!normal_src.has_ola_scratch());
+        assert!(nudged_src.has_ola_scratch());
+        assert!(normal_src.next().is_some());
+
+        drop(normal_src);
+        drop(nudged_src);
+        assert_eq!(handles.prune_dead_pitch_slots(), 2);
+        assert_eq!(handles.prune_dead_pitch_slots(), 0);
     }
 
     fn stereo_sine(freq_hz: f32, amp: f32, frames: usize) -> Vec<f32> {

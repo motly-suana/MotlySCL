@@ -24,37 +24,34 @@ impl MotlyApp {
             seed
         };
 
+        let queue = Arc::make_mut(&mut self.queue);
         if let Some(cur) = self.queue_index {
-            if cur < self.queue.len() {
+            if cur < queue.len() {
                 let preserved = if cur == 0 {
-                    crate::queue::clamp_manual_count(
-                        self.queue.len(),
-                        Some(0),
-                        self.manual_queue_count,
-                    )
+                    crate::queue::clamp_manual_count(queue.len(), Some(0), self.manual_queue_count)
                 } else {
                     let tail = crate::queue::extract_manual_tracks(
-                        &self.queue,
+                        queue,
                         Some(cur),
                         self.manual_queue_count,
                     );
-                    let cur_track = self.queue.remove(cur);
+                    let cur_track = queue.remove(cur);
                     // Remove manual tracks that followed `cur` (now shifted by -1) so we keep
                     // their exact relative order right after the active track at index 0.
                     let manual_len = tail.len();
-                    if manual_len > 0 && cur + manual_len <= self.queue.len() {
-                        self.queue.drain(cur..cur + manual_len);
+                    if manual_len > 0 && cur + manual_len <= queue.len() {
+                        queue.drain(cur..cur + manual_len);
                     }
-                    self.queue.insert(0, cur_track);
+                    queue.insert(0, cur_track);
                     if !tail.is_empty() {
-                        self.queue.splice(1..1, tail);
+                        queue.splice(1..1, tail);
                     }
                     manual_len
                 };
                 self.queue_index = Some(0);
                 self.manual_queue_count = preserved;
-                let start = crate::queue::upcoming_shuffle_start(self.queue.len(), preserved);
-                let tail = &mut self.queue[start..];
+                let start = crate::queue::upcoming_shuffle_start(queue.len(), preserved);
+                let tail = &mut queue[start..];
                 for i in (1..tail.len()).rev() {
                     let j = (next_u64() as usize) % (i + 1);
                     tail.swap(i, j);
@@ -63,12 +60,12 @@ impl MotlyApp {
                 return;
             }
         }
-        if self.manual_queue_count < self.queue.len() {
+        if self.manual_queue_count < queue.len() {
             self.manual_queue_count = 0;
         }
-        for i in (1..self.queue.len()).rev() {
+        for i in (1..queue.len()).rev() {
             let j = (next_u64() as usize) % (i + 1);
-            self.queue.swap(i, j);
+            queue.swap(i, j);
         }
         self.sync_headless();
     }
@@ -76,14 +73,14 @@ impl MotlyApp {
     pub(super) fn replace_queue(&mut self, new_list: Vec<Track>, start_idx: usize) -> usize {
         self.pre_shuffle_queue = None;
         let (merged, idx, preserved) = crate::queue::replace_queue_preserving_manual(
-            &self.queue,
+            self.queue.as_slice(),
             self.queue_index,
             self.manual_queue_count,
             new_list,
             start_idx,
             self.config.keep_manual_queue_on_play,
         );
-        self.queue = merged;
+        self.queue = Arc::new(merged);
         self.queue_index = (!self.queue.is_empty()).then_some(idx);
         self.manual_queue_count = preserved;
         idx
@@ -95,7 +92,7 @@ impl MotlyApp {
         }
         let preserved = if self.config.keep_manual_queue_on_play {
             crate::queue::extract_manual_tracks(
-                &self.queue,
+                self.queue.as_slice(),
                 self.queue_index,
                 self.manual_queue_count,
             )
@@ -103,7 +100,7 @@ impl MotlyApp {
             Vec::new()
         };
         let pre_shuffle: Vec<u64> = list.iter().map(|t| t.id).collect();
-        self.queue = list;
+        self.queue = Arc::new(list);
         self.pre_shuffle_queue = Some(pre_shuffle);
         self.queue_index = None;
         self.manual_queue_count = 0;
@@ -113,7 +110,7 @@ impl MotlyApp {
         self.shuffle_upcoming_queue();
         if !preserved.is_empty() {
             let preserved_len = preserved.len();
-            self.queue.splice(1..1, preserved);
+            Arc::make_mut(&mut self.queue).splice(1..1, preserved);
             self.manual_queue_count = preserved_len;
         }
         self.queue_index = Some(0);
@@ -323,7 +320,7 @@ impl MotlyApp {
     pub(super) fn play_next_in_queue(&mut self, ctx: &egui::Context, track: Track) {
         let title = track.title.clone();
         crate::queue::insert_play_next(
-            &mut self.queue,
+            Arc::make_mut(&mut self.queue),
             self.queue_index,
             &mut self.manual_queue_count,
             track,
@@ -336,7 +333,7 @@ impl MotlyApp {
     pub(super) fn enqueue_track_with_toast(&mut self, ctx: &egui::Context, track: Track) {
         let title = track.title.clone();
         crate::queue::insert_add_to_queue(
-            &mut self.queue,
+            Arc::make_mut(&mut self.queue),
             self.queue_index,
             &mut self.manual_queue_count,
             track,
@@ -374,7 +371,7 @@ impl MotlyApp {
         let was_manual =
             crate::queue::manual_queue_range(self.queue.len(), prev_index, self.manual_queue_count)
                 .contains(&idx);
-        remove_and_shrink(&mut self.queue, idx);
+        remove_and_shrink(Arc::make_mut(&mut self.queue), idx);
         if let Some(orig) = self.pre_shuffle_queue.as_mut().filter(|_| !was_manual) {
             crate::queue::remove_from_pre_shuffle_snapshot(orig, removed_id);
         }
@@ -422,8 +419,7 @@ impl MotlyApp {
             );
         }
         self.audio.stop();
-        self.queue.clear();
-        self.queue.shrink_to_fit();
+        self.queue = Arc::default();
         self.pre_shuffle_queue = None;
         self.queue_index = None;
         self.manual_queue_count = 0;
@@ -455,7 +451,7 @@ impl MotlyApp {
             return;
         }
         let old_index = self.queue_index;
-        self.queue.swap(idx, new_idx);
+        Arc::make_mut(&mut self.queue).swap(idx, new_idx);
         if let Some(cur) = self.queue_index {
             if cur == idx {
                 self.queue_index = Some(new_idx);
@@ -562,6 +558,7 @@ impl MotlyApp {
         let zoom = ctx.zoom_factor().max(0.25);
         let ppp = scale * zoom;
 
+        let was_lyrics_visible = self.is_lyrics_visible();
         self.miniplayer_mode = !self.miniplayer_mode;
         if self.miniplayer_mode {
             let is_max = window_geometry::is_window_actually_maximized(window);
@@ -638,6 +635,9 @@ impl MotlyApp {
             } else {
                 self.reset_lyrics_state();
                 crate::ui::lyrics_view::clear_lyrics_cache(ctx);
+                if was_lyrics_visible {
+                    self.font_atlas_reclaim_armed = true;
+                }
             }
         } else {
             if self.miniplayer_sync_grace_frames == 0 && window.is_minimized() != Some(true) {
@@ -681,6 +681,9 @@ impl MotlyApp {
             } else {
                 self.reset_lyrics_state();
                 crate::ui::lyrics_view::clear_lyrics_cache(ctx);
+                if was_lyrics_visible {
+                    self.font_atlas_reclaim_armed = true;
+                }
             }
         }
         ctx.clear_animations();
@@ -745,6 +748,7 @@ impl MotlyApp {
         } else if !self.is_lyrics_visible() {
             self.reset_lyrics_state();
             crate::ui::lyrics_view::clear_lyrics_cache(ctx);
+            self.font_atlas_reclaim_armed = true;
         }
     }
 
@@ -855,7 +859,7 @@ impl MotlyApp {
             &self.likes_tracks,
             &self.discover_tracks,
             &self.search_results,
-            &self.queue,
+            &*self.queue,
             &self.recent_history,
             &self.profile_popular,
             &self.profile_tracks,
@@ -1082,18 +1086,23 @@ impl MotlyApp {
     fn for_each_secondary_track_mut(
         &mut self,
         include_profile_likes: bool,
+        visit_queue: bool,
         mut f: impl FnMut(&mut Track),
     ) {
         for list in [
             &mut self.discover_tracks,
             &mut self.search_results,
-            &mut self.queue,
             &mut self.recent_history,
             &mut self.profile_popular,
             &mut self.profile_tracks,
             &mut self.profile_reposts,
         ] {
             for t in list.iter_mut() {
+                f(t);
+            }
+        }
+        if visit_queue {
+            for t in Arc::make_mut(&mut self.queue).iter_mut() {
                 f(t);
             }
         }
@@ -1135,7 +1144,8 @@ impl MotlyApp {
 
         let mut any_changed = false;
         let mut candidate: Option<Track> = None;
-        self.for_each_secondary_track_mut(!sync_own_profile_likes, |t| {
+        let visit_queue = self.queue.iter().any(|t| t.id == track_id);
+        self.for_each_secondary_track_mut(!sync_own_profile_likes, visit_queue, |t| {
             if t.id == track_id {
                 if apply_track_like_change(t, liked) {
                     any_changed = true;
@@ -1325,7 +1335,11 @@ impl MotlyApp {
             return;
         }
         let liked_ids: HashSet<u64> = self.likes_tracks.iter().map(|t| t.id).collect();
-        self.for_each_secondary_track_mut(true, |t| {
+        let visit_queue = self
+            .queue
+            .iter()
+            .any(|t| !t.liked && liked_ids.contains(&t.id));
+        self.for_each_secondary_track_mut(true, visit_queue, |t| {
             if liked_ids.contains(&t.id) {
                 t.liked = true;
             }

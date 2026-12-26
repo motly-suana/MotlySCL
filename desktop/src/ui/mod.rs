@@ -398,8 +398,10 @@ pub struct MotlyApp {
     search_users_query: String,
     search_results: Vec<Track>,
     search_tracks_offset: usize,
+    search_tracks_reset_scroll: bool,
     search_has_more: bool,
     search_users: Vec<UserProfile>,
+    search_users_reset_scroll: bool,
     search_users_has_more: bool,
     search_busy: bool,
     search_error: Option<String>,
@@ -510,7 +512,7 @@ pub struct MotlyApp {
     import_progress: Option<(usize, usize)>,
     import_error: Option<String>,
 
-    queue: Vec<Track>,
+    queue: Arc<Vec<Track>>,
     queue_index: Option<usize>,
     manual_queue_count: usize,
     recent_history: Vec<Track>,
@@ -987,8 +989,10 @@ impl MotlyApp {
             search_users_query: String::new(),
             search_results: Vec::new(),
             search_tracks_offset: 0,
+            search_tracks_reset_scroll: false,
             search_has_more: false,
             search_users: Vec::new(),
+            search_users_reset_scroll: false,
             search_users_has_more: false,
             search_busy: false,
             search_error: None,
@@ -1079,7 +1083,7 @@ impl MotlyApp {
             import_cancel: Arc::new(AtomicBool::new(false)),
             import_progress: None,
             import_error: None,
-            queue: initial_queue,
+            queue: Arc::new(initial_queue),
             queue_index: initial_queue_index,
             manual_queue_count: 0,
             recent_history,
@@ -1202,7 +1206,7 @@ impl MotlyApp {
                 app.profile_tracks = d.profile_popular;
                 app.profile_playlists = d.profile_playlists;
             }
-            app.queue = d.tracks;
+            app.queue = Arc::new(d.tracks);
             let q_idx = d.queue_index.min(app.queue.len().saturating_sub(1));
             app.queue_index = Some(q_idx);
             app.restored_resume_secs = None;
@@ -1288,7 +1292,7 @@ impl MotlyApp {
         self.shuffle = true;
         if self.pre_shuffle_queue.is_none() && !self.queue.is_empty() {
             self.pre_shuffle_queue = Some(crate::queue::capture_pre_shuffle_queue(
-                &self.queue,
+                self.queue.as_slice(),
                 self.queue_index,
                 self.manual_queue_count,
             ));
@@ -1307,7 +1311,7 @@ impl MotlyApp {
             self.config.enable_transitions && self.config.transition_mode != TransitionMode::Off;
         if mirror_queue {
             self.headless.sync_from_ui(
-                &self.queue,
+                Arc::clone(&self.queue),
                 self.queue_index,
                 self.manual_queue_count,
                 self.repeat,
@@ -1326,7 +1330,7 @@ impl MotlyApp {
         }
         let hint = if transitions_enabled {
             compute_next_track_hint(
-                &self.queue,
+                self.queue.as_slice(),
                 self.queue_index,
                 self.repeat,
                 self.config.prefer_hq,
@@ -1442,8 +1446,10 @@ impl MotlyApp {
         self.search_results.clear();
         self.search_results.shrink_to_fit();
         self.search_tracks_offset = 0;
+        self.search_tracks_reset_scroll = true;
         self.search_users.clear();
         self.search_users.shrink_to_fit();
+        self.search_users_reset_scroll = true;
     }
 
     fn clear_profile_state(&mut self) {
@@ -2254,7 +2260,7 @@ impl MotlyApp {
             if self.queue_drawer_recent_tab {
                 mask |= Self::track_slice_script_mask(&self.recent_history);
             } else {
-                mask |= Self::track_slice_script_mask(&self.queue);
+                mask |= Self::track_slice_script_mask(self.queue.as_slice());
             }
         }
         if self.profile_view_open {
@@ -2338,7 +2344,7 @@ impl MotlyApp {
                     if self.queue_page_recent_tab {
                         mask |= Self::track_slice_script_mask(&self.recent_history);
                     } else {
-                        mask |= Self::track_slice_script_mask(&self.queue);
+                        mask |= Self::track_slice_script_mask(self.queue.as_slice());
                     }
                 }
                 NavTab::Settings => match self.settings_tab {
@@ -3248,12 +3254,12 @@ impl NativeApp for MotlyApp {
                 self.shuffle = false;
                 if let Some(orig) = self.pre_shuffle_queue.take() {
                     let (restored, idx, manual) = crate::queue::restore_pre_shuffle_queue(
-                        &self.queue,
+                        self.queue.as_slice(),
                         self.queue_index,
                         self.manual_queue_count,
                         orig,
                     );
-                    self.queue = restored;
+                    self.queue = Arc::new(restored);
                     self.queue_index = idx;
                     self.manual_queue_count = manual;
                 }
@@ -3563,8 +3569,10 @@ impl NativeApp for MotlyApp {
                 search_query: &mut self.search_query,
                 search_mode: &mut self.search_mode,
                 search_results: &self.search_results,
+                search_tracks_reset_scroll: &mut self.search_tracks_reset_scroll,
                 search_has_more: self.search_has_more,
                 search_users: &self.search_users,
+                search_users_reset_scroll: &mut self.search_users_reset_scroll,
                 search_users_has_more: self.search_users_has_more,
                 search_busy: self.search_busy,
                 search_error: self.search_error.as_deref(),
@@ -3601,7 +3609,7 @@ impl NativeApp for MotlyApp {
                 can_delete_selected_playlist,
                 playlists_busy: self.playlists_busy,
                 playlists_error: self.playlists_error.as_deref(),
-                queue: &self.queue,
+                queue: self.queue.as_slice(),
                 queue_index: self.queue_index,
                 recent_history: &self.recent_history,
                 queue_page_recent: &mut self.queue_page_recent_tab,
@@ -4402,7 +4410,7 @@ impl NativeApp for MotlyApp {
             let qd = render_queue_drawer(
                 ctx,
                 QueueDrawerProps {
-                    queue: &self.queue,
+                    queue: self.queue.as_slice(),
                     queue_index: self.queue_index,
                     manual_queue_count: self.manual_queue_count,
                     recent_history: &self.recent_history,
@@ -5108,9 +5116,11 @@ impl MotlyApp {
         self.search_results.clear();
         self.search_results.shrink_to_fit();
         self.search_tracks_offset = 0;
+        self.search_tracks_reset_scroll = true;
         self.search_has_more = false;
         self.search_users.clear();
         self.search_users.shrink_to_fit();
+        self.search_users_reset_scroll = true;
         self.search_users_has_more = false;
         self.search_busy = false;
         self.search_error = None;
@@ -5122,8 +5132,7 @@ impl MotlyApp {
         self.removed_history_ids.shrink_to_fit();
         self.play_history_busy = false;
 
-        self.queue.clear();
-        self.queue.shrink_to_fit();
+        self.queue = Arc::default();
         self.pre_shuffle_queue = None;
         self.queue_index = None;
         self.manual_queue_count = 0;

@@ -250,6 +250,7 @@ impl MotlyApp {
                     } else {
                         self.search_tracks_offset = fetched_len;
                         self.search_results = tracks;
+                        self.search_tracks_reset_scroll = true;
                     }
                 }
                 AppEvent::SearchFailed { gen, error } => {
@@ -278,6 +279,7 @@ impl MotlyApp {
                         self.search_users.extend(users);
                     } else {
                         self.search_users = users;
+                        self.search_users_reset_scroll = true;
                     }
                 }
                 AppEvent::UserSearchFailed { gen, error } => {
@@ -433,10 +435,12 @@ impl MotlyApp {
                         self.search_results.clear();
                         self.search_results.shrink_to_fit();
                         self.search_tracks_offset = 0;
+                        self.search_tracks_reset_scroll = true;
                         self.search_has_more = false;
                         self.search_tracks_query.clear();
                         self.search_tracks_query.shrink_to_fit();
                         self.search_users_query = query;
+                        self.search_users_reset_scroll = true;
                         self.search_busy = false;
                         self.search_error = None;
                         self.search_users_has_more = has_more;
@@ -1005,15 +1009,20 @@ impl MotlyApp {
                         self.scan_tracks_scripts(&tracks);
                         let mut existing: std::collections::HashSet<u64> =
                             self.queue.iter().map(|t| t.id).collect();
-                        for t in tracks {
-                            if existing.insert(t.id) {
+                        let new_tracks: Vec<Track> = tracks
+                            .into_iter()
+                            .filter(|t| existing.insert(t.id))
+                            .collect();
+                        if !new_tracks.is_empty() {
+                            let queue = Arc::make_mut(&mut self.queue);
+                            for t in new_tracks {
                                 if let Some(ref mut orig) = self.pre_shuffle_queue {
                                     orig.push(t.id);
                                 }
-                                self.queue.push(t);
+                                queue.push(t);
                             }
+                            self.sync_headless();
                         }
-                        self.sync_headless();
                     }
                 }
                 AppEvent::RelatedTracksFailed {

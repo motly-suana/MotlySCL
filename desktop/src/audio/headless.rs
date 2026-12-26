@@ -88,7 +88,7 @@ pub struct HeadlessSnapshot {
 
 #[derive(Default)]
 struct SharedInner {
-    queue: Vec<Track>,
+    queue: Arc<Vec<Track>>,
     queue_index: Option<usize>,
     manual_queue_count: usize,
     repeat: RepeatMode,
@@ -193,11 +193,12 @@ impl HeadlessController {
         Self { inner, tx }
     }
 
-    /// Mirrors UI queue/settings into shared state so headless tray playback stays in sync.
+    /// Shares UI queue/settings into headless state via zero-clone `Arc<Vec<Track>>`
+    /// so hiding to System Tray never duplicates the queue buffer in RAM.
     #[allow(clippy::too_many_arguments)]
     pub fn sync_from_ui(
         &self,
-        queue: &[Track],
+        queue: Arc<Vec<Track>>,
         queue_index: Option<usize>,
         manual_queue_count: usize,
         repeat: RepeatMode,
@@ -214,12 +215,7 @@ impl HeadlessController {
         progress_enabled: bool,
     ) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.queue.clear();
-        g.queue.extend_from_slice(queue);
-        if g.queue.is_empty() || (g.queue.capacity() > 64 && g.queue.capacity() > g.queue.len() * 2)
-        {
-            g.queue.shrink_to_fit();
-        }
+        g.queue = queue;
         g.queue_index = queue_index;
         g.manual_queue_count =
             crate::queue::clamp_manual_count(g.queue.len(), queue_index, manual_queue_count);
@@ -254,8 +250,7 @@ impl HeadlessController {
     pub fn quiesce_and_wait(&self) -> bool {
         {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            g.queue.clear();
-            g.queue.shrink_to_fit();
+            g.queue = Arc::default();
             g.queue_index = None;
             g.manual_queue_count = 0;
             g.active_load_gen = g.active_load_gen.wrapping_add(1);
@@ -720,7 +715,7 @@ fn handle_bg_action(
                     });
                     let hint = if g.transitions_enabled {
                         compute_next_track_hint(
-                            &g.queue,
+                            g.queue.as_slice(),
                             g.queue_index,
                             g.repeat,
                             g.prefer_hq,
@@ -835,8 +830,7 @@ fn handle_bg_action(
 fn quiesce_shared_state(state: &Arc<Mutex<SharedInner>>, ack: Sender<()>) {
     {
         let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
-        g.queue.clear();
-        g.queue.shrink_to_fit();
+        g.queue = Arc::default();
         g.queue_index = None;
         g.manual_queue_count = 0;
         g.active_load_gen = g.active_load_gen.wrapping_add(1);
@@ -852,8 +846,7 @@ fn quiesce_shared_state(state: &Arc<Mutex<SharedInner>>, ack: Sender<()>) {
 fn release_queue_when_visible(state: &Arc<Mutex<SharedInner>>, window_hidden: &AtomicBool) {
     if !window_hidden.load(Ordering::Acquire) {
         let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
-        g.queue.clear();
-        g.queue.shrink_to_fit();
+        g.queue = Arc::default();
     }
 }
 
@@ -886,7 +879,7 @@ fn play_index_locked(
         g.dirty = true;
         let hint = if g.transitions_enabled {
             compute_next_track_hint(
-                &g.queue,
+                g.queue.as_slice(),
                 Some(idx),
                 g.repeat,
                 g.prefer_hq,
@@ -934,41 +927,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn release_queue_when_visible_drops_buffer_only_while_shown() {
-        let state = Arc::new(Mutex::new(SharedInner::default()));
-        {
-            let mut g = state.lock().unwrap();
-            g.queue.push(Track {
+    fn release_queue_when_visible_drops_shared_arc_only_while_shown() {
+        let ui_queue = Arc::new(vec![
+            Track {
                 id: 1,
                 title: "Track A".into(),
                 ..Default::default()
-            });
-            g.queue.push(Track {
+            },
+            Track {
                 id: 2,
                 title: "Track B".into(),
                 ..Default::default()
-            });
-        }
+            },
+        ]);
+        let state = Arc::new(Mutex::new(SharedInner {
+            queue: Arc::clone(&ui_queue),
+            ..Default::default()
+        }));
+        assert_eq!(Arc::strong_count(&ui_queue), 2);
+        assert!(Arc::ptr_eq(&state.lock().unwrap().queue, &ui_queue));
 
         let hidden = AtomicBool::new(true);
         release_queue_when_visible(&state, &hidden);
         assert_eq!(state.lock().unwrap().queue.len(), 2);
+        assert_eq!(Arc::strong_count(&ui_queue), 2);
 
         hidden.store(false, Ordering::Release);
         release_queue_when_visible(&state, &hidden);
         let g = state.lock().unwrap();
         assert!(g.queue.is_empty());
         assert_eq!(g.queue.capacity(), 0);
+        assert_eq!(Arc::strong_count(&ui_queue), 1);
     }
 
     #[test]
     fn quiesce_clears_mirrored_state_and_disables_progress_writes() {
         let state = Arc::new(Mutex::new(SharedInner {
-            queue: vec![Track {
+            queue: Arc::new(vec![Track {
                 id: 7,
                 title: "Active".into(),
                 ..Default::default()
-            }],
+            }]),
             queue_index: Some(0),
             progress_enabled: true,
             dirty: true,
