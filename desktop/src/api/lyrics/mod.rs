@@ -19,6 +19,7 @@
 mod breaker;
 mod cache;
 mod engine;
+mod lyricsplus;
 mod normalize;
 mod parsers;
 mod providers;
@@ -71,6 +72,10 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
+pub const SINGER_PRIMARY: u8 = 1;
+pub const SINGER_OPPOSITE: u8 = 2;
+pub const SINGER_BOTH: u8 = 3;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LyricLine {
     pub time_secs: f64,
@@ -101,17 +106,19 @@ pub struct TrackLyrics {
 }
 
 impl TrackLyrics {
-    /// Returns true if this track contains lines attributed to at least two distinct duet voices.
+    /// Returns true if this track contains genuine multi-voice duet attribution (an opposite-side
+    /// voice `SINGER_OPPOSITE` paired with `SINGER_PRIMARY` or `SINGER_BOTH`), preventing a
+    /// mis-tagged solo track that only carries one singer ID from rendering entirely right-aligned.
     pub fn has_duet(&self) -> bool {
-        let mut saw_1 = false;
-        let mut saw_2 = false;
+        let mut saw_primary_or_both = false;
+        let mut saw_opposite = false;
         for line in &self.synced {
             match line.singer {
-                Some(1) => saw_1 = true,
-                Some(2) => saw_2 = true,
+                Some(SINGER_PRIMARY | SINGER_BOTH) => saw_primary_or_both = true,
+                Some(SINGER_OPPOSITE) => saw_opposite = true,
                 _ => {}
             }
-            if saw_1 && saw_2 {
+            if saw_primary_or_both && saw_opposite {
                 return true;
             }
         }
@@ -179,10 +186,11 @@ pub fn resolve_active_lyric_pair(
         let mut next_line: Option<&LyricLine> = None;
         for line in lyrics.synced.iter().filter(|l| is_eligible(l)) {
             if line.time_secs <= lyric_pos + 0.08 {
-                last_active = Some(line);
-            } else {
+                if last_active.is_none_or(|prev| line.time_secs >= prev.time_secs) {
+                    last_active = Some(line);
+                }
+            } else if next_line.is_none_or(|prev| line.time_secs < prev.time_secs) {
                 next_line = Some(line);
-                break;
             }
         }
 
@@ -347,5 +355,23 @@ mod snippet_tests {
             precision: SyncPrecision::Plain,
         };
         assert!(resolve_active_lyric_pair(&inst, 1.0, 0.0).is_none());
+
+        // All-background non-monotonic lines still resolve exact active and soonest next line.
+        let non_mono_bg = TrackLyrics {
+            track_id: 4,
+            synced: vec![
+                line(10.0, Some(12.0), "(First echo)", true),
+                line(18.0, Some(20.0), "(Late echo)", true),
+                line(14.0, Some(16.0), "(Middle echo)", true),
+            ],
+            plain: None,
+            instrumental: false,
+            source: Some("LyricsPlus".to_string()),
+            precision: SyncPrecision::Word,
+        };
+        let mid_bg = resolve_active_lyric_pair(&non_mono_bg, 11.0, 0.0).expect("non-mono bg");
+        assert_eq!(mid_bg.current, "(First echo)");
+        assert_eq!(mid_bg.next, Some("(Middle echo)"));
+        assert!((mid_bg.next_change_secs.unwrap() - 3.0).abs() < 0.01);
     }
 }
