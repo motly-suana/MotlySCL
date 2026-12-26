@@ -13,10 +13,8 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::OnceLock;
 use std::time::Duration;
 
-use regex::Regex;
 use reqwest::header::ACCEPT;
 use reqwest::Client;
 use serde::Deserialize;
@@ -314,32 +312,235 @@ struct DeezerPlaylistDto {
     tracks: Option<DeezerTrackList>,
 }
 
-fn deezer_playlist_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"/playlist/(\d+)").expect("valid deezer regex"))
+fn extract_deezer_playlist_id(path: &str) -> Option<&str> {
+    const PREFIX: &str = "/playlist/";
+    let mut scan = path;
+    while let Some(pos) = scan.find(PREFIX) {
+        let rest = &scan[pos + PREFIX.len()..];
+        let len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if len > 0 {
+            return Some(&rest[..len]);
+        }
+        scan = rest;
+    }
+    None
 }
 
-fn spotify_playlist_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"/playlist/([A-Za-z0-9]+)").expect("valid spotify regex"))
+fn extract_spotify_playlist_id(path: &str) -> Option<&str> {
+    const PREFIX: &str = "/playlist/";
+    let mut scan = path;
+    while let Some(pos) = scan.find(PREFIX) {
+        let rest = &scan[pos + PREFIX.len()..];
+        let len = rest
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric())
+            .count();
+        if len > 0 {
+            return Some(&rest[..len]);
+        }
+        scan = rest;
+    }
+    None
 }
 
-fn og_title_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r#"<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']"#)
-            .expect("valid og:title regex")
-    })
+enum MetaTagScan<'a> {
+    Title(&'a str),
+    Closed(usize),
+    UnterminatedQuote,
+    NoClosingGt,
 }
 
-fn json_song_fallback_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(
-            r#""name"\s*:\s*"([^"]{2,120})"\s*,\s*"byArtist"\s*:\s*\[\s*\{\s*"[^"]*"\s*:\s*"[^"]*"\s*,\s*"name"\s*:\s*"([^"]{1,80})""#,
-        )
-        .expect("valid json song regex")
-    })
+/// Scans a single `<meta ...>` tag's attributes respecting quoted `'...'` and `"..."` values
+/// (so `>` or fake attribute names inside another attribute's value are never misparsed).
+/// Memoizes EOF-unterminated quotes in `no_quote_eof` (`[single, double]`) so malformed HTML
+/// recovers to subsequent `<meta>` tags while preserving strict `O(N)` worst-case time.
+fn parse_meta_og_title_tag<'a>(
+    after_open: &'a str,
+    no_quote_eof: &mut [bool; 2],
+) -> MetaTagScan<'a> {
+    let bytes = after_open.as_bytes();
+    let mut i = 0;
+    let mut is_og_title = false;
+    let mut content_val: Option<&'a str> = None;
+
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return MetaTagScan::NoClosingGt;
+        }
+        if bytes[i] == b'>' {
+            i += 1;
+            return if is_og_title {
+                match content_val {
+                    Some(v) => MetaTagScan::Title(v),
+                    None => MetaTagScan::Closed(i),
+                }
+            } else {
+                MetaTagScan::Closed(i)
+            };
+        }
+        if bytes[i] == b'<' {
+            return MetaTagScan::Closed(i);
+        }
+        if bytes[i] == b'/' {
+            i += 1;
+            continue;
+        }
+
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && !matches!(bytes[i], b'=' | b'>' | b'/')
+        {
+            i += 1;
+        }
+        let name = &after_open[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b'=') {
+            if name.is_empty() {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1; // skip '='
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let Some(&first) = bytes.get(i) else {
+            return MetaTagScan::NoClosingGt;
+        };
+        let val = if first == b'"' || first == b'\'' {
+            let q_idx = usize::from(first == b'"');
+            if no_quote_eof[q_idx] {
+                return MetaTagScan::UnterminatedQuote;
+            }
+            i += 1;
+            let val_start = i;
+            while i < bytes.len() && bytes[i] != first {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                no_quote_eof[q_idx] = true;
+                return MetaTagScan::UnterminatedQuote;
+            }
+            let v = &after_open[val_start..i];
+            i += 1; // skip closing quote
+            v
+        } else {
+            let val_start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                i += 1;
+            }
+            &after_open[val_start..i]
+        };
+
+        if name.eq_ignore_ascii_case("property") && val == "og:title" {
+            is_og_title = true;
+        } else if name.eq_ignore_ascii_case("content") && !val.is_empty() && content_val.is_none()
+        {
+            content_val = Some(val);
+        }
+    }
+
+    MetaTagScan::NoClosingGt
+}
+
+fn extract_og_title(html: &str) -> Option<&str> {
+    const OPEN: &str = "<meta";
+    let mut scan = html;
+    let mut no_quote_eof = [false; 2];
+    while let Some(pos) = scan.find(OPEN) {
+        let after_open = &scan[pos + OPEN.len()..];
+        if !after_open
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_whitespace)
+        {
+            scan = after_open;
+            continue;
+        }
+        match parse_meta_og_title_tag(after_open, &mut no_quote_eof) {
+            MetaTagScan::Title(t) => return Some(t),
+            MetaTagScan::Closed(consumed) => scan = &after_open[consumed..],
+            MetaTagScan::UnterminatedQuote => scan = after_open,
+            MetaTagScan::NoClosingGt => break,
+        }
+    }
+    None
+}
+
+fn parse_json_simple_string(s: &str) -> Option<(&str, &str)> {
+    let inner = s.strip_prefix('"')?;
+    let end = inner.find('"')?;
+    Some((&inner[..end], &inner[end + 1..]))
+}
+
+fn extract_json_song_fallbacks(html: &str, max: usize) -> Vec<(&str, &str)> {
+    const NAME_KEY: &str = r#""name""#;
+    let mut out = Vec::new();
+    let mut scan = html;
+    while out.len() < max {
+        let Some(pos) = scan.find(NAME_KEY) else {
+            break;
+        };
+        let after_name = &scan[pos + NAME_KEY.len()..];
+        scan = after_name;
+        let Some(rest) = after_name.trim_ascii_start().strip_prefix(':') else {
+            continue;
+        };
+        let Some((title, rest)) = parse_json_simple_string(rest.trim_ascii_start()) else {
+            continue;
+        };
+        if !(2..=120).contains(&title.chars().count()) {
+            continue;
+        }
+        let Some(rest) = rest.trim_ascii_start().strip_prefix(',') else {
+            continue;
+        };
+        let Some(rest) = rest.trim_ascii_start().strip_prefix(r#""byArtist""#) else {
+            continue;
+        };
+        let Some(rest) = rest.trim_ascii_start().strip_prefix(':') else {
+            continue;
+        };
+        let Some(rest) = rest.trim_ascii_start().strip_prefix('[') else {
+            continue;
+        };
+        let Some(rest) = rest.trim_ascii_start().strip_prefix('{') else {
+            continue;
+        };
+        let Some((_key, rest)) = parse_json_simple_string(rest.trim_ascii_start()) else {
+            continue;
+        };
+        let Some(rest) = rest.trim_ascii_start().strip_prefix(':') else {
+            continue;
+        };
+        let Some((_val, rest)) = parse_json_simple_string(rest.trim_ascii_start()) else {
+            continue;
+        };
+        let Some(rest) = rest.trim_ascii_start().strip_prefix(',') else {
+            continue;
+        };
+        let Some(rest) = rest.trim_ascii_start().strip_prefix(NAME_KEY) else {
+            continue;
+        };
+        let Some(rest) = rest.trim_ascii_start().strip_prefix(':') else {
+            continue;
+        };
+        let Some((artist, rest)) = parse_json_simple_string(rest.trim_ascii_start()) else {
+            continue;
+        };
+        if !(1..=80).contains(&artist.chars().count()) {
+            continue;
+        }
+        out.push((title, artist));
+        scan = rest;
+    }
+    out
 }
 
 /// Extracts tracks from either a validated public HTTPS playlist URL (Spotify, Apple Music,
@@ -395,10 +596,7 @@ pub async fn extract_playlist_seeds(
 }
 
 async fn extract_deezer(http: &Client, url: &Url) -> Result<ExtractedPlaylist, String> {
-    let id = deezer_playlist_re()
-        .captures(url.path())
-        .and_then(|c| c.get(1))
-        .map(|m| m.as_str())
+    let id = extract_deezer_playlist_id(url.path())
         .ok_or_else(|| "Could not find Deezer playlist ID in URL.".to_string())?;
     let api_url = format!("https://api.deezer.com/playlist/{id}");
     let bytes = fetch_capped_bytes(http, &api_url, "Deezer").await?;
@@ -428,10 +626,7 @@ async fn extract_deezer(http: &Client, url: &Url) -> Result<ExtractedPlaylist, S
 }
 
 async fn extract_spotify_embed(http: &Client, url: &Url) -> Result<ExtractedPlaylist, String> {
-    let id = spotify_playlist_re()
-        .captures(url.path())
-        .and_then(|c| c.get(1))
-        .map(|m| m.as_str())
+    let id = extract_spotify_playlist_id(url.path())
         .ok_or_else(|| "Could not find Spotify playlist ID in URL.".to_string())?;
     let embed_url = format!("https://open.spotify.com/embed/playlist/{id}");
     let html = fetch_capped_text(http, &embed_url, "Spotify").await?;
@@ -486,8 +681,8 @@ async fn extract_generic_music_page(
     let html = fetch_capped_text(http, url, platform).await?;
 
     let mut title = format!("{platform} Playlist");
-    if let Some(cap) = og_title_re().captures(&html).and_then(|c| c.get(1)) {
-        let decoded = html_unescape(cap.as_str());
+    if let Some(raw_title) = extract_og_title(&html) {
+        let decoded = html_unescape(raw_title);
         if !decoded.trim().is_empty() {
             title = decoded;
         }
@@ -513,9 +708,9 @@ async fn extract_generic_music_page(
 
     // Fallback: meta music:song or embedded JSON-LD-like schema fragments
     if seeds.is_empty() {
-        for cap in json_song_fallback_re().captures_iter(&html).take(100) {
-            let t = html_unescape(&cap[1]);
-            let a = html_unescape(&cap[2]);
+        for (raw_title, raw_artist) in extract_json_song_fallbacks(&html, 100) {
+            let t = html_unescape(raw_title);
+            let a = html_unescape(raw_artist);
             if !t.is_empty() {
                 seeds.push(ImportedSeed {
                     title: t,
@@ -877,6 +1072,81 @@ mod tests {
         assert_eq!(
             ensure_unique_imported_playlist_id(u64::MAX, &imported, &existing),
             IMPORTED_PLAYLIST_ID_FLOOR + 1
+        );
+    }
+
+    #[test]
+    fn pure_rust_playlist_extractors_handle_ids_og_title_and_json_songs() {
+        assert_eq!(extract_deezer_playlist_id("/en/playlist/908622995"), Some("908622995"));
+        assert_eq!(extract_deezer_playlist_id("/playlist/abc/playlist/42?x=1"), Some("42"));
+        assert_eq!(extract_deezer_playlist_id("/album/12345"), None);
+
+        assert_eq!(
+            extract_spotify_playlist_id("/playlist/37i9dQZF1DXcBWIGoYBM5M"),
+            Some("37i9dQZF1DXcBWIGoYBM5M")
+        );
+        assert_eq!(extract_spotify_playlist_id("/playlist/---"), None);
+
+        let html = r#"
+            <metadata property="og:title" content="Wrong">
+            <meta name="x" content="Ignore"><meta property="og:title" content="Chill &amp; Lo-Fi">
+        "#;
+        assert_eq!(extract_og_title(html), Some("Chill &amp; Lo-Fi"));
+        assert_eq!(
+            extract_og_title(r#"<meta content='Reversed Order' property='og:title'>"#),
+            Some("Reversed Order")
+        );
+        assert_eq!(
+            extract_og_title(r#"<meta property="og:title" content="Rock > Pop">"#),
+            Some("Rock > Pop")
+        );
+        assert_eq!(
+            extract_og_title(
+                r#"<meta property="og:title" data-note="use content='Wrong'" content="Correct" />"#
+            ),
+            Some("Correct")
+        );
+        assert_eq!(
+            extract_og_title(
+                r#"<meta data-note="property='og:title'" content="Wrong"><meta property="og:title" content="Nhạc Việt > US-UK">"#
+            ),
+            Some("Nhạc Việt > US-UK")
+        );
+        assert_eq!(
+            extract_og_title(r#"<meta property="og:title" content="">"#),
+            None
+        );
+        assert_eq!(
+            extract_og_title(r#"<meta property="og:title" content="Unclosed"#),
+            None
+        );
+        assert_eq!(
+            extract_og_title(
+                "<meta name='broken>\n<meta property=\"og:title\" content=\"Correct\">"
+            ),
+            Some("Correct")
+        );
+        assert_eq!(
+            extract_og_title(
+                r#"<meta name="desc" content="<meta property='og:title' content='Fake'>"><meta property="og:title" content="Real">"#
+            ),
+            Some("Real")
+        );
+        assert_eq!(
+            extract_og_title(
+                "<meta name=\"a\" content=\"1\"\n<meta property=\"og:title\" content=\"Recovered\">"
+            ),
+            Some("Recovered")
+        );
+
+        let json_html = r#"
+            {"name": "X", "byArtist": [{"@type": "Person", "name": "TooShort"}]}
+            {"name" : "Breakfast", "byArtist" : [ { "@type" : "MusicGroup" , "name" : "GDucky" } ]}
+            {"name":"Ghé Qua","byArtist":[{"@type":"Person","name":"Dick x PC x Tofu"}]}
+        "#;
+        assert_eq!(
+            extract_json_song_fallbacks(json_html, 100),
+            vec![("Breakfast", "GDucky"), ("Ghé Qua", "Dick x PC x Tofu")]
         );
     }
 }

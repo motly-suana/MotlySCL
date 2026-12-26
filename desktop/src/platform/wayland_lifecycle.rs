@@ -125,8 +125,29 @@ pub(crate) fn clamp_non_blocking_swap_deadline(
     }
 }
 
+/// Merges a newer frame's `TexturesDelta` into a pending buffer while `!gl_ready`,
+/// compacting redundant entries so occluded/windowless frames never accumulate stale
+/// pixel buffers:
+/// - A full texture upload (`pos.is_none()`) supersedes all earlier pending uploads for
+///   the same `TextureId`; partial sub-rect updates (`pos.is_some()`) are preserved in order.
+/// - Any newer `set` cancels an earlier queued `free` for the same `TextureId` so a recycled
+///   ID (e.g. font atlas `TextureId::default()`) is never freed right after re-upload.
+/// - A newer `free` drops any superseded pending `set` uploads for that `TextureId` and
+///   deduplicates `dst.free`.
 pub(crate) fn merge_textures_delta(dst: &mut egui::TexturesDelta, src: egui::TexturesDelta) {
-    dst.append(src);
+    for (id, image_delta) in src.set {
+        dst.free.retain(|&fid| fid != id);
+        if image_delta.pos.is_none() {
+            dst.set.retain(|(prev_id, _)| *prev_id != id);
+        }
+        dst.set.push((id, image_delta));
+    }
+    for id in src.free {
+        dst.set.retain(|(prev_id, _)| *prev_id != id);
+        if !dst.free.contains(&id) {
+            dst.free.push(id);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -503,5 +524,87 @@ mod tests {
             false,
             long_later
         ));
+    }
+
+    #[test]
+    fn merge_textures_delta_compacts_full_updates_preserves_partials_and_dedups_frees() {
+        let full = |v: u8| {
+            egui::epaint::ImageDelta::full(
+                egui::ColorImage::filled([2, 2], egui::Color32::from_gray(v)),
+                egui::TextureOptions::LINEAR,
+            )
+        };
+        let partial = |pos: [usize; 2], v: u8| {
+            egui::epaint::ImageDelta::partial(
+                pos,
+                egui::ColorImage::filled([1, 1], egui::Color32::from_gray(v)),
+                egui::TextureOptions::LINEAR,
+            )
+        };
+
+        let id_a = egui::TextureId::Managed(0);
+        let id_b = egui::TextureId::Managed(1);
+        let mut dst = egui::TexturesDelta::default();
+
+        // 1. Full upload followed by two partial patches keeps all 3 in order.
+        merge_textures_delta(
+            &mut dst,
+            egui::TexturesDelta {
+                set: vec![(id_a, full(1)), (id_a, partial([0, 0], 2))],
+                free: vec![],
+            },
+        );
+        merge_textures_delta(
+            &mut dst,
+            egui::TexturesDelta {
+                set: vec![(id_a, partial([1, 0], 3)), (id_b, full(4))],
+                free: vec![],
+            },
+        );
+        assert_eq!(dst.set.len(), 4);
+
+        // 2. A newer full upload for `id_a` supersedes all 3 earlier `id_a` entries while keeping `id_b`.
+        merge_textures_delta(
+            &mut dst,
+            egui::TexturesDelta {
+                set: vec![(id_a, full(5))],
+                free: vec![],
+            },
+        );
+        assert_eq!(dst.set.len(), 2);
+        assert_eq!(dst.set[0].0, id_b);
+        assert_eq!(dst.set[1].0, id_a);
+        assert!(dst.set[1].1.pos.is_none());
+
+        // 3. Freeing `id_b` twice drops pending `id_b` uploads and deduplicates `dst.free`.
+        merge_textures_delta(
+            &mut dst,
+            egui::TexturesDelta {
+                set: vec![],
+                free: vec![id_b, id_b],
+            },
+        );
+        merge_textures_delta(
+            &mut dst,
+            egui::TexturesDelta {
+                set: vec![],
+                free: vec![id_b],
+            },
+        );
+        assert_eq!(dst.set.len(), 1);
+        assert_eq!(dst.set[0].0, id_a);
+        assert_eq!(dst.free, vec![id_b]);
+
+        // 4. Re-uploading a previously freed ID cancels the pending `free` for that ID.
+        merge_textures_delta(
+            &mut dst,
+            egui::TexturesDelta {
+                set: vec![(id_b, full(6))],
+                free: vec![],
+            },
+        );
+        assert!(dst.free.is_empty());
+        assert_eq!(dst.set.len(), 2);
+        assert_eq!(dst.set[1].0, id_b);
     }
 }

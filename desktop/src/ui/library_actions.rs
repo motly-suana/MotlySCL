@@ -52,12 +52,14 @@ impl MotlyApp {
                 self.search_results.clear();
                 self.search_results.shrink_to_fit();
                 self.search_tracks_offset = 0;
+                self.search_tracks_reset_scroll = true;
                 self.search_has_more = false;
                 self.search_tracks_query.clear();
             }
             if self.search_users_query != trimmed || mode == SearchMode::Users {
                 self.search_users.clear();
                 self.search_users.shrink_to_fit();
+                self.search_users_reset_scroll = true;
                 self.search_users_has_more = false;
                 self.search_users_query.clear();
             }
