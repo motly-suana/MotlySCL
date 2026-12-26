@@ -254,6 +254,160 @@ pub fn parse_netease_yrc(yrc: &str) -> Vec<LyricLine> {
     out
 }
 
+/// Result of filtering NetEase Cloud Music metadata credit lines (`作词`/`作曲`/`编曲`...)
+/// and pure-instrumental placeholders (`纯音乐，请欣赏`) from parsed LRC/YRC lines.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum NetEaseCleanOutcome {
+    Lines(Vec<LyricLine>),
+    Instrumental,
+    Empty,
+}
+
+fn normalize_netease_placeholder_text(text: &str) -> String {
+    text.chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
+fn is_netease_instrumental_placeholder(text: &str) -> bool {
+    let norm = normalize_netease_placeholder_text(text);
+    matches!(
+        norm.as_str(),
+        "纯音乐"
+            | "純音樂"
+            | "纯音乐请欣赏"
+            | "纯音乐请您欣赏"
+            | "純音樂請欣賞"
+            | "純音樂請您欣賞"
+            | "此歌曲为没有填词的纯音乐请欣赏"
+            | "此歌曲为没有填词的纯音乐请您欣赏"
+            | "此歌曲為沒有填詞的純音樂請欣賞"
+            | "此歌曲為沒有填詞的純音樂請您欣賞"
+            | "纯音乐无歌词"
+            | "純音樂無歌詞"
+    )
+}
+
+fn is_netease_empty_placeholder(text: &str) -> bool {
+    let norm = normalize_netease_placeholder_text(text);
+    matches!(
+        norm.as_str(),
+        "暂无歌词" | "暫無歌詞" | "该歌曲暂无歌词" | "該歌曲暫無歌詞"
+    )
+}
+
+fn is_netease_credit_line(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || is_netease_empty_placeholder(trimmed) {
+        return true;
+    }
+    // Credit lines follow `<Role> : <Name>` / `<Role>：<Name>` in NetEase LRC/YRC payloads.
+    // Match the earliest ASCII `:` or full-width `：` so a later ASCII `:` in the value
+    // (e.g. `作词：张三 (ig:abc)`) never shifts the label slice.
+    let Some(idx) = trimmed.find([':', '\u{FF1A}']) else {
+        return false;
+    };
+    let label = trimmed[..idx].trim();
+    if label.is_empty() || label.chars().count() > 16 {
+        return false;
+    }
+    let lower = label.to_ascii_lowercase();
+    matches!(
+        label,
+        "作词"
+            | "作詞"
+            | "作曲"
+            | "编曲"
+            | "編曲"
+            | "制作人"
+            | "製作人"
+            | "混音"
+            | "母带"
+            | "母帶"
+            | "和声"
+            | "和聲"
+            | "录音"
+            | "錄音"
+            | "监制"
+            | "監製"
+            | "出品"
+            | "发行"
+            | "發行"
+            | "统筹"
+            | "統籌"
+            | "文案"
+            | "吉他"
+            | "贝斯"
+            | "貝斯"
+            | "弦乐"
+            | "弦樂"
+            | "键盘"
+            | "鍵盤"
+            | "演唱"
+            | "词"
+            | "詞"
+            | "曲"
+    ) || matches!(
+        lower.as_str(),
+        "lyricist"
+            | "lyrics"
+            | "composer"
+            | "arranger"
+            | "producer"
+            | "mixed by"
+            | "mastered by"
+            | "mixing"
+            | "mastering"
+    )
+}
+
+/// Strips contiguous leading and trailing NetEase production credit lines (e.g. `作词 : ...`,
+/// `作曲 : ...`, `编曲 : ...`) and detects pure-instrumental placeholder tracks.
+pub(crate) fn clean_netease_lines(lines: Vec<LyricLine>) -> NetEaseCleanOutcome {
+    const MAX_LEADING_CREDITS: usize = 12;
+    const MAX_TRAILING_CREDITS: usize = 8;
+
+    let mut start = 0usize;
+    while start < lines.len()
+        && start < MAX_LEADING_CREDITS
+        && is_netease_credit_line(&lines[start].text)
+    {
+        start += 1;
+    }
+    let mut end = lines.len();
+    let mut stripped_tail = 0usize;
+    while end > start
+        && stripped_tail < MAX_TRAILING_CREDITS
+        && is_netease_credit_line(&lines[end - 1].text)
+    {
+        end -= 1;
+        stripped_tail += 1;
+    }
+
+    let meaningful: Vec<LyricLine> = lines
+        .into_iter()
+        .skip(start)
+        .take(end - start)
+        .filter(|l| !l.text.trim().is_empty() && !is_netease_empty_placeholder(&l.text))
+        .collect();
+    if meaningful.is_empty() {
+        return NetEaseCleanOutcome::Empty;
+    }
+    if meaningful
+        .iter()
+        .all(|l| is_netease_instrumental_placeholder(&l.text))
+    {
+        return NetEaseCleanOutcome::Instrumental;
+    }
+    let filtered: Vec<LyricLine> = meaningful
+        .into_iter()
+        .filter(|l| !is_netease_instrumental_placeholder(&l.text))
+        .collect();
+    if filtered.is_empty() {
+        NetEaseCleanOutcome::Empty
+    } else {
+        NetEaseCleanOutcome::Lines(filtered)
+    }
+}
+
 /// Decodes a YAML scalar value (double-quoted with standard escapes including `\uXXXX` /
 /// `\UXXXXXXXX`, single-quoted with `''` escaping, or unquoted plain scalar).
 /// Operates strictly on Unicode `char` iterators so multibyte UTF-8 (Vietnamese, CJK, emoji)
@@ -1187,5 +1341,59 @@ lines:
         assert_eq!(parsed.lines.len(), 1);
         assert_eq!(parsed.lines[0].text, "Hello!");
         assert_eq!(parsed.lines[0].words.len(), 1);
+    }
+
+    #[test]
+    fn clean_netease_lines_strips_leading_and_trailing_credits_and_detects_instrumental() {
+        let lrc = "\
+[00:00.00] 作词 : Nguyen Thanh Tung
+[00:01.00] 作曲 : Nguyen Thanh Tung
+[00:01.50] 編曲 : Triple D
+[00:27.45]Người theo hương hoa mây mù giăng lối
+[00:30.85]Làn sương khói phôi phai đưa bước ai xa rồi
+[03:45.00] 混音 : Studio Engineer
+";
+        let parsed = parse_lrc(lrc);
+        match clean_netease_lines(parsed) {
+            NetEaseCleanOutcome::Lines(lines) => {
+                assert_eq!(lines.len(), 2);
+                assert_eq!(lines[0].text, "Người theo hương hoa mây mù giăng lối");
+                assert_eq!(lines[1].text, "Làn sương khói phôi phai đưa bước ai xa rồi");
+            }
+            other => panic!("expected cleaned lines, got {other:?}"),
+        }
+
+        let inst = parse_lrc("[99:00.00]此歌曲为没有填词的纯音乐，请您欣赏\n");
+        assert_eq!(clean_netease_lines(inst), NetEaseCleanOutcome::Instrumental);
+
+        let fullwidth_with_ascii =
+            parse_lrc("[00:00.00]作词：张三 (ig:abc)\n[00:15.00]Real lyric line\n");
+        match clean_netease_lines(fullwidth_with_ascii) {
+            NetEaseCleanOutcome::Lines(lines) => {
+                assert_eq!(lines.len(), 1);
+                assert_eq!(lines[0].text, "Real lyric line");
+            }
+            other => panic!("expected cleaned line, got {other:?}"),
+        }
+
+        let no_lyrics = parse_lrc("[00:00.00]暂无歌词\n");
+        assert_eq!(clean_netease_lines(no_lyrics), NetEaseCleanOutcome::Empty);
+
+        // Sung lines that merely contain placeholder wording must NOT be deleted.
+        let sung_with_phrase =
+            parse_lrc("[00:10.00]我们的故事没有填词\n[00:15.00]下一句歌词\n[00:20.00]最后一句\n");
+        match clean_netease_lines(sung_with_phrase) {
+            NetEaseCleanOutcome::Lines(lines) => {
+                assert_eq!(lines.len(), 3);
+                assert_eq!(lines[0].text, "我们的故事没有填词");
+            }
+            other => panic!("expected sung lines preserved, got {other:?}"),
+        }
+
+        let credits_only = parse_lrc("[00:00.00] 作词 : A\n[00:01.00] 作曲 : B\n");
+        assert_eq!(
+            clean_netease_lines(credits_only),
+            NetEaseCleanOutcome::Empty
+        );
     }
 }

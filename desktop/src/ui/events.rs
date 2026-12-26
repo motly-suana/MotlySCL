@@ -333,10 +333,8 @@ impl MotlyApp {
                         if let Some(artist_links::ArtistTarget::ByName(q)) =
                             self.pending_profile_target.take()
                         {
-                            self.resolved_artist_alias = Some((
-                                crate::artist_names::normalize_artist_strict(&q),
-                                prof_id,
-                            ));
+                            self.resolved_artist_alias =
+                                Some((crate::artist_names::normalize_artist_strict(&q), prof_id));
                         } else if self
                             .resolved_artist_alias
                             .as_ref()
@@ -375,7 +373,11 @@ impl MotlyApp {
                         continue;
                     }
                     if confirmed_like_rev != self.confirmed_like_rev {
-                        if self.active_profile.as_ref().is_some_and(|p| p.id == user_id) {
+                        if self
+                            .active_profile
+                            .as_ref()
+                            .is_some_and(|p| p.id == user_id)
+                        {
                             self.refresh_own_profile_likes_count(user_id);
                         }
                         continue;
@@ -590,9 +592,8 @@ impl MotlyApp {
                         append,
                         None,
                     );
-                    let echoed_cursor = append
-                        && next_href.is_some()
-                        && next_href == self.likes_last_append_href;
+                    let echoed_cursor =
+                        append && next_href.is_some() && next_href == self.likes_last_append_href;
                     if append {
                         if self.likes_tracks.len() == prev_len && next_href.is_some() {
                             self.likes_empty_append_pages =
@@ -601,12 +602,11 @@ impl MotlyApp {
                             self.likes_empty_append_pages = 0;
                         }
                     }
-                    self.likes_next_href =
-                        if echoed_cursor || self.likes_empty_append_pages >= 2 {
-                            None
-                        } else {
-                            next_href
-                        };
+                    self.likes_next_href = if echoed_cursor || self.likes_empty_append_pages >= 2 {
+                        None
+                    } else {
+                        next_href
+                    };
                     if self.likes_next_href.is_none()
                         || self.likes_tracks.capacity()
                             > self.likes_tracks.len().saturating_mul(2).saturating_add(64)
@@ -1030,14 +1030,18 @@ impl MotlyApp {
                     }
                 }
                 AppEvent::LyricsLoaded { gen, lyrics } => {
-                    if gen != self.lyrics_gen || !self.config.enable_lyrics {
+                    if gen != self.lyrics_gen {
+                        continue;
+                    }
+                    self.lyrics_busy = false;
+                    self.lyrics_abort = None;
+                    if !self.is_lyrics_visible() {
                         continue;
                     }
                     if self
                         .current_track()
                         .is_some_and(|t| t.id == lyrics.track_id)
                     {
-                        self.lyrics_busy = false;
                         self.lyrics_error = None;
                         self.scan_lyrics_scripts(&lyrics);
                         self.lyrics = Some(lyrics);
@@ -1048,11 +1052,15 @@ impl MotlyApp {
                     track_id,
                     error,
                 } => {
-                    if gen != self.lyrics_gen || !self.config.enable_lyrics {
+                    if gen != self.lyrics_gen {
+                        continue;
+                    }
+                    self.lyrics_busy = false;
+                    self.lyrics_abort = None;
+                    if !self.is_lyrics_visible() {
                         continue;
                     }
                     if self.current_track().is_some_and(|t| t.id == track_id) {
-                        self.lyrics_busy = false;
                         self.lyrics_error = Some(error);
                     }
                 }
@@ -1182,7 +1190,8 @@ impl MotlyApp {
                         self.drag_seek_secs = None;
                         self.last_media_playing = Some(true);
 
-                        if self.config.enable_playback_progress && !self.migration_failed_read_only {
+                        if self.config.enable_playback_progress && !self.migration_failed_read_only
+                        {
                             let bytes = {
                                 let mut store =
                                     self.progress.lock().unwrap_or_else(|e| e.into_inner());

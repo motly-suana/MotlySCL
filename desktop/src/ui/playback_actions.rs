@@ -585,15 +585,20 @@ impl MotlyApp {
             }
 
             let show_mini_lyrics = self.config.enable_lyrics && self.config.miniplayer_show_lyrics;
-            let (min_sz, def_sz) = self.miniplayer_layout.window_sizes_with_lyrics(show_mini_lyrics);
+            let (min_sz, def_sz) = self
+                .miniplayer_layout
+                .window_sizes_with_lyrics(show_mini_lyrics);
             let mini_px = [
                 (def_sz.x * scale).round() as i32,
                 (def_sz.y * scale).round() as i32,
             ];
-            let target_pos_px = match (self.miniplayer_pos, window_geometry::current_work_area_px(window)) {
-                (Some(saved), Some(work)) => {
-                    Some(window_geometry::clamp_pos_to_work_area(saved, mini_px, work))
-                }
+            let target_pos_px = match (
+                self.miniplayer_pos,
+                window_geometry::current_work_area_px(window),
+            ) {
+                (Some(saved), Some(work)) => Some(window_geometry::clamp_pos_to_work_area(
+                    saved, mini_px, work,
+                )),
                 (Some(saved), None) => Some(saved),
                 (None, Some(work)) => {
                     let margin_px =
@@ -630,6 +635,9 @@ impl MotlyApp {
             self.miniplayer_sync_grace_frames = 3;
             if show_mini_lyrics {
                 self.ensure_visible_lyrics_loaded();
+            } else {
+                self.reset_lyrics_state();
+                crate::ui::lyrics_view::clear_lyrics_cache(ctx);
             }
         } else {
             if self.miniplayer_sync_grace_frames == 0 && window.is_minimized() != Some(true) {
@@ -685,7 +693,9 @@ impl MotlyApp {
         let zoom = ctx.zoom_factor().max(0.25);
         let ppp = scale * zoom;
         let show_mini_lyrics = self.config.enable_lyrics && self.config.miniplayer_show_lyrics;
-        let (min_sz, def_sz) = self.miniplayer_layout.window_sizes_with_lyrics(show_mini_lyrics);
+        let (min_sz, def_sz) = self
+            .miniplayer_layout
+            .window_sizes_with_lyrics(show_mini_lyrics);
         ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
             min_sz.x / zoom,
             min_sz.y / zoom,
@@ -961,8 +971,7 @@ impl MotlyApp {
                         self.remember_removed_history_id(removed.id);
                         shrink_excess_capacity(&mut self.recent_history);
                         self.recent_history_rev = self.recent_history_rev.wrapping_add(1);
-                    } else if let Err(e) =
-                        save_recent_history(&self.cfg_path, &self.recent_history)
+                    } else if let Err(e) = save_recent_history(&self.cfg_path, &self.recent_history)
                     {
                         self.recent_history.insert(idx, removed);
                         self.show_toast(ctx, ToastKind::Error, e);
@@ -1237,8 +1246,8 @@ impl MotlyApp {
             .map(|u| u.id)
             .filter(|_| desired != committed)
         {
-            let next_snap = retained_for_followup
-                .or_else(|| self.find_confirmed_track(track_id).cloned());
+            let next_snap =
+                retained_for_followup.or_else(|| self.find_confirmed_track(track_id).cloned());
             self.next_like_toggle_gen = self.next_like_toggle_gen.wrapping_add(1);
             let next_gen = self.next_like_toggle_gen;
             if let Some(p) = self.like_toggle_gens.get_mut(&track_id) {
@@ -1542,19 +1551,22 @@ mod tests {
             Some(mk(3, 30, false)),
             None
         ));
-        assert_eq!(likes.iter().map(|t| t.id).collect::<Vec<_>>(), vec![3, 1, 2]);
+        assert_eq!(
+            likes.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![3, 1, 2]
+        );
         assert!(likes[0].liked);
         assert_eq!(likes[0].likes_count, 31);
 
         // Confirmed unlike removes the track cleanly.
         assert!(commit_confirmed_likes_vec(&mut likes, 1, false, None, None));
         assert_eq!(likes.iter().map(|t| t.id).collect::<Vec<_>>(), vec![3, 2]);
-        assert!(!commit_confirmed_likes_vec(&mut likes, 999, false, None, None));
+        assert!(!commit_confirmed_likes_vec(
+            &mut likes, 999, false, None, None
+        ));
 
         // Own-profile Likes enforces the 200-track cap by trimming the tail on row 201.
-        let mut profile_likes: Vec<Track> = (1..=200)
-            .map(|id| mk(id, id, true))
-            .collect();
+        let mut profile_likes: Vec<Track> = (1..=200).map(|id| mk(id, id, true)).collect();
         assert!(commit_confirmed_likes_vec(
             &mut profile_likes,
             999,

@@ -22,6 +22,8 @@ mod engine;
 mod normalize;
 mod parsers;
 mod providers;
+mod query;
+mod sanitize;
 mod url_guard;
 
 use std::path::PathBuf;
@@ -69,7 +71,7 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LyricLine {
     pub time_secs: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -195,7 +197,8 @@ pub fn resolve_active_lyric_pair(
             }),
             Some(cur) => {
                 let interlude_at = cur.end_secs.map(|end| end + 3.0);
-                let in_interlude = interlude_at.is_some_and(|t| lyric_pos > t) && next_text.is_some();
+                let in_interlude =
+                    interlude_at.is_some_and(|t| lyric_pos > t) && next_text.is_some();
                 let next_change = match (next_line, interlude_at) {
                     (Some(l), Some(t)) if !in_interlude && t < l.time_secs => {
                         Some((t - lyric_pos).max(0.05))

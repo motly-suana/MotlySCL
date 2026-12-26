@@ -19,11 +19,11 @@ use std::time::Duration;
 use reqwest::Client;
 
 use super::cache::{lookup_cached_lyrics, save_cached_lyrics, CacheLookup};
-use super::normalize::{detect_version_flags, extract_artist_title_pairs};
 use super::providers::{
     try_lrclib, try_lyricsplus, try_netease, try_plain_fallbacks, LrclibResult, ProviderResult,
     ScoredLyrics,
 };
+use super::query::LyricsQueryPlan;
 use super::url_guard::{validate_lyricsplus_mirror_url, DEFAULT_LYRICSPLUS_MIRROR};
 use super::{LyricsLookupOptions, SyncPrecision, TrackLyrics};
 
@@ -31,26 +31,76 @@ const STAGGER_HEDGE_DELAY: Duration = Duration::from_millis(350);
 const WORD_UPGRADE_GRACE: Duration = Duration::from_millis(1200);
 
 fn is_tight_word_match(cand: &ScoredLyrics) -> bool {
+    let verified_artist = cand.artist_sim >= 0.45 && cand.text_score >= 95.0;
+    let strong_reupload = cand.title_sim >= 0.90
+        && cand.text_score >= 75.0
+        && cand.dur_diff.is_some_and(|d| d <= 2.5);
     let fits_track = cand.title_sim >= 0.65
-        && cand.text_score >= 45.0
-        && cand.score >= 145.0
-        && cand.dur_diff.is_none_or(|d| d <= 3.5);
+        && (verified_artist || strong_reupload)
+        && cand.score >= 180.0
+        && cand.dur_diff.is_none_or(|d| d <= 3.0);
     if cand.lyrics.instrumental {
         return fits_track;
     }
     cand.lyrics.precision >= SyncPrecision::Word && fits_track
 }
 
-fn pick_better(a: Option<ScoredLyrics>, b: Option<ScoredLyrics>) -> Option<ScoredLyrics> {
+fn word_beats_line(word: &ScoredLyrics, line: &ScoredLyrics) -> bool {
+    // Never let a weaker artist or title match steal the win via word-sync precision bonuses.
+    if word.artist_sim + 0.15 < line.artist_sim || word.title_sim + 0.15 < line.title_sim {
+        return false;
+    }
+    // Never prefer a noticeably drifting word-sync match over a tightly-synced line-sync match.
+    let timing_ok = match (word.dur_diff, line.dur_diff) {
+        (Some(wd), Some(ld)) => wd <= 4.0 && wd <= ld + 2.5,
+        (Some(wd), None) => wd <= 8.0,
+        (None, Some(ld)) => {
+            (word.artist_sim >= 0.85 && word.title_sim >= 0.90)
+                || (ld > 2.5 && word.artist_sim >= 0.70 && word.title_sim >= 0.85)
+        }
+        (None, None) => true,
+    };
+    if !timing_ok {
+        return false;
+    }
+    let upgrade_margin = if word.lyrics.precision == SyncPrecision::Syllable
+        && word.artist_sim >= 0.85
+        && word.title_sim >= 0.90
+    {
+        25.0
+    } else if word.lyrics.precision == SyncPrecision::Syllable {
+        15.0
+    } else {
+        10.0
+    };
+    word.score + upgrade_margin >= line.score
+}
+
+pub(crate) fn pick_better(
+    a: Option<ScoredLyrics>,
+    b: Option<ScoredLyrics>,
+) -> Option<ScoredLyrics> {
     match (a, b) {
         (Some(x), Some(y)) => {
-            let x_word =
-                x.lyrics.precision >= SyncPrecision::Word && x.dur_diff.is_none_or(|d| d <= 5.0);
-            let y_word =
-                y.lyrics.precision >= SyncPrecision::Word && y.dur_diff.is_none_or(|d| d <= 5.0);
+            let x_word = x.lyrics.precision >= SyncPrecision::Word;
+            let y_word = y.lyrics.precision >= SyncPrecision::Word;
             match (x_word, y_word) {
-                (true, false) if x.score + 20.0 >= y.score => Some(x),
-                (false, true) if y.score + 20.0 >= x.score => Some(y),
+                // Explicitly gate Word-vs-Line so a blocked weaker-artist or drifting word-sync
+                // cannot fall through and win purely via its +15/+20/+16 precision bonuses.
+                (true, false) => {
+                    if word_beats_line(&x, &y) {
+                        Some(x)
+                    } else {
+                        Some(y)
+                    }
+                }
+                (false, true) => {
+                    if word_beats_line(&y, &x) {
+                        Some(y)
+                    } else {
+                        Some(x)
+                    }
+                }
                 _ => {
                     if y.score > x.score {
                         Some(y)
@@ -85,10 +135,7 @@ where
 
 struct LookupCtx<'a> {
     track_id: u64,
-    pairs: &'a [(String, String)],
-    raw_title: &'a str,
-    raw_artist: &'a str,
-    target_ver_flags: u16,
+    plan: &'a LyricsQueryPlan,
     duration_secs: f64,
     duration_param: u64,
 }
@@ -104,10 +151,7 @@ async fn race_default_lrclib_and_netease(http: &Client, ctx: &LookupCtx<'_>) -> 
     let lrclib_fut = try_lrclib(
         http,
         ctx.track_id,
-        ctx.pairs,
-        ctx.raw_title,
-        ctx.raw_artist,
-        ctx.target_ver_flags,
+        ctx.plan,
         ctx.duration_secs,
         ctx.duration_param,
     );
@@ -129,13 +173,7 @@ async fn race_default_lrclib_and_netease(http: &Client, ctx: &LookupCtx<'_>) -> 
         let ne = await_upgrade_or_full(
             lrc.synced.is_some(),
             WORD_UPGRADE_GRACE,
-            try_netease(
-                http,
-                ctx.track_id,
-                ctx.pairs,
-                ctx.target_ver_flags,
-                ctx.duration_secs,
-            ),
+            try_netease(http, ctx.track_id, ctx.plan, ctx.duration_secs),
         )
         .await;
         return SyncedRaceOutcome {
@@ -146,13 +184,7 @@ async fn race_default_lrclib_and_netease(http: &Client, ctx: &LookupCtx<'_>) -> 
     }
 
     // LRCLIB took >350ms -> hedge NetEase concurrently!
-    let netease_fut = try_netease(
-        http,
-        ctx.track_id,
-        ctx.pairs,
-        ctx.target_ver_flags,
-        ctx.duration_secs,
-    );
+    let netease_fut = try_netease(http, ctx.track_id, ctx.plan, ctx.duration_secs);
     tokio::pin!(netease_fut);
 
     tokio::select! {
@@ -207,8 +239,7 @@ async fn race_with_opt_in_lyricsplus(
     let lp_fut = try_lyricsplus(
         http,
         ctx.track_id,
-        ctx.pairs,
-        ctx.target_ver_flags,
+        ctx.plan,
         ctx.duration_secs,
         ctx.duration_param,
         mirror_override,
@@ -348,8 +379,7 @@ pub async fn fetch_lyrics_for_track_with_options(
         }
     }
 
-    let pairs = extract_artist_title_pairs(title, artist);
-    let target_ver_flags = detect_version_flags(title);
+    let plan = LyricsQueryPlan::from_track(title, artist);
     let duration_param = if duration_secs.is_finite() && duration_secs > 1.0 {
         duration_secs.round().clamp(1.0, 86_400.0) as u64
     } else {
@@ -357,10 +387,7 @@ pub async fn fetch_lyrics_for_track_with_options(
     };
     let lookup_ctx = LookupCtx {
         track_id,
-        pairs: &pairs,
-        raw_title: title,
-        raw_artist: artist,
-        target_ver_flags,
+        plan: &plan,
         duration_secs,
         duration_param,
     };
@@ -384,14 +411,7 @@ pub async fn fetch_lyrics_for_track_with_options(
         Some(plain_lrc)
     } else {
         // Step 3: Plain-text fallback chain (Lyrist -> Lyrics.ovh).
-        let plain_res = try_plain_fallbacks(
-            no_redirect_http,
-            track_id,
-            &pairs,
-            target_ver_flags,
-            duration_secs,
-        )
-        .await;
+        let plain_res = try_plain_fallbacks(no_redirect_http, track_id, &plan, duration_secs).await;
         had_transient_error |= plain_res.had_transient_error;
         plain_res.plain
     };
@@ -435,6 +455,7 @@ mod tests {
         score: f64,
         text_score: f64,
         title_sim: f64,
+        artist_sim: f64,
         dur_diff: Option<f64>,
     ) -> ScoredLyrics {
         ScoredLyrics {
@@ -456,56 +477,85 @@ mod tests {
             score,
             text_score,
             title_sim,
+            artist_sim,
             dur_diff,
         }
     }
 
     #[test]
-    fn pick_better_prefers_word_sync_over_similarly_scored_line_sync() {
-        let line_hit = sample_scored(SyncPrecision::Line, 175.0, 80.0, 0.9, Some(1.0));
-        let word_hit = sample_scored(SyncPrecision::Word, 165.0, 80.0, 0.9, Some(1.5));
-        let winner = pick_better(Some(line_hit), Some(word_hit)).expect("winner");
+    fn pick_better_prefers_word_sync_only_with_comparable_artist_and_timing() {
+        let line_hit = sample_scored(SyncPrecision::Line, 225.0, 150.0, 0.9, 1.0, Some(1.0));
+        let word_hit = sample_scored(SyncPrecision::Word, 215.0, 150.0, 0.9, 1.0, Some(1.5));
+        let winner = pick_better(Some(line_hit.clone()), Some(word_hit)).expect("winner");
         assert_eq!(winner.lyrics.precision, SyncPrecision::Word);
+
+        // A weaker-artist word-sync candidate must NEVER steal the win even when its raw score
+        // is higher due to precision bonuses (`228.75 > 228.0`).
+        let high_artist_line =
+            sample_scored(SyncPrecision::Line, 228.0, 155.5, 1.0, 0.94, Some(0.5));
+        let weak_artist_word =
+            sample_scored(SyncPrecision::Word, 228.75, 141.25, 1.0, 0.75, Some(0.5));
+        let kept = pick_better(Some(high_artist_line), Some(weak_artist_word)).expect("winner");
+        assert_eq!(kept.lyrics.precision, SyncPrecision::Line);
+
+        // A noticeably drifting word-sync hit (4.5s off) must NOT beat a tight 0.5s line-sync hit
+        // even if precision bonuses push its raw score slightly higher.
+        let tight_line = sample_scored(SyncPrecision::Line, 220.0, 160.0, 1.0, 1.0, Some(0.5));
+        let drifting_word = sample_scored(SyncPrecision::Word, 225.0, 160.0, 1.0, 1.0, Some(4.5));
+        let kept_tight = pick_better(Some(tight_line), Some(drifting_word)).expect("winner");
+        assert_eq!(kept_tight.lyrics.precision, SyncPrecision::Line);
     }
 
     #[test]
-    fn tight_word_match_requires_text_affinity_and_duration_fit() {
+    fn tight_word_match_requires_text_affinity_artist_and_duration_fit() {
         assert!(is_tight_word_match(&sample_scored(
             SyncPrecision::Syllable,
-            160.0,
-            75.0,
-            0.85,
+            210.0,
+            155.0,
+            0.95,
+            1.0,
             Some(1.0)
         )));
-        // Duration-only or artist-only match (`title_sim == 0.0`) MUST NOT short-circuit
-        // even when `text_score >= 45.0` and `score >= 145.0`.
+        // Duration-only or artist-only match (`title_sim == 0.0`) MUST NOT short-circuit.
         assert!(!is_tight_word_match(&sample_scored(
             SyncPrecision::Syllable,
-            185.0,
-            80.0,
+            220.0,
+            100.0,
             0.0,
+            1.0,
             Some(0.0)
+        )));
+        // Missing artist + non-tight reupload must NOT short-circuit.
+        assert!(!is_tight_word_match(&sample_scored(
+            SyncPrecision::Syllable,
+            190.0,
+            100.0,
+            0.85,
+            0.0,
+            None
         )));
         assert!(!is_tight_word_match(&sample_scored(
             SyncPrecision::Line,
-            190.0,
-            90.0,
+            235.0,
+            160.0,
+            1.0,
             1.0,
             Some(0.5)
         )));
         assert!(!is_tight_word_match(&sample_scored(
             SyncPrecision::Word,
+            210.0,
             160.0,
-            80.0,
+            1.0,
             1.0,
             Some(8.0)
         )));
 
-        let mut wrong_inst = sample_scored(SyncPrecision::Plain, 70.0, 40.0, 0.8, Some(30.0));
+        let mut wrong_inst = sample_scored(SyncPrecision::Plain, 70.0, 40.0, 0.8, 1.0, Some(30.0));
         wrong_inst.lyrics.instrumental = true;
         assert!(!is_tight_word_match(&wrong_inst));
 
-        let mut tight_inst = sample_scored(SyncPrecision::Plain, 165.0, 80.0, 0.9, Some(1.0));
+        let mut tight_inst = sample_scored(SyncPrecision::Plain, 215.0, 155.0, 0.9, 1.0, Some(1.0));
         tight_inst.lyrics.instrumental = true;
         assert!(is_tight_word_match(&tight_inst));
     }
@@ -514,7 +564,8 @@ mod tests {
     fn transient_outages_are_never_negative_cached() {
         assert!(!should_persist_cache_entry(&None, true));
         assert!(should_persist_cache_entry(&None, false));
-        let found = Some(sample_scored(SyncPrecision::Line, 150.0, 80.0, 0.9, Some(0.5)).lyrics);
+        let found =
+            Some(sample_scored(SyncPrecision::Line, 220.0, 150.0, 0.9, 1.0, Some(0.5)).lyrics);
         assert!(should_persist_cache_entry(&found, true));
     }
 
