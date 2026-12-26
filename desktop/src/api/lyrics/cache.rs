@@ -26,9 +26,10 @@ use crate::paths::is_motly_lyrics_cache_file;
 const MAX_LYRICS_CACHE_FILES: usize = 128;
 const MAX_LYRICS_CACHE_BYTES: u64 = 4 * 1024 * 1024;
 const NEGATIVE_CACHE_TTL_SECS: u64 = 24 * 60 * 60;
-// Bumped to v2 to automatically invalidate legacy v1 cache files that could store
-// artist-only mismatched lyrics before strict title-identity gating was enforced.
-const CACHE_SCHEMA_VERSION: u8 = 2;
+// Bumped to v3 to automatically invalidate legacy v1/v2 cache files that could store
+// wrong single-word/generic matches (e.g. wrong artist at similar duration) or unstripped
+// NetEase metadata credit lines before tiered specificity gating and NetEase credit cleanup.
+const CACHE_SCHEMA_VERSION: u8 = 3;
 
 static LYRICS_CACHE_IO_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
@@ -614,42 +615,44 @@ mod tests {
             CacheLookup::Miss
         ));
 
-        // Legacy v1 cache files (created before strict title-identity gating) must miss so
-        // previously mismatched lyrics are refreshed automatically without manual clearing.
-        let v1_path = cache_file_path(&dir, 777, "Trăng Hoa Mây Mưa", "Bình Gold", 194.0);
-        let v1_json = serde_json::json!({
-            "v": 1,
-            "cached_at_secs": now_epoch_secs(),
-            "used_lyricsplus": false,
-            "lyrics": {
-                "track_id": 777,
-                "synced": [],
-                "plain": "Wrong cached song",
-                "instrumental": false,
-                "source": "LRCLib",
-                "precision": "plain"
-            }
-        });
-        let v1_bytes = serde_json::to_vec(&v1_json).unwrap();
-        assert!(
-            serde_json::from_slice::<LyricsCacheEnvelope>(&v1_bytes).is_ok(),
-            "v1 fixture must deserialize cleanly so the schema version check is exercised"
-        );
-        fs::write(&v1_path, &v1_bytes).expect("write v1");
-        assert!(matches!(
-            lookup_cached_lyrics(
-                &dir,
-                777,
-                "Trăng Hoa Mây Mưa",
-                "Bình Gold",
-                194.0,
-                false,
-                None,
-                false
-            ),
-            CacheLookup::Miss
-        ));
-        let _ = fs::remove_file(&v1_path);
+        // Legacy v1 & v2 cache files must miss so previously mismatched lyrics or unstripped
+        // NetEase credits are refreshed automatically without manual cache clearing.
+        let legacy_path = cache_file_path(&dir, 777, "Trăng Hoa Mây Mưa", "Bình Gold", 194.0);
+        for legacy_ver in [1u8, 2u8] {
+            let legacy_json = serde_json::json!({
+                "v": legacy_ver,
+                "cached_at_secs": now_epoch_secs(),
+                "used_lyricsplus": false,
+                "lyrics": {
+                    "track_id": 777,
+                    "synced": [],
+                    "plain": "Wrong cached song",
+                    "instrumental": false,
+                    "source": "LRCLib",
+                    "precision": "plain"
+                }
+            });
+            let legacy_bytes = serde_json::to_vec(&legacy_json).unwrap();
+            assert!(
+                serde_json::from_slice::<LyricsCacheEnvelope>(&legacy_bytes).is_ok(),
+                "v{legacy_ver} fixture must deserialize cleanly so the schema version check is exercised"
+            );
+            fs::write(&legacy_path, &legacy_bytes).expect("write legacy");
+            assert!(matches!(
+                lookup_cached_lyrics(
+                    &dir,
+                    777,
+                    "Trăng Hoa Mây Mưa",
+                    "Bình Gold",
+                    194.0,
+                    false,
+                    None,
+                    false
+                ),
+                CacheLookup::Miss
+            ));
+        }
+        let _ = fs::remove_file(&legacy_path);
 
         let (bytes, files) = lyrics_cache_stats(&dir);
         assert!(bytes > 0 && files == 2);

@@ -185,19 +185,8 @@ fn is_protected_x_collab(before_x: &str, after_x: &str) -> bool {
         "malcolm",
     ];
     const PROTECTED_TAILS: &[&str] = &[
-        "music",
-        "band",
-        "official",
-        "records",
-        "studio",
-        "studios",
-        "remix",
-        "remixes",
-        "edition",
-        "vol",
-        "live",
-        "radio",
-        "project",
+        "music", "band", "official", "records", "studio", "studios", "remix", "remixes", "edition",
+        "vol", "live", "radio", "project",
     ];
     let head = before_x.trim_end();
     let tail = after_x.trim_start();
@@ -402,6 +391,21 @@ pub fn parse_artist_segments<'a>(
     artist: &'a str,
     uploader_name: Option<&str>,
 ) -> Vec<ArtistSegment<'a>> {
+    parse_artist_segments_impl(artist, uploader_name, false)
+}
+
+/// Variant for lyrics artist matching that enables protected contextual collaboration
+/// separators (`" x "`, `" & "`, `" + "`) even when no separate uploader name is known,
+/// while preserving protected band/artist names (`"Above & Beyond"`, `"Malcolm X"`, `"AC/DC"`).
+pub(crate) fn parse_artist_segments_for_matching<'a>(artist: &'a str) -> Vec<ArtistSegment<'a>> {
+    parse_artist_segments_impl(artist, None, true)
+}
+
+fn parse_artist_segments_impl<'a>(
+    artist: &'a str,
+    uploader_name: Option<&str>,
+    force_contextual: bool,
+) -> Vec<ArtistSegment<'a>> {
     let trimmed = artist.trim();
     if trimmed.is_empty() {
         return Vec::new();
@@ -424,7 +428,7 @@ pub fn parse_artist_segments<'a>(
     let protect_uploader_span = uploader.filter(|up| uploader_could_split(up));
 
     let has_explicit_multi = has_explicit_multi_artist_separator(trimmed);
-    let allow_contextual = uploader_differs || has_explicit_multi;
+    let allow_contextual = force_contextual || uploader_differs || has_explicit_multi;
 
     let mut segments = Vec::with_capacity(4);
     let mut seg_start = 0usize;
@@ -727,7 +731,8 @@ pub fn pick_best_artist_match(query: &str, users: &[UserProfile]) -> Option<u64>
         return match second.filter(|s| s.tier == 2) {
             None => Some(top.id),
             Some(runner_up)
-                if top.followers >= 500 && top.followers >= runner_up.followers.saturating_mul(5) =>
+                if top.followers >= 500
+                    && top.followers >= runner_up.followers.saturating_mul(5) =>
             {
                 Some(top.id)
             }
@@ -963,8 +968,7 @@ mod tests {
 
     #[test]
     fn protects_uploader_band_name_with_internal_separators_inside_collaborations() {
-        let first =
-            parse_artist_segments("Earth, Wind & Fire, Guest", Some("Earth, Wind & Fire"));
+        let first = parse_artist_segments("Earth, Wind & Fire, Guest", Some("Earth, Wind & Fire"));
         assert_eq!(
             first
                 .iter()
@@ -973,8 +977,7 @@ mod tests {
             vec![("", "Earth, Wind & Fire", ""), (", ", "Guest", "")]
         );
 
-        let second =
-            parse_artist_segments("Guest, Earth, Wind & Fire", Some("Earth, Wind & Fire"));
+        let second = parse_artist_segments("Guest, Earth, Wind & Fire", Some("Earth, Wind & Fire"));
         assert_eq!(
             second
                 .iter()
@@ -1034,10 +1037,17 @@ mod tests {
 
         // Single-artist track still routes directly via `ById` with 0 extra requests.
         let solo = mk_track("Đen", Some(555), None);
-        assert_eq!(resolve_segment_target(&solo, "Đen", 1), Some(ArtistTarget::ById(555)));
+        assert_eq!(
+            resolve_segment_target(&solo, "Đen", 1),
+            Some(ArtistTarget::ById(555))
+        );
 
         // Diacritic-folded uploader match ("Son Tung M-TP" <-> "Sơn Tùng M-TP").
-        let vn_t = mk_track("Sơn Tùng M-TP, Snoop Dogg", Some(101), Some("Son Tung M-TP"));
+        let vn_t = mk_track(
+            "Sơn Tùng M-TP, Snoop Dogg",
+            Some(101),
+            Some("Son Tung M-TP"),
+        );
         assert_eq!(
             resolve_segment_target(&vn_t, "Sơn Tùng M-TP", 2),
             Some(ArtistTarget::ById(101))
@@ -1051,7 +1061,15 @@ mod tests {
     #[test]
     fn best_artist_match_prefers_unambiguous_verified_and_falls_back_on_ties() {
         let candidates = vec![
-            mk_user(10, "JustaTee Fan Club", None, "justateefan", false, 50_000, 12),
+            mk_user(
+                10,
+                "JustaTee Fan Club",
+                None,
+                "justateefan",
+                false,
+                50_000,
+                12,
+            ),
             mk_user(20, "JustaTee", None, "justatee-fake", false, 500, 2),
             mk_user(30, "JustaTee", None, "justatee", true, 120_000, 45),
         ];
@@ -1100,16 +1118,29 @@ mod tests {
             900_000,
             30,
         )];
-        assert_eq!(
-            pick_best_artist_match("Sơn Tùng M-TP", &vn_users),
-            Some(44)
-        );
+        assert_eq!(pick_best_artist_match("Sơn Tùng M-TP", &vn_users), Some(44));
 
         // Unrelated fan/repost accounts and empty zero-music squatter accounts must return None
         // so UI falls back cleanly to Search -> Artists.
         let unrelated = vec![
-            mk_user(91, "Chill Remix 2026", None, "chillremix", false, 99_000, 100),
-            mk_user(92, "JustaTee Lyrics", None, "justateelyrics", false, 20_000, 80),
+            mk_user(
+                91,
+                "Chill Remix 2026",
+                None,
+                "chillremix",
+                false,
+                99_000,
+                100,
+            ),
+            mk_user(
+                92,
+                "JustaTee Lyrics",
+                None,
+                "justateelyrics",
+                false,
+                20_000,
+                80,
+            ),
             mk_user(93, "JustaTee", None, "justatee-listener", false, 15, 0),
         ];
         assert_eq!(pick_best_artist_match("JustaTee", &unrelated), None);
