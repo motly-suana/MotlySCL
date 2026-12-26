@@ -321,6 +321,14 @@ impl MotlyApp {
                         {
                             incoming_profile.likes_count = existing_count;
                         }
+                        self.scan_text_script(&incoming_profile.username);
+                        self.scan_text_script(&incoming_profile.full_name);
+                        if let Some(ref desc) = incoming_profile.description {
+                            self.scan_text_script(desc);
+                        }
+                        if let Some(ref city) = incoming_profile.city {
+                            self.scan_text_script(city);
+                        }
                         self.active_profile = Some(incoming_profile);
                         if let Some(artist_links::ArtistTarget::ByName(q)) =
                             self.pending_profile_target.take()
@@ -573,7 +581,9 @@ impl MotlyApp {
                         self.likes_empty_append_pages = 0;
                     }
                     let prev_len = self.likes_tracks.len();
-                    self.scan_tracks_scripts(&tracks);
+                    if self.active_tab == NavTab::Likes {
+                        self.scan_tracks_scripts(&tracks);
+                    }
                     playback_actions::merge_confirmed_likes_page(
                         &mut self.likes_tracks,
                         tracks,
@@ -597,6 +607,12 @@ impl MotlyApp {
                         } else {
                             next_href
                         };
+                    if self.likes_next_href.is_none()
+                        || self.likes_tracks.capacity()
+                            > self.likes_tracks.len().saturating_mul(2).saturating_add(64)
+                    {
+                        self.likes_tracks.shrink_to_fit();
+                    }
                     self.stamp_confirmed_likes_across_lists();
                     self.likes_rev = self.likes_rev.wrapping_add(1);
                     self.likes_filtered_cache = None;
@@ -622,7 +638,12 @@ impl MotlyApp {
                         continue;
                     }
                     self.stamp_confirmed_likes(&mut synced);
-                    self.scan_tracks_scripts(&synced);
+                    if self.active_tab == NavTab::Discover
+                        || (self.active_tab == NavTab::Queue && self.queue_page_recent_tab)
+                        || (self.queue_drawer_open && self.queue_drawer_recent_tab)
+                    {
+                        self.scan_tracks_scripts(&synced);
+                    }
                     if merge_remote_history(&mut self.recent_history, synced) {
                         self.recent_history_rev = self.recent_history_rev.wrapping_add(1);
                         if !self.migration_failed_read_only {
@@ -646,10 +667,22 @@ impl MotlyApp {
                         continue;
                     }
                     self.playlists_busy = false;
-                    self.scan_playlists_scripts(&playlists);
-                    let mut merged = self.imported_playlists.clone();
-                    merged.extend(playlists);
-                    self.playlists = merged;
+                    if !self.miniplayer_mode {
+                        if self.active_tab == NavTab::Playlists {
+                            self.scan_playlists_scripts(&playlists);
+                        } else if !self.config.sidebar_collapsed {
+                            for pl in &playlists {
+                                self.scan_text_script(&pl.title);
+                            }
+                        }
+                    }
+                    self.playlists
+                        .retain(|p| self.imported_playlist_ids.contains(&p.id));
+                    self.playlists.extend(
+                        playlists
+                            .into_iter()
+                            .filter(|p| !self.imported_playlist_ids.contains(&p.id)),
+                    );
                     self.persist_library_cache();
                 }
                 AppEvent::PlaylistsFailed { auth_gen, error } => {
@@ -678,11 +711,23 @@ impl MotlyApp {
                         tracks.retain(|t| !removed_ids.contains(&t.id));
                     }
                     self.stamp_confirmed_likes(&mut tracks);
-                    self.scan_tracks_scripts(&tracks);
+                    let playlist_visible = (self.active_tab == NavTab::Playlists
+                        && self.selected_playlist_id == Some(playlist_id))
+                        || self
+                            .selected_discover_playlist
+                            .as_ref()
+                            .is_some_and(|p| p.id == playlist_id)
+                        || self
+                            .profile_selected_playlist
+                            .as_ref()
+                            .is_some_and(|p| p.id == playlist_id);
+                    if playlist_visible {
+                        self.scan_tracks_scripts(&tracks);
+                    }
                     let retain_in_library = super::should_cache_loaded_library_playlist(
                         self.active_tab,
                         self.selected_playlist_id,
-                        &self.imported_playlists,
+                        &self.imported_playlist_ids,
                         playlist_id,
                     );
                     if retain_in_library {
@@ -848,6 +893,16 @@ impl MotlyApp {
                     }
                     self.scan_tracks_scripts(&tracks);
                     self.scan_playlists_scripts(&playlists);
+                    for shelf in &system_shelves {
+                        self.scan_text_script(&shelf.title);
+                        if let Some(ref sub) = shelf.subtitle {
+                            self.scan_text_script(sub);
+                        }
+                        for item in &shelf.items {
+                            self.scan_text_script(&item.title);
+                            self.scan_text_script(&item.subtitle);
+                        }
+                    }
                     self.discover_tracks = tracks;
                     self.discover_playlists = playlists;
                     self.discover_system_shelves = system_shelves;
@@ -874,7 +929,7 @@ impl MotlyApp {
                     self.playlists_busy = false;
                     self.mfy_inflight_id = None;
                     self.stamp_confirmed_likes(&mut playlist.tracks);
-                    self.scan_tracks_scripts(&playlist.tracks);
+                    self.scan_playlists_scripts(std::slice::from_ref(&playlist));
                     if autoplay {
                         if !playlist.tracks.is_empty() {
                             let start = self.replace_queue(playlist.tracks, 0);
@@ -1014,7 +1069,7 @@ impl MotlyApp {
                 AppEvent::ImportCompleted {
                     auth_gen,
                     import_gen,
-                    playlist,
+                    mut playlist,
                 } => {
                     if auth_gen != self.auth_session_gen
                         || import_gen != self.import_gen
@@ -1030,7 +1085,11 @@ impl MotlyApp {
                     self.import_input.shrink_to_fit();
                     self.import_name.clear();
                     self.import_name.shrink_to_fit();
-                    self.scan_playlists_scripts(std::slice::from_ref(&playlist));
+                    if self.active_tab == NavTab::Playlists {
+                        self.scan_playlists_scripts(std::slice::from_ref(&playlist));
+                    } else {
+                        self.scan_text_script(&playlist.title);
+                    }
                     let msg = imported_playlist_toast(
                         self.config.language,
                         &playlist.title,
@@ -1043,18 +1102,25 @@ impl MotlyApp {
                         );
                         self.show_toast(ctx, ToastKind::Error, warn);
                     } else {
-                        self.imported_playlists.insert(0, playlist.clone());
-                        if let Err(e) =
-                            save_imported_playlists(&self.cfg_path, &self.imported_playlists)
-                        {
-                            self.imported_playlists.remove(0);
+                        let pid = crate::api::importer::ensure_unique_imported_playlist_id(
+                            playlist.id,
+                            &self.imported_playlist_ids,
+                            &self.playlists,
+                        );
+                        playlist.id = pid;
+                        self.playlists.insert(0, playlist);
+                        let newly_inserted = self.imported_playlist_ids.insert(pid);
+                        if let Err(e) = self.save_current_imported_playlists() {
+                            self.playlists.remove(0);
+                            if newly_inserted {
+                                self.imported_playlist_ids.remove(&pid);
+                            }
                             let warn = format!(
                                 "{} ({e})",
                                 tr(self.config.language).toast_import_save_failed
                             );
                             self.show_toast(ctx, ToastKind::Error, warn);
                         } else {
-                            self.playlists.insert(0, playlist);
                             self.show_toast(ctx, ToastKind::Success, msg);
                         }
                     }
@@ -1148,16 +1214,7 @@ impl MotlyApp {
                         );
                         self.media.set_playback(true, 0.0);
 
-                        if self.config.enable_cjk_fonts {
-                            let mask = detect_script_mask(&track.title)
-                                | detect_script_mask(&track.artist);
-                            ensure_script_fonts(
-                                &self.egui_ctx,
-                                &mut self.loaded_script_fonts,
-                                mask,
-                                self.config.language.prefers_chinese_font(),
-                            );
-                        }
+                        self.scan_tracks_scripts(std::slice::from_ref(&track));
 
                         self.reset_lyrics_state();
                         crate::ui::lyrics_view::clear_lyrics_cache(&self.egui_ctx);
@@ -1182,6 +1239,7 @@ impl MotlyApp {
                         }
                         ResolvedSoundCloudUrl::Playlist(mut pl) => {
                             self.stamp_confirmed_likes(&mut pl.tracks);
+                            self.scan_playlists_scripts(std::slice::from_ref(&pl));
                             let pid = pl.id;
                             let need_fetch = playlist_needs_full_fetch(&pl);
                             if self.config.enable_discover {
@@ -1306,6 +1364,9 @@ impl MotlyApp {
                 AppEvent::OutputDevicesLoaded { gen, devices } => {
                     if gen == self.output_devices_gen && self.active_tab == NavTab::Settings {
                         self.output_devices = devices;
+                        if !self.miniplayer_mode && self.settings_tab == SettingsTab::Audio {
+                            self.scan_output_devices_scripts();
+                        }
                     }
                 }
                 AppEvent::CacheStatsLoaded { gen, bytes, tracks } => {
@@ -1404,7 +1465,9 @@ impl MotlyApp {
             self.likes_busy = false;
             self.clear_feed_state();
             self.playlists_busy = false;
-            self.playlists = self.imported_playlists.clone();
+            self.playlists
+                .retain(|p| self.imported_playlist_ids.contains(&p.id));
+            self.playlists.shrink_to_fit();
             if self
                 .selected_playlist_id
                 .is_some_and(|id| !self.playlists.iter().any(|p| p.id == id))
@@ -1415,6 +1478,7 @@ impl MotlyApp {
                 clear_library_cache_at(&self.paths.library_cache_path, &self.paths.config_path);
             }
         }
+        self.scan_text_script(&user.username);
         self.user = Some(user);
         self.persist_library_cache();
         self.show_toast(ctx, ToastKind::Success, welcome);

@@ -93,18 +93,22 @@ struct CachedThumb {
     loaded_at: Instant,
 }
 
+#[derive(Clone, Copy, Default)]
+struct ArtworkColorMeta {
+    accent: Option<Color32>,
+    palette: Option<ArtworkPalette>,
+}
+
 /// Asynchronous cover-art loader backed by a strict 48-entry LRU texture cache
 /// (`96×96` in List mode ≈ 36 KB/img, `128×128` in Grid/Wave mode ≈ 64 KB/img, ≤ ~3 MiB
 /// max even on wide multi-shelf Discover / Grid views) with buffered viewport eviction
 /// (keeps ~1 row above/below scroll area, drops scrolled-away textures) plus at most 1
-/// active `320×320` hero texture (≈ 400 KB) and tiny `ArtworkPalette` structs (12 bytes/track)
-/// for the moving Liquid Glass backdrop.
+/// active `320×320` hero texture (≈ 400 KB) and a unified bounded color metadata LRU
+/// (`ArtworkColorMeta`: accent + 12-byte `ArtworkPalette`) for the moving Liquid Glass backdrop.
 pub struct ArtworkCache {
     textures: lru::LruCache<String, CachedThumb>,
-    /// Bounded LRU of extracted colors: an unbounded `HashMap` here grew
-    /// forever, including accents of long-gone hero artworks.
-    accents: lru::LruCache<String, Color32>,
-    palettes: lru::LruCache<String, ArtworkPalette>,
+    /// Unified bounded LRU of extracted accent colors & palettes (single URL key per entry).
+    color_meta: lru::LruCache<String, ArtworkColorMeta>,
     hero: Option<(String, TextureHandle)>,
     /// Single-slot `64×64` Linear-Light pre-blurred cover (`16 KB`) for the active track's
     /// unified Kawarp backdrop across Library & Now Playing (zero per-row LRU growth).
@@ -142,8 +146,7 @@ impl ArtworkCache {
         let (tx, rx) = crossbeam_channel::unbounded();
         Self {
             textures: lru::LruCache::new(NonZeroUsize::new(ARTWORK_LRU_CAPACITY).unwrap()),
-            accents: lru::LruCache::new(NonZeroUsize::new(MAX_PALETTE_CACHE).unwrap()),
-            palettes: lru::LruCache::new(NonZeroUsize::new(MAX_PALETTE_CACHE).unwrap()),
+            color_meta: lru::LruCache::new(NonZeroUsize::new(MAX_PALETTE_CACHE).unwrap()),
             hero: None,
             active_ambient: None,
             desired_ambient_compact: None,
@@ -300,8 +303,7 @@ impl ArtworkCache {
             }
             ArtworkMode::Off => {
                 self.release_gpu_textures();
-                self.accents.clear();
-                self.palettes.clear();
+                self.color_meta.clear();
                 self.failed.clear();
                 self.failed.shrink_to_fit();
             }
@@ -391,7 +393,16 @@ impl ArtworkCache {
                 };
                 if let Some((evicted_url, _)) = self.textures.push(item.url.clone(), entry) {
                     if evicted_url != item.url {
-                        self.accents.pop(&evicted_url);
+                        let drop_entry = if let Some(meta) = self.color_meta.peek_mut(&evicted_url)
+                        {
+                            meta.accent = None;
+                            meta.palette.is_none()
+                        } else {
+                            false
+                        };
+                        if drop_entry {
+                            self.color_meta.pop(&evicted_url);
+                        }
                     }
                 }
                 uploaded = uploaded.saturating_add(1);
@@ -437,11 +448,19 @@ impl ArtworkCache {
         accent: Option<Color32>,
         palette: Option<ArtworkPalette>,
     ) {
-        if let Some(acc) = accent {
-            self.accents.put(url.to_string(), acc);
+        if accent.is_none() && palette.is_none() {
+            return;
         }
-        if let Some(pal) = palette {
-            self.palettes.put(url.to_string(), pal);
+        if let Some(existing) = self.color_meta.get_mut(url) {
+            if accent.is_some() {
+                existing.accent = accent;
+            }
+            if palette.is_some() {
+                existing.palette = palette;
+            }
+        } else {
+            self.color_meta
+                .put(url.to_string(), ArtworkColorMeta { accent, palette });
         }
     }
 
@@ -583,24 +602,38 @@ impl ArtworkCache {
     pub fn accent_for(&mut self, raw_url: Option<&str>) -> Option<Color32> {
         let raw = raw_url?;
         if let Some(compact) = compact_artwork_url(Some(raw)) {
-            if let Some(c) = self.accents.get(compact.as_ref()) {
-                return Some(*c);
+            if let Some(c) = self
+                .color_meta
+                .peek(compact.as_ref())
+                .and_then(|m| m.accent)
+            {
+                self.color_meta.promote(compact.as_ref());
+                return Some(c);
             }
         }
         let hero = hero_artwork_url(raw);
-        self.accents.get(&hero).copied()
+        let accent = self.color_meta.peek(&hero).and_then(|m| m.accent)?;
+        self.color_meta.promote(&hero);
+        Some(accent)
     }
 
     /// Returns the 3-color k-means palette for the moving cover-color backdrop if decoded.
     pub fn palette_for(&mut self, raw_url: Option<&str>) -> Option<ArtworkPalette> {
         let raw = raw_url?;
         if let Some(compact) = compact_artwork_url(Some(raw)) {
-            if let Some(p) = self.palettes.get(compact.as_ref()) {
-                return Some(*p);
+            if let Some(p) = self
+                .color_meta
+                .peek(compact.as_ref())
+                .and_then(|m| m.palette)
+            {
+                self.color_meta.promote(compact.as_ref());
+                return Some(p);
             }
         }
         let hero = hero_artwork_url(raw);
-        self.palettes.get(&hero).copied()
+        let palette = self.color_meta.peek(&hero).and_then(|m| m.palette)?;
+        self.color_meta.promote(&hero);
+        Some(palette)
     }
 
     /// Returns the single-slot `64×64` Linear-Light pre-blurred cover (`16 KB`) for the
@@ -857,8 +890,13 @@ impl ArtworkCache {
                     loaded_at: Instant::now() - Duration::from_secs(1),
                 },
             );
-            self.accents.put(compact.clone(), accent);
-            self.palettes.put(compact, palette);
+            self.color_meta.put(
+                compact,
+                ArtworkColorMeta {
+                    accent: Some(accent),
+                    palette: Some(palette),
+                },
+            );
         }
         if let Some(hero) = hero_img {
             let hero_url = hero_artwork_url(raw_url);
@@ -866,8 +904,13 @@ impl ArtworkCache {
             let handle = ctx.load_texture(format!("hero:{hero_url}"), hero, TextureOptions::LINEAR);
             self.hero = Some((hero_url.clone(), handle));
             self.active_ambient = Some((hero_url.clone(), amb));
-            self.accents.put(hero_url.clone(), accent);
-            self.palettes.put(hero_url, palette);
+            self.color_meta.put(
+                hero_url,
+                ArtworkColorMeta {
+                    accent: Some(accent),
+                    palette: Some(palette),
+                },
+            );
         }
     }
 }
@@ -1444,5 +1487,50 @@ mod tests {
         assert!(cache.textures.contains(&visible_key));
         assert!(cache.textures.contains(&active_key));
         assert!(!cache.has_stale_offscreen_thumbs(Some(active_raw)));
+    }
+
+    #[test]
+    fn color_meta_preserves_palette_on_accent_clear_and_skips_miss_promotion() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let hidden = Arc::new(AtomicBool::new(false));
+        let mut cache = ArtworkCache::new(rt.handle().clone(), reqwest::Client::new(), hidden);
+
+        let raw_a = "https://i1.sndcdn.com/artworks-meta-a-large.jpg";
+        let raw_b = "https://i1.sndcdn.com/artworks-meta-b-large.jpg";
+        let key_a = compact_artwork_url(Some(raw_a)).unwrap().into_owned();
+        let key_b = compact_artwork_url(Some(raw_b)).unwrap().into_owned();
+        let accent_a = Color32::from_rgb(255, 85, 0);
+        let accent_b = Color32::from_rgb(48, 130, 246);
+        let pal_a = ArtworkPalette {
+            dominant: accent_a,
+            secondary: Color32::from_rgb(200, 60, 20),
+            tertiary: Color32::from_rgb(120, 40, 10),
+            is_neutral: false,
+        };
+
+        cache.record_color_meta(&key_a, Some(accent_a), Some(pal_a));
+        cache.record_color_meta(&key_b, Some(accent_b), None);
+
+        // Simulate thumb eviction of key_a: accent is cleared while palette survives.
+        if let Some(meta) = cache.color_meta.peek_mut(&key_a) {
+            meta.accent = None;
+        }
+        assert_eq!(cache.palette_for(Some(raw_a)), Some(pal_a));
+        // Now key_a is MRU and key_b is LRU; move key_b back to MRU first.
+        assert_eq!(cache.accent_for(Some(raw_b)), Some(accent_b));
+        assert_eq!(
+            cache.color_meta.peek_lru().map(|(k, _)| k.as_str()),
+            Some(key_a.as_str())
+        );
+
+        // Missing accent on key_a must NOT promote key_a ahead of key_b.
+        assert_eq!(cache.accent_for(Some(raw_a)), None);
+        assert_eq!(
+            cache.color_meta.peek_lru().map(|(k, _)| k.as_str()),
+            Some(key_a.as_str())
+        );
     }
 }

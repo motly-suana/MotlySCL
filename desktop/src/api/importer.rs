@@ -10,6 +10,7 @@
 //! - HTTP responses are size-capped (`2 MiB`) before UTF-8 decoding or JSON/HTML parsing.
 //! - Persisted `imported_playlists.json` uses atomic private writes (`0o600` on Unix).
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
@@ -28,6 +29,43 @@ use crate::models::{Playlist, Track};
 const MAX_IMPORT_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_IMPORT_TRACKS: usize = 60;
 const MAX_IMPORT_REDIRECTS: usize = 5;
+/// Disjoint synthetic ID namespace floor for newly imported playlists (far above
+/// SoundCloud's real playlist IDs while remaining exact in 53-bit JSON integers).
+pub const IMPORTED_PLAYLIST_ID_FLOOR: u64 = 9_000_000_000_000_000;
+/// Lower bound accepted for legacy timestamp-millisecond imported playlist IDs.
+pub const IMPORTED_PLAYLIST_ID_MIN: u64 = 1_000_000_000_000;
+
+/// Allocates a monotonic synthetic playlist ID in the disjoint imported-playlist namespace.
+pub fn next_imported_playlist_id() -> u64 {
+    let base_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let seq = NEXT_IMPORT_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    IMPORTED_PLAYLIST_ID_FLOOR
+        .saturating_add(base_ms)
+        .saturating_add(seq)
+}
+
+/// Ensures an imported playlist has a unique synthetic ID outside SoundCloud's ID range.
+pub fn ensure_unique_imported_playlist_id(
+    candidate_id: u64,
+    existing_imported_ids: &HashSet<u64>,
+    existing_playlists: &[Playlist],
+) -> u64 {
+    let mut id = if candidate_id >= IMPORTED_PLAYLIST_ID_MIN {
+        candidate_id
+    } else {
+        next_imported_playlist_id()
+    };
+    while existing_imported_ids.contains(&id) || existing_playlists.iter().any(|p| p.id == id) {
+        id = id
+            .checked_add(1)
+            .filter(|&next| next >= IMPORTED_PLAYLIST_ID_MIN)
+            .unwrap_or(IMPORTED_PLAYLIST_ID_FLOOR);
+    }
+    id
+}
 const IMPORT_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 
 static NEXT_IMPORT_ID_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -69,7 +107,16 @@ pub fn load_imported_playlists(cfg_path: &Path) -> Result<Vec<Playlist>, String>
         .map_err(|e| format!("Failed to parse imported playlists JSON: {e}"))
 }
 
+#[cfg(test)]
 pub fn save_imported_playlists(cfg_path: &Path, playlists: &[Playlist]) -> Result<(), String> {
+    let refs: Vec<&Playlist> = playlists.iter().collect();
+    save_imported_playlists_refs(cfg_path, &refs)
+}
+
+pub fn save_imported_playlists_refs(
+    cfg_path: &Path,
+    playlists: &[&Playlist],
+) -> Result<(), String> {
     let path = imported_playlists_path(cfg_path);
     let json = serde_json::to_vec_pretty(playlists)
         .map_err(|e| format!("Failed to serialize imported playlists: {e}"))?;
@@ -647,12 +694,7 @@ pub async fn match_seeds_on_soundcloud(
         }
     }
 
-    let base_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(999_000_000);
-    let seq = NEXT_IMPORT_ID_SEQ.fetch_add(1, Ordering::Relaxed);
-    let id = base_ms.saturating_add(seq);
+    let id = next_imported_playlist_id();
     let artwork_url = matched.first().and_then(|t| t.artwork_url.clone());
     Playlist {
         id,
@@ -801,5 +843,40 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_unique_imported_playlist_id_stays_in_disjoint_synthetic_namespace() {
+        let mut imported = HashSet::new();
+        let existing = vec![Playlist {
+            id: 42,
+            title: "SC Real".to_string(),
+            creator: "Artist".to_string(),
+            creator_id: None,
+            is_album: false,
+            track_count: 0,
+            artwork_url: None,
+            tracks: Vec::new(),
+        }];
+
+        // Zero or SoundCloud-range IDs are re-homed into the >= IMPORTED_PLAYLIST_ID_FLOOR space.
+        let id_from_zero = ensure_unique_imported_playlist_id(0, &imported, &existing);
+        assert!(id_from_zero >= IMPORTED_PLAYLIST_ID_FLOOR);
+        imported.insert(id_from_zero);
+        let id_from_low = ensure_unique_imported_playlist_id(42, &imported, &existing);
+        assert!(id_from_low >= IMPORTED_PLAYLIST_ID_FLOOR);
+        assert_ne!(id_from_zero, id_from_low);
+
+        // Colliding synthetic IDs step forward inside the synthetic namespace (never wrapping to 0/1).
+        imported.insert(IMPORTED_PLAYLIST_ID_FLOOR);
+        imported.insert(u64::MAX);
+        assert_eq!(
+            ensure_unique_imported_playlist_id(IMPORTED_PLAYLIST_ID_FLOOR, &imported, &existing),
+            IMPORTED_PLAYLIST_ID_FLOOR + 1
+        );
+        assert_eq!(
+            ensure_unique_imported_playlist_id(u64::MAX, &imported, &existing),
+            IMPORTED_PLAYLIST_ID_FLOOR + 1
+        );
     }
 }

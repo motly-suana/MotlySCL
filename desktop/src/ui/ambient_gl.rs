@@ -18,13 +18,15 @@
 //! - **macOS OpenGL 3.2 Core & GLES 3.0 safe**: zero `layout(location = ...)` qualifiers, zero
 //!   `pow(...)` calls, dedicated empty VAO owning the static IBO, full GL state restoration via
 //!   `glass_gl::restore_egui_callback_state`.
-//! - **Zero Tray RAM / 0 GL leaks**: `release_gpu_resources()`, `release_unused_gpu_resources()`,
-//!   and `destroy_all()` delete `ibo`, `vao`, `curr_tex`, `prev_tex`, and `program` cleanly.
+//! - **Zero Tray RAM / 0 GL leaks**: `release_gpu_resources()` and `poll_unused_gpu()`
+//!   delete `ibo`, `vao`, `curr_tex`, `prev_tex`, and `program` cleanly (caller runs one
+//!   consolidated `gl.finish()`).
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use egui::{PaintCallback, PaintCallbackInfo, Painter, Rect, Shape};
 use glow::HasContext as _;
@@ -53,51 +55,50 @@ pub fn begin_frame() -> u64 {
     CURRENT_FRAME_ID.fetch_add(1, Ordering::AcqRel) + 1
 }
 
-pub(crate) const fn should_release_unused_gpu(
-    has_gpu: bool,
-    current_frame: u64,
-    last_drawn_frame: u64,
-    idle_frames: u64,
-) -> bool {
-    has_gpu && current_frame.saturating_sub(last_drawn_frame) >= idle_frames
-}
-
 /// Returns `true` when the GPU supports OpenGL 3.2+ / GLES 3.0+ for the 1-pass Kawarp shader.
 pub fn is_supported() -> bool {
     AMBIENT_GPU_OK.load(Ordering::Acquire) && crate::ui::glass_gl::gpu_supported()
 }
 
-/// Releases ambient OpenGL resources (program, VAO, static IBO, `64×64` textures) after
-/// `idle_frames` consecutive painted frames without drawing an ambient backdrop.
-pub fn release_unused_gpu_resources(
+/// Returns `true` when ambient backdrop OpenGL resources are currently allocated on the GPU.
+pub fn has_gpu_resources() -> bool {
+    engine()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .gpu
+        .is_some()
+}
+
+/// Evaluates idle ambient OpenGL reclamation against wall-clock `idle_delay`, releasing
+/// GPU resources when due and returning `(released, next_pending_deadline)`.
+pub fn poll_unused_gpu(
     gl: &glow::Context,
     current_frame: u64,
-    idle_frames: u64,
-) -> bool {
+    now: Instant,
+    idle_delay: Duration,
+) -> (bool, Option<Instant>) {
     let mut guard = engine().lock().unwrap_or_else(|e| e.into_inner());
-    if should_release_unused_gpu(
-        guard.gpu.is_some(),
+    let has_gpu = guard.gpu.is_some();
+    let last_drawn = guard.last_drawn_frame;
+    match crate::ui::glass_gl::evaluate_unused_gpu(
+        has_gpu,
         current_frame,
-        guard.last_drawn_frame,
-        idle_frames,
+        last_drawn,
+        &mut guard.unused_since,
+        now,
+        idle_delay,
     ) {
-        guard.release_all_gpu(gl, false)
-    } else {
-        false
+        crate::ui::glass_gl::UnusedGpuAction::None => (false, None),
+        crate::ui::glass_gl::UnusedGpuAction::Pending(due) => (false, Some(due)),
+        crate::ui::glass_gl::UnusedGpuAction::ReleaseNow => (guard.release_all_gpu(gl), None),
     }
 }
 
 /// Releases all OpenGL resources owned by the ambient backdrop without calling `gl.finish()`
-/// (the caller runs one consolidated `gl.finish()` on Tray/Minimize sleep).
+/// (the caller runs one consolidated `gl.finish()` on Tray/Minimize/occluded/shutdown).
 pub fn release_gpu_resources(gl: &glow::Context) -> bool {
     let mut guard = engine().lock().unwrap_or_else(|e| e.into_inner());
-    guard.release_all_gpu(gl, false)
-}
-
-/// Destroys all OpenGL resources owned by the ambient backdrop on application shutdown.
-pub fn destroy_all(gl: &glow::Context) {
-    let mut guard = engine().lock().unwrap_or_else(|e| e.into_inner());
-    let _ = guard.release_all_gpu(gl, true);
+    guard.release_all_gpu(gl)
 }
 
 /// Drops cached Rust-side GL object handles without issuing OpenGL delete calls.
@@ -107,6 +108,7 @@ pub fn forget_gpu_resources() {
     let mut guard = engine().lock().unwrap_or_else(|e| e.into_inner());
     guard.gpu = None;
     guard.last_drawn_frame = 0;
+    guard.unused_since = None;
     guard.has_uploaded = false;
     guard.source_key = 0;
     guard.crossfade_start = -1.0;
@@ -280,6 +282,7 @@ struct AmbientProgram {
 struct AmbientEngine {
     gpu: Option<AmbientProgram>,
     last_drawn_frame: u64,
+    unused_since: Option<Instant>,
     source_key: u64,
     has_uploaded: bool,
     crossfade_start: f64,
@@ -296,6 +299,7 @@ impl Default for AmbientEngine {
         Self {
             gpu: None,
             last_drawn_frame: 0,
+            unused_since: None,
             source_key: 0,
             has_uploaded: false,
             crossfade_start: -1.0,
@@ -411,11 +415,12 @@ impl AmbientEngine {
         }
     }
 
-    fn release_all_gpu(&mut self, gl: &glow::Context, finish: bool) -> bool {
+    fn release_all_gpu(&mut self, gl: &glow::Context) -> bool {
         let Some(gpu) = self.gpu.take() else {
             return false;
         };
         self.last_drawn_frame = 0;
+        self.unused_since = None;
         self.has_uploaded = false;
         self.source_key = 0;
         self.crossfade_start = -1.0;
@@ -426,9 +431,6 @@ impl AmbientEngine {
             gl.delete_vertex_array(gpu.vao);
             gl.delete_program(gpu.program);
             crate::ui::glass_gl::restore_egui_callback_state(gl, None);
-            if finish {
-                gl.finish();
-            }
         }
         true
     }
@@ -648,6 +650,7 @@ fn render_ambient_callback(
         crate::ui::glass_gl::restore_egui_callback_state(gl, target_fbo);
     }
     guard.last_drawn_frame = CURRENT_FRAME_ID.load(Ordering::Acquire);
+    guard.unused_since = None;
 }
 
 // 1-pass Vertex-Grid Kawarp vertex shader (64x64 grid, 4,225 vertices, 0 VBO, 0 pow()).
@@ -828,11 +831,33 @@ mod tests {
     }
 
     #[test]
-    fn ambient_unused_gpu_release_triggers_after_idle_hysteresis() {
-        assert!(!should_release_unused_gpu(false, 20, 1, 8));
-        assert!(!should_release_unused_gpu(true, 10, 10, 8));
-        assert!(!should_release_unused_gpu(true, 17, 10, 8));
-        assert!(should_release_unused_gpu(true, 18, 10, 8));
+    fn ambient_unused_gpu_release_uses_wall_clock_deadline() {
+        let t0 = Instant::now();
+        let delay = Duration::from_secs(8);
+        let mut unused_since = None;
+        assert_eq!(
+            crate::ui::glass_gl::evaluate_unused_gpu(false, 20, 1, &mut unused_since, t0, delay),
+            crate::ui::glass_gl::UnusedGpuAction::None
+        );
+        assert_eq!(
+            crate::ui::glass_gl::evaluate_unused_gpu(true, 10, 10, &mut unused_since, t0, delay),
+            crate::ui::glass_gl::UnusedGpuAction::None
+        );
+        assert_eq!(
+            crate::ui::glass_gl::evaluate_unused_gpu(true, 11, 10, &mut unused_since, t0, delay),
+            crate::ui::glass_gl::UnusedGpuAction::Pending(t0 + delay)
+        );
+        assert_eq!(
+            crate::ui::glass_gl::evaluate_unused_gpu(
+                true,
+                11,
+                10,
+                &mut unused_since,
+                t0 + delay,
+                delay,
+            ),
+            crate::ui::glass_gl::UnusedGpuAction::ReleaseNow
+        );
     }
 
     #[test]
@@ -840,6 +865,7 @@ mod tests {
         {
             let mut guard = engine().lock().unwrap_or_else(|e| e.into_inner());
             guard.last_drawn_frame = 42;
+            guard.unused_since = Some(Instant::now());
             guard.has_uploaded = true;
             guard.source_key = 12345;
             guard.crossfade_start = 5.0;
@@ -848,6 +874,7 @@ mod tests {
         let guard = engine().lock().unwrap_or_else(|e| e.into_inner());
         assert!(guard.gpu.is_none());
         assert_eq!(guard.last_drawn_frame, 0);
+        assert!(guard.unused_since.is_none());
         assert!(!guard.has_uploaded);
         assert_eq!(guard.source_key, 0);
         assert!(guard.crossfade_start < 0.0);

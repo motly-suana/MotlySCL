@@ -1,4 +1,5 @@
 1 ICON "icon.ico"
+1 24 "motlyscl.manifest"
 101 ICON "taskbar_prev.ico"
 102 ICON "taskbar_play.ico"
 103 ICON "taskbar_pause.ico"

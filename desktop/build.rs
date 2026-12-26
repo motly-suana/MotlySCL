@@ -7,6 +7,7 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=assets/app.rc");
+    println!("cargo:rerun-if-changed=assets/motlyscl.manifest");
     println!("cargo:rerun-if-changed=assets/icon.ico");
     println!("cargo:rerun-if-changed=assets/icon.png");
     println!("cargo:rerun-if-changed=assets/taskbar_prev.ico");
@@ -39,6 +40,9 @@ fn main() {
         match status {
             Ok(s) if s.success() => {
                 println!("cargo:rustc-link-arg-bin=motly-scl={}", res_path.display());
+                // Disable linker-generated default manifest so `1 24 "motlyscl.manifest"`
+                // embedded via app.rc is the sole RT_MANIFEST resource (avoids CVT1100 conflict).
+                println!("cargo:rustc-link-arg-bin=motly-scl=/MANIFEST:NO");
                 // Restrict statically imported DLL resolution to System32 (LOAD_LIBRARY_SEARCH_SYSTEM32).
                 println!("cargo:rustc-link-arg-bin=motly-scl=/DEPENDENTLOADFLAG:0x800");
             }

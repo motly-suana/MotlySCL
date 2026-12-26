@@ -290,7 +290,9 @@ impl MotlyApp {
         self.url_resolve_gen = self.url_resolve_gen.wrapping_add(1);
         self.profile_view_open = false;
         self.clear_profile_state();
-        self.playlists = self.imported_playlists.clone();
+        self.playlists
+            .retain(|p| self.imported_playlist_ids.contains(&p.id));
+        self.playlists.shrink_to_fit();
         if self
             .selected_playlist_id
             .is_some_and(|id| !self.playlists.iter().any(|p| p.id == id))

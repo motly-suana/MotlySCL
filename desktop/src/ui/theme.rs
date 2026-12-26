@@ -241,7 +241,15 @@ pub const SCRIPT_KR: u8 = 1 << 1;
 pub const SCRIPT_CN: u8 = 1 << 2;
 pub const SCRIPT_SYM: u8 = 1 << 3;
 pub const SCRIPT_INTL: u8 = 1 << 4;
-pub const ALL_SCRIPT_MASKS: u8 = SCRIPT_JP | SCRIPT_KR | SCRIPT_CN | SCRIPT_SYM | SCRIPT_INTL;
+pub const SCRIPT_ARABIC: u8 = 1 << 5;
+pub const SCRIPT_CJK_PUNCT: u8 = 1 << 6;
+pub const ALL_SCRIPT_MASKS: u8 = SCRIPT_JP
+    | SCRIPT_KR
+    | SCRIPT_CN
+    | SCRIPT_SYM
+    | SCRIPT_INTL
+    | SCRIPT_ARABIC
+    | SCRIPT_CJK_PUNCT;
 
 pub fn semibold(size: f32) -> FontId {
     let fam = SEMIBOLD_FAMILY.get_or_init(|| FontFamily::Name(Arc::from("semibold")));
@@ -267,12 +275,29 @@ pub fn detect_script_mask(text: &str) -> u8 {
             | '\u{0370}'..='\u{03FF}' // Greek
             | '\u{0400}'..='\u{04FF}' // Cyrillic
             | '\u{1E00}'..='\u{1EFF}' // Latin Extended Additional (Vietnamese)
-            | '\u{2000}'..='\u{206F}' => {} // General Punctuation (—, –, …)
-            '\u{3040}'..='\u{30FF}' | '\u{31F0}'..='\u{31FF}' => mask |= SCRIPT_JP,
+            | '\u{2000}'..='\u{206F}' // General Punctuation (—, –, …)
+            | '\u{FEFF}' => {} // Zero Width No-Break Space / UTF-8 BOM (non-printing)
+            '\u{0600}'..='\u{06FF}'
+            | '\u{0750}'..='\u{077F}'
+            | '\u{0870}'..='\u{08FF}' // Arabic Extended-B (0870..=089F) + Extended-A (08A0..=08FF)
+            | '\u{FB50}'..='\u{FDFF}'
+            | '\u{FE70}'..='\u{FEFC}' => mask |= SCRIPT_ARABIC,
+            '\u{3040}'..='\u{30FF}'
+            | '\u{31F0}'..='\u{31FF}'
+            | '\u{FF61}'..='\u{FF9F}' => mask |= SCRIPT_JP,
             '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}' | '\u{AC00}'..='\u{D7AF}' => {
                 mask |= SCRIPT_KR;
             }
-            '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' => {
+            '\u{3000}'..='\u{303F}' // CJK Symbols & Punctuation (「」『』【】、。)
+            | '\u{FF01}'..='\u{FF60}' => {
+                // Fullwidth ASCII forms: shared across JP, KR, and CN system fonts.
+                mask |= SCRIPT_CJK_PUNCT;
+            }
+            '\u{3100}'..='\u{312F}' // Bopomofo
+            | '\u{31A0}'..='\u{31BF}' // Bopomofo Extended
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{F900}'..='\u{FAFF}' => {
                 mask |= SCRIPT_CN;
             }
             '\u{2600}'..='\u{27BF}' | '\u{1F000}'..='\u{1FAFF}' => mask |= SCRIPT_SYM,
@@ -789,6 +814,29 @@ fn apply_system_fonts(
     true
 }
 
+/// Returns `true` when loading the secondary CJK font pack would duplicate coverage
+/// already provided by the primary CJK pack (JP fonts include Kanji; SC fonts include Kana).
+fn should_skip_redundant_cjk_pack(
+    prefer_cn: bool,
+    bit: u8,
+    loaded_jp_cjk: bool,
+    loaded_cn_cjk: bool,
+) -> bool {
+    (!prefer_cn && bit == SCRIPT_CN && loaded_jp_cjk)
+        || (prefer_cn && bit == SCRIPT_JP && loaded_cn_cjk)
+}
+
+/// Returns `true` when shared CJK punctuation / fullwidth forms were requested and no
+/// East Asian system font (JP, KR, or CN) has been loaded yet to supply them.
+fn should_load_cjk_punct_fallback(
+    script_mask: u8,
+    loaded_jp_cjk: bool,
+    loaded_kr_cjk: bool,
+    loaded_cn_cjk: bool,
+) -> bool {
+    (script_mask & SCRIPT_CJK_PUNCT) != 0 && !(loaded_jp_cjk || loaded_kr_cjk || loaded_cn_cjk)
+}
+
 fn build_font_definitions(
     script_mask: u8,
     include_ui_symbols: bool,
@@ -908,8 +956,13 @@ fn build_font_definitions(
         const INTL_PATHS: &[&str] = &[
             r"C:\Windows\Fonts\tahoma.ttf",
             r"C:\Windows\Fonts\arial.ttf",
+            "/usr/share/fonts/noto/NotoSans-Regular.ttf",
             "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+            "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
             "/System/Library/Fonts/Supplemental/Arial.ttf",
         ];
 
@@ -936,22 +989,60 @@ fn build_font_definitions(
 
         let mut fallbacks: Vec<String> = Vec::new();
         let mut loaded_jp_cjk = false;
+        let mut loaded_kr_cjk = false;
+        let mut loaded_cn_cjk = false;
         for (bit, key, paths) in fallback_specs {
             if (script_mask & bit) == 0 {
                 continue;
             }
             // Japanese system fonts (YuGothR.ttc, NotoSansCJK, Hiragino) already include
-            // CJK Unified Ideographs (Kanji). Skip loading a second 20-45 MB Chinese TTC
-            // when a Japanese track triggers both SCRIPT_JP and SCRIPT_CN (unless UI is zh-CN).
-            if !prefer_cn && bit == SCRIPT_CN && loaded_jp_cjk {
+            // CJK Unified Ideographs (Kanji), and Simplified Chinese system fonts
+            // (msyh.ttc, PingFang.ttc, NotoSansCJK) include Hiragana/Katakana. Skip loading
+            // a second 20–45 MB CJK TTC in either direction.
+            if should_skip_redundant_cjk_pack(prefer_cn, bit, loaded_jp_cjk, loaded_cn_cjk) {
                 continue;
             }
             if let Some(fb_key) = insert_deduped_font(&mut defs, &mut seen_paths, key, paths) {
                 if bit == SCRIPT_JP {
                     loaded_jp_cjk = true;
+                } else if bit == SCRIPT_KR {
+                    loaded_kr_cjk = true;
+                } else if bit == SCRIPT_CN {
+                    loaded_cn_cjk = true;
                 }
                 if !fallbacks.contains(&fb_key) {
                     fallbacks.push(fb_key);
+                }
+            }
+        }
+        // CJK Symbols & Punctuation (「」『』【】、。) and Fullwidth ASCII forms are covered by
+        // every East Asian system font (JP, KR, and CN). Only load a single CJK fallback when
+        // punctuation appears on its own without any already-loaded CJK pack.
+        if should_load_cjk_punct_fallback(
+            script_mask,
+            loaded_jp_cjk,
+            loaded_kr_cjk,
+            loaded_cn_cjk,
+        ) {
+            let punct_candidates: [(&str, &[&str]); 3] = if prefer_cn {
+                [
+                    ("fb_cn", CN_PATHS),
+                    ("fb_jp", JP_PATHS),
+                    ("fb_kr", KR_PATHS),
+                ]
+            } else {
+                [
+                    ("fb_jp", JP_PATHS),
+                    ("fb_cn", CN_PATHS),
+                    ("fb_kr", KR_PATHS),
+                ]
+            };
+            for (key, paths) in punct_candidates {
+                if let Some(fb_key) = insert_deduped_font(&mut defs, &mut seen_paths, key, paths) {
+                    if !fallbacks.contains(&fb_key) {
+                        fallbacks.push(fb_key);
+                    }
+                    break;
                 }
             }
         }
@@ -1019,22 +1110,24 @@ fn build_font_definitions(
         );
     }
 
-    // Keep the platform UI fonts first for line metrics and Latin text.
-    // The embedded fallback supplies Arabic presentation forms on every OS.
-    const ARABIC_FONT: &str = "fb_arabic";
-    defs.font_data.insert(
-        ARABIC_FONT.to_string(),
-        FontData::from_static(include_bytes!(
-            "../../assets/fonts/NotoSansArabic-Regular.ttf"
-        ))
-        .into(),
-    );
-    for chain in defs.families.values_mut() {
-        let index = chain
-            .iter()
-            .position(|name| name.starts_with("fb_"))
-            .unwrap_or(chain.len());
-        chain.insert(index, ARABIC_FONT.to_string());
+    // Lazily attach the embedded Arabic presentation-forms fallback only when Arabic
+    // text is detected so Latin/sleep sessions pay 0 B of parsed Arabic font tables.
+    if (script_mask & SCRIPT_ARABIC) != 0 {
+        const ARABIC_FONT: &str = "fb_arabic";
+        defs.font_data.insert(
+            ARABIC_FONT.to_string(),
+            FontData::from_static(include_bytes!(
+                "../../assets/fonts/NotoSansArabic-Regular.ttf"
+            ))
+            .into(),
+        );
+        for chain in defs.families.values_mut() {
+            let index = chain
+                .iter()
+                .position(|name| name.starts_with("fb_"))
+                .unwrap_or(chain.len());
+            chain.insert(index, ARABIC_FONT.to_string());
+        }
     }
 
     defs
@@ -1232,20 +1325,104 @@ mod tests {
             detect_script_mask("Night Drive 🌙✨") & SCRIPT_SYM,
             SCRIPT_SYM
         );
+        assert_eq!(detect_script_mask("بَت سلام"), SCRIPT_ARABIC);
+        assert_eq!(detect_script_mask("Arabic \u{0886}"), SCRIPT_ARABIC);
+        assert_eq!(detect_script_mask("\u{FEFF}"), 0);
+        assert_eq!(detect_script_mask("ㄅㄆㄇ"), SCRIPT_CN);
+        assert_eq!(detect_script_mask("【Demo】「Test」"), SCRIPT_CJK_PUNCT);
+        assert_eq!(
+            detect_script_mask("BTS (방탄소년단) 「Dynamite」"),
+            SCRIPT_KR | SCRIPT_CJK_PUNCT
+        );
+        assert_eq!(detect_script_mask("ｱｲｳ"), SCRIPT_JP);
     }
 
     #[test]
-    fn base_font_set_can_draw_shaped_arabic_in_each_ui_weight() {
+    fn should_skip_redundant_cjk_pack_covers_both_directions() {
+        assert!(should_skip_redundant_cjk_pack(
+            false, SCRIPT_CN, true, false
+        ));
+        assert!(!should_skip_redundant_cjk_pack(
+            false, SCRIPT_CN, false, false
+        ));
+        assert!(!should_skip_redundant_cjk_pack(
+            false, SCRIPT_JP, true, false
+        ));
+        assert!(should_skip_redundant_cjk_pack(true, SCRIPT_JP, false, true));
+        assert!(!should_skip_redundant_cjk_pack(
+            true, SCRIPT_JP, false, false
+        ));
+        assert!(!should_skip_redundant_cjk_pack(
+            true, SCRIPT_CN, false, true
+        ));
+        assert!(!should_skip_redundant_cjk_pack(true, SCRIPT_KR, true, true));
+
+        assert!(!should_load_cjk_punct_fallback(0, false, false, false));
+        assert!(should_load_cjk_punct_fallback(
+            SCRIPT_CJK_PUNCT,
+            false,
+            false,
+            false
+        ));
+        assert!(!should_load_cjk_punct_fallback(
+            SCRIPT_KR | SCRIPT_CJK_PUNCT,
+            false,
+            true,
+            false
+        ));
+        assert!(!should_load_cjk_punct_fallback(
+            SCRIPT_JP | SCRIPT_CJK_PUNCT,
+            true,
+            false,
+            false
+        ));
+        assert!(!should_load_cjk_punct_fallback(
+            SCRIPT_CN | SCRIPT_CJK_PUNCT,
+            false,
+            false,
+            true
+        ));
+    }
+
+    #[test]
+    fn korean_with_cjk_punctuation_does_not_load_secondary_cn_or_jp_pack() {
+        let defs = build_font_definitions(SCRIPT_KR | SCRIPT_CJK_PUNCT, false, false);
+        if defs.font_data.contains_key("fb_kr") {
+            assert!(
+                !defs.font_data.contains_key("fb_cn") && !defs.font_data.contains_key("fb_jp"),
+                "KR pack already covers CJK punctuation; must not load extra CN/JP pack"
+            );
+        }
+    }
+
+    #[test]
+    fn arabic_fallback_loads_lazily_and_draws_shaped_arabic_in_each_ui_weight() {
+        let base = build_font_definitions(0, false, false);
+        assert!(
+            !base.font_data.contains_key("fb_arabic"),
+            "idle/Latin font definitions must not parse Arabic font eagerly"
+        );
+
         let ctx = egui::Context::default();
-        ctx.set_fonts(build_font_definitions(0, false, false));
+        ctx.set_fonts(build_font_definitions(SCRIPT_ARABIC, false, false));
         let _ = ctx.run(Default::default(), |ctx| {
             let visual = crate::ui::display_text::display_text("بَت سلام");
+            assert_eq!(detect_script_mask(&visual) & SCRIPT_ARABIC, SCRIPT_ARABIC);
             ctx.fonts_mut(|fonts| {
                 for font in [regular(14.0), semibold(14.0), bold(14.0)] {
                     assert!(fonts.has_glyphs(&font, &visual), "{font:?}: {visual}");
                 }
             });
         });
+    }
+
+    #[test]
+    fn prefer_cn_dedups_parallel_jp_cjk_pack_when_both_bits_requested() {
+        let defs = build_font_definitions(SCRIPT_CN | SCRIPT_JP, false, true);
+        assert!(
+            !(defs.font_data.contains_key("fb_cn") && defs.font_data.contains_key("fb_jp")),
+            "prefer_cn must not load both fb_cn and fb_jp system CJK packs simultaneously"
+        );
     }
 
     #[test]

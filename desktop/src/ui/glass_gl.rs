@@ -30,12 +30,14 @@
 //!    edge dispersion, Apple HIG saturation boost (1.26–1.34×) + S-curve contrast lift,
 //!    adaptive luminance dimming over bright album art, and asymmetric dual-lobe specular
 //!    rim + interactive pointer hover caustic.
-//! 7. `release_gpu_resources()` frees all FBOs/textures/programs/VAO + `gl.finish()` on Tray hide,
-//!    Minimize sleep, non-glass theme, or Settings toggle OFF; `destroy_all()` cleans up
-//!    programs & VAO on shutdown; unsupported GPUs log once and fall back to 2D glass.
+//! 7. `release_gpu_resources()` frees all FBOs/textures/programs/VAO on Tray hide, Minimize
+//!    sleep, non-glass theme, shutdown, or Settings toggle OFF (caller runs one consolidated
+//!    `gl.finish()`); `release_fbos_only()` / `poll_unused_fbos()` drop offscreen FBOs
+//!    while preserving compiled shader programs & VAO; unsupported GPUs log once and fall back.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use egui::{Color32, PaintCallback, PaintCallbackInfo, Painter, Pos2, Rect, Shape};
 use egui_glow::ShaderVersion;
@@ -102,28 +104,74 @@ pub fn probe_gpu_support(gl: &glow::Context) -> bool {
     supported
 }
 
-/// Releases ALL offscreen FBOs, textures, compiled GLSL programs, and VAO immediately
-/// without calling `gl.finish()` (the caller runs one consolidated `gl.finish()` after
-/// tearing down all GL surfaces/contexts during Tray/Minimize sleep).
-pub fn release_gpu_resources(gl: &glow::Context) -> bool {
-    let mut guard = engine().lock().unwrap_or_else(|e| e.into_inner());
-    guard.release_all_gpu(gl, false)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UnusedGpuAction {
+    None,
+    Pending(Instant),
+    ReleaseNow,
 }
 
-/// Releases only the offscreen FBOs and textures (preserving compiled GLSL programs & VAO)
-/// when no Liquid Glass surface has been drawn for at least `idle_frames` consecutive frames
-/// (e.g. full-screen Now Playing Cover Focus / Lyrics stage). Re-creating FBOs when leaving
-/// Now Playing takes <0.15ms with zero shader re-compilation hitch.
-pub fn release_unused_fbos(gl: &glow::Context, current_frame: u64, idle_frames: u64) -> bool {
+/// Evaluates whether an allocated GPU resource that was NOT drawn on `current_frame`
+/// should release immediately or arm a wall-clock deadline (`idle_delay`).
+///
+/// Anchoring the idle window on `unused_since` (the first painted frame where the resource
+/// stopped being drawn) prevents transient single-frame FBO thrashing after long 0 Hz pauses
+/// while still guaranteeing reclamation once `idle_delay` elapses at 0 Hz.
+pub(crate) fn evaluate_unused_gpu(
+    has_gpu: bool,
+    current_frame: u64,
+    last_drawn_frame: u64,
+    unused_since: &mut Option<Instant>,
+    now: Instant,
+    idle_delay: Duration,
+) -> UnusedGpuAction {
+    if !has_gpu || current_frame == last_drawn_frame {
+        *unused_since = None;
+        return UnusedGpuAction::None;
+    }
+    let since = *unused_since.get_or_insert(now);
+    let due = since + idle_delay;
+    if now >= due {
+        UnusedGpuAction::ReleaseNow
+    } else {
+        UnusedGpuAction::Pending(due)
+    }
+}
+
+unsafe fn unbind_fbo_textures(gl: &glow::Context) {
+    gl.active_texture(glow::TEXTURE1);
+    gl.bind_texture(glow::TEXTURE_2D, None);
+    gl.active_texture(glow::TEXTURE0);
+    gl.bind_texture(glow::TEXTURE_2D, None);
+    gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+}
+
+/// Releases ALL offscreen FBOs, textures, compiled GLSL programs, and VAO immediately
+/// without calling `gl.finish()` (the caller runs one consolidated `gl.finish()` after
+/// tearing down all GL surfaces/contexts during Tray/Minimize sleep or shutdown).
+pub fn release_gpu_resources(gl: &glow::Context) -> bool {
     let mut guard = engine().lock().unwrap_or_else(|e| e.into_inner());
-    if guard.fbos.is_some() && current_frame.saturating_sub(guard.last_drawn_frame) >= idle_frames {
+    guard.release_all_gpu(gl)
+}
+
+/// Returns `true` when offscreen Liquid Glass FBOs are currently allocated on the GPU.
+pub fn has_fbos() -> bool {
+    engine()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .fbos
+        .is_some()
+}
+
+/// Releases ONLY offscreen FBOs and textures (preserving compiled GLSL programs & VAO)
+/// without calling `gl.finish()` (used during prolonged window occlusion so un-occluding
+/// recreates FBOs in <0.15ms with zero shader re-compilation hitch).
+pub fn release_fbos_only(gl: &glow::Context) -> bool {
+    let mut guard = engine().lock().unwrap_or_else(|e| e.into_inner());
+    if guard.fbos.is_some() {
         guard.release_fbos_no_finish(gl);
         unsafe {
-            gl.active_texture(glow::TEXTURE1);
-            gl.bind_texture(glow::TEXTURE_2D, None);
-            gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D, None);
-            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            unbind_fbo_textures(gl);
         }
         true
     } else {
@@ -131,10 +179,36 @@ pub fn release_unused_fbos(gl: &glow::Context, current_frame: u64, idle_frames: 
     }
 }
 
-/// Destroys every OpenGL object owned by the glass renderer during application shutdown.
-pub fn destroy_all(gl: &glow::Context) {
+/// Evaluates idle Liquid Glass FBO reclamation against wall-clock `idle_delay`, releasing
+/// offscreen FBOs (preserving compiled GLSL programs & VAO) when due and returning
+/// `(released, next_pending_deadline)` so callers can re-arm 0 Hz timers cleanly.
+pub fn poll_unused_fbos(
+    gl: &glow::Context,
+    current_frame: u64,
+    now: Instant,
+    idle_delay: Duration,
+) -> (bool, Option<Instant>) {
     let mut guard = engine().lock().unwrap_or_else(|e| e.into_inner());
-    let _ = guard.release_all_gpu(gl, true);
+    let has_fbos = guard.fbos.is_some();
+    let last_drawn = guard.last_drawn_frame;
+    match evaluate_unused_gpu(
+        has_fbos,
+        current_frame,
+        last_drawn,
+        &mut guard.unused_since,
+        now,
+        idle_delay,
+    ) {
+        UnusedGpuAction::None => (false, None),
+        UnusedGpuAction::Pending(due) => (false, Some(due)),
+        UnusedGpuAction::ReleaseNow => {
+            guard.release_fbos_no_finish(gl);
+            unsafe {
+                unbind_fbo_textures(gl);
+            }
+            (true, None)
+        }
+    }
 }
 
 /// Drops cached Rust-side GL object handles without issuing OpenGL delete calls.
@@ -147,6 +221,7 @@ pub fn forget_gpu_resources() {
     guard.captured_middle_frame = 0;
     guard.captured_fg_frame = 0;
     guard.last_drawn_frame = 0;
+    guard.unused_since = None;
 }
 
 /// Render layer pass used to schedule backdrop capture in the exact right order:
@@ -438,6 +513,7 @@ struct GlassEngine {
     captured_middle_frame: u64,
     captured_fg_frame: u64,
     last_drawn_frame: u64,
+    unused_since: Option<Instant>,
     failed: bool,
     warned: bool,
 }
@@ -606,9 +682,10 @@ impl GlassEngine {
         }
         self.captured_middle_frame = 0;
         self.captured_fg_frame = 0;
+        self.unused_since = None;
     }
 
-    fn release_all_gpu(&mut self, gl: &glow::Context, finish: bool) -> bool {
+    fn release_all_gpu(&mut self, gl: &glow::Context) -> bool {
         let had_any = self.fbos.is_some() || self.programs.is_some();
         self.release_fbos_no_finish(gl);
         if let Some(progs) = self.programs.take() {
@@ -621,16 +698,9 @@ impl GlassEngine {
         }
         if had_any {
             unsafe {
-                gl.active_texture(glow::TEXTURE1);
-                gl.bind_texture(glow::TEXTURE_2D, None);
-                gl.active_texture(glow::TEXTURE0);
-                gl.bind_texture(glow::TEXTURE_2D, None);
                 gl.bind_vertex_array(None);
                 gl.use_program(None);
-                gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-                if finish {
-                    gl.finish();
-                }
+                unbind_fbo_textures(gl);
             }
         }
         had_any
@@ -738,6 +808,7 @@ fn render_glass_capture_callback(
     }
 
     guard.last_drawn_frame = frame_id;
+    guard.unused_since = None;
     guard.mark_captured(pass, frame_id);
 }
 
@@ -849,6 +920,7 @@ fn render_glass_callback(
     }
 
     guard.last_drawn_frame = frame_id;
+    guard.unused_since = None;
     if need_capture {
         guard.mark_captured(spec.pass, frame_id);
     }
@@ -1469,6 +1541,7 @@ mod tests {
             guard.captured_middle_frame = 7;
             guard.captured_fg_frame = 9;
             guard.last_drawn_frame = 11;
+            guard.unused_since = Some(Instant::now());
         }
         forget_gpu_resources();
         let guard = engine().lock().unwrap_or_else(|e| e.into_inner());
@@ -1477,5 +1550,53 @@ mod tests {
         assert_eq!(guard.captured_middle_frame, 0);
         assert_eq!(guard.captured_fg_frame, 0);
         assert_eq!(guard.last_drawn_frame, 0);
+        assert!(guard.unused_since.is_none());
+    }
+
+    #[test]
+    fn evaluate_unused_gpu_anchors_on_first_unused_frame_and_releases_at_0hz() {
+        let t0 = Instant::now();
+        let delay = Duration::from_secs(8);
+        let mut unused_since = None;
+
+        // No GPU resource or drawn on the current frame -> stays None.
+        assert_eq!(
+            evaluate_unused_gpu(false, 10, 5, &mut unused_since, t0, delay),
+            UnusedGpuAction::None
+        );
+        assert_eq!(
+            evaluate_unused_gpu(true, 10, 10, &mut unused_since, t0, delay),
+            UnusedGpuAction::None
+        );
+        assert!(unused_since.is_none());
+
+        // First unused frame after long idle anchors unused_since = t1 (no immediate thrash).
+        let t1 = t0 + Duration::from_secs(60);
+        assert_eq!(
+            evaluate_unused_gpu(true, 11, 10, &mut unused_since, t1, delay),
+            UnusedGpuAction::Pending(t1 + delay)
+        );
+        assert_eq!(unused_since, Some(t1));
+
+        // Still before deadline on timer check -> keeps original deadline.
+        let t2 = t1 + Duration::from_secs(3);
+        assert_eq!(
+            evaluate_unused_gpu(true, 11, 10, &mut unused_since, t2, delay),
+            UnusedGpuAction::Pending(t1 + delay)
+        );
+
+        // Once delay elapses with zero additional frames (0 Hz), triggers release.
+        assert_eq!(
+            evaluate_unused_gpu(true, 11, 10, &mut unused_since, t1 + delay, delay),
+            UnusedGpuAction::ReleaseNow
+        );
+
+        // Drawing again before deadline resets unused_since cleanly.
+        unused_since = Some(t1);
+        assert_eq!(
+            evaluate_unused_gpu(true, 12, 12, &mut unused_since, t2, delay),
+            UnusedGpuAction::None
+        );
+        assert!(unused_since.is_none());
     }
 }
