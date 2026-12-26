@@ -527,7 +527,7 @@ fn extract_and_strip_brackets_depth(raw: &str, depth: u8) -> BracketExtraction {
 /// Strips trailing uploader/social/feat/prod noise from a single segment (already split on
 /// primary title/artist separators) so `"Breakfast ft. Minh"` cleans to `"Breakfast"` without
 /// ever erasing a trailing `"- GDucky"` in the full track title.
-fn clean_single_segment(seg: &str) -> String {
+pub(crate) fn clean_single_segment(seg: &str) -> String {
     let mut s = seg.trim().to_string();
     for marker in SEGMENT_TRUNCATE_MARKERS {
         if let Some(idx) = find_ascii_marker_ci(&s, marker) {

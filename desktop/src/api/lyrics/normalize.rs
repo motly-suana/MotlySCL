@@ -173,7 +173,7 @@ pub(crate) fn title_specificity(title: &str) -> TitleSpecificity {
     }
     let words: Vec<&str> = phrase.split_whitespace().collect();
     let alpha_chars: usize = words.iter().map(|w| w.chars().count()).sum();
-    if words.len() <= 1 || alpha_chars <= 6 {
+    if words.len() <= 1 || alpha_chars < 6 {
         return TitleSpecificity::Generic;
     }
     let non_stop_words = words
@@ -305,12 +305,25 @@ pub(crate) fn artist_similarity(q_artist: &str, cand_artist: &str) -> f64 {
     }
 
     let multi_side = q_segs.len() > 1 || c_segs.len() > 1;
+    let one_side_single = q_segs.len() == 1 || c_segs.len() == 1;
     for (qi, qs) in q_segs.iter().enumerate() {
-        let q_compact_len = normalize_artist_compact(qs).chars().count();
+        let qc = normalize_artist_compact(qs);
+        let q_compact_len = qc.chars().count();
         for (ci, cs) in c_segs.iter().enumerate() {
-            let c_compact_len = normalize_artist_compact(cs).chars().count();
+            let cc = normalize_artist_compact(cs);
+            let c_compact_len = cc.chars().count();
             if multi_side && q_compact_len.min(c_compact_len) < 4 {
-                continue;
+                // Allow exact short single-artist credits (e.g. `"IU"` in `"IU, RM, V"`,
+                // `"Đen"` in `"Đen, Linh Cáo"`, `"Vũ"` in `"Vũ, Hà Anh Tuấn"`) when one side
+                // explicitly names a single artist, while still blocking generic 2-3 char
+                // tags (`"DJ"`, `"MC"`, `"VN"`) and cross-compilation collisions.
+                let exact_short_match = one_side_single
+                    && q_compact_len >= 2
+                    && qc == cc
+                    && !matches!(qc.as_str(), "dj" | "mc" | "vn" | "ost" | "mv" | "hq");
+                if !exact_short_match {
+                    continue;
+                }
             }
             let seg_sim = single_artist_similarity(qs, cs);
             if seg_sim > 0.0 {
@@ -1019,6 +1032,33 @@ mod tests {
                 "Ghé Qua should match catalog artist {catalog_artist:?}, got {cand:?}"
             );
         }
+
+        // Short exact single-artist names ("IU", "Đen", "Vũ") match inside multi-artist catalogs,
+        // while generic tags ("DJ") stay blocked; 6-letter two-word "Bad Guy" is Moderate.
+        assert_eq!(title_specificity("Bad Guy"), TitleSpecificity::Moderate);
+        let iu_plan = LyricsQueryPlan::from_track("Stay", "IU");
+        let iu_hit = score_lyrics_candidate(
+            &iu_plan,
+            180.0,
+            "Stay",
+            "IU, RM, V",
+            Some(180.0),
+            SyncPrecision::Line,
+        );
+        assert!(candidate_passes_identity_gate(&iu_hit, &iu_plan));
+        assert!(artist_similarity("DJ", "DJ, Random Artist") < 0.45);
+
+        // Slash dual-title ("Heaven / Hell" by "Nova") matches intact catalog title cleanly.
+        let slash_plan = LyricsQueryPlan::from_track("Heaven / Hell", "Nova");
+        let slash_hit = score_lyrics_candidate(
+            &slash_plan,
+            210.0,
+            "Heaven / Hell",
+            "Nova",
+            Some(210.0),
+            SyncPrecision::Line,
+        );
+        assert!(candidate_passes_identity_gate(&slash_hit, &slash_plan));
 
         // Timestamp span sanity catches oversized LyricsPlus responses when cand_dur is None,
         // respects high-confidence 15s drift tolerance, and rejects NaN timestamps.

@@ -263,19 +263,35 @@ pub(crate) enum NetEaseCleanOutcome {
     Empty,
 }
 
+fn normalize_netease_placeholder_text(text: &str) -> String {
+    text.chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
 fn is_netease_instrumental_placeholder(text: &str) -> bool {
-    let t = text.trim();
-    (t.contains("纯音乐") && t.contains("欣赏"))
-        || (t.contains("純音樂") && t.contains("欣賞"))
-        || t.contains("没有填词")
-        || t.contains("沒有填詞")
-        || t == "纯音乐"
-        || t == "純音樂"
+    let norm = normalize_netease_placeholder_text(text);
+    matches!(
+        norm.as_str(),
+        "纯音乐"
+            | "純音樂"
+            | "纯音乐请欣赏"
+            | "纯音乐请您欣赏"
+            | "純音樂請欣賞"
+            | "純音樂請您欣賞"
+            | "此歌曲为没有填词的纯音乐请欣赏"
+            | "此歌曲为没有填词的纯音乐请您欣赏"
+            | "此歌曲為沒有填詞的純音樂請欣賞"
+            | "此歌曲為沒有填詞的純音樂請您欣賞"
+            | "纯音乐无歌词"
+            | "純音樂無歌詞"
+    )
 }
 
 fn is_netease_empty_placeholder(text: &str) -> bool {
-    let t = text.trim();
-    t.contains("暂无歌词") || t.contains("暫無歌詞")
+    let norm = normalize_netease_placeholder_text(text);
+    matches!(
+        norm.as_str(),
+        "暂无歌词" | "暫無歌詞" | "该歌曲暂无歌词" | "該歌曲暫無歌詞"
+    )
 }
 
 fn is_netease_credit_line(text: &str) -> bool {
@@ -1362,6 +1378,17 @@ lines:
 
         let no_lyrics = parse_lrc("[00:00.00]暂无歌词\n");
         assert_eq!(clean_netease_lines(no_lyrics), NetEaseCleanOutcome::Empty);
+
+        // Sung lines that merely contain placeholder wording must NOT be deleted.
+        let sung_with_phrase =
+            parse_lrc("[00:10.00]我们的故事没有填词\n[00:15.00]下一句歌词\n[00:20.00]最后一句\n");
+        match clean_netease_lines(sung_with_phrase) {
+            NetEaseCleanOutcome::Lines(lines) => {
+                assert_eq!(lines.len(), 3);
+                assert_eq!(lines[0].text, "我们的故事没有填词");
+            }
+            other => panic!("expected sung lines preserved, got {other:?}"),
+        }
 
         let credits_only = parse_lrc("[00:00.00] 作词 : A\n[00:01.00] 作曲 : B\n");
         assert_eq!(

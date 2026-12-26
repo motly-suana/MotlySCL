@@ -8,7 +8,7 @@ use crate::artist_names::normalize_artist_compact;
 
 use super::normalize::{artist_similarity, title_specificity, TitleSpecificity};
 use super::sanitize::{
-    clean_artist_channel, compact_stylized_artist, detect_version_flags,
+    clean_artist_channel, clean_single_segment, compact_stylized_artist, detect_version_flags,
     extract_and_strip_brackets, extract_inline_feat_artists, is_subtitle_or_edition_segment,
     push_unique_str, split_all_primary_segments, split_artist_credits, strip_soundcloud_noise,
     PRIMARY_SEPARATORS,
@@ -154,6 +154,7 @@ fn build_plan_queries(
     q_artist: &str,
     primary_artist: &str,
     ambiguous_dash: bool,
+    has_split_separator: bool,
 ) -> BuiltQueries {
     // 1. Structured LRCLIB pairs (`track_name` + `artist_name`).
     //    Promote distinctive individual artists extracted from dense multi-artist dumps (such as
@@ -239,10 +240,15 @@ fn build_plan_queries(
     }
 
     // 3. Grounded pairs for metadata-less Lyrics.ovh (skip ungrounded uploader pairs on
-    //    ambiguous dashes and skip edition-only segments placed in the title slot).
+    //    ambiguous dashes, and skip inferred edition-only segments placed in the title slot
+    //    when the track title was split on a separator, while preserving standalone titles
+    //    such as `"Intro"`, `"Outro"`, or `"Demo"`).
     let mut ovh: Vec<(String, String)> = Vec::with_capacity(3);
     for (a, t) in structured.iter().take(4) {
-        if a.is_empty() || t.is_empty() || is_subtitle_or_edition_segment(t) {
+        if a.is_empty()
+            || t.is_empty()
+            || (has_split_separator && is_subtitle_or_edition_segment(t))
+        {
             continue;
         }
         let is_uploader = a.eq_ignore_ascii_case(q_artist)
@@ -299,8 +305,10 @@ impl LyricsQueryPlan {
         let mut pairs: Vec<(String, String)> = Vec::with_capacity(6);
         let mut has_explicit_embedded_artist = false;
         let mut ambiguous_dash = false;
+        let mut has_split_separator = false;
 
         if let Some((left, right)) = split_title_smart(&stripped, &q_artist) {
+            has_split_separator = true;
             let left_is_artist = !q_artist.is_empty() && artist_similarity(left, &q_artist) >= 0.5;
             let right_is_artist =
                 !q_artist.is_empty() && artist_similarity(right, &q_artist) >= 0.5;
@@ -338,6 +346,19 @@ impl LyricsQueryPlan {
                 }
                 for c in split_artist_credits(right) {
                     push_unique_str(&mut artist_hints, &c);
+                }
+
+                // When the raw title used a non-dash separator (`" / "`, `" // "`, `" ~ "`, etc.)
+                // and neither side matches `q_artist`, keep the intact whole-title interpretation
+                // (`"Heaven / Hell"` by `"Nova"`) alongside the split interpretations.
+                let used_alt_sep = bracket_info.stripped.contains(" / ")
+                    || bracket_info.stripped.contains(" // ")
+                    || bracket_info.stripped.contains(" ~ ");
+                if used_alt_sep && !q_artist.is_empty() {
+                    let intact = clean_single_segment(&bracket_info.stripped);
+                    if !intact.is_empty() {
+                        push_unique_pair(&mut pairs, q_artist.clone(), intact);
+                    }
                 }
 
                 push_unique_pair(&mut pairs, left.to_string(), right.to_string());
@@ -384,6 +405,7 @@ impl LyricsQueryPlan {
             &q_artist,
             &primary_artist,
             ambiguous_dash,
+            has_split_separator,
         );
 
         Self {
@@ -588,6 +610,20 @@ mod tests {
         assert_eq!(
             ver_tag.lrclib_structured[0],
             ("Official HIGE DANdism".to_string(), "Pretender".to_string())
+        );
+
+        // Slash dual-title ("Heaven / Hell" by "Nova") retains intact whole-title pair.
+        let slash_title = LyricsQueryPlan::from_track("Heaven / Hell", "Nova");
+        assert_eq!(
+            slash_title.pairs[0],
+            ("Nova".to_string(), "Heaven / Hell".to_string())
+        );
+
+        // Standalone titles like "Intro" / "Outro" / "Demo" remain grounded in `ovh_pairs`.
+        let standalone_intro = LyricsQueryPlan::from_track("Intro", "Example Artist");
+        assert_eq!(
+            standalone_intro.ovh_pairs,
+            vec![("Example Artist".to_string(), "Intro".to_string())]
         );
     }
 

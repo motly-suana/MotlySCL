@@ -658,11 +658,12 @@ pub(crate) async fn try_lrclib(
     if v2_supported && !ranked_v2_ids.is_empty() {
         ranked_v2_ids.sort_by(|a, b| b.score.total_cmp(&a.score));
         for cand in ranked_v2_ids.into_iter().take(2) {
-            if out
-                .synced
-                .as_ref()
-                .is_some_and(|b| b.lyrics.precision >= SyncPrecision::Word && b.score >= cand.score)
-            {
+            if out.synced.as_ref().is_some_and(|b| {
+                b.lyrics.precision >= SyncPrecision::Word
+                    && b.artist_sim >= 0.50
+                    && b.dur_diff.is_some_and(|d| d <= 3.5)
+                    && b.score >= cand.score
+            }) {
                 break;
             }
             let by_id_url = format!("https://lrclib.net/api/get/{}", cand.id);
