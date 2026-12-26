@@ -1308,6 +1308,7 @@ impl MotlyRunner {
             }
             let _ = Self::drain_egui_sleep_pass(st);
             Self::tear_down_window_session(st);
+            crate::platform::font_mmap::advise_dontneed_all();
             crate::platform::trim_process_memory();
         } else {
             // Hide window first, release caches & trim RAM before parking at 0% CPU.
@@ -1323,6 +1324,7 @@ impl MotlyRunner {
                 st.app.on_hide_to_tray(&st.egui_ctx, &sess.gl_state.window);
             }
             Self::flush_and_trim_working_set(st);
+            crate::platform::font_mmap::advise_dontneed_all();
         }
 
         let now = Instant::now();
@@ -1374,6 +1376,7 @@ impl MotlyRunner {
             return;
         }
         Self::flush_and_trim_working_set(st);
+        crate::platform::font_mmap::advise_dontneed_all();
         let now = Instant::now();
         st.hidden_trim
             .on_enter_sleep(now, st.app.is_background_playback_active());

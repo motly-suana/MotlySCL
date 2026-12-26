@@ -64,8 +64,7 @@ glutin-winit = { version = "0.5", default-features = false, features = ["glx", "
 winit = { version = "0.30", default-features = false, features = ["x11", "wayland", "wayland-dlopen", "rwh_06"] }
 souvlaki = "0.9"
 ksni = { version = "0.3", default-features = false, features = ["tokio"] }
-keyring-core = "1"
-zbus-secret-service-keyring-store = { version = "1", default-features = false, features = ["rt-async-io-crypto-rust"] }
+secret-service = { version = "5", default-features = false, features = ["rt-tokio-crypto-rust"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Status bar (menu bar extra) item — NSStatusItem via tray-icon.

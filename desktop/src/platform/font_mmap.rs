@@ -15,7 +15,7 @@
 //! updates never re-read or double-allocate font buffers.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -36,6 +36,103 @@ pub fn load_system_font_bytes(canonical_path: &Path) -> Option<Cow<'static, [u8]
     }
 
     std::fs::read(canonical_path).ok().map(Cow::Owned)
+}
+
+#[cfg(target_os = "linux")]
+fn advise_slice_dontneed(slice: &'static [u8]) {
+    #[cfg(any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv64",
+        target_arch = "powerpc64",
+        target_arch = "s390x",
+        target_arch = "loongarch64"
+    ))]
+    {
+        if slice.is_empty() {
+            return;
+        }
+        const MADV_DONTNEED: std::ffi::c_int = 4;
+        extern "C" {
+            fn madvise(
+                addr: *mut std::ffi::c_void,
+                length: usize,
+                advice: std::ffi::c_int,
+            ) -> std::ffi::c_int;
+        }
+        // SAFETY: `slice` is a page-aligned read-only file-backed `MAP_SHARED` mapping from
+        // `mmap()`. On Linux, `MADV_DONTNEED` on a shared file mapping only clears PTEs to
+        // reduce RSS; future reads transparently repopulate the exact file contents from cache.
+        unsafe {
+            let _ = madvise(
+                slice.as_ptr() as *mut std::ffi::c_void,
+                slice.len(),
+                MADV_DONTNEED,
+            );
+        }
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv64",
+        target_arch = "powerpc64",
+        target_arch = "s390x",
+        target_arch = "loongarch64"
+    )))]
+    let _ = slice;
+}
+
+/// Advises the Linux kernel to unmap resident PTEs for cached system font files that are
+/// no longer referenced by the active `FontDefinitions` (e.g. after unloading a CJK pack).
+/// Active UI font files remain resident for zero page-fault overhead during rendering.
+pub fn advise_dontneed_unused(keep_paths: &HashSet<PathBuf>) {
+    #[cfg(target_os = "linux")]
+    {
+        let slices: Vec<&'static [u8]> = {
+            let Some(cache) = FONT_MAP_CACHE.get() else {
+                return;
+            };
+            let Ok(guard) = cache.lock() else {
+                return;
+            };
+            guard
+                .iter()
+                .filter(|(path, _)| !keep_paths.contains(*path))
+                .map(|(_, &slice)| slice)
+                .collect()
+        };
+        for slice in slices {
+            advise_slice_dontneed(slice);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = keep_paths;
+    }
+}
+
+/// Advises the Linux kernel to unmap resident PTEs for ALL cached read-only system font
+/// mappings when entering Tray or Minimized sleep (0 Hz rendering).
+pub fn advise_dontneed_all() {
+    #[cfg(target_os = "linux")]
+    {
+        let slices: Vec<&'static [u8]> = {
+            let Some(cache) = FONT_MAP_CACHE.get() else {
+                return;
+            };
+            let Ok(guard) = cache.lock() else {
+                return;
+            };
+            guard.values().copied().collect()
+        };
+        for slice in slices {
+            advise_slice_dontneed(slice);
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -178,6 +275,15 @@ mod tests {
         assert_eq!(second.as_ref(), payload);
         assert!(matches!(first, Cow::Borrowed(_)));
         assert_eq!(first.as_ptr(), second.as_ptr());
+
+        // Advising MADV_DONTNEED on read-only MAP_SHARED font pages preserves file contents.
+        let mut keep = HashSet::new();
+        advise_dontneed_unused(&keep);
+        assert_eq!(first.as_ref(), payload);
+        keep.insert(path.clone());
+        advise_dontneed_unused(&keep);
+        advise_dontneed_all();
+        assert_eq!(second.as_ref(), payload);
 
         let _ = std::fs::remove_file(&path);
     }

@@ -268,42 +268,17 @@ mod imp {
 #[cfg(target_os = "linux")]
 mod imp {
     use std::path::Path;
-    #[cfg(not(test))]
-    use std::sync::{Arc, Mutex, OnceLock};
 
     use super::{local_keystore, LOCAL_PREFIX, SECRET_SERVICE_PREFIX};
-    #[cfg(test)]
-    use keyring_core as _;
-    #[cfg(not(test))]
-    use keyring_core::api::CredentialStoreApi;
     #[cfg(test)]
     use std::collections::HashMap;
     #[cfg(test)]
     use std::sync::Mutex;
-    #[cfg(test)]
-    use zbus_secret_service_keyring_store as _;
-    #[cfg(not(test))]
-    use zbus_secret_service_keyring_store::Store;
 
     #[cfg(test)]
     static TEST_STORE: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<String, String>>,
     > = std::sync::OnceLock::new();
-
-    #[cfg(not(test))]
-    static SECRET_SERVICE_STORE: OnceLock<Mutex<Option<Arc<Store>>>> = OnceLock::new();
-
-    #[cfg(not(test))]
-    fn get_store() -> Result<Arc<Store>, String> {
-        let cell = SECRET_SERVICE_STORE.get_or_init(|| Mutex::new(None));
-        let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(store) = guard.as_ref() {
-            return Ok(Arc::clone(store));
-        }
-        let store = Store::new().map_err(|e| format!("Secret Service unavailable: {e}"))?;
-        *guard = Some(Arc::clone(&store));
-        Ok(store)
-    }
 
     #[cfg(test)]
     fn store(name: &str, value: &str) -> Result<(), String> {
@@ -320,12 +295,7 @@ mod imp {
 
     #[cfg(not(test))]
     fn store(name: &str, value: &str) -> Result<(), String> {
-        let backend = get_store()?;
-        backend
-            .build("org.motlysuana.MotlySCL", name, None)
-            .map_err(|e| format!("Secret Service unavailable: {e}"))?
-            .set_password(value)
-            .map_err(|e| format!("Could not save credential to Secret Service: {e}"))
+        super::super::secret_service_linux::store(name, value)
     }
 
     #[cfg(test)]
@@ -341,12 +311,7 @@ mod imp {
 
     #[cfg(not(test))]
     fn load(name: &str) -> Result<String, String> {
-        let backend = get_store()?;
-        backend
-            .build("org.motlysuana.MotlySCL", name, None)
-            .map_err(|e| format!("Secret Service unavailable: {e}"))?
-            .get_password()
-            .map_err(|e| format!("Could not read credential from Secret Service: {e}"))
+        super::super::secret_service_linux::load(name)
     }
 
     pub fn protect_secret_for(
@@ -459,38 +424,18 @@ mod imp {
         }
         #[cfg(not(test))]
         {
-            let res = (|| -> Result<(), String> {
-                let backend = match get_store() {
-                    Ok(store) => store,
-                    Err(err) => {
-                        // On minimal Linux setups without `org.freedesktop.secrets`, MotlySCL
-                        // falls back to `local:v1:` (`secrets.key`). Do not report a false reset
-                        // failure when no `secret-service:v1:` credential was ever stored.
-                        return if expect_secret_service { Err(err) } else { Ok(()) };
-                    }
-                };
-                let entry = backend
-                    .build("org.motlysuana.MotlySCL", slot, None)
-                    .map_err(|e| format!("Secret Service unavailable for '{slot}': {e}"))?;
-                match entry.delete_credential() {
-                    Ok(()) | Err(keyring_core::Error::NoEntry) => Ok(()),
-                    Err(e) => Err(format!(
-                        "Could not delete credential '{slot}' from Secret Service: {e}"
-                    )),
-                }
-            })();
-            release_cached_store();
-            res
+            super::super::secret_service_linux::delete(slot, expect_secret_service)
         }
     }
 
     pub fn release_cached_store() {
-        #[cfg(not(test))]
-        if let Some(cell) = SECRET_SERVICE_STORE.get() {
-            let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = guard.take();
-        }
+        super::super::secret_service_linux::release_cached_store();
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn zeroize_bytes(bytes: &mut [u8]) {
+    local_keystore::zeroize_bytes(bytes);
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -507,7 +452,7 @@ mod local_keystore {
 
     const KEY_LEN: usize = 32;
 
-    fn zeroize_bytes(bytes: &mut [u8]) {
+    pub(super) fn zeroize_bytes(bytes: &mut [u8]) {
         for byte in bytes {
             unsafe {
                 std::ptr::write_volatile(byte, 0);
@@ -805,8 +750,17 @@ mod imp {
     pub fn delete_secret(_slot: &str) {}
 }
 
+/// Registers MotlySCL's compact Tokio runtime handle for async Linux Secret Service I/O
+/// (no-op on Windows and macOS).
+pub fn register_tokio_handle(handle: tokio::runtime::Handle) {
+    #[cfg(target_os = "linux")]
+    super::secret_service_linux::register_tokio_handle(handle);
+    #[cfg(not(target_os = "linux"))]
+    let _ = handle;
+}
+
 /// Drops any cached OS credential-store handle (on Linux, releases the `zbus`
-/// Secret Service D-Bus connection & reactor threads so Tray idle stays lean).
+/// Secret Service D-Bus connection & socket reader task so Tray idle stays lean).
 pub fn release_cached_store() {
     #[cfg(target_os = "linux")]
     imp::release_cached_store();

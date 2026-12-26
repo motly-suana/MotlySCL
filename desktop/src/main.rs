@@ -251,6 +251,7 @@ fn try_run_verify_sha256_cli() -> Option<i32> {
 }
 
 fn main() -> Result<(), String> {
+    platform::configure_process_allocator();
     harden_windows_dll_search_order();
     if let Some(code) = try_run_verify_sha256_cli() {
         if code != 0 {
@@ -298,6 +299,20 @@ fn main() -> Result<(), String> {
 
     install_panic_logger(paths.crash_log_path.clone());
     let migration_outcome = migration::run_if_needed(&paths);
+
+    // Compact Tokio pool (1 async worker + up to 4 short-lived blocking threads with 5s
+    // keep-alive and 512 KB stacks) built before config decryption so Linux Secret Service
+    // D-Bus I/O runs on this single pool without spawning a second multi-thread runtime.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(4)
+        .thread_keep_alive(std::time::Duration::from_secs(5))
+        .thread_stack_size(512 * 1024)
+        .enable_all()
+        .build()
+        .expect("failed to build Tokio runtime");
+    platform::secrets::register_tokio_handle(rt.handle().clone());
+
     let cfg = if matches!(migration_outcome, migration::MigrationOutcome::Failed { .. }) {
         // Keep failed-migration sessions strictly read-only on `paths.config_path` so defaults
         // or window geometry are never persisted over the destination before migration retries.
@@ -307,18 +322,6 @@ fn main() -> Result<(), String> {
     } else {
         config::AppConfig::load_from_with_mode(&paths.config_path, paths.mode)
     };
-
-    // Compact Tokio pool (1 async worker + up to 4 short-lived blocking threads with 5s
-    // keep-alive and 512 KB stacks) avoids blocking-pool starvation on disk/IPC/decode ops
-    // while retiring idle threads promptly for minimal Tray RAM.
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .max_blocking_threads(4)
-        .thread_keep_alive(std::time::Duration::from_secs(5))
-        .thread_stack_size(512 * 1024)
-        .enable_all()
-        .build()
-        .expect("failed to build Tokio runtime");
 
     let frameless_win = (cfg!(target_os = "windows") && cfg.frameless_titlebar)
         || (cfg!(feature = "demo-capture") && std::env::var_os("MOTLY_DEMO_VIEW").is_some());
