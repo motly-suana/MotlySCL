@@ -1,34 +1,22 @@
 // SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Zero-extra-dependency parsers for all supported lyrics formats:
-//! - Standard LRC & Enhanced LRC (`<mm:ss.xx>word`, `[offset:+/-ms]`)
+//! Zero-extra-dependency parsers for LRC, YRC, and `lyricsfile` formats:
+//! - Standard LRC & Enhanced LRC (`<mm:ss.xx>word`, `[offset:+/-ms]`, duet `v1:`/`[v2]`, `[bg:...]`)
 //! - NetEase Cloud Music word-timed YRC (`[line_ms,dur](word_ms,dur,0)text`)
 //! - LRCLIB `lyricsfile` YAML subset (bounded <= 512 KiB & <= 5,000 lines, UTF-8 safe)
-//! - LyricsPlus (KPOE) JSON (`/v2/lyrics/get`, syllable sync + `isBackground` + `singer` duet)
-
-use serde::{Deserialize, Deserializer};
 
 use super::{LyricLine, LyricWord, SyncPrecision, MAX_LYRICS_BYTES};
 
 const MAX_LYRICSFILE_LINES: usize = 5_000;
-const MAX_PARSED_LYRIC_LINES: usize = 1_500;
-const MAX_WORDS_PER_LINE: usize = 256;
+pub(crate) const MAX_PARSED_LYRIC_LINES: usize = 1_500;
+pub(crate) const MAX_WORDS_PER_LINE: usize = 256;
 
 #[derive(Debug, Clone, Default)]
 pub struct ParsedLyricsFile {
     pub lines: Vec<LyricLine>,
     pub instrumental: bool,
     pub precision: SyncPrecision,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct ParsedLyricsPlus {
-    pub lines: Vec<LyricLine>,
-    pub precision: SyncPrecision,
-    pub title: Option<String>,
-    pub artist: Option<String>,
-    pub duration_secs: Option<f64>,
 }
 
 fn parse_lrc_timestamp(tag: &str) -> Option<f64> {
@@ -51,7 +39,11 @@ fn parse_lrc_timestamp(tag: &str) -> Option<f64> {
     if !h.is_finite() || !m.is_finite() || !s.is_finite() || h < 0.0 || m < 0.0 || s < 0.0 {
         return None;
     }
-    Some(h * 3600.0 + m * 60.0 + s)
+    let total = h * 3600.0 + m * 60.0 + s;
+    if !total.is_finite() || total > 86_400.0 * 7.0 {
+        return None;
+    }
+    Some(total)
 }
 
 /// Parses optional Enhanced LRC word tags (`<mm:ss.xx>word`) within a single line.
@@ -111,7 +103,12 @@ fn parse_enhanced_lrc_words(raw: &str) -> (String, Vec<LyricWord>) {
     }
     for i in 0..words.len() {
         let dur = if i + 1 < words.len() {
-            (words[i + 1].time_secs - words[i].time_secs).clamp(0.06, 6.0)
+            let diff = words[i + 1].time_secs - words[i].time_secs;
+            if diff.is_finite() {
+                diff.clamp(0.06, 6.0)
+            } else {
+                0.45
+            }
         } else {
             0.45
         };
@@ -120,8 +117,106 @@ fn parse_enhanced_lrc_words(raw: &str) -> (String, Vec<LyricWord>) {
     (plain.trim().to_string(), words)
 }
 
+fn parse_lrc_voice_tag(tag: &str) -> Option<u8> {
+    let bytes = tag.as_bytes();
+    if bytes.len() < 2 || bytes.len() > 5 {
+        return None;
+    }
+    if !matches!(bytes[0], b'v' | b'V') {
+        return None;
+    }
+    if !bytes[1..].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    super::lyricsplus::parse_singer_tag(tag)
+}
+
+fn is_outer_bracket_wrapped(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'[' || bytes[bytes.len() - 1] != b']' {
+        return false;
+    }
+    let mut depth = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'[' {
+            depth += 1;
+        } else if b == b']' {
+            depth = depth.saturating_sub(1);
+            if depth == 0 && i + 1 < bytes.len() {
+                return false;
+            }
+        }
+    }
+    depth == 0
+}
+
+fn parse_lrc_voice_and_bg_tags(raw: &str) -> (&str, Option<u8>, bool) {
+    let mut rest = raw.trim();
+    let mut singer: Option<u8> = None;
+    let mut is_background = false;
+
+    for _ in 0..2 {
+        let mut peeled = false;
+
+        if singer.is_none() {
+            if let Some(after_open) = rest.strip_prefix('[') {
+                if let Some(close) = after_open.find(']') {
+                    let tag = &after_open[..close];
+                    if let Some(slot) = parse_lrc_voice_tag(tag) {
+                        singer = Some(slot);
+                        rest = after_open[close + 1..].trim_start();
+                        peeled = true;
+                    }
+                }
+            } else if let Some(colon) = rest.find(':') {
+                if colon <= 5 {
+                    let tag = &rest[..colon];
+                    if let Some(slot) = parse_lrc_voice_tag(tag) {
+                        singer = Some(slot);
+                        rest = rest[colon + 1..].trim_start();
+                        peeled = true;
+                    }
+                }
+            }
+        }
+
+        if peeled {
+            continue;
+        }
+
+        if !is_background {
+            if rest.len() >= 5
+                && rest.is_char_boundary(4)
+                && rest[..4].eq_ignore_ascii_case("[bg:")
+                && is_outer_bracket_wrapped(rest)
+            {
+                is_background = true;
+                rest = rest[4..rest.len() - 1].trim();
+                peeled = true;
+            } else if rest.len() >= 4
+                && rest.is_char_boundary(3)
+                && rest[..3].eq_ignore_ascii_case("bg:")
+            {
+                let after_bg = &rest[3..];
+                if after_bg.starts_with(char::is_whitespace) || after_bg.starts_with('<') {
+                    is_background = true;
+                    rest = after_bg.trim_start();
+                    peeled = true;
+                }
+            }
+        }
+
+        if !peeled {
+            break;
+        }
+    }
+
+    (rest, singer, is_background)
+}
+
 /// Parses `[mm:ss.xx]` (including multi-tag lines `[00:12.00][01:24.00]Text`, Enhanced LRC
-/// word-timed `<mm:ss.xx>word` lines, and standard `[offset:+/-ms]` shift tags) into sorted `LyricLine`s.
+/// word-timed `<mm:ss.xx>word` lines, explicit duet/backing tags `v1:`/`[v2]`/`[bg:...]`,
+/// and standard `[offset:+/-ms]` shift tags) into sorted `LyricLine`s.
 pub fn parse_lrc(lrc: &str) -> Vec<LyricLine> {
     let mut out = Vec::new();
     let mut offset_ms = 0.0_f64;
@@ -154,7 +249,8 @@ pub fn parse_lrc(lrc: &str) -> Vec<LyricLine> {
                 break;
             }
         }
-        let (text, words) = parse_enhanced_lrc_words(rest.trim());
+        let (body, singer, is_background) = parse_lrc_voice_and_bg_tags(rest);
+        let (text, words) = parse_enhanced_lrc_words(body);
         if !timestamps.is_empty() && !text.is_empty() {
             for t in timestamps {
                 if out.len() >= MAX_PARSED_LYRIC_LINES {
@@ -165,8 +261,8 @@ pub fn parse_lrc(lrc: &str) -> Vec<LyricLine> {
                     end_secs: None,
                     text: text.clone(),
                     words: words.clone(),
-                    is_background: false,
-                    singer: None,
+                    is_background,
+                    singer,
                 });
             }
         }
@@ -180,7 +276,11 @@ pub fn parse_lrc(lrc: &str) -> Vec<LyricLine> {
             }
         }
     }
-    out.sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+    out.sort_by(|a, b| {
+        a.time_secs
+            .total_cmp(&b.time_secs)
+            .then_with(|| a.is_background.cmp(&b.is_background))
+    });
     out
 }
 
@@ -286,7 +386,7 @@ fn is_netease_instrumental_placeholder(text: &str) -> bool {
     )
 }
 
-fn is_netease_empty_placeholder(text: &str) -> bool {
+pub(crate) fn is_netease_empty_placeholder(text: &str) -> bool {
     let norm = normalize_netease_placeholder_text(text);
     matches!(
         norm.as_str(),
@@ -294,19 +394,19 @@ fn is_netease_empty_placeholder(text: &str) -> bool {
     )
 }
 
-fn is_netease_credit_line(text: &str) -> bool {
+pub(crate) fn is_metadata_credit_line(text: &str) -> bool {
     let trimmed = text.trim();
     if trimmed.is_empty() || is_netease_empty_placeholder(trimmed) {
         return true;
     }
-    // Credit lines follow `<Role> : <Name>` / `<Role>：<Name>` in NetEase LRC/YRC payloads.
+    // Credit lines follow `<Role> : <Name>` / `<Role>：<Name>` in NetEase/QQ/KPOE payloads.
     // Match the earliest ASCII `:` or full-width `：` so a later ASCII `:` in the value
     // (e.g. `作词：张三 (ig:abc)`) never shifts the label slice.
     let Some(idx) = trimmed.find([':', '\u{FF1A}']) else {
         return false;
     };
     let label = trimmed[..idx].trim();
-    if label.is_empty() || label.chars().count() > 16 {
+    if label.is_empty() || label.chars().count() > 24 {
         return false;
     }
     let lower = label.to_ascii_lowercase();
@@ -349,26 +449,44 @@ fn is_netease_credit_line(text: &str) -> bool {
         lower.as_str(),
         "lyricist"
             | "lyrics"
+            | "lyrics by"
             | "composer"
+            | "composed by"
             | "arranger"
+            | "arranged by"
             | "producer"
+            | "produced by"
+            | "co-producer"
+            | "executive producer"
+            | "vocal producer"
             | "mixed by"
             | "mastered by"
             | "mixing"
             | "mastering"
+            | "mixing engineer"
+            | "mastering engineer"
+            | "recording engineer"
+            | "engineer"
+            | "engineered by"
+            | "recorded by"
+            | "written by"
+            | "music by"
+            | "background vocals"
+            | "backing vocals"
+            | "vocals"
     )
 }
 
-/// Strips contiguous leading and trailing NetEase production credit lines (e.g. `作词 : ...`,
-/// `作曲 : ...`, `编曲 : ...`) and detects pure-instrumental placeholder tracks.
-pub(crate) fn clean_netease_lines(lines: Vec<LyricLine>) -> NetEaseCleanOutcome {
-    const MAX_LEADING_CREDITS: usize = 12;
+/// Strips contiguous leading/trailing production credit lines (e.g. `作词 : ...`,
+/// `Mixed by : ...`) and removes empty/no-lyrics placeholder rows.
+pub(crate) fn strip_boundary_credits(lines: Vec<LyricLine>) -> Vec<LyricLine> {
+    const MAX_LEADING_CREDITS: usize = 18;
     const MAX_TRAILING_CREDITS: usize = 8;
 
     let mut start = 0usize;
     while start < lines.len()
         && start < MAX_LEADING_CREDITS
-        && is_netease_credit_line(&lines[start].text)
+        && is_metadata_credit_line(&lines[start].text)
     {
         start += 1;
     }
@@ -376,18 +494,24 @@ pub(crate) fn clean_netease_lines(lines: Vec<LyricLine>) -> NetEaseCleanOutcome 
     let mut stripped_tail = 0usize;
     while end > start
         && stripped_tail < MAX_TRAILING_CREDITS
-        && is_netease_credit_line(&lines[end - 1].text)
+        && is_metadata_credit_line(&lines[end - 1].text)
     {
         end -= 1;
         stripped_tail += 1;
     }
 
-    let meaningful: Vec<LyricLine> = lines
+    lines
         .into_iter()
         .skip(start)
         .take(end - start)
         .filter(|l| !l.text.trim().is_empty() && !is_netease_empty_placeholder(&l.text))
-        .collect();
+        .collect()
+}
+
+/// Strips contiguous leading and trailing NetEase production credit lines (e.g. `作词 : ...`,
+/// `作曲 : ...`, `编曲 : ...`) and detects pure-instrumental placeholder tracks.
+pub(crate) fn clean_netease_lines(lines: Vec<LyricLine>) -> NetEaseCleanOutcome {
+    let meaningful = strip_boundary_credits(lines);
     if meaningful.is_empty() {
         return NetEaseCleanOutcome::Empty;
     }
@@ -889,277 +1013,6 @@ fn apply_lf_word_kv(word: &mut RawLfWord, key: &str, val: &str) -> Result<(), St
     Ok(())
 }
 
-// ── LyricsPlus (KPOE /v2/lyrics/get) JSON Parser ──────────────────────────────
-
-fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
-where
-    T: Default + Deserialize<'de>,
-    D: Deserializer<'de>,
-{
-    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct LyricsPlusResponse {
-    #[serde(deserialize_with = "null_as_default")]
-    metadata: LyricsPlusMetadata,
-    #[serde(deserialize_with = "null_as_default")]
-    lyrics: Vec<LyricsPlusLine>,
-    #[serde(deserialize_with = "null_as_default")]
-    processing_time: LyricsPlusProcessingTime,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct LyricsPlusMetadata {
-    title: Option<String>,
-    artist: Option<String>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct LyricsPlusProcessingTime {
-    selected_song_metadata: Option<LyricsPlusSelectedSong>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct LyricsPlusSelectedSong {
-    title: Option<String>,
-    artist: Option<String>,
-    duration: Option<f64>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct LyricsPlusLine {
-    time: Option<f64>,
-    duration: Option<f64>,
-    text: Option<String>,
-    #[serde(deserialize_with = "null_as_default")]
-    syllabus: Vec<LyricsPlusSyllable>,
-    #[serde(deserialize_with = "null_as_default")]
-    element: LyricsPlusElement,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct LyricsPlusSyllable {
-    time: Option<f64>,
-    duration: Option<f64>,
-    text: Option<String>,
-    #[serde(rename = "isBackground", deserialize_with = "null_as_default")]
-    is_background: bool,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct LyricsPlusElement {
-    singer: Option<String>,
-}
-
-fn map_singer_id(raw: Option<&str>) -> Option<u8> {
-    let s = raw?.trim().to_ascii_lowercase();
-    if s.is_empty() || s == "v1000" || s == "group" || s == "all" {
-        return None;
-    }
-    if s == "v1" || s == "1" {
-        Some(1)
-    } else if s == "v2" || s == "2" {
-        Some(2)
-    } else {
-        // Any additional duet voice maps to alternating slot 2 so duet stays readable.
-        let digits: String = s.chars().filter(char::is_ascii_digit).collect();
-        match digits.parse::<u32>().ok() {
-            Some(n) if n >= 100 => None,
-            Some(n) if n.is_multiple_of(2) => Some(2),
-            Some(_) => Some(1),
-            None => None,
-        }
-    }
-}
-
-fn build_lyricsplus_segment(
-    sylls: &[&LyricsPlusSyllable],
-    fallback_start_ms: f64,
-    fallback_dur_ms: Option<f64>,
-    is_background: bool,
-    singer: Option<u8>,
-) -> Option<LyricLine> {
-    let mut words: Vec<LyricWord> = Vec::with_capacity(sylls.len());
-    let mut full_text = String::new();
-    let mut min_start = f64::INFINITY;
-    let mut max_end = 0.0_f64;
-
-    for s in sylls {
-        let Some(ref raw_txt) = s.text else {
-            continue;
-        };
-        if raw_txt.is_empty() {
-            continue;
-        }
-        let Some(start_ms) = s.time.filter(|t| t.is_finite() && *t >= 0.0) else {
-            full_text.push_str(raw_txt);
-            continue;
-        };
-        let dur_ms = s
-            .duration
-            .filter(|d| d.is_finite() && *d > 0.0)
-            .unwrap_or(280.0);
-        let t_s = start_ms / 1000.0;
-        let d_s = (dur_ms / 1000.0).clamp(0.04, 15.0);
-        min_start = min_start.min(t_s);
-        max_end = max_end.max(t_s + d_s);
-        full_text.push_str(raw_txt);
-        if words.len() < MAX_WORDS_PER_LINE {
-            words.push(LyricWord {
-                time_secs: t_s,
-                duration_secs: d_s,
-                text: raw_txt.clone(),
-            });
-        }
-    }
-
-    let trimmed = full_text.trim().to_string();
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    // Trim boundary whitespace from boundary words safely without UTF-8 slicing bugs.
-    if let Some(first) = words.first_mut() {
-        let t = first.text.trim_start();
-        if t.len() != first.text.len() {
-            first.text = t.to_string();
-        }
-    }
-    if let Some(last) = words.last_mut() {
-        let t = last.text.trim_end();
-        if t.len() != last.text.len() {
-            last.text = t.to_string();
-        }
-    }
-    words.retain(|w| !w.text.is_empty());
-
-    let time_secs = if min_start.is_finite() {
-        min_start
-    } else {
-        (fallback_start_ms / 1000.0).max(0.0)
-    };
-    let end_secs = if max_end > time_secs + 0.04 {
-        Some(max_end)
-    } else {
-        fallback_dur_ms
-            .filter(|d| d.is_finite() && *d > 0.0)
-            .map(|d| time_secs + d / 1000.0)
-    };
-
-    Some(LyricLine {
-        time_secs,
-        end_secs,
-        text: trimmed,
-        words,
-        is_background,
-        singer,
-    })
-}
-
-/// Parses a LyricsPlus (KPOE `/v2/lyrics/get`) JSON payload into normalized `LyricLine`s
-/// with syllable-level karaoke timings, separated background vocals (`is_background`), and
-/// duet voice slots (`singer`).
-pub fn parse_lyricsplus_json(bytes: &[u8]) -> Result<ParsedLyricsPlus, String> {
-    if bytes.len() > MAX_LYRICS_BYTES {
-        return Err("LyricsPlus response exceeded maximum allowed size".to_string());
-    }
-    let resp: LyricsPlusResponse =
-        serde_json::from_slice(bytes).map_err(|e| format!("LyricsPlus JSON parse error: {e}"))?;
-
-    let mut out: Vec<LyricLine> = Vec::with_capacity(resp.lyrics.len().min(MAX_PARSED_LYRIC_LINES));
-    for item in &resp.lyrics {
-        if out.len() >= MAX_PARSED_LYRIC_LINES {
-            break;
-        }
-        let Some(line_start_ms) = item.time.filter(|t| t.is_finite() && *t >= 0.0) else {
-            continue;
-        };
-        let singer = map_singer_id(item.element.singer.as_deref());
-
-        if !item.syllabus.is_empty() {
-            let lead: Vec<&LyricsPlusSyllable> =
-                item.syllabus.iter().filter(|s| !s.is_background).collect();
-            let bg: Vec<&LyricsPlusSyllable> =
-                item.syllabus.iter().filter(|s| s.is_background).collect();
-
-            if !lead.is_empty() {
-                if let Some(l) =
-                    build_lyricsplus_segment(&lead, line_start_ms, item.duration, false, singer)
-                {
-                    out.push(l);
-                }
-            }
-            if !bg.is_empty() && out.len() < MAX_PARSED_LYRIC_LINES {
-                if let Some(b) =
-                    build_lyricsplus_segment(&bg, line_start_ms, item.duration, true, singer)
-                {
-                    out.push(b);
-                }
-            }
-            continue;
-        }
-
-        if let Some(txt) = item
-            .text
-            .as_deref()
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-        {
-            let time_secs = line_start_ms / 1000.0;
-            let end_secs = item
-                .duration
-                .filter(|d| d.is_finite() && *d > 0.0)
-                .map(|d| time_secs + d / 1000.0);
-            out.push(LyricLine {
-                time_secs,
-                end_secs,
-                text: txt.to_string(),
-                words: Vec::new(),
-                is_background: false,
-                singer,
-            });
-        }
-    }
-
-    if out.is_empty() {
-        return Err("LyricsPlus response contained no lyric lines".to_string());
-    }
-
-    out.sort_by(|a, b| {
-        a.time_secs
-            .total_cmp(&b.time_secs)
-            .then_with(|| a.is_background.cmp(&b.is_background))
-    });
-
-    let precision = detect_word_precision(&out);
-    let selected = resp.processing_time.selected_song_metadata.as_ref();
-    let title = selected
-        .and_then(|s| s.title.clone())
-        .or(resp.metadata.title);
-    let artist = selected
-        .and_then(|s| s.artist.clone())
-        .or(resp.metadata.artist);
-    let duration_secs = selected
-        .and_then(|s| s.duration)
-        .filter(|d| d.is_finite() && *d > 5.0);
-
-    Ok(ParsedLyricsPlus {
-        lines: out,
-        precision,
-        title,
-        artist,
-        duration_secs,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1186,6 +1039,13 @@ mod tests {
         assert_eq!(lines[0].words.len(), 2);
         assert!((lines[0].words[0].time_secs - 9.5).abs() < 0.01);
         assert!((lines[0].words[1].time_secs - 10.0).abs() < 0.01);
+
+        // Hostile huge timestamps must never overflow to INFINITY or produce NaN durations.
+        let hostile = "[00:10.00]<1e306:00:00>Boom <1e306:00:01>test\n[1e306:00:00]Ignored\n";
+        let safe = parse_lrc(hostile);
+        assert_eq!(safe.len(), 1);
+        assert!(safe[0].time_secs.is_finite());
+        assert!(safe[0].words.is_empty());
     }
 
     #[test]
@@ -1274,73 +1134,117 @@ lines:
     }
 
     #[test]
-    fn parse_lyricsplus_json_splits_background_vocals_and_preserves_duet() {
-        let json = br#"{
-            "lyrics": [
-                {
-                    "time": 255425,
-                    "duration": 5486,
-                    "text": "Hello from the outside (Outside)",
-                    "syllabus": [
-                        {"time": 255425, "duration": 893, "text": "Hello "},
-                        {"time": 256318, "duration": 274, "text": "from "},
-                        {"time": 258488, "duration": 634, "text": "(Out", "isBackground": true},
-                        {"time": 259545, "duration": 1366, "text": "side)", "isBackground": true}
-                    ],
-                    "element": {"singer": "v1"}
-                },
-                {
-                    "time": 261000,
-                    "duration": 2000,
-                    "text": "Duet reply",
-                    "syllabus": [
-                        {"time": 261000, "duration": 900, "text": "Duet "},
-                        {"time": 261900, "duration": 1100, "text": "reply"}
-                    ],
-                    "element": {"singer": "v2"}
-                }
-            ],
-            "processingTime": {
-                "selectedSongMetadata": {
-                    "title": "Hello",
-                    "artist": "Adele",
-                    "duration": 295.5
-                }
-            }
-        }"#;
-        let parsed = parse_lyricsplus_json(json).expect("parse lyricsplus");
-        assert_eq!(parsed.title.as_deref(), Some("Hello"));
-        assert_eq!(parsed.artist.as_deref(), Some("Adele"));
-        assert_eq!(parsed.lines.len(), 3);
-        assert!(!parsed.lines[0].is_background);
-        assert_eq!(parsed.lines[0].singer, Some(1));
-        assert_eq!(parsed.lines[0].text, "Hello from");
-        assert!(parsed.lines[1].is_background);
-        assert_eq!(parsed.lines[1].text, "(Outside)");
-        assert_eq!(parsed.lines[1].words.len(), 2);
-        assert_eq!(parsed.lines[2].singer, Some(2));
-        assert_eq!(parsed.lines[2].text, "Duet reply");
+    fn parse_lrc_parses_duet_voice_and_background_tags() {
+        let sample = "\
+[offset:+500]
+[00:10.00]v1: First singer
+[00:11.00]v2: Second singer
+[00:12.00]v1000: Both together
+[00:13.00][v1] Bracket primary
+[00:14.00][v2] Bracket opposite
+[00:15.00][v1000] Bracket both
+[00:16.00][bg:Ooh yeah]
+[00:17.00]bg: Soft echo
+[00:18.00]v2:[bg:Layered duet bg]
+[00:19.00][bg:v2: Wrapped duet bg]
+[00:20.00][v2] [bg:Bracket duet bg]
+[00:21.00][bg:<00:21.00>Ooh <00:21.50>yeah]
+[00:22.00]bg:<00:22.00>Ah <00:22.40>ha
+";
+        let lines = parse_lrc(sample);
+        assert_eq!(lines.len(), 13);
+
+        assert_eq!(lines[0].text, "First singer");
+        assert_eq!(lines[0].singer, Some(1));
+        assert!(!lines[0].is_background);
+        assert!((lines[0].time_secs - 9.5).abs() < 1e-6);
+
+        assert_eq!(lines[1].text, "Second singer");
+        assert_eq!(lines[1].singer, Some(2));
+        assert!(!lines[1].is_background);
+
+        assert_eq!(lines[2].text, "Both together");
+        assert_eq!(lines[2].singer, Some(3));
+
+        assert_eq!(lines[3].text, "Bracket primary");
+        assert_eq!(lines[3].singer, Some(1));
+
+        assert_eq!(lines[4].text, "Bracket opposite");
+        assert_eq!(lines[4].singer, Some(2));
+
+        assert_eq!(lines[5].text, "Bracket both");
+        assert_eq!(lines[5].singer, Some(3));
+
+        assert_eq!(lines[6].text, "Ooh yeah");
+        assert!(lines[6].is_background);
+        assert_eq!(lines[6].singer, None);
+
+        assert_eq!(lines[7].text, "Soft echo");
+        assert!(lines[7].is_background);
+
+        assert_eq!(lines[8].text, "Layered duet bg");
+        assert_eq!(lines[8].singer, Some(2));
+        assert!(lines[8].is_background);
+
+        assert_eq!(lines[9].text, "Wrapped duet bg");
+        assert_eq!(lines[9].singer, Some(2));
+        assert!(lines[9].is_background);
+
+        assert_eq!(lines[10].text, "Bracket duet bg");
+        assert_eq!(lines[10].singer, Some(2));
+        assert!(lines[10].is_background);
+
+        assert_eq!(lines[11].text, "Ooh yeah");
+        assert!(lines[11].is_background);
+        assert_eq!(lines[11].words.len(), 2);
+        assert!((lines[11].words[0].time_secs - 20.5).abs() < 1e-6);
+        assert!((lines[11].words[1].time_secs - 21.0).abs() < 1e-6);
+
+        assert_eq!(lines[12].text, "Ah ha");
+        assert!(lines[12].is_background);
+        assert_eq!(lines[12].words.len(), 2);
+        assert!((lines[12].words[0].time_secs - 21.5).abs() < 1e-6);
     }
 
     #[test]
-    fn parse_lyricsplus_json_survives_untimed_syllables_without_dropping_line() {
-        let json = br#"{
-            "lyrics": [
-                {
-                    "time": 10000,
-                    "duration": 2000,
-                    "text": "Hello!",
-                    "syllabus": [
-                        {"time": 10000, "duration": 900, "text": "Hello"},
-                        {"time": null, "duration": null, "text": "!"}
-                    ]
-                }
-            ]
-        }"#;
-        let parsed = parse_lyricsplus_json(json).expect("line must survive untimed punctuation");
-        assert_eq!(parsed.lines.len(), 1);
-        assert_eq!(parsed.lines[0].text, "Hello!");
-        assert_eq!(parsed.lines[0].words.len(), 1);
+    fn parse_lrc_rejects_false_positive_voice_and_bg_tags() {
+        let sample = "\
+[00:10.00]Me: hello
+[00:11.00]12:00 midnight
+[00:12.00]v12345: nope
+[00:13.00](regular parens)
+[00:14.00]bg:nospace
+[00:15.00][bg:first] and [bg:second]
+";
+        let lines = parse_lrc(sample);
+        assert_eq!(lines.len(), 6);
+        let expected = [
+            "Me: hello",
+            "12:00 midnight",
+            "v12345: nope",
+            "(regular parens)",
+            "bg:nospace",
+            "[bg:first] and [bg:second]",
+        ];
+        for (line, want) in lines.iter().zip(expected) {
+            assert_eq!(line.text, want);
+            assert_eq!(line.singer, None);
+            assert!(!line.is_background);
+        }
+    }
+
+    #[test]
+    fn parse_lrc_sorts_lead_before_background_at_equal_timestamp() {
+        let sample = "\
+[00:10.00][bg:Echo]
+[00:10.00]Lead line
+";
+        let lines = parse_lrc(sample);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text, "Lead line");
+        assert!(!lines[0].is_background);
+        assert_eq!(lines[1].text, "Echo");
+        assert!(lines[1].is_background);
     }
 
     #[test]

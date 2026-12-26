@@ -1,0 +1,798 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Pure Apple Music Lyrics Stage choreography, geometry, and timing math.
+//!
+//! Zero GPU / `egui::Painter` side effects so stage layout, duet alignment,
+//! overlapping multi-vocal activation, tucked backing-vocal spacing, interlude
+//! detection, and depth-focus curves can be unit-tested deterministically.
+
+use egui::{pos2, Pos2, Rect};
+
+use crate::api::lyrics::{LyricLine, SINGER_BOTH, SINGER_OPPOSITE};
+
+pub(crate) const BASE_FONT_SIZE: f32 = 26.0;
+pub(crate) const BG_FONT_SIZE: f32 = 18.0;
+pub(crate) const MIN_DEPTH_SCALE: f32 = 0.76;
+pub(crate) const MAX_DEPTH_SCALE: f32 = 1.08;
+pub(crate) const DUET_WRAP_RATIO: f32 = 0.84;
+pub(crate) const BOTH_WRAP_RATIO: f32 = 0.94;
+pub(crate) const ROW_PAD_X: f32 = 12.0;
+pub(crate) const FOCAL_ANCHOR_RATIO: f32 = 0.36;
+pub(crate) const LEAD_IN_SECS: f64 = 0.14;
+pub(crate) const OVERLAP_LINGER_SECS: f64 = 0.16;
+pub(crate) const BG_LINGER_SECS: f64 = 0.18;
+pub(crate) const INTERLUDE_MIN_GAP_SECS: f64 = 5.0;
+pub(crate) const MAX_OVERLAP_LOOKBACK: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LyricAlign {
+    Left,
+    Right,
+    Center,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct RowSpacing {
+    pub pad_top: f32,
+    pub pad_bot: f32,
+    pub gap_after: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DepthFocusStyle {
+    pub scale: f32,
+    pub alpha: f32,
+    pub proximity: f32,
+}
+
+/// Resolves horizontal stage alignment for `lines[idx]`.
+///
+/// - Non-duet tracks and RTL lines always stay `LyricAlign::Left`.
+/// - Background vocals without an explicit `singer` inherit the nearest preceding
+///   lead vocal within 4 rows and `<= 8.0s` so tucked ad-libs stay anchored under
+///   their parent singer.
+pub(crate) fn resolve_row_align(
+    lines: &[LyricLine],
+    idx: usize,
+    has_duet: bool,
+    is_rtl: bool,
+) -> LyricAlign {
+    if !has_duet || is_rtl {
+        return LyricAlign::Left;
+    }
+    let Some(line) = lines.get(idx) else {
+        return LyricAlign::Left;
+    };
+
+    let mut singer = line.singer;
+    if line.is_background && singer.is_none() {
+        let start = idx.saturating_sub(4);
+        for parent in lines[start..idx].iter().rev() {
+            if !parent.is_background && (line.time_secs - parent.time_secs).abs() <= 8.0 {
+                singer = parent.singer;
+                break;
+            }
+        }
+    }
+
+    match singer {
+        Some(SINGER_OPPOSITE) => LyricAlign::Right,
+        Some(SINGER_BOTH) => LyricAlign::Center,
+        _ => LyricAlign::Left,
+    }
+}
+
+/// Computes the wrap width for a lyric row so duet sides leave clear visual
+/// separation while centered unison (`SINGER_BOTH`) lines span nearly full width,
+/// never exceeding `safe_wrap_w` even in ultra-narrow columns.
+#[inline]
+pub(crate) fn resolve_row_wrap_width(safe_wrap_w: f32, align: LyricAlign, has_duet: bool) -> f32 {
+    let cap = safe_wrap_w.max(24.0);
+    if !has_duet {
+        return cap;
+    }
+    match align {
+        LyricAlign::Left | LyricAlign::Right => (cap * DUET_WRAP_RATIO).max(24.0).min(cap),
+        LyricAlign::Center => (cap * BOTH_WRAP_RATIO).max(24.0).min(cap),
+    }
+}
+
+/// Computes constant vertical padding and trailing gap for `lines[idx]`, accounting
+/// for vertical `MAX_DEPTH_SCALE` expansion on multi-line wrapped lead rows followed
+/// by a tucked backing vocal so descenders never collide.
+pub(crate) fn resolve_row_spacing(lines: &[LyricLine], idx: usize, text_height: f32) -> RowSpacing {
+    let Some(cur) = lines.get(idx) else {
+        return RowSpacing {
+            pad_top: 10.0,
+            pad_bot: 10.0,
+            gap_after: 12.0,
+        };
+    };
+    let next_is_tucked_bg = lines.get(idx + 1).is_some_and(|n| {
+        n.is_background
+            && (n.time_secs - cur.time_secs).abs() <= 8.0
+            && n.time_secs - finite_line_end_secs(cur) < INTERLUDE_MIN_GAP_SECS
+    });
+    if cur.is_background {
+        let next_is_bg = next_is_tucked_bg;
+        RowSpacing {
+            pad_top: 2.0,
+            pad_bot: 5.0,
+            gap_after: if next_is_bg { 2.0 } else { 14.0 },
+        }
+    } else if next_is_tucked_bg {
+        let scale_overflow = ((MAX_DEPTH_SCALE - 1.0) * 0.5 * text_height.max(0.0)).ceil();
+        RowSpacing {
+            pad_top: 10.0,
+            pad_bot: 3.0_f32.max(scale_overflow + 1.0),
+            gap_after: 1.0,
+        }
+    } else {
+        RowSpacing {
+            pad_top: 10.0,
+            pad_bot: 10.0,
+            gap_after: 12.0,
+        }
+    }
+}
+
+/// Shared natural vocal duration estimate for untimed lines (keeps `finite_line_end_secs`
+/// and `karaoke_line_progress_cached` 100% consistent on both lead and backing rows).
+#[inline]
+pub(crate) fn natural_line_duration_secs(line: &LyricLine) -> f64 {
+    if line.is_background {
+        (line.text.chars().count() as f64 * 0.13).clamp(1.8, 5.0)
+    } else {
+        (line.text.chars().count() as f64 * 0.13).clamp(2.8, 7.5)
+    }
+}
+
+/// Returns the explicit end timestamp of `line` when upstream provided either `end_secs`
+/// or word-level durations; returns `None` for plain line-timed LRC rows.
+pub(crate) fn explicit_line_end_secs(line: &LyricLine) -> Option<f64> {
+    if let Some(end) = line
+        .end_secs
+        .filter(|&e| e.is_finite() && e > line.time_secs + 0.05)
+    {
+        return Some(end);
+    }
+    if let Some(last) = line.words.last() {
+        let w_end = last.time_secs + last.duration_secs;
+        if w_end.is_finite() && w_end > line.time_secs + 0.05 {
+            return Some(w_end);
+        }
+    }
+    None
+}
+
+/// Returns a guaranteed finite end timestamp for any lyric line (including background rows
+/// whose upstream omitted `duration`), preventing untimed background vocals from staying
+/// active or holding 60fps pacing indefinitely.
+pub(crate) fn finite_line_end_secs(line: &LyricLine) -> f64 {
+    if let Some(end) = explicit_line_end_secs(line) {
+        return end;
+    }
+    line.time_secs + natural_line_duration_secs(line)
+}
+
+/// Resolves the primary focal line index for auto-scroll targeting (prefers lead vocals,
+/// falling back to any started line if only background vocals have begun).
+pub(crate) fn resolve_focal_index(lines: &[LyricLine], effective_pos: f64) -> Option<usize> {
+    lines
+        .iter()
+        .rposition(|l| !l.is_background && l.time_secs <= effective_pos + LEAD_IN_SECS)
+        .or_else(|| {
+            lines
+                .iter()
+                .rposition(|l| l.time_secs <= effective_pos + LEAD_IN_SECS)
+        })
+}
+
+/// O(1) inline check determining whether `lines[idx]` is actively singing at `effective_pos`.
+///
+/// - Background rows glow strictly within their `[time_secs - LEAD_IN_SECS, finite_end + BG_LINGER_SECS]` window.
+/// - The focal lead row is always active.
+/// - Up to `MAX_OVERLAP_LOOKBACK` preceding lead rows remain active in parallel ONLY when
+///   they carry explicit end timestamps (`explicit_line_end_secs`) that still cover `effective_pos`
+///   — guaranteeing ordinary LRC never produces false overlaps while duet/word-timed tracks
+///   can glow and sweep simultaneously.
+pub(crate) fn is_line_active_at(
+    lines: &[LyricLine],
+    idx: usize,
+    focal_idx: Option<usize>,
+    effective_pos: f64,
+) -> bool {
+    let Some(line) = lines.get(idx) else {
+        return false;
+    };
+    if line.is_background {
+        effective_pos + LEAD_IN_SECS >= line.time_secs
+            && effective_pos <= finite_line_end_secs(line) + BG_LINGER_SECS
+    } else if focal_idx == Some(idx) {
+        true
+    } else if focal_idx.is_some_and(|f| idx < f && f - idx <= MAX_OVERLAP_LOOKBACK) {
+        explicit_line_end_secs(line).is_some_and(|end| {
+            effective_pos + LEAD_IN_SECS >= line.time_secs
+                && effective_pos <= end + OVERLAP_LINGER_SECS
+        })
+    } else {
+        false
+    }
+}
+
+/// Finds the start timestamp of the next lead vocal strictly after `lines[idx]`.
+pub(crate) fn next_lead_time_after(lines: &[LyricLine], idx: usize) -> Option<f64> {
+    let cur_t = lines.get(idx)?.time_secs;
+    lines
+        .iter()
+        .skip(idx + 1)
+        .find(|l| !l.is_background && l.time_secs > cur_t + 0.05)
+        .map(|l| l.time_secs)
+}
+
+/// Detects an active instrumental intro or mid-song interlude (`>= 5.0s`) and returns
+/// `(upcoming_line_idx, progress_0_to_1)` for subtle 3-dot breathing indicator rendering.
+///
+/// Performs a full order-agnostic O(N) scan so parent-child non-monotonic background vocals,
+/// preceding long backing vocals, and detached echoes never produce false or missed interludes.
+pub(crate) fn active_interlude_progress(
+    lines: &[LyricLine],
+    effective_pos: f64,
+) -> Option<(usize, f32)> {
+    if lines.is_empty() {
+        return None;
+    }
+
+    let mut earliest: Option<(usize, f64, bool)> = None;
+    let mut last_ended: Option<f64> = None;
+    let mut next_upcoming: Option<(usize, f64, bool)> = None;
+
+    for (idx, line) in lines.iter().enumerate() {
+        let end = finite_line_end_secs(line);
+        // Never display instrumental dots while any lead or backing vocal is actively singing.
+        if effective_pos + LEAD_IN_SECS >= line.time_secs && effective_pos <= end + BG_LINGER_SECS {
+            return None;
+        }
+
+        if earliest.is_none_or(|(_, t, is_bg)| {
+            line.time_secs < t - 1e-6
+                || ((line.time_secs - t).abs() <= 1e-6 && !line.is_background && is_bg)
+        }) {
+            earliest = Some((idx, line.time_secs, line.is_background));
+        }
+
+        if line.time_secs <= effective_pos {
+            last_ended = Some(last_ended.map_or(end, |prev| prev.max(end)));
+        } else if next_upcoming.is_none_or(|(_, t, is_bg)| {
+            line.time_secs < t - 1e-6
+                || ((line.time_secs - t).abs() <= 1e-6 && !line.is_background && is_bg)
+        }) {
+            next_upcoming = Some((idx, line.time_secs, line.is_background));
+        }
+    }
+
+    let Some(cur_end) = last_ended else {
+        let (first_idx, t0, _) = earliest?;
+        if t0.is_finite()
+            && t0 >= INTERLUDE_MIN_GAP_SECS
+            && effective_pos >= 0.4
+            && effective_pos < t0 - 0.25
+        {
+            let frac = ((effective_pos - 0.4) / (t0 - 0.65).max(0.5)).clamp(0.0, 1.0) as f32;
+            return Some((first_idx, frac));
+        }
+        return None;
+    };
+
+    let (next_idx, next_start, _) = next_upcoming?;
+    let gap = next_start - cur_end;
+    if gap >= INTERLUDE_MIN_GAP_SECS
+        && effective_pos >= cur_end + 0.35
+        && effective_pos < next_start - 0.25
+    {
+        let frac =
+            ((effective_pos - cur_end - 0.35) / (gap - 0.60).max(0.5)).clamp(0.0, 1.0) as f32;
+        return Some((next_idx, frac));
+    }
+    None
+}
+
+/// Computes exact wall-clock seconds until the next lyric boundary (line entry,
+/// background vocal exit, overlapping lead exit, or interlude dot onset) so unfocused
+/// playback sleeps cleanly with zero dead-zone stalls and full non-monotonic bg safety.
+pub(crate) fn next_lyric_wake_secs(
+    lines: &[LyricLine],
+    focal_idx: Option<usize>,
+    effective_pos: f64,
+    speed: f32,
+    karaoke_on: bool,
+) -> Option<f64> {
+    const WAKE_PAST_EPS: f64 = 0.005;
+    let rate = f64::from(speed.clamp(0.5, 2.0));
+    let mut soonest = f64::INFINITY;
+    let mut last_ended: Option<f64> = None;
+    let mut next_start: Option<f64> = None;
+    let mut earliest_start: Option<f64> = None;
+
+    for (idx, line) in lines.iter().enumerate() {
+        let enter_at = (line.time_secs - LEAD_IN_SECS).max(0.0);
+        if effective_pos < enter_at {
+            soonest = soonest.min((enter_at - effective_pos) + WAKE_PAST_EPS);
+        }
+        if line.is_background {
+            let exit_at = finite_line_end_secs(line) + BG_LINGER_SECS;
+            if effective_pos + LEAD_IN_SECS >= line.time_secs && effective_pos <= exit_at {
+                soonest = soonest.min((exit_at - effective_pos) + WAKE_PAST_EPS);
+            }
+        } else if focal_idx.is_some_and(|f| idx < f && f - idx <= MAX_OVERLAP_LOOKBACK) {
+            if let Some(end) = explicit_line_end_secs(line) {
+                let exit_at = end + OVERLAP_LINGER_SECS;
+                if effective_pos <= exit_at {
+                    soonest = soonest.min((exit_at - effective_pos) + WAKE_PAST_EPS);
+                }
+            }
+        }
+
+        if karaoke_on {
+            earliest_start = Some(earliest_start.map_or(line.time_secs, |e| e.min(line.time_secs)));
+            if line.time_secs <= effective_pos {
+                let end = finite_line_end_secs(line);
+                last_ended = Some(last_ended.map_or(end, |prev| prev.max(end)));
+            } else {
+                next_start =
+                    Some(next_start.map_or(line.time_secs, |prev| prev.min(line.time_secs)));
+            }
+        }
+    }
+
+    if karaoke_on {
+        if let Some(cur_end) = last_ended {
+            if let Some(ns) = next_start {
+                if ns - cur_end >= INTERLUDE_MIN_GAP_SECS {
+                    let dots_start = cur_end + 0.35;
+                    if effective_pos < dots_start {
+                        soonest = soonest.min((dots_start - effective_pos) + WAKE_PAST_EPS);
+                    }
+                }
+            }
+        } else if let Some(t0) = earliest_start {
+            if t0 >= INTERLUDE_MIN_GAP_SECS && effective_pos < 0.4 {
+                soonest = soonest.min((0.4 - effective_pos) + WAKE_PAST_EPS);
+            }
+        }
+    }
+
+    soonest
+        .is_finite()
+        .then(|| (soonest / rate).clamp(0.02, 5.0))
+}
+
+#[inline]
+pub(crate) fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let denom = edge1 - edge0;
+    if denom.abs() < 1e-5 {
+        return if x >= edge1 { 1.0 } else { 0.0 };
+    }
+    let t = ((x - edge0) / denom).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Computes smooth vertical edge dissolve `0.0..=1.0` for any vertex screen Y inside `viewport`.
+#[inline]
+pub(crate) fn vertical_edge_dissolve(y: f32, viewport: Rect) -> f32 {
+    let h = viewport.height().max(120.0);
+    let top_zone = (h * 0.22).clamp(48.0, 130.0);
+    let bot_zone = (h * 0.26).clamp(60.0, 155.0);
+    let top_fade = smoothstep(viewport.top() + 2.0, viewport.top() + top_zone, y);
+    let bot_fade = 1.0 - smoothstep(viewport.bottom() - bot_zone, viewport.bottom() - 2.0, y);
+    (top_fade * bot_fade).clamp(0.0, 1.0)
+}
+
+/// Computes continuous Apple Music depth-focus scale and base opacity from a row's vertical
+/// position relative to the focal anchor, smoothly blended with `act_t`, hover `hover_t`,
+/// and lead vs. backing vocal visual hierarchy.
+pub(crate) fn compute_depth_focus(
+    row_center_y: f32,
+    viewport: Rect,
+    act_t: f32,
+    hover_t: f32,
+    is_background: bool,
+) -> DepthFocusStyle {
+    let h = viewport.height().max(160.0);
+    let focal_y = viewport.top() + h * FOCAL_ANCHOR_RATIO;
+    let span = if row_center_y < focal_y {
+        (h * 0.42).max(110.0)
+    } else {
+        (h * 0.58).max(140.0)
+    };
+    let norm_dist = ((row_center_y - focal_y).abs() / span).clamp(0.0, 1.0);
+    // Raised-cosine bell: 1.0 smoothly at focal center, 0.0 smoothly at periphery
+    let proximity = 0.5 * (1.0 + (norm_dist * std::f32::consts::PI).cos());
+    let act = act_t.clamp(0.0, 1.0);
+    let hov = hover_t.clamp(0.0, 1.0);
+
+    let (scale, inactive_alpha, active_alpha, hover_floor) = if is_background {
+        let focus_weight = (proximity * 0.42 + act * 0.58).clamp(0.0, 1.0);
+        let scale = 0.82 + (1.00 - 0.82) * focus_weight;
+        let inactive_alpha = 0.10 + 0.24 * proximity.powf(1.50);
+        let active_alpha = 0.44 + 0.44 * proximity.powf(0.65);
+        let hover_floor = 0.82 * hov;
+        (scale, inactive_alpha, active_alpha, hover_floor)
+    } else {
+        let focus_weight = (proximity * 0.48 + act * 0.52).clamp(0.0, 1.0);
+        let scale = MIN_DEPTH_SCALE + (MAX_DEPTH_SCALE - MIN_DEPTH_SCALE) * focus_weight;
+        let inactive_alpha = 0.12 + 0.36 * proximity.powf(1.50);
+        let active_alpha = 0.52 + 0.48 * proximity.powf(0.65);
+        let hover_floor = 0.86 * hov;
+        (scale, inactive_alpha, active_alpha, hover_floor)
+    };
+
+    let mut alpha = inactive_alpha + (active_alpha - inactive_alpha) * act;
+    if hover_floor > alpha {
+        alpha = hover_floor;
+    }
+
+    DepthFocusStyle {
+        scale,
+        alpha: alpha.clamp(0.0, 1.0),
+        proximity,
+    }
+}
+
+/// Computes `(text_origin, scale_pivot)` matching `epaint 0.33.3`'s `LayoutJob.halign`
+/// coordinate system (`LEFT`: `x = 0..w`, `RIGHT`: `x = -w..0`, `Center`: `x = -w/2..w/2`).
+#[inline]
+pub(crate) fn row_text_origin_and_pivot(
+    row_rect: Rect,
+    pad_top: f32,
+    text_height: f32,
+    align: LyricAlign,
+) -> (Pos2, Pos2) {
+    let text_top = row_rect.top() + pad_top;
+    let pivot_y = text_top + text_height * 0.5;
+    let x = match align {
+        LyricAlign::Left => row_rect.left() + ROW_PAD_X,
+        LyricAlign::Right => row_rect.right() - ROW_PAD_X,
+        LyricAlign::Center => row_rect.center().x,
+    };
+    (pos2(x, text_top), pos2(x, pivot_y))
+}
+
+/// Computes the leftmost dot anchor for the 3-dot interlude indicator aligned with
+/// the upcoming lyric row's horizontal stage side, clamped safely inside narrow columns.
+#[inline]
+pub(crate) fn interlude_dots_anchor(rows_rect: Rect, dots_y: f32, align: LyricAlign) -> Pos2 {
+    let min_x = rows_rect.left() + ROW_PAD_X + 6.0;
+    let max_x = (rows_rect.right() - ROW_PAD_X - 34.0).max(min_x);
+    let x = match align {
+        LyricAlign::Left => min_x,
+        LyricAlign::Right => max_x,
+        LyricAlign::Center => (rows_rect.center().x - 14.0).clamp(min_x, max_x),
+    };
+    pos2(x, dots_y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::lyrics::{LyricWord, SINGER_PRIMARY};
+
+    fn make_line(
+        time_secs: f64,
+        end_secs: Option<f64>,
+        text: &str,
+        is_background: bool,
+        singer: Option<u8>,
+    ) -> LyricLine {
+        LyricLine {
+            time_secs,
+            end_secs,
+            text: text.into(),
+            words: Vec::new(),
+            is_background,
+            singer,
+        }
+    }
+
+    #[test]
+    fn duet_alignment_handles_primary_opposite_both_rtl_and_bg_inheritance() {
+        let lines = vec![
+            make_line(1.0, Some(4.0), "Lead one", false, Some(SINGER_PRIMARY)),
+            make_line(2.0, Some(3.5), "(echo one)", true, None),
+            make_line(5.0, Some(8.0), "Lead two", false, Some(SINGER_OPPOSITE)),
+            make_line(6.0, Some(7.5), "(echo two)", true, None),
+            make_line(18.0, Some(20.0), "(orphan echo)", true, None),
+            make_line(21.0, Some(24.0), "Together now", false, Some(SINGER_BOTH)),
+            make_line(22.0, Some(23.5), "(both echo)", true, None),
+        ];
+
+        assert_eq!(resolve_row_align(&lines, 0, true, false), LyricAlign::Left);
+        assert_eq!(resolve_row_align(&lines, 1, true, false), LyricAlign::Left);
+        assert_eq!(resolve_row_align(&lines, 2, true, false), LyricAlign::Right);
+        // Untyped background vocal inherits SINGER_OPPOSITE from parent within 8.0s
+        assert_eq!(resolve_row_align(&lines, 3, true, false), LyricAlign::Right);
+        // Background vocal > 8.0s away from previous lead does not inherit stale singer
+        assert_eq!(resolve_row_align(&lines, 4, true, false), LyricAlign::Left);
+        // SINGER_BOTH centers both lead and its tucked backing vocal
+        assert_eq!(
+            resolve_row_align(&lines, 5, true, false),
+            LyricAlign::Center
+        );
+        assert_eq!(
+            resolve_row_align(&lines, 6, true, false),
+            LyricAlign::Center
+        );
+
+        // Non-duet tracks and RTL lines always remain Left-aligned
+        assert_eq!(resolve_row_align(&lines, 2, false, false), LyricAlign::Left);
+        assert_eq!(resolve_row_align(&lines, 5, false, false), LyricAlign::Left);
+        assert_eq!(resolve_row_align(&lines, 2, true, true), LyricAlign::Left);
+        assert_eq!(resolve_row_align(&lines, 5, true, true), LyricAlign::Left);
+    }
+
+    #[test]
+    fn duet_wrap_width_narrows_sides_and_widens_center() {
+        assert!((resolve_row_wrap_width(400.0, LyricAlign::Left, false) - 400.0).abs() < 1e-4);
+        assert!(
+            (resolve_row_wrap_width(400.0, LyricAlign::Left, true) - 400.0 * DUET_WRAP_RATIO).abs()
+                < 1e-4
+        );
+        assert!(
+            (resolve_row_wrap_width(400.0, LyricAlign::Right, true) - 400.0 * DUET_WRAP_RATIO)
+                .abs()
+                < 1e-4
+        );
+        assert!(
+            (resolve_row_wrap_width(400.0, LyricAlign::Center, true) - 400.0 * BOTH_WRAP_RATIO)
+                .abs()
+                < 1e-4
+        );
+        // Narrow safe_wrap_w never exceeds its own column cap
+        assert!(
+            (resolve_row_wrap_width(60.0, LyricAlign::Right, true) - 60.0 * DUET_WRAP_RATIO).abs()
+                < 1e-4
+        );
+        assert!(resolve_row_wrap_width(60.0, LyricAlign::Left, false) <= 60.0);
+    }
+
+    #[test]
+    fn row_spacing_tucks_backing_vocals_under_lead() {
+        let lines = vec![
+            make_line(1.0, Some(4.0), "Lead before bg", false, Some(1)),
+            make_line(2.0, Some(3.5), "(bg one)", true, Some(1)),
+            make_line(3.6, Some(4.2), "(bg two)", true, Some(1)),
+            make_line(5.0, Some(8.0), "Standalone lead", false, Some(2)),
+        ];
+
+        assert_eq!(
+            resolve_row_spacing(&lines, 0, 30.0),
+            RowSpacing {
+                pad_top: 10.0,
+                pad_bot: 3.0,
+                gap_after: 1.0,
+            }
+        );
+        // Tall multi-line wrapped lead grows pad_bot enough to prevent 1.08x collision with bg
+        let tall = resolve_row_spacing(&lines, 0, 160.0);
+        assert!(tall.pad_bot >= 7.0);
+        assert_eq!(
+            resolve_row_spacing(&lines, 1, 21.0),
+            RowSpacing {
+                pad_top: 2.0,
+                pad_bot: 5.0,
+                gap_after: 2.0,
+            }
+        );
+        assert_eq!(
+            resolve_row_spacing(&lines, 2, 21.0),
+            RowSpacing {
+                pad_top: 2.0,
+                pad_bot: 5.0,
+                gap_after: 14.0,
+            }
+        );
+        assert_eq!(
+            resolve_row_spacing(&lines, 3, 30.0),
+            RowSpacing {
+                pad_top: 10.0,
+                pad_bot: 10.0,
+                gap_after: 12.0,
+            }
+        );
+
+        // A detached background vocal after a >= 5.0s interlude is NOT tucked (keeps dot clearance)
+        let detached = vec![
+            make_line(1.0, Some(3.0), "Lead before gap", false, Some(1)),
+            make_line(12.0, Some(14.0), "(post-interlude bg)", true, Some(1)),
+        ];
+        assert_eq!(
+            resolve_row_spacing(&detached, 0, 30.0),
+            RowSpacing {
+                pad_top: 10.0,
+                pad_bot: 10.0,
+                gap_after: 12.0,
+            }
+        );
+    }
+
+    #[test]
+    fn simultaneous_overlapping_leads_and_backing_vocals_activate_without_lrc_false_overlaps() {
+        // Word/end-timed duet where Singer 1 holds a note while Singer 2 enters + bg vocal sings
+        let timed = vec![
+            make_line(10.0, Some(15.0), "Holding on...", false, Some(1)),
+            make_line(11.5, Some(14.0), "(holding on)", true, Some(1)),
+            make_line(12.0, Some(16.0), "Answer back!", false, Some(2)),
+        ];
+        let pos = 13.0;
+        let focal = resolve_focal_index(&timed, pos);
+        assert_eq!(focal, Some(2));
+        assert!(is_line_active_at(&timed, 0, focal, pos));
+        assert!(is_line_active_at(&timed, 1, focal, pos));
+        assert!(is_line_active_at(&timed, 2, focal, pos));
+
+        // After Singer 1's end_secs + OVERLAP_LINGER_SECS, only Singer 2 remains active
+        let pos_after = 15.3;
+        let focal_after = resolve_focal_index(&timed, pos_after);
+        assert!(!is_line_active_at(&timed, 0, focal_after, pos_after));
+        assert!(!is_line_active_at(&timed, 1, focal_after, pos_after));
+        assert!(is_line_active_at(&timed, 2, focal_after, pos_after));
+
+        // Ordinary LRC without explicit end_secs/words NEVER produces false overlaps
+        let plain_lrc = vec![
+            make_line(10.0, None, "First LRC line", false, None),
+            make_line(12.0, None, "Second LRC line", false, None),
+        ];
+        let focal_lrc = resolve_focal_index(&plain_lrc, 12.5);
+        assert_eq!(focal_lrc, Some(1));
+        assert!(!is_line_active_at(&plain_lrc, 0, focal_lrc, 12.5));
+        assert!(is_line_active_at(&plain_lrc, 1, focal_lrc, 12.5));
+
+        // Word-timed line without end_secs still resolves explicit_line_end_secs via words
+        let word_line = LyricLine {
+            time_secs: 10.0,
+            end_secs: None,
+            text: "Hello world".into(),
+            words: vec![
+                LyricWord {
+                    time_secs: 10.0,
+                    duration_secs: 1.0,
+                    text: "Hello ".into(),
+                },
+                LyricWord {
+                    time_secs: 11.0,
+                    duration_secs: 2.5,
+                    text: "world".into(),
+                },
+            ],
+            is_background: false,
+            singer: Some(1),
+        };
+        assert!((explicit_line_end_secs(&word_line).unwrap() - 13.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn interlude_suppressed_during_long_backing_vocal_and_non_monotonic_bg_wakes_scheduled() {
+        // Long backing vocal bridges most of the gap between lead 0 (ends 13s) and lead 2 (starts 22s)
+        let bridged = vec![
+            make_line(10.0, Some(13.0), "Lead A", false, Some(1)),
+            make_line(12.8, Some(19.0), "(long ad-lib vocal)", true, Some(1)),
+            make_line(22.0, Some(25.0), "Lead B", false, Some(2)),
+        ];
+        let focal = resolve_focal_index(&bridged, 16.0);
+        assert_eq!(focal, Some(0));
+        assert!(
+            active_interlude_progress(&bridged, 16.0).is_none(),
+            "interlude dots must stay hidden while a long backing vocal fills the gap"
+        );
+        assert_eq!(next_lead_time_after(&bridged, 0), Some(22.0));
+
+        // Preceding long bg vocal still suppresses interlude even after a brief lead ends
+        let prev_bg_long = vec![
+            make_line(10.0, Some(12.0), "Lead 0", false, Some(1)),
+            make_line(11.0, Some(19.0), "(sustained bg)", true, Some(1)),
+            make_line(12.0, Some(13.0), "Short lead", false, Some(2)),
+            make_line(22.0, Some(25.0), "Lead 3", false, Some(1)),
+        ];
+        assert!(active_interlude_progress(&prev_bg_long, 15.0).is_none());
+
+        // Late-starting bg glued after lead 0 must NOT create a false interlude before lead 2
+        let late_bg = vec![
+            make_line(10.0, Some(11.5), "Lead 0", false, Some(1)),
+            make_line(18.0, Some(19.0), "(late bg)", true, Some(1)),
+            make_line(12.0, Some(15.0), "Lead 2", false, Some(2)),
+        ];
+        assert!(active_interlude_progress(&late_bg, 11.7).is_none());
+
+        // Detached short bg between verses does NOT hide the real 7s interlude after it ends
+        let detached_bg = vec![
+            make_line(10.0, Some(13.0), "Lead 0", false, Some(1)),
+            make_line(14.0, Some(15.0), "(brief echo)", true, Some(1)),
+            make_line(22.0, Some(25.0), "Lead 2", false, Some(2)),
+        ];
+        let real_gap = active_interlude_progress(&detached_bg, 17.5).expect("real interlude");
+        assert_eq!(real_gap.0, 2);
+
+        // Non-monotonic parent-child bg timing: lead 1 starts at 12.0, bg child tucked after it
+        // starts earlier at 11.2; full O(N) wake scan must still catch 11.2 - LEAD_IN_SECS!
+        let non_mono = vec![
+            make_line(5.0, Some(8.0), "Verse 1", false, Some(1)),
+            make_line(12.0, Some(15.0), "Verse 2", false, Some(2)),
+            make_line(11.2, Some(13.0), "(pre-echo)", true, Some(2)),
+        ];
+        let wake = next_lyric_wake_secs(&non_mono, Some(0), 10.0, 1.0, false).unwrap();
+        // Should wake at 11.2 - 0.14 = 11.06 => ~1.06s, NOT 12.0 - 0.14 = 11.86 (~1.86s)
+        assert!(
+            (wake - 1.06).abs() < 0.05,
+            "expected wake ~1.06s for non-monotonic bg entry, got {wake}"
+        );
+
+        // Zero 10ms dead-zone: waking 4ms before a line entry still schedules the boundary
+        let near_boundary =
+            next_lyric_wake_secs(&non_mono, Some(0), 11.056, 1.0, false).expect("no dead-zone");
+        assert!(near_boundary <= 0.05);
+
+        // At 15.05s, wakes at bg exit (15.18s -> ~0.13s); at 15.20s, wakes at interlude dot onset (15.35s -> ~0.15s)
+        let bg_exit_wake =
+            next_lyric_wake_secs(&detached_bg, Some(0), 15.05, 1.0, true).expect("bg exit wake");
+        assert!((bg_exit_wake - 0.135).abs() < 0.03);
+        let interlude_wake =
+            next_lyric_wake_secs(&detached_bg, Some(0), 15.20, 1.0, true).expect("interlude wake");
+        assert!((interlude_wake - 0.155).abs() < 0.03);
+    }
+
+    #[test]
+    fn depth_focus_gives_strong_lead_vs_backing_hierarchy() {
+        let viewport = Rect::from_min_max(pos2(0.0, 100.0), pos2(500.0, 700.0));
+        let focal_y = viewport.top() + viewport.height() * FOCAL_ANCHOR_RATIO;
+
+        let lead_active = compute_depth_focus(focal_y, viewport, 1.0, 0.0, false);
+        let lead_inactive = compute_depth_focus(focal_y + 180.0, viewport, 0.0, 0.0, false);
+        let bg_active = compute_depth_focus(focal_y, viewport, 1.0, 0.0, true);
+        let bg_inactive = compute_depth_focus(focal_y + 180.0, viewport, 0.0, 0.0, true);
+
+        assert!((lead_active.scale - MAX_DEPTH_SCALE).abs() < 0.01);
+        assert!((lead_active.alpha - 1.0).abs() < 0.01);
+        assert!(lead_active.scale > lead_inactive.scale);
+        assert!(lead_inactive.scale >= MIN_DEPTH_SCALE - 0.001);
+
+        // Backing vocal peaks at scale 1.00 (18pt) and alpha 0.88 vs lead 1.08 (28.1pt) and 1.00
+        assert!((bg_active.scale - 1.00).abs() < 0.01);
+        assert!((bg_active.alpha - 0.88).abs() < 0.01);
+        assert!(bg_active.scale < lead_active.scale);
+        assert!(bg_active.alpha < lead_active.alpha);
+        assert!(bg_inactive.alpha < lead_inactive.alpha);
+    }
+
+    #[test]
+    fn row_origin_and_interlude_anchor_match_alignment_edges() {
+        let row = Rect::from_min_max(pos2(100.0, 200.0), pos2(500.0, 260.0));
+        let (ol, pl) = row_text_origin_and_pivot(row, 10.0, 30.0, LyricAlign::Left);
+        assert!((ol.x - (100.0 + ROW_PAD_X)).abs() < 1e-4);
+        assert!((pl.x - ol.x).abs() < 1e-4);
+        assert!((ol.y - 210.0).abs() < 1e-4);
+        assert!((pl.y - 225.0).abs() < 1e-4);
+
+        let (or, pr) = row_text_origin_and_pivot(row, 10.0, 30.0, LyricAlign::Right);
+        assert!((or.x - (500.0 - ROW_PAD_X)).abs() < 1e-4);
+        assert!((pr.x - or.x).abs() < 1e-4);
+
+        let (oc, pc) = row_text_origin_and_pivot(row, 10.0, 30.0, LyricAlign::Center);
+        assert!((oc.x - 300.0).abs() < 1e-4);
+        assert!((pc.x - oc.x).abs() < 1e-4);
+
+        assert!(
+            (interlude_dots_anchor(row, 190.0, LyricAlign::Left).x - (100.0 + ROW_PAD_X + 6.0))
+                .abs()
+                < 1e-4
+        );
+        assert!(
+            (interlude_dots_anchor(row, 190.0, LyricAlign::Right).x - (500.0 - ROW_PAD_X - 34.0))
+                .abs()
+                < 1e-4
+        );
+        assert!(
+            (interlude_dots_anchor(row, 190.0, LyricAlign::Center).x - (300.0 - 14.0)).abs() < 1e-4
+        );
+    }
+}

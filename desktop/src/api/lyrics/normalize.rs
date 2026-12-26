@@ -509,6 +509,15 @@ pub(crate) fn synced_lines_fit_track_duration(
                 return false;
             }
         }
+        for w in &l.words {
+            if !w.time_secs.is_finite()
+                || w.time_secs < 0.0
+                || !w.duration_secs.is_finite()
+                || w.duration_secs < 0.0
+            {
+                return false;
+            }
+        }
         if !l.text.trim().is_empty() {
             non_empty_count += 1;
             let end_ts = l.end_secs.map_or(l.time_secs, |e| e.max(l.time_secs));
