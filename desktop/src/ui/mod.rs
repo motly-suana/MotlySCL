@@ -1170,6 +1170,9 @@ impl MotlyApp {
 
         let demo_mode =
             cfg!(feature = "demo-capture") && std::env::var_os("MOTLY_DEMO_VIEW").is_some();
+        if demo_mode {
+            app.imported_playlists_read_only = true;
+        }
         app.scan_loaded_scripts();
         if has_saved_token && !demo_mode {
             app.trigger_verify_auth();
@@ -5074,7 +5077,8 @@ impl MotlyApp {
         self.playlists.shrink_to_fit();
         self.imported_playlist_ids.clear();
         self.imported_playlist_ids.shrink_to_fit();
-        self.imported_playlists_read_only = false;
+        self.imported_playlists_read_only =
+            cfg!(feature = "demo-capture") && std::env::var_os("MOTLY_DEMO_VIEW").is_some();
         self.selected_playlist_id = None;
         self.pending_play_playlist_id = None;
         self.pending_playlist_removed = None;

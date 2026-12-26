@@ -5,6 +5,8 @@ pub mod font_mmap;
 #[cfg(target_os = "macos")]
 pub mod macos_app;
 pub mod runner;
+#[cfg(target_os = "linux")]
+pub(crate) mod secret_service_linux;
 pub mod secrets;
 pub mod single_instance;
 pub mod tray;
@@ -20,6 +22,20 @@ pub use single_instance::{
     acquire_installed_app_mutex, acquire_or_activate_with_key, ActivateSlot, InstanceOutcome,
 };
 pub use tray::{TrayAction, TrayController, TrayWakeFn};
+
+/// Configures the OS heap allocator at startup before spawning background threads.
+/// On Linux glibc, caps malloc arenas to 2 to curb multi-core arena fragmentation
+/// while leaving dynamic mmap/trim thresholds at glibc defaults.
+pub fn configure_process_allocator() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        const M_ARENA_MAX: std::ffi::c_int = -8;
+        extern "C" {
+            fn mallopt(param: std::ffi::c_int, value: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        let _ = mallopt(M_ARENA_MAX, 2);
+    }
+}
 
 /// Advises the OS allocator to release unused heap pages back to the kernel
 /// when idling in tray/menu bar, minimizing to taskbar/Dock, or unloading heavy features.

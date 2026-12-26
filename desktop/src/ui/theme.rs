@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -289,8 +289,9 @@ pub fn detect_script_mask(text: &str) -> u8 {
                 mask |= SCRIPT_KR;
             }
             '\u{3000}'..='\u{303F}' // CJK Symbols & Punctuation (「」『』【】、。)
-            | '\u{FF01}'..='\u{FF60}' => {
-                // Fullwidth ASCII forms: shared across JP, KR, and CN system fonts.
+            | '\u{FF01}'..='\u{FF60}' // Fullwidth ASCII forms
+            | '\u{FFE0}'..='\u{FFE6}' => {
+                // Fullwidth symbol/currency variants (￠￡￢￣￤￥￦): shared across JP, KR, CN.
                 mask |= SCRIPT_CJK_PUNCT;
             }
             '\u{3100}'..='\u{312F}' // Bopomofo
@@ -785,7 +786,8 @@ fn force_apply_system_fonts(
 ) {
     let key = (script_mask, include_ui_symbols, prefer_cn);
     let key_id = egui::Id::new("motly_applied_font_key");
-    let mut defs = build_font_definitions(script_mask, include_ui_symbols, prefer_cn);
+    let (mut defs, active_paths) =
+        build_font_definitions_with_paths(script_mask, include_ui_symbols, prefer_cn);
     // `egui::Context::set_fonts` skips rebuilding `Fonts` (and its grown `TextureAtlas`)
     // whenever `current_fonts.definitions() == &new_defs`. Inserting a tiny monotonic
     // unused family tag forces a real `FontsImpl` replacement at zero glyph/font cost,
@@ -797,6 +799,7 @@ fn force_apply_system_fonts(
     );
     ctx.set_fonts(defs);
     ctx.data_mut(|d| d.insert_temp(key_id, key));
+    crate::platform::font_mmap::advise_dontneed_unused(&active_paths);
 }
 
 fn apply_system_fonts(
@@ -837,11 +840,20 @@ fn should_load_cjk_punct_fallback(
     (script_mask & SCRIPT_CJK_PUNCT) != 0 && !(loaded_jp_cjk || loaded_kr_cjk || loaded_cn_cjk)
 }
 
+#[cfg(test)]
 fn build_font_definitions(
     script_mask: u8,
     include_ui_symbols: bool,
     prefer_cn: bool,
 ) -> FontDefinitions {
+    build_font_definitions_with_paths(script_mask, include_ui_symbols, prefer_cn).0
+}
+
+fn build_font_definitions_with_paths(
+    script_mask: u8,
+    include_ui_symbols: bool,
+    prefer_cn: bool,
+) -> (FontDefinitions, HashSet<PathBuf>) {
     let mut defs = FontDefinitions::empty();
     let mut seen_paths: HashMap<PathBuf, String> = HashMap::new();
 
@@ -1130,7 +1142,7 @@ fn build_font_definitions(
         }
     }
 
-    defs
+    (defs, seen_paths.into_keys().collect())
 }
 
 pub fn format_duration_ms(ms: u64) -> String {
@@ -1330,6 +1342,7 @@ mod tests {
         assert_eq!(detect_script_mask("\u{FEFF}"), 0);
         assert_eq!(detect_script_mask("ㄅㄆㄇ"), SCRIPT_CN);
         assert_eq!(detect_script_mask("【Demo】「Test」"), SCRIPT_CJK_PUNCT);
+        assert_eq!(detect_script_mask("￥100 ￦50"), SCRIPT_CJK_PUNCT);
         assert_eq!(
             detect_script_mask("BTS (방탄소년단) 「Dynamite」"),
             SCRIPT_KR | SCRIPT_CJK_PUNCT
