@@ -261,98 +261,96 @@ pub fn remove_from_pre_shuffle_snapshot(snapshot: &mut Vec<u64>, removed_track_i
 }
 
 fn pop_by_live_index(
-    pool: &mut HashMap<u64, VecDeque<(usize, Track)>>,
+    pool: &mut HashMap<u64, VecDeque<usize>>,
     id: u64,
     live_idx: usize,
-) -> Option<(usize, Track)> {
+) -> Option<usize> {
     let bucket = pool.get_mut(&id)?;
-    let pos = bucket.iter().position(|(idx, _)| *idx == live_idx)?;
+    let pos = bucket.iter().position(|&idx| idx == live_idx)?;
     bucket.remove(pos)
 }
 
-/// Pops a copy for a saved snapshot ID, preferring the active slot (when requested), then
-/// any pending live copy (`idx >= cur`), and falling back to historical copies (`idx < cur`)
-/// only when no active/pending copy remains. This prevents an already-consumed manual copy
-/// from occupying a saved slot while leaving its pending playlist copy to be appended again.
-fn pop_preferred_snapshot_copy(
-    pool: &mut HashMap<u64, VecDeque<(usize, Track)>>,
+/// Pops a slot index for a saved snapshot ID, preferring the active slot (when requested),
+/// then any pending live copy (`idx >= cur`), and falling back to historical copies
+/// (`idx < cur`) only when no active/pending copy remains. This prevents an already-consumed
+/// manual copy from occupying a saved slot while leaving its pending playlist copy to be
+/// appended again.
+fn pop_preferred_snapshot_index(
+    pool: &mut HashMap<u64, VecDeque<usize>>,
     id: u64,
     valid_current_idx: Option<usize>,
     prefer_active: bool,
-) -> Option<(usize, Track)> {
+) -> Option<usize> {
     let bucket = pool.get_mut(&id)?;
     if let Some(cur) = valid_current_idx {
         if prefer_active {
-            if let Some(pos) = bucket.iter().position(|(idx, _)| *idx == cur) {
+            if let Some(pos) = bucket.iter().position(|&idx| idx == cur) {
                 return bucket.remove(pos);
             }
         }
-        if let Some(pos) = bucket.iter().position(|(idx, _)| *idx >= cur) {
+        if let Some(pos) = bucket.iter().position(|&idx| idx >= cur) {
             return bucket.remove(pos);
         }
     }
     bucket.pop_front()
 }
 
-/// Restores the pre-shuffle order from compact `original_ids` when the user turns Shuffle off,
-/// reconstructing tracks via `HashMap<u64, VecDeque<(usize, Track)>>` so legitimate duplicate
-/// track IDs preserve their ID sequence and multiplicity, keeping the active track selected
+/// Restores the pre-shuffle order in place from compact `original_ids` when the user turns
+/// Shuffle off, permuting `queue` directly by slot indices without cloning any `Track` items.
+/// Preserves legitimate duplicate track IDs and multiplicity, keeps the active track selected
 /// (prepending an unmatched active track before the saved playlist so `RepeatMode::Off`
-/// continues through it), skipping already-consumed non-snapshot entries before
-/// `current_index`, and preserving any remaining manually queued Up-Next tracks right after
-/// the active track.
+/// continues through it), skips already-consumed non-snapshot entries before `current_index`,
+/// and preserves any remaining manually queued Up-Next tracks right after the active track.
 ///
 /// Note: Because the snapshot stores compact track IDs (`Vec<u64>`), duplicate occurrences of
 /// the same SoundCloud `track.id` preserve ID order and multiplicity rather than distinct
 /// per-slot synthetic metadata.
 ///
-/// Returns `(restored_queue, restored_index, restored_manual_count)`.
-pub fn restore_pre_shuffle_queue(
-    current_queue: &[Track],
+/// Returns `(restored_index, restored_manual_count)`.
+pub fn restore_pre_shuffle_queue_in_place(
+    queue: &mut Vec<Track>,
     current_index: Option<usize>,
     manual_count: usize,
     original_ids: Vec<u64>,
-) -> (Vec<Track>, Option<usize>, usize) {
+) -> (Option<usize>, usize) {
     if original_ids.is_empty() {
-        let clamped_idx = current_index.filter(|&i| i < current_queue.len());
-        let clamped_m = clamp_manual_count(current_queue.len(), clamped_idx, manual_count);
-        return (current_queue.to_vec(), clamped_idx, clamped_m);
+        let clamped_idx = current_index.filter(|&i| i < queue.len());
+        let clamped_m = clamp_manual_count(queue.len(), clamped_idx, manual_count);
+        return (clamped_idx, clamped_m);
     }
 
-    let valid_current_idx = current_index.filter(|&i| i < current_queue.len());
-    let manual = manual_queue_range(current_queue.len(), valid_current_idx, manual_count);
-    let active_id = valid_current_idx.map(|i| current_queue[i].id);
-    let preserved_manual = extract_manual_tracks(current_queue, valid_current_idx, manual_count);
+    let n = queue.len();
+    let valid_current_idx = current_index.filter(|&i| i < n);
+    let manual = manual_queue_range(n, valid_current_idx, manual_count);
+    let active_id = valid_current_idx.map(|i| queue[i].id);
 
-    // Bucket all non-manual tracks in `current_queue` by ID together with their live position
-    // so duplicate IDs stay intact while fallback restoration can skip already-played entries
-    // (`idx < valid_current_idx`) without resurrecting consumed manual tracks.
-    let non_manual_len = current_queue.len().saturating_sub(manual.len());
-    let mut pool: HashMap<u64, VecDeque<(usize, Track)>> = HashMap::with_capacity(non_manual_len);
+    // Bucket all non-manual slot indices in `queue` by track ID so duplicate IDs stay intact
+    // while fallback restoration skips already-played entries (`idx < valid_current_idx`)
+    // without resurrecting consumed manual tracks or cloning any `Track`.
+    let non_manual_len = n.saturating_sub(manual.len());
+    let mut pool: HashMap<u64, VecDeque<usize>> = HashMap::with_capacity(non_manual_len);
     let mut unconsumed_fallback_order: Vec<(usize, u64)> = Vec::new();
-    for (idx, track) in current_queue.iter().enumerate() {
+    for (idx, track) in queue.iter().enumerate() {
         if !manual.contains(&idx) {
             if valid_current_idx.is_none_or(|cur| idx > cur) {
                 unconsumed_fallback_order.push((idx, track.id));
             }
-            pool.entry(track.id)
-                .or_default()
-                .push_back((idx, track.clone()));
+            pool.entry(track.id).or_default().push_back(idx);
         }
     }
 
-    let mut restored: Vec<Track> = Vec::with_capacity(current_queue.len());
+    let mut order: Vec<usize> = Vec::with_capacity(n);
     let mut restored_idx: Option<usize> = None;
 
     for id in original_ids {
         let prefer_active = restored_idx.is_none() && active_id == Some(id);
-        let popped = pop_preferred_snapshot_copy(&mut pool, id, valid_current_idx, prefer_active);
-
-        if let Some((live_idx, track)) = popped {
+        if let Some(live_idx) =
+            pop_preferred_snapshot_index(&mut pool, id, valid_current_idx, prefer_active)
+        {
             if restored_idx.is_none() && valid_current_idx == Some(live_idx) {
-                restored_idx = Some(restored.len());
+                restored_idx = Some(order.len());
             }
-            restored.push(track);
+            order.push(live_idx);
         }
     }
 
@@ -360,10 +358,10 @@ pub fn restore_pre_shuffle_queue(
     // that became active during Shuffle), prepend it at index 0 before the saved playlist so
     // `RepeatMode::Off` continues naturally through the restored playlist.
     if restored_idx.is_none() {
-        if let Some((_, active_track)) = valid_current_idx
-            .and_then(|cur| pop_by_live_index(&mut pool, current_queue[cur].id, cur))
+        if let Some(active_live_idx) =
+            valid_current_idx.and_then(|cur| pop_by_live_index(&mut pool, queue[cur].id, cur))
         {
-            restored.insert(0, active_track);
+            order.insert(0, active_live_idx);
             restored_idx = Some(0);
         }
     }
@@ -372,23 +370,53 @@ pub fn restore_pre_shuffle_queue(
     // `original_ids` (matching by live position so played tracks before `current_index` are
     // never resurrected).
     for (live_idx, id) in unconsumed_fallback_order {
-        if let Some((_, track)) = pop_by_live_index(&mut pool, id, live_idx) {
-            restored.push(track);
+        if let Some(idx) = pop_by_live_index(&mut pool, id, live_idx) {
+            order.push(idx);
         }
     }
 
-    let restored_manual = if preserved_manual.is_empty() {
+    let restored_manual = if manual.is_empty() {
         0
     } else {
         let insert_at = restored_idx
             .map_or(0, |i| i.saturating_add(1))
-            .min(restored.len());
-        let len = preserved_manual.len();
-        restored.splice(insert_at..insert_at, preserved_manual);
-        clamp_manual_count(restored.len(), restored_idx, len)
+            .min(order.len());
+        let len = manual.len();
+        order.splice(insert_at..insert_at, manual);
+        clamp_manual_count(order.len(), restored_idx, len)
     };
 
-    (restored, restored_idx, restored_manual)
+    // Permute `queue` in place according to `order` (all entries are distinct indices in `0..n`)
+    // in O(n) swaps with zero `Track` clones, then truncate any dropped slots.
+    let kept = order.len();
+    let mut slot_of: Vec<usize> = (0..n).collect();
+    let mut orig_at: Vec<usize> = (0..n).collect();
+    for (target_slot, orig_idx) in order.into_iter().enumerate() {
+        let cur_slot = slot_of[orig_idx];
+        if cur_slot != target_slot {
+            queue.swap(target_slot, cur_slot);
+            let displaced_orig = orig_at[target_slot];
+            orig_at.swap(target_slot, cur_slot);
+            slot_of[orig_idx] = target_slot;
+            slot_of[displaced_orig] = cur_slot;
+        }
+    }
+    queue.truncate(kept);
+
+    (restored_idx, restored_manual)
+}
+
+#[cfg(test)]
+fn restore_pre_shuffle_queue(
+    current_queue: &[Track],
+    current_index: Option<usize>,
+    manual_count: usize,
+    original_ids: Vec<u64>,
+) -> (Vec<Track>, Option<usize>, usize) {
+    let mut restored = current_queue.to_vec();
+    let (idx, manual) =
+        restore_pre_shuffle_queue_in_place(&mut restored, current_index, manual_count, original_ids);
+    (restored, idx, manual)
 }
 
 #[cfg(test)]

@@ -53,10 +53,19 @@ pub fn load_library_cache_at(cache_path: &Path, legacy_cfg_path: &Path) -> Optio
         .ok()?;
     let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
     let mut cached = serde_json::from_str::<CachedLibrary>(raw).ok()?;
-    cached.likes_tracks.truncate(MAX_CACHED_LIKES);
-    cached.playlists.truncate(MAX_CACHED_PLAYLISTS);
+    if cached.likes_tracks.len() > MAX_CACHED_LIKES {
+        cached.likes_tracks.truncate(MAX_CACHED_LIKES);
+        cached.likes_tracks.shrink_to_fit();
+    }
+    if cached.playlists.len() > MAX_CACHED_PLAYLISTS {
+        cached.playlists.truncate(MAX_CACHED_PLAYLISTS);
+        cached.playlists.shrink_to_fit();
+    }
     for pl in &mut cached.playlists {
-        pl.tracks.truncate(MAX_CACHED_TRACKS_PER_PLAYLIST);
+        if pl.tracks.len() > MAX_CACHED_TRACKS_PER_PLAYLIST {
+            pl.tracks.truncate(MAX_CACHED_TRACKS_PER_PLAYLIST);
+            pl.tracks.shrink_to_fit();
+        }
     }
     Some(cached)
 }
@@ -257,5 +266,43 @@ mod tests {
             serde_json::to_vec(&owned).expect("owned json"),
             "zero-clone borrowed serializer must emit byte-identical JSON to CachedLibrary"
         );
+    }
+
+    #[test]
+    fn load_library_cache_shrinks_oversized_vectors_after_truncation() {
+        let dir = temp_dir();
+        fs::create_dir_all(&dir).expect("create dir");
+        let cfg_path = dir.join("config.json");
+        let oversized = CachedLibrary {
+            user: None,
+            likes_tracks: (1..=1000).map(sample_track).collect(),
+            playlists: (1..=150)
+                .map(|id| Playlist {
+                    id,
+                    title: format!("PL {id}"),
+                    creator: "User".into(),
+                    creator_id: Some(1),
+                    is_album: false,
+                    artwork_url: None,
+                    track_count: 100,
+                    tracks: (1..=100).map(sample_track).collect(),
+                })
+                .collect(),
+        };
+        let bytes = serde_json::to_vec(&oversized).expect("serialize oversized");
+        fs::write(library_cache_path(&cfg_path), bytes).expect("write oversized");
+
+        let loaded = load_library_cache(&cfg_path).expect("load oversized");
+        assert_eq!(loaded.likes_tracks.len(), MAX_CACHED_LIKES);
+        assert_eq!(loaded.likes_tracks.capacity(), MAX_CACHED_LIKES);
+        assert_eq!(loaded.playlists.len(), MAX_CACHED_PLAYLISTS);
+        assert_eq!(loaded.playlists.capacity(), MAX_CACHED_PLAYLISTS);
+        assert_eq!(loaded.playlists[0].tracks.len(), MAX_CACHED_TRACKS_PER_PLAYLIST);
+        assert_eq!(
+            loaded.playlists[0].tracks.capacity(),
+            MAX_CACHED_TRACKS_PER_PLAYLIST
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

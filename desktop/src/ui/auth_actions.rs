@@ -266,8 +266,7 @@ impl MotlyApp {
         if !self.is_config_read_only() {
             let _ = std::fs::remove_file(self.cfg_path.with_extension("json.bak"));
         }
-        self.likes_tracks.clear();
-        self.likes_tracks.shrink_to_fit();
+        self.likes_tracks = Arc::new(Vec::new());
         self.likes_rev = self.likes_rev.wrapping_add(1);
         self.likes_filtered_cache = None;
         self.likes_next_href = None;

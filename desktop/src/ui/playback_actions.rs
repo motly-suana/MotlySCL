@@ -86,6 +86,51 @@ impl MotlyApp {
         idx
     }
 
+    /// Replaces the current queue by sharing `new_list` (`Arc<Vec<Track>>`) with zero copies
+    /// when no manual Up-Next tracks need to be spliced in; falls back to cloning only when
+    /// `keep_manual_queue_on_play` must preserve pending manual tracks.
+    pub(super) fn replace_queue_shared(
+        &mut self,
+        new_list: Arc<Vec<Track>>,
+        start_idx: usize,
+    ) -> usize {
+        let has_manual_to_keep = self.config.keep_manual_queue_on_play
+            && !crate::queue::manual_queue_range(
+                self.queue.len(),
+                self.queue_index,
+                self.manual_queue_count,
+            )
+            .is_empty();
+        if has_manual_to_keep {
+            return self.replace_queue((*new_list).clone(), start_idx);
+        }
+        self.pre_shuffle_queue = None;
+        let clamped_idx = if new_list.is_empty() {
+            0
+        } else {
+            start_idx.min(new_list.len() - 1)
+        };
+        self.queue = new_list;
+        self.queue_index = (!self.queue.is_empty()).then_some(clamped_idx);
+        self.manual_queue_count = 0;
+        clamped_idx
+    }
+
+    pub(super) fn play_shared_likes_track(
+        &mut self,
+        idx: usize,
+        explicit_start_secs: Option<f64>,
+    ) {
+        self.consecutive_unplayable_skips = 0;
+        self.auto_skip_unplayable = self.shuffle;
+        let start = self.replace_queue_shared(Arc::clone(&self.likes_tracks), idx);
+        self.play_queue_at_start_secs(
+            start,
+            explicit_start_secs,
+            explicit_start_secs.is_none(),
+        );
+    }
+
     pub(super) fn replace_queue_shuffled(&mut self, list: Vec<Track>) {
         if list.is_empty() {
             return;
@@ -131,7 +176,7 @@ impl MotlyApp {
             && self.active_tab == NavTab::Search
             && !self.search_results.is_empty()
         {
-            if let Some(track) = list.get(idx).cloned() {
+            if let Some(track) = list.into_iter().nth(idx) {
                 let seed_id = track.id;
                 let start = self.replace_queue(vec![track], 0);
                 self.play_queue_at_start_secs(
@@ -856,7 +901,7 @@ impl MotlyApp {
 
     fn find_confirmed_track(&self, track_id: u64) -> Option<&Track> {
         for list in [
-            &self.likes_tracks,
+            &*self.likes_tracks,
             &self.discover_tracks,
             &self.search_results,
             &*self.queue,
@@ -987,7 +1032,7 @@ impl MotlyApp {
                 }
             }
             RemoveTrackTarget::Likes(idx) => {
-                if remove_and_shrink(&mut self.likes_tracks, idx) {
+                if remove_and_shrink(Arc::make_mut(&mut self.likes_tracks), idx) {
                     self.likes_rev = self.likes_rev.wrapping_add(1);
                     self.likes_filtered_cache = None;
                 }
@@ -1165,17 +1210,21 @@ impl MotlyApp {
         } else {
             None
         };
-        let likes_changed =
-            commit_confirmed_likes_vec(&mut self.likes_tracks, track_id, liked, candidate, None);
-        if likes_changed {
-            shrink_excess_capacity(&mut self.likes_tracks);
-            if self
+        let likes_changed = {
+            let likes = Arc::make_mut(&mut self.likes_tracks);
+            let changed = commit_confirmed_likes_vec(likes, track_id, liked, candidate, None);
+            if changed {
+                shrink_excess_capacity(likes);
+            }
+            changed
+        };
+        if likes_changed
+            && self
                 .likes_next_href
                 .as_deref()
                 .is_some_and(|h| h.starts_with("scnative_page:"))
-            {
-                self.likes_native_paging_shifted = true;
-            }
+        {
+            self.likes_native_paging_shifted = true;
         }
 
         let profile_likes_changed = if sync_own_profile_likes {

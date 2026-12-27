@@ -80,6 +80,15 @@ fn secs_to_ms_u32(secs: f64) -> u32 {
     (secs * 1000.0).round().min(u32::MAX as f64) as u32
 }
 
+/// Returns the position threshold (in seconds) at or above which a track of `duration_secs`
+/// counts as finished (`>= 97%` OR `<= 5s` remaining, whichever arrives first).
+#[inline]
+fn completed_threshold_secs(duration_secs: f64) -> f64 {
+    (duration_secs - COMPLETED_TAIL_SECS)
+        .max(0.0)
+        .min(duration_secs * COMPLETED_RATIO)
+}
+
 impl PlaybackProgressStore {
     /// Loads progress records from `<cfg_dir>/playback_progress.json`, enforcing strict bounds.
     pub fn load(cfg_path: &Path) -> Self {
@@ -105,35 +114,20 @@ impl PlaybackProgressStore {
                 e.position_ms = e.duration_ms;
             }
         }
-        // Deduplicate preserving first (most-recent) occurrence.
+        // Deduplicate preserving first (most-recent) occurrence, stopping once full.
         let mut seen = Vec::with_capacity(self.entries.len().min(MAX_PROGRESS_ENTRIES));
         self.entries.retain(|e| {
-            if seen.contains(&e.track_id) {
+            if seen.len() >= MAX_PROGRESS_ENTRIES || seen.contains(&e.track_id) {
                 false
             } else {
                 seen.push(e.track_id);
                 true
             }
         });
-        if self.entries.len() > MAX_PROGRESS_ENTRIES {
-            self.entries.truncate(MAX_PROGRESS_ENTRIES);
-        }
         self.entries.shrink_to_fit();
 
-        if let Some(ref mut sess) = self.last_session {
-            if sess.track.id == 0 || !sess.position_secs.is_finite() || sess.position_secs < 0.0 {
-                sess.position_secs = 0.0;
-            } else if sess.track.duration_ms > 0 {
-                let dur = sess.track.duration_ms as f64 / 1000.0;
-                let done_threshold = (dur - COMPLETED_TAIL_SECS).max(dur * COMPLETED_RATIO);
-                if sess.position_secs >= done_threshold
-                    || sess.position_secs < MIN_SAVE_POSITION_SECS
-                {
-                    sess.position_secs = 0.0;
-                } else {
-                    sess.position_secs = sess.position_secs.min(dur);
-                }
-            }
+        if let Some(sess) = self.last_session.take() {
+            self.set_last_session(Some(sess.track), sess.position_secs);
         }
     }
 
@@ -169,8 +163,7 @@ impl PlaybackProgressStore {
             return false;
         }
         let pos = position_secs.clamp(0.0, duration_secs);
-        let done_threshold =
-            (duration_secs - COMPLETED_TAIL_SECS).max(duration_secs * COMPLETED_RATIO);
+        let done_threshold = completed_threshold_secs(duration_secs);
         if pos >= done_threshold {
             return self.mark_completed(track_id, duration_secs);
         }
@@ -292,13 +285,12 @@ impl PlaybackProgressStore {
 
     /// Updates the startup-restorable last session track & position.
     pub fn set_last_session(&mut self, track: Option<Track>, position_secs: f64) {
-        self.last_session = track.map(|t| {
+        self.last_session = track.filter(|t| t.id != 0).map(|t| {
             let clean_pos = if position_secs.is_finite() && position_secs >= MIN_SAVE_POSITION_SECS
             {
                 if t.duration_ms > 0 {
                     let dur = t.duration_ms as f64 / 1000.0;
-                    let done_threshold = (dur - COMPLETED_TAIL_SECS).max(dur * COMPLETED_RATIO);
-                    if position_secs >= done_threshold {
+                    if position_secs >= completed_threshold_secs(dur) {
                         0.0
                     } else {
                         position_secs.min(dur)
@@ -591,5 +583,59 @@ mod tests {
         saver.wait_until_idle();
         assert!(progress_path(&cfg_path).exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_position_completes_on_either_97_percent_or_5s_tail() {
+        let mut store = PlaybackProgressStore::default();
+        // 10-minute track at 9:43 (583s > 97% = 582s) must count as finished.
+        assert!(store.record_position(1, 583.0, 600.0, false));
+        // 1-minute track at 0:56 (4s remaining < 5s) must count as finished.
+        assert!(store.record_position(2, 56.0, 60.0, false));
+        assert_eq!((store.resume_secs(1), store.resume_secs(2)), (0.0, 0.0));
+        assert_eq!(store.progress_indicator(1), Some((1.0, true)));
+        assert_eq!(store.progress_indicator(2), Some((1.0, true)));
+
+        // Session restore enforces the exact same threshold.
+        store.set_last_session(Some(dummy_track(1, 600_000)), 583.0);
+        assert_eq!(store.last_session().unwrap().position_secs, 0.0);
+        store.set_last_session(Some(dummy_track(2, 60_000)), 56.0);
+        assert_eq!(store.last_session().unwrap().position_secs, 0.0);
+    }
+
+    #[test]
+    fn sanitize_and_setter_drop_zero_id_and_clear_short_unknown_duration_session() {
+        let mut store = PlaybackProgressStore {
+            entries: (1..=250)
+                .map(|id| TrackProgress {
+                    track_id: id,
+                    position_ms: 10_000,
+                    duration_ms: 120_000,
+                    updated_at: 1,
+                    completed: false,
+                })
+                .collect(),
+            last_session: Some(LastSession {
+                track: dummy_track(0, 180_000),
+                position_secs: 18.0,
+            }),
+        };
+        store.sanitize();
+        assert!(store.last_session().is_none());
+        assert_eq!(store.len(), MAX_PROGRESS_ENTRIES);
+
+        // Setter also rejects id == 0.
+        store.set_last_session(Some(dummy_track(0, 180_000)), 30.0);
+        assert!(store.last_session().is_none());
+
+        // Valid ID with unknown duration (0 ms) and position < 5s clears to 0.0 on sanitize.
+        store.last_session = Some(LastSession {
+            track: dummy_track(7, 0),
+            position_secs: 2.0,
+        });
+        store.sanitize();
+        let sess = store.last_session().expect("valid track kept");
+        assert_eq!(sess.track.id, 7);
+        assert_eq!(sess.position_secs, 0.0);
     }
 }

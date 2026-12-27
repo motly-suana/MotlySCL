@@ -433,7 +433,7 @@ pub struct MotlyApp {
     profile_follow_busy: bool,
     profile_error: Option<String>,
 
-    likes_tracks: Vec<Track>,
+    likes_tracks: Arc<Vec<Track>>,
     likes_rev: u64,
     likes_filter: String,
     /// Memoized filtered view: invalidated when filter text or likes list revision changes.
@@ -1024,7 +1024,7 @@ impl MotlyApp {
             profile_likes_busy: false,
             profile_follow_busy: false,
             profile_error: None,
-            likes_tracks: initial_likes,
+            likes_tracks: Arc::new(initial_likes),
             likes_rev: 0,
             likes_filter: String::new(),
             likes_filtered_cache: None,
@@ -1820,6 +1820,9 @@ impl MotlyApp {
             return;
         }
         let is_preview = self.current_quality == Some(StreamQuality::Preview);
+        if is_preview {
+            return;
+        }
         let Some((track_id, effective_dur, session_track)) = track_opt
             .map(|t| {
                 let d = if dur_secs > 1.0 {
@@ -1915,8 +1918,10 @@ impl MotlyApp {
                 store.record_position(tid, snap.position_secs, dur, is_preview);
             }
         }
-        if let Some(tr) = cur_track {
-            store.set_last_session(Some(tr), pos_secs);
+        if !is_preview {
+            if let Some(tr) = cur_track {
+                store.set_last_session(Some(tr), pos_secs);
+            }
         }
         let _ = store.save_sync(&self.cfg_path);
     }
@@ -3278,13 +3283,12 @@ impl NativeApp for MotlyApp {
             } else {
                 self.shuffle = false;
                 if let Some(orig) = self.pre_shuffle_queue.take() {
-                    let (restored, idx, manual) = crate::queue::restore_pre_shuffle_queue(
-                        self.queue.as_slice(),
+                    let (idx, manual) = crate::queue::restore_pre_shuffle_queue_in_place(
+                        Arc::make_mut(&mut self.queue),
                         self.queue_index,
                         self.manual_queue_count,
                         orig,
                     );
-                    self.queue = Arc::new(restored);
                     self.queue_index = idx;
                     self.manual_queue_count = manual;
                 }
@@ -3748,6 +3752,12 @@ impl NativeApp for MotlyApp {
             .or(main_action.profile.seek_current_secs)
         {
             self.seek_to(secs, snap.is_playing);
+        }
+        if let Some((idx, start_secs)) = main_action.play_likes_index_at {
+            self.play_shared_likes_track(idx, Some(start_secs));
+        }
+        if let Some(idx) = main_action.play_likes_index {
+            self.play_shared_likes_track(idx, None);
         }
         if let Some((idx, list, start_secs)) = main_action
             .play_track_in_list_at
@@ -5111,8 +5121,7 @@ impl MotlyApp {
         self.lyrics_cache_tracks = 0;
         reset_circuit_breakers();
 
-        self.likes_tracks.clear();
-        self.likes_tracks.shrink_to_fit();
+        self.likes_tracks = Arc::new(Vec::new());
         self.likes_rev = self.likes_rev.wrapping_add(1);
         self.likes_filter.clear();
         self.likes_filtered_cache = None;

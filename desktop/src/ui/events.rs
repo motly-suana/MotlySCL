@@ -590,12 +590,10 @@ impl MotlyApp {
                     if self.active_tab == NavTab::Likes {
                         self.scan_tracks_scripts(&tracks);
                     }
-                    playback_actions::merge_confirmed_likes_page(
-                        &mut self.likes_tracks,
-                        tracks,
-                        append,
-                        None,
-                    );
+                    {
+                        let likes = Arc::make_mut(&mut self.likes_tracks);
+                        playback_actions::merge_confirmed_likes_page(likes, tracks, append, None);
+                    }
                     let echoed_cursor =
                         append && next_href.is_some() && next_href == self.likes_last_append_href;
                     if append {
@@ -611,11 +609,12 @@ impl MotlyApp {
                     } else {
                         next_href
                     };
-                    if self.likes_next_href.is_none()
-                        || self.likes_tracks.capacity()
-                            > self.likes_tracks.len().saturating_mul(2).saturating_add(64)
-                    {
-                        self.likes_tracks.shrink_to_fit();
+                    if let Some(likes) = Arc::get_mut(&mut self.likes_tracks) {
+                        if self.likes_next_href.is_none()
+                            || likes.capacity() > likes.len().saturating_mul(2).saturating_add(64)
+                        {
+                            likes.shrink_to_fit();
+                        }
                     }
                     self.stamp_confirmed_likes_across_lists();
                     self.likes_rev = self.likes_rev.wrapping_add(1);
@@ -1213,7 +1212,9 @@ impl MotlyApp {
                                         store.mark_completed(old_id, old_dur);
                                     }
                                 }
-                                store.set_last_session(Some(track.clone()), 0.0);
+                                if !quality.is_preview() {
+                                    store.set_last_session(Some(track.clone()), 0.0);
+                                }
                                 store.serialize_bytes().ok()
                             };
                             if let Some(bytes) = bytes {
@@ -1477,8 +1478,7 @@ impl MotlyApp {
 
     fn complete_account_sign_in(&mut self, ctx: &egui::Context, user: User, welcome: String) {
         if self.user.as_ref().is_some_and(|prev| prev.id != user.id) {
-            self.likes_tracks.clear();
-            self.likes_tracks.shrink_to_fit();
+            self.likes_tracks = Arc::new(Vec::new());
             self.likes_rev = self.likes_rev.wrapping_add(1);
             self.likes_filtered_cache = None;
             self.likes_next_href = None;

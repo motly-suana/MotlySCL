@@ -27,7 +27,10 @@ pub fn load_recent_history(cfg_path: &Path) -> Vec<Track> {
     };
     let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
     let mut tracks = serde_json::from_str::<Vec<Track>>(raw).unwrap_or_default();
-    tracks.truncate(MAX_RECENT_TRACKS);
+    if tracks.len() > MAX_RECENT_TRACKS {
+        tracks.truncate(MAX_RECENT_TRACKS);
+        tracks.shrink_to_fit();
+    }
     tracks
 }
 
@@ -57,9 +60,9 @@ pub fn merge_remote_history(local: &mut Vec<Track>, remote: Vec<Track>) -> bool 
     if remote.is_empty() {
         return false;
     }
-    let old_ids: Vec<u64> = local.iter().map(|t| t.id).collect();
+    let old = std::mem::take(local);
     let mut merged: Vec<Track> = Vec::with_capacity(MAX_RECENT_TRACKS);
-    for t in remote.into_iter().chain(std::mem::take(local)) {
+    for t in remote.into_iter().chain(old.iter().cloned()) {
         if t.id > 0 && !merged.iter().any(|existing| existing.id == t.id) {
             merged.push(t);
             if merged.len() >= MAX_RECENT_TRACKS {
@@ -67,8 +70,7 @@ pub fn merge_remote_history(local: &mut Vec<Track>, remote: Vec<Track>) -> bool 
             }
         }
     }
-    let changed = merged.len() != old_ids.len()
-        || merged.iter().zip(old_ids.iter()).any(|(t, &id)| t.id != id);
+    let changed = merged != old;
     *local = merged;
     changed
 }
@@ -138,5 +140,36 @@ mod tests {
         assert!(merge_remote_history(&mut local, huge_remote));
         assert_eq!(local.len(), MAX_RECENT_TRACKS);
         assert_eq!(local[0].id, 1);
+    }
+
+    #[test]
+    fn merge_remote_history_detects_metadata_edits_and_skips_identical_resync() {
+        let mut local = vec![dummy_track(19)];
+        let mut edited = dummy_track(19);
+        edited.title = "new title".into();
+        assert!(merge_remote_history(&mut local, vec![edited.clone()]));
+        assert_eq!(local[0].title, "new title");
+        assert!(!merge_remote_history(&mut local, vec![edited]));
+    }
+
+    #[test]
+    fn load_recent_history_shrinks_oversized_input_capacity() {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "motly_hist_oversized_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let cfg_path = dir.join("config.json");
+        let huge: Vec<Track> = (1..=2000).map(dummy_track).collect();
+        let bytes = serde_json::to_vec(&huge).expect("serialize oversized history");
+        std::fs::write(recent_history_path(&cfg_path), bytes).expect("write oversized history");
+
+        let loaded = load_recent_history(&cfg_path);
+        assert_eq!(loaded.len(), MAX_RECENT_TRACKS);
+        assert_eq!(loaded.capacity(), MAX_RECENT_TRACKS);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
