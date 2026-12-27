@@ -28,7 +28,7 @@ mod wrapped;
 
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
@@ -130,31 +130,56 @@ fn open_private_append(path: &std::path::Path) -> std::io::Result<std::fs::File>
         .open(path)
 }
 
+static CRASH_LOG_ENABLED: AtomicBool = AtomicBool::new(true);
+
+pub fn set_crash_log_enabled(enabled: bool) {
+    CRASH_LOG_ENABLED.store(enabled, Ordering::Release);
+}
+
+pub fn is_crash_log_enabled() -> bool {
+    CRASH_LOG_ENABLED.load(Ordering::Acquire)
+}
+
+fn write_panic_log_entry_if_enabled(
+    enabled: bool,
+    log_path: &std::path::Path,
+    entry: &str,
+) -> bool {
+    if !enabled {
+        return false;
+    }
+    if let Some(parent) = log_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut file) = open_private_append(log_path) {
+        return writeln!(file, "{entry}").is_ok();
+    }
+    false
+}
+
 fn install_panic_logger(log_path: PathBuf) {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let thread = std::thread::current();
-        let tname = thread.name().unwrap_or("unnamed");
-        let loc = info
-            .location()
-            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
-            .unwrap_or_else(|| "unknown".to_string());
-        let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
-            (*s).to_string()
-        } else if let Some(s) = info.payload().downcast_ref::<String>() {
-            s.clone()
-        } else {
-            "non-string panic payload".to_string()
-        };
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        if let Some(parent) = log_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(mut file) = open_private_append(&log_path) {
-            let _ = writeln!(file, "[{ts}] PANIC on thread '{tname}' at {loc}: {msg}");
+        if is_crash_log_enabled() {
+            let thread = std::thread::current();
+            let tname = thread.name().unwrap_or("unnamed");
+            let loc = info
+                .location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                .unwrap_or_else(|| "unknown".to_string());
+            let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = info.payload().downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "non-string panic payload".to_string()
+            };
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let entry = format!("[{ts}] PANIC on thread '{tname}' at {loc}: {msg}");
+            let _ = write_panic_log_entry_if_enabled(is_crash_log_enabled(), &log_path, &entry);
         }
         prev(info);
     }));
@@ -322,6 +347,7 @@ fn main() -> Result<(), String> {
     } else {
         config::AppConfig::load_from_with_mode(&paths.config_path, paths.mode)
     };
+    set_crash_log_enabled(cfg.enable_crash_log);
 
     let frameless_win = (cfg!(target_os = "windows") && cfg.frameless_titlebar)
         || (cfg!(feature = "demo-capture") && std::env::var_os("MOTLY_DEMO_VIEW").is_some());
@@ -507,5 +533,57 @@ mod unix_tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod crash_log_privacy_tests {
+    use super::{is_crash_log_enabled, set_crash_log_enabled, write_panic_log_entry_if_enabled};
+
+    struct RestoreCrashLogGuard;
+    impl Drop for RestoreCrashLogGuard {
+        fn drop(&mut self) {
+            set_crash_log_enabled(true);
+        }
+    }
+
+    #[test]
+    fn disabled_crash_log_creates_no_directory_or_file() {
+        let base = std::env::temp_dir().join(format!(
+            "motly_crash_log_optout_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let nested = base.join("logs");
+        let path = nested.join("crash.log");
+
+        assert!(!write_panic_log_entry_if_enabled(
+            false,
+            &path,
+            "[1] PANIC should not be written"
+        ));
+        assert!(!nested.exists());
+        assert!(!path.exists());
+
+        assert!(write_panic_log_entry_if_enabled(
+            true,
+            &path,
+            "[2] PANIC written when enabled"
+        ));
+        assert!(path.is_file());
+        let content = std::fs::read_to_string(&path).expect("read crash.log");
+        assert!(content.contains("[2] PANIC written when enabled"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn crash_log_atomic_flag_toggles_cleanly() {
+        let _guard = RestoreCrashLogGuard;
+        assert!(is_crash_log_enabled());
+        set_crash_log_enabled(false);
+        assert!(!is_crash_log_enabled());
+        set_crash_log_enabled(true);
+        assert!(is_crash_log_enabled());
     }
 }

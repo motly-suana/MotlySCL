@@ -706,6 +706,14 @@ pub struct Strings {
     pub settings_queue_title: &'static str,
     pub settings_keep_manual_queue: &'static str,
     pub settings_keep_manual_queue_sub: &'static str,
+
+    // Privacy & Diagnostics
+    pub privacy_card_title: &'static str,
+    pub privacy_card_sub: &'static str,
+    pub privacy_play_history_title: &'static str,
+    pub privacy_play_history_sub: &'static str,
+    pub privacy_crash_log_title: &'static str,
+    pub privacy_crash_log_sub: &'static str,
 }
 
 pub const fn tr(lang: Language) -> &'static Strings {

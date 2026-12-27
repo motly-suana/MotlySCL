@@ -525,4 +525,11 @@ pub(super) static STRINGS: Strings = Strings {
     settings_queue_title: "Smart Queue",
     settings_keep_manual_queue: "Keep manually queued tracks when switching songs",
     settings_keep_manual_queue_sub: "Add to Queue always inserts ahead of remaining playlist & radio tracks. Enable this to carry your manually queued tracks over when starting another song or playlist.",
+
+    privacy_card_title: "Privacy & Diagnostics",
+    privacy_card_sub: "Control SoundCloud play-history sync and local crash diagnostics.",
+    privacy_play_history_title: "Sync play history with SoundCloud",
+    privacy_play_history_sub: "Pulls SoundCloud play history and reports cached or direct-token plays back to SoundCloud. Non-cached OAuth streams are still logged by SoundCloud's stream endpoint.",
+    privacy_crash_log_title: "Save local crash logs (crash.log)",
+    privacy_crash_log_sub: "Writes local panic diagnostics to crash.log on unexpected crashes. Never uploaded automatically.",
 };

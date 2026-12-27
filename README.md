@@ -155,7 +155,7 @@ Because SoundCloud's OAuth 2.1 + PKCE flow requires a server-side `client_secret
 ### Privacy & Supply-Chain Guarantees
 Full policy: [Privacy Policy](PRIVACY.md) · [Terms of Use](TERMS.md) · [Security Policy](SECURITY.md) · [Code signing policy](CODE_SIGNING_POLICY.md) · [Code of Conduct](CODE_OF_CONDUCT.md)
 
-- **No telemetry or analytics:** No usage tracking, no crash uploaders, no background auto-downloaders.
+- **No telemetry or analytics:** No usage tracking, no crash uploaders, no background auto-downloaders. Local `crash.log` diagnostics and SoundCloud play-history sync/reporting can also be disabled individually in **Settings → About → Privacy & Diagnostics**.
 - **Encrypted local credentials:** Saved credentials are never written to `config.json` in plaintext.
 - **Isolated optional features:** Synced & karaoke lyrics (built-in `lrclib.net`, `music.163.com`, `lyrist.vercel.app`, `api.lyrics.ovh`, plus optional opt-in LyricsPlus KPOE `lyricsplus.binimum.org` or user-configured public `https://` mirror — OFF by default in **Settings → Lyrics**), playlist import (strictly allowlisted public music URLs), Discord Rich Presence (local IPC), and LAN Cast/DLNA never receive your SoundCloud credentials.
 - **Verifiable builds & continuous audits:** Release binaries are built with `--locked` dependencies and SHA-pinned GitHub Actions, backed by **GitHub Build Provenance Attestations** (`gh attestation verify <file> --owner motly-suana`), automated **VirusTotal** scans on release artifacts, **CodeQL** (`rust` + `actions`), **RustSec** advisory checks, **Gitleaks**, and weekly **Dependabot** updates.

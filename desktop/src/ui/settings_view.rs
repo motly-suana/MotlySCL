@@ -2484,13 +2484,22 @@ fn render_about_tab(
             action.copy_text = Some(cache_path.to_string());
         }
         card_divider(ui);
-        if about_kv_row(
-            ui,
-            s.about_crash_prefix.trim_end_matches(':'),
-            crash_log_path,
-            true,
-        ) {
-            action.copy_text = Some(crash_log_path.to_string());
+        if config.enable_crash_log {
+            if about_kv_row(
+                ui,
+                s.about_crash_prefix.trim_end_matches(':'),
+                crash_log_path,
+                true,
+            ) {
+                action.copy_text = Some(crash_log_path.to_string());
+            }
+        } else {
+            about_kv_row(
+                ui,
+                s.about_crash_prefix.trim_end_matches(':'),
+                s.transition_mode_off,
+                false,
+            );
         }
         card_divider(ui);
         about_kv_row(ui, "License", s.about_license, false);
@@ -2516,6 +2525,30 @@ fn render_about_tab(
                 action.export_wrapped = true;
             }
         });
+    });
+
+    section_card(ui, s.privacy_card_title, s.privacy_card_sub, |ui| {
+        if setting_toggle_row(
+            ui,
+            "sync_play_history",
+            s.privacy_play_history_title,
+            s.privacy_play_history_sub,
+            &mut config.sync_play_history,
+            accent,
+        ) {
+            action.config_changed = true;
+        }
+        card_divider(ui);
+        if setting_toggle_row(
+            ui,
+            "enable_crash_log",
+            s.privacy_crash_log_title,
+            s.privacy_crash_log_sub,
+            &mut config.enable_crash_log,
+            accent,
+        ) {
+            action.config_changed = true;
+        }
     });
 
     section_card_with_footer(
