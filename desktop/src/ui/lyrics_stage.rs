@@ -24,6 +24,7 @@ pub(crate) const DUET_WRAP_RATIO: f32 = 0.80;
 pub(crate) const ROW_PAD_X: f32 = 12.0;
 pub(crate) const FOCAL_ANCHOR_RATIO: f32 = 0.36;
 pub(crate) const LEAD_IN_SECS: f64 = 0.14;
+pub(crate) const LEAD_LINGER_SECS: f64 = 0.35;
 pub(crate) const OVERLAP_LINGER_SECS: f64 = 0.16;
 pub(crate) const BG_LINGER_SECS: f64 = 0.18;
 pub(crate) const INTERLUDE_MIN_GAP_SECS: f64 = 5.0;
@@ -37,6 +38,16 @@ pub(crate) enum LyricAlign {
     Right,
     /// Full-width left-aligned unison / group chorus (`SINGER_BOTH` / `v1000`, Apple Music native).
     LeftFull,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlurTier {
+    /// Active line, hovered line, or intro line 0: rendered 100% sharp via `egui`.
+    Sharp,
+    /// Adjacent line (`dist == 1`, or recently finished focal line): soft optical blur (~4 px).
+    Near,
+    /// Distant line (`dist >= 2`): deep optical depth-of-field blur (~10–12 px).
+    Far,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -184,6 +195,39 @@ pub(crate) fn finite_line_end_secs(line: &LyricLine) -> f64 {
     line.time_secs + natural_line_duration_secs(line)
 }
 
+/// Returns the authoritative end timestamp for a lead vocal row:
+/// - Explicit word/line end timestamp when provided (`LyricsPlus` / `YRC` / `lyricsfile` / Enhanced LRC).
+/// - For plain line-timed LRC without explicit ends: stays seamlessly active up to the next
+///   lead's lead-in during consecutive singing, and falls back to `natural_line_duration_secs`
+///   before long instrumental interludes or on the final outro line so finished lines never
+///   remain stuck bright indefinitely.
+pub(crate) fn lead_line_end_secs(lines: &[LyricLine], idx: usize) -> f64 {
+    let Some(line) = lines.get(idx) else {
+        return 0.0;
+    };
+    if let Some(end) = explicit_line_end_secs(line) {
+        return end;
+    }
+    let natural_dur = natural_line_duration_secs(line);
+    let natural_end = line.time_secs + natural_dur;
+    if let Some(next_t) = next_lead_time_after(lines, idx) {
+        // Align seamlessly with `INTERLUDE_MIN_GAP_SECS`: consecutive plain-LRC lines stay
+        // lit right up to the next lead's entry whenever no interlude dots would appear.
+        if next_t - natural_end < INTERLUDE_MIN_GAP_SECS {
+            return (next_t - LEAD_IN_SECS).max(line.time_secs + 0.1);
+        }
+    }
+    natural_end
+}
+
+/// Snaps a logical coordinate or amplitude to the nearest exact physical pixel boundary,
+/// keeping 1:1 glyphs crisp on 100%, 125%, 150%, and 200% Windows/Linux/macOS displays.
+#[inline]
+pub(crate) fn snap_to_pixel(val: f32, pixels_per_point: f32) -> f32 {
+    let ppp = pixels_per_point.max(0.25);
+    (val * ppp).round() / ppp
+}
+
 /// Resolves the primary focal line index for auto-scroll targeting (prefers lead vocals,
 /// falling back to the eligible background line with the greatest timestamp if only
 /// background vocals have begun).
@@ -225,7 +269,8 @@ pub(crate) fn is_line_active_at(
         effective_pos + LEAD_IN_SECS >= line.time_secs
             && effective_pos <= finite_line_end_secs(line) + BG_LINGER_SECS
     } else if focal_idx == Some(idx) {
-        true
+        effective_pos + LEAD_IN_SECS >= line.time_secs
+            && effective_pos <= lead_line_end_secs(lines, idx) + LEAD_LINGER_SECS
     } else if focal_idx.is_some_and(|f| idx < f && f - idx <= MAX_OVERLAP_LOOKBACK) {
         explicit_line_end_secs(line).is_some_and(|end| {
             effective_pos + LEAD_IN_SECS >= line.time_secs
@@ -257,7 +302,7 @@ pub(crate) fn is_line_past_at(
     if line.is_background {
         effective_pos > finite_line_end_secs(line)
     } else {
-        focal_idx.is_some_and(|f| idx < f) && line.time_secs <= effective_pos + LEAD_IN_SECS
+        focal_idx.is_some_and(|f| idx <= f) && line.time_secs <= effective_pos + LEAD_IN_SECS
     }
 }
 
@@ -373,6 +418,11 @@ pub(crate) fn next_lyric_wake_secs(
             if effective_pos + LEAD_IN_SECS >= line.time_secs && effective_pos <= exit_at {
                 soonest = soonest.min((exit_at - effective_pos) + WAKE_PAST_EPS);
             }
+        } else if focal_idx == Some(idx) {
+            let exit_at = lead_line_end_secs(lines, idx) + LEAD_LINGER_SECS;
+            if effective_pos + LEAD_IN_SECS >= line.time_secs && effective_pos <= exit_at {
+                soonest = soonest.min((exit_at - effective_pos) + WAKE_PAST_EPS);
+            }
         } else if focal_idx.is_some_and(|f| idx < f && f - idx <= MAX_OVERLAP_LOOKBACK) {
             if let Some(end) = explicit_line_end_secs(line) {
                 let exit_at = end + OVERLAP_LINGER_SECS;
@@ -437,19 +487,96 @@ pub(crate) fn vertical_edge_dissolve(y: f32, viewport: Rect) -> f32 {
     (top_fade * bot_fade).clamp(0.0, 1.0)
 }
 
-/// Computes calm, Apple Music-faithful typography scale and luminance hierarchy:
-/// - **Scale depends strictly on `act_t`** (never on vertical `proximity`), locking lead
-///   lines to `0.97× -> 1.00×` (crisp 1:1 atlas sharpness, zero Left/Right cluster pumping)
-///   and backing vocals to `0.86× -> 1.00×`.
-/// - **Opacity carries the hierarchy**: past lines (`~0.14–0.21`) < upcoming lines
-///   (`~0.24–0.34`) < active unsung (`0.42`) < active sung (`1.00`), with hover elevation.
-pub(crate) fn compute_depth_focus(
+/// Classifies a lyric row's target optical depth-of-field blur tier based purely on
+/// structural distance from the focal row (continuous `compute_row_blur_mix` handles smooth
+/// hover/activation crossfades with zero 1-frame pops).
+#[inline]
+pub(crate) fn resolve_blur_tier(idx: usize, focal_idx: Option<usize>) -> BlurTier {
+    let Some(f) = focal_idx else {
+        return match idx {
+            0 => BlurTier::Sharp,
+            1 => BlurTier::Near,
+            _ => BlurTier::Far,
+        };
+    };
+    if idx.abs_diff(f) <= 1 {
+        BlurTier::Near
+    } else {
+        BlurTier::Far
+    }
+}
+
+/// Computes continuous per-row blur blend weight `0.0..=1.0` so hover sharpen (`140ms`),
+/// line activation (`200ms`), line deactivation (`260ms`), and scroll-to-idle (`350ms`)
+/// all dissolve smoothly without 1-frame sharp/blur pops.
+#[inline]
+pub(crate) fn compute_row_blur_mix(
+    tier: BlurTier,
+    is_active: bool,
+    act_t: f32,
+    hover_t: f32,
+    global_blur_strength: f32,
+) -> f32 {
+    if tier == BlurTier::Sharp || is_active || global_blur_strength <= 0.02 {
+        return 0.0;
+    }
+    let sharp_focus = act_t.clamp(0.0, 1.0).max(hover_t.clamp(0.0, 1.0));
+    ((1.0 - sharp_focus) * global_blur_strength).clamp(0.0, 1.0)
+}
+
+/// Computes exact `(blur_alpha, sharp_alpha)` for premultiplied `SRC_OVER` compositing
+/// (`blur_a + sharp_a * (1 - blur_a) == target_alpha`) so crossfading sharp <-> blurred
+/// lines preserves exact target luminance with zero mid-ramp alpha dip.
+#[inline]
+pub(crate) fn split_blur_sharp_alphas(target_alpha: f32, blur_mix: f32) -> (f32, f32) {
+    let a = target_alpha.clamp(0.0, 1.0);
+    let m = blur_mix.clamp(0.0, 1.0);
+    if m <= 0.005 {
+        return (0.0, a);
+    }
+    if m >= 0.995 {
+        return (a, 0.0);
+    }
+    let blur_a = (a * m).clamp(0.0, a);
+    let sharp_a = ((a - blur_a) / (1.0 - blur_a).max(0.05)).clamp(0.0, 1.0);
+    (blur_a, sharp_a)
+}
+
+/// Computes continuous Mochy-style staggered cascade scroll offset for row `rel_row` below the
+/// focal anchor (`0` at `elapsed = 0`, lags `45 ms/row` up to 8 rows, then decays monotonically
+/// back to `0.0` with zero overshoot and O(1) memory).
+#[inline]
+pub(crate) fn compute_cascade_y_offset(
+    rel_row: usize,
+    scroll_delta_y: f32,
+    elapsed_secs: f32,
+) -> f32 {
+    const CASCADE_LAG_PER_ROW_SECS: f32 = 0.045;
+    const CASCADE_MAX_ROWS: usize = 8;
+    const SCROLL_RATE: f32 = 10.0;
+
+    if rel_row == 0 || elapsed_secs <= 0.0 || elapsed_secs >= 1.25 || scroll_delta_y.abs() < 0.5 {
+        return 0.0;
+    }
+    let tau = (rel_row.min(CASCADE_MAX_ROWS) as f32) * CASCADE_LAG_PER_ROW_SECS;
+    let delayed = (elapsed_secs - tau).max(0.0);
+    let raw =
+        scroll_delta_y * ((-SCROLL_RATE * delayed).exp() - (-SCROLL_RATE * elapsed_secs).exp());
+    raw.clamp(-64.0, 64.0)
+}
+
+/// Computes calm, Apple Music / Mochy-faithful typography scale and luminance hierarchy
+/// using configurable inactive lead/background scales for the active `LyricsStyle` preset.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_depth_focus_with_scales(
     row_center_y: f32,
     viewport: Rect,
     act_t: f32,
     hover_t: f32,
     is_background: bool,
     is_past: bool,
+    inactive_lead_scale: f32,
+    inactive_bg_scale: f32,
 ) -> DepthFocusStyle {
     let h = viewport.height().max(160.0);
     let focal_y = viewport.top() + h * FOCAL_ANCHOR_RATIO;
@@ -465,7 +592,7 @@ pub(crate) fn compute_depth_focus(
     let hov = hover_t.clamp(0.0, 1.0);
 
     let (scale, inactive_alpha, active_alpha, hover_floor) = if is_background {
-        let scale = BG_INACTIVE_SCALE + (1.00 - BG_INACTIVE_SCALE) * act;
+        let scale = inactive_bg_scale + (1.00 - inactive_bg_scale) * act;
         let inactive_alpha = if is_past {
             0.09 + 0.05 * proximity
         } else {
@@ -473,7 +600,7 @@ pub(crate) fn compute_depth_focus(
         };
         (scale, inactive_alpha, 0.84_f32, 0.78 * hov)
     } else {
-        let scale = MIN_DEPTH_SCALE + (MAX_DEPTH_SCALE - MIN_DEPTH_SCALE) * act;
+        let scale = inactive_lead_scale + (MAX_DEPTH_SCALE - inactive_lead_scale) * act;
         let inactive_alpha = if is_past {
             0.14 + 0.07 * proximity
         } else {
@@ -492,6 +619,27 @@ pub(crate) fn compute_depth_focus(
         alpha: alpha.clamp(0.0, 1.0),
         proximity,
     }
+}
+
+/// Computes default Apple Music-faithful typography scale and luminance hierarchy.
+pub(crate) fn compute_depth_focus(
+    row_center_y: f32,
+    viewport: Rect,
+    act_t: f32,
+    hover_t: f32,
+    is_background: bool,
+    is_past: bool,
+) -> DepthFocusStyle {
+    compute_depth_focus_with_scales(
+        row_center_y,
+        viewport,
+        act_t,
+        hover_t,
+        is_background,
+        is_past,
+        MIN_DEPTH_SCALE,
+        BG_INACTIVE_SCALE,
+    )
 }
 
 /// Computes `(text_origin, scale_pivot)` matching `epaint 0.33.3`'s `LayoutJob.halign`
@@ -738,6 +886,65 @@ mod tests {
     }
 
     #[test]
+    fn focal_lead_deactivates_during_interlude_and_outro_and_marks_past_while_lrc_stays_seamless() {
+        // 1. Word-timed track with interlude gap (10..12s, then next lead at 22s) and final outro line (22..25s)
+        let timed = vec![
+            make_line(10.0, Some(12.0), "Before interlude", false, Some(1)),
+            make_line(22.0, Some(25.0), "Final outro line", false, Some(1)),
+        ];
+        // Still singing at 11.8s -> active
+        assert!(is_line_active_at(&timed, 0, Some(0), 11.8));
+        // Inside interlude at 15.0s (well past 12.0 + linger) -> must deactivate and become past!
+        let active_mid_interlude = is_line_active_at(&timed, 0, Some(0), 15.0);
+        assert!(
+            !active_mid_interlude,
+            "focal lead must turn off once its explicit end passes into an interlude"
+        );
+        assert!(
+            is_line_past_at(&timed[0], 0, Some(0), 15.0, active_mid_interlude),
+            "deactivated focal lead must transition to past opacity, not upcoming"
+        );
+        // Unfocused wake scheduler must wake right at the focal line's deactivation boundary
+        let wake = next_lyric_wake_secs(&timed, Some(0), 11.5, 1.0, false)
+            .expect("must schedule wake for focal line exit");
+        assert!(
+            wake < 1.2,
+            "expected wake near focal lead exit (~0.85s), got {wake}s"
+        );
+
+        // Final outro line at 35.0s (10s past 25.0s end) -> must be off & past
+        let active_outro = is_line_active_at(&timed, 1, Some(1), 35.0);
+        assert!(
+            !active_outro,
+            "final lyric line must not stay lit through outro"
+        );
+        assert!(is_line_past_at(&timed[1], 1, Some(1), 35.0, active_outro));
+
+        // 2. Plain line-timed LRC (end_secs = None): consecutive lines stay seamlessly lit (no blink),
+        //    while long interlude gap and final outro line still deactivate cleanly.
+        let plain_lrc = vec![
+            make_line(10.0, None, "First short line", false, None),
+            make_line(14.0, None, "Second line right after", false, None),
+            make_line(28.0, None, "Last plain line", false, None),
+        ];
+        // Between consecutive LRC lines (10.0s -> 14.0s): stays lit right up to 13.8s (no dark blink)
+        assert!(
+            is_line_active_at(&plain_lrc, 0, Some(0), 13.8),
+            "consecutive plain LRC lines must stay seamlessly lit until next line enters"
+        );
+        // Long interlude after line 1 (14.0s -> 28.0s): dims cleanly by 22.5s
+        assert!(
+            !is_line_active_at(&plain_lrc, 1, Some(1), 22.5),
+            "plain LRC line before a long interlude must dim after natural vocal duration"
+        );
+        // Final plain LRC line (28.0s, no next line): dims cleanly during outro at 38.0s
+        assert!(
+            !is_line_active_at(&plain_lrc, 2, Some(2), 38.0),
+            "final plain LRC line must dim during instrumental outro"
+        );
+    }
+
+    #[test]
     fn interlude_suppressed_during_long_backing_vocal_and_non_monotonic_bg_wakes_scheduled() {
         // Long backing vocal bridges most of the gap between lead 0 (ends 13s) and lead 2 (starts 22s)
         let bridged = vec![
@@ -888,5 +1095,50 @@ mod tests {
                 .abs()
                 < 1e-4
         );
+    }
+
+    #[test]
+    fn blur_tier_and_cascade_scroll_behave_smoothly_without_jumps() {
+        // Structural distance tiers
+        assert_eq!(resolve_blur_tier(2, Some(3)), BlurTier::Near);
+        assert_eq!(resolve_blur_tier(3, Some(3)), BlurTier::Near);
+        assert_eq!(resolve_blur_tier(4, Some(3)), BlurTier::Near);
+        assert_eq!(resolve_blur_tier(5, Some(3)), BlurTier::Far);
+        assert_eq!(resolve_blur_tier(0, Some(3)), BlurTier::Far);
+        // Intro (focal == None): line 0 sharp, line 1 near, line 2+ far
+        assert_eq!(resolve_blur_tier(0, None), BlurTier::Sharp);
+        assert_eq!(resolve_blur_tier(1, None), BlurTier::Near);
+        assert_eq!(resolve_blur_tier(2, None), BlurTier::Far);
+
+        // Continuous per-row blur mix: zero when active or fully hovered, smooth ramp in between
+        assert!(compute_row_blur_mix(BlurTier::Near, true, 1.0, 0.0, 1.0).abs() < 1e-6);
+        assert!(compute_row_blur_mix(BlurTier::Far, false, 0.0, 1.0, 1.0).abs() < 1e-6);
+        assert!((compute_row_blur_mix(BlurTier::Far, false, 0.0, 0.5, 1.0) - 0.5).abs() < 1e-5);
+        assert!((compute_row_blur_mix(BlurTier::Near, false, 0.0, 0.0, 1.0) - 1.0).abs() < 1e-5);
+
+        // Inverse SRC_OVER alpha split preserves exact combined opacity across the entire ramp
+        for step in 0..=10 {
+            let m = step as f32 / 10.0;
+            let target = 0.34_f32;
+            let (ba, sa) = split_blur_sharp_alphas(target, m);
+            let combined = ba + sa * (1.0 - ba);
+            assert!(
+                (combined - target).abs() < 1e-4,
+                "combined SRC_OVER alpha {combined} drifted from {target} at mix={m}"
+            );
+        }
+
+        // Staggered cascade: exact 0.0 at t=0 (C0 continuous), trails below anchor, decays monotonically
+        assert!((compute_cascade_y_offset(3, 60.0, 0.0)).abs() < 1e-6);
+        assert!((compute_cascade_y_offset(0, 60.0, 0.10)).abs() < 1e-6);
+        let peak = compute_cascade_y_offset(3, 60.0, 0.135);
+        let mid = compute_cascade_y_offset(3, 60.0, 0.30);
+        let late = compute_cascade_y_offset(3, 60.0, 0.70);
+        assert!(peak > 15.0 && peak <= 60.0);
+        assert!(mid > 0.0 && mid < peak);
+        assert!(late > 0.0 && late < mid);
+        assert!((compute_cascade_y_offset(3, 60.0, 1.30)).abs() < 1e-6);
+        // Huge seek delta is bounded cleanly
+        assert!(compute_cascade_y_offset(8, 1000.0, 0.36) <= 64.0);
     }
 }

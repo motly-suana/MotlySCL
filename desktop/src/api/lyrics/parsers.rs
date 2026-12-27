@@ -11,6 +11,10 @@ use super::{LyricLine, LyricWord, SyncPrecision, MAX_LYRICS_BYTES};
 const MAX_LYRICSFILE_LINES: usize = 5_000;
 pub(crate) const MAX_PARSED_LYRIC_LINES: usize = 1_500;
 pub(crate) const MAX_WORDS_PER_LINE: usize = 256;
+/// Sanity upper bounds on upstream syllable/line durations so malformed provider metadata
+/// (e.g., 60s-90s end timestamps on a final line) never keeps finished lyrics lit indefinitely.
+pub(crate) const MAX_WORD_DURATION_SECS: f64 = 12.0;
+pub(crate) const MAX_LINE_DURATION_SECS: f64 = 25.0;
 
 #[derive(Debug, Clone, Default)]
 pub struct ParsedLyricsFile {
@@ -328,7 +332,7 @@ pub fn parse_netease_yrc(yrc: &str) -> Vec<LyricLine> {
                     full_text.push_str(chunk);
                     words.push(LyricWord {
                         time_secs: ws as f64 / 1000.0,
-                        duration_secs: (wd as f64 / 1000.0).max(0.05),
+                        duration_secs: (wd as f64 / 1000.0).clamp(0.05, MAX_WORD_DURATION_SECS),
                         text: chunk.to_string(),
                     });
                 }
@@ -339,7 +343,17 @@ pub fn parse_netease_yrc(yrc: &str) -> Vec<LyricLine> {
         let trimmed = full_text.trim().to_string();
         if !trimmed.is_empty() {
             let time_secs = line_start_ms as f64 / 1000.0;
-            let end_secs = line_dur_ms.map(|d| (line_start_ms.saturating_add(d)) as f64 / 1000.0);
+            let max_word_end = words
+                .iter()
+                .map(|w| w.time_secs + w.duration_secs)
+                .filter(|&e| e.is_finite() && e > time_secs + 0.05)
+                .reduce(f64::max);
+            let cap = max_word_end.map_or(time_secs + MAX_LINE_DURATION_SECS, |mw| {
+                mw.max(time_secs + MAX_LINE_DURATION_SECS)
+            });
+            let end_secs = line_dur_ms
+                .map(|d| (line_start_ms.saturating_add(d) as f64 / 1000.0).min(cap))
+                .or(max_word_end);
             out.push(LyricLine {
                 time_secs,
                 end_secs,
@@ -714,7 +728,7 @@ fn finalize_lf_line(raw: RawLfLine) -> Option<LyricLine> {
             .map(|e| e - ws)
             .or_else(|| next_start.filter(|&ns| ns > ws).map(|ns| ns - ws))
             .unwrap_or(350);
-        words[idx].duration_secs = (dur_ms as f64 / 1000.0).clamp(0.04, 15.0);
+        words[idx].duration_secs = (dur_ms as f64 / 1000.0).clamp(0.04, MAX_WORD_DURATION_SECS);
     }
 
     // Trim leading/trailing empty space on boundary words safely (never splits UTF-8).
@@ -755,16 +769,21 @@ fn finalize_lf_line(raw: RawLfLine) -> Option<LyricLine> {
         .start_ms
         .or_else(|| raw_starts.first().map(|&(_, ws, _)| ws))?;
     let time_secs = start_ms as f64 / 1000.0;
+    let max_word_end = words
+        .iter()
+        .map(|w| w.time_secs + w.duration_secs)
+        .filter(|&e| e.is_finite() && e > time_secs + 0.05)
+        .reduce(f64::max);
     let end_secs = raw
         .end_ms
         .filter(|&e| e > start_ms)
-        .map(|e| e as f64 / 1000.0)
-        .or_else(|| {
-            words
-                .last()
-                .map(|w| w.time_secs + w.duration_secs)
-                .filter(|&e| e > time_secs + 0.05)
-        });
+        .map(|e| {
+            let cap = max_word_end.map_or(time_secs + MAX_LINE_DURATION_SECS, |mw| {
+                mw.max(time_secs + MAX_LINE_DURATION_SECS)
+            });
+            (e as f64 / 1000.0).min(cap)
+        })
+        .or(max_word_end);
 
     Some(LyricLine {
         time_secs,
@@ -1299,5 +1318,57 @@ lines:
             clean_netease_lines(credits_only),
             NetEaseCleanOutcome::Empty
         );
+    }
+
+    #[test]
+    fn parsers_clamp_malformed_excessive_word_and_line_durations() {
+        let yrc = "[10000,90000](10000,60000,0)Held (25000,500,0)note\n";
+        let yrc_lines = parse_netease_yrc(yrc);
+        assert_eq!(yrc_lines.len(), 1);
+        assert!((yrc_lines[0].words[0].duration_secs - MAX_WORD_DURATION_SECS).abs() < 1e-6);
+        assert!(
+            (yrc_lines[0].end_secs.unwrap() - (10.0 + MAX_LINE_DURATION_SECS)).abs() < 1e-6,
+            "absurd 90s YRC line duration must be clamped to MAX_LINE_DURATION_SECS"
+        );
+
+        // Valid long YRC line with 3 × 10s words spanning 10..40s retains full 40s word extent
+        let long_yrc = "[10000,30000](10000,10000,0)One (20000,10000,0)Two (30000,10000,0)Three\n";
+        let long_yrc_lines = parse_netease_yrc(long_yrc);
+        assert!((long_yrc_lines[0].end_secs.unwrap() - 40.0).abs() < 1e-6);
+
+        let lf = "\
+lines:
+- text: \"Held line\"
+  start_ms: 10000
+  end_ms: 100000
+  words:
+  - text: \"Held\"
+    start_ms: 10000
+    end_ms: 50000
+";
+        let parsed = parse_lyricsfile(lf).expect("lyricsfile parses");
+        assert_eq!(parsed.lines.len(), 1);
+        assert!((parsed.lines[0].words[0].duration_secs - MAX_WORD_DURATION_SECS).abs() < 1e-6);
+        assert!((parsed.lines[0].end_secs.unwrap() - (10.0 + MAX_LINE_DURATION_SECS)).abs() < 1e-6);
+
+        // Overlapping lyricsfile words where an earlier word extends past the last word preserve max word end
+        let overlap_lf = "\
+lines:
+- text: \"One Two Three\"
+  start_ms: 10000
+  end_ms: 60000
+  words:
+  - text: \"One \"
+    start_ms: 10000
+    end_ms: 11000
+  - text: \"Two \"
+    start_ms: 34000
+    end_ms: 46000
+  - text: \"Three\"
+    start_ms: 35000
+    end_ms: 36000
+";
+        let overlap = parse_lyricsfile(overlap_lf).expect("overlapping lyricsfile parses");
+        assert!((overlap.lines[0].end_secs.unwrap() - 46.0).abs() < 1e-6);
     }
 }
