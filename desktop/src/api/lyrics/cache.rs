@@ -26,10 +26,9 @@ use crate::paths::is_motly_lyrics_cache_file;
 const MAX_LYRICS_CACHE_FILES: usize = 128;
 const MAX_LYRICS_CACHE_BYTES: u64 = 4 * 1024 * 1024;
 const NEGATIVE_CACHE_TTL_SECS: u64 = 24 * 60 * 60;
-// Bumped to v4 to automatically invalidate legacy v1/v2/v3 cache files written before
-// KPOE `v1000`/line-level `isBackground`/`oppositeAligned`/credit-strip handling and
-// explicit LRC duet/background tag parsing.
-const CACHE_SCHEMA_VERSION: u8 = 4;
+// Bumped to v5 to automatically invalidate legacy v1..=v4 cache files written before
+// QQ Music credit-agent suppression and `v2`-first duet singer normalization.
+const CACHE_SCHEMA_VERSION: u8 = 5;
 
 static LYRICS_CACHE_IO_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
@@ -615,10 +614,10 @@ mod tests {
             CacheLookup::Miss
         ));
 
-        // Legacy v1..=v3 cache files must miss so previously mismatched lyrics, unstripped
-        // credits, or pre-duet/bg-tag parses are refreshed automatically without manual clearing.
+        // Legacy v1..=v4 cache files must miss so previously mismatched lyrics, unstripped
+        // credits, fake QQ credit agents, or v2-first duet parses refresh automatically.
         let legacy_path = cache_file_path(&dir, 777, "Trăng Hoa Mây Mưa", "Bình Gold", 194.0);
-        for legacy_ver in [1u8, 2u8, 3u8] {
+        for legacy_ver in [1u8, 2u8, 3u8, 4u8] {
             let legacy_json = serde_json::json!({
                 "v": legacy_ver,
                 "cached_at_secs": now_epoch_secs(),

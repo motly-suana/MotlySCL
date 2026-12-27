@@ -8,11 +8,14 @@
 //! parent-child ordering between lead lines and their backing vocals, and leading/trailing
 //! studio credit cleanup.
 
+use std::collections::{HashMap, HashSet};
+
 use serde::{Deserialize, Deserializer};
 
 use super::parsers::{
-    detect_word_precision, strip_boundary_credits, MAX_LINE_DURATION_SECS, MAX_PARSED_LYRIC_LINES,
-    MAX_WORDS_PER_LINE, MAX_WORD_DURATION_SECS,
+    detect_word_precision, is_agent_credit_role, is_metadata_credit_line,
+    strip_boundary_credits_by, MAX_LINE_DURATION_SECS, MAX_PARSED_LYRIC_LINES, MAX_WORDS_PER_LINE,
+    MAX_WORD_DURATION_SECS,
 };
 use super::{
     LyricLine, LyricWord, SyncPrecision, MAX_LYRICS_BYTES, SINGER_BOTH, SINGER_OPPOSITE,
@@ -52,6 +55,17 @@ struct LyricsPlusResponse {
 struct LyricsPlusMetadata {
     title: Option<String>,
     artist: Option<String>,
+    #[serde(deserialize_with = "null_as_default")]
+    agents: HashMap<String, LyricsPlusAgent>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct LyricsPlusAgent {
+    #[serde(rename = "type")]
+    agent_type: Option<String>,
+    name: Option<String>,
+    alias: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -104,41 +118,152 @@ struct LyricsPlusElement {
     opposite_aligned: Option<bool>,
 }
 
-fn map_singer_id(raw: Option<&str>, opposite_aligned: bool) -> Option<u8> {
-    let Some(raw_str) = raw else {
-        return opposite_aligned.then_some(SINGER_OPPOSITE);
-    };
-    let s = raw_str.trim().to_ascii_lowercase();
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RawVoiceTag {
+    None,
+    Both,
+    ExplicitOpposite,
+    Person(u32),
+}
+
+#[derive(Default)]
+struct AgentClassifier {
+    credit_aliases: HashSet<String>,
+    group_aliases: HashSet<String>,
+    all_named_agents_are_credits: bool,
+}
+
+impl AgentClassifier {
+    fn from_agents(agents: &HashMap<String, LyricsPlusAgent>) -> Self {
+        let mut credit_aliases = HashSet::new();
+        let mut group_aliases = HashSet::new();
+        let mut named_count = 0usize;
+        let mut named_credit_count = 0usize;
+
+        for (key, agent) in agents {
+            let key_lc = key.trim().to_ascii_lowercase();
+            let alias_lc = agent
+                .alias
+                .as_deref()
+                .map(|a| a.trim().to_ascii_lowercase())
+                .filter(|a| !a.is_empty());
+
+            let mut is_group_agent = agent
+                .agent_type
+                .as_deref()
+                .is_some_and(|t| t.trim().eq_ignore_ascii_case("group"));
+
+            if let Some(name) = agent
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+            {
+                if matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "合" | "合唱" | "齐唱" | "all" | "both" | "together"
+                ) {
+                    is_group_agent = true;
+                } else {
+                    named_count += 1;
+                    if is_agent_credit_role(name) {
+                        named_credit_count += 1;
+                        if !key_lc.is_empty() {
+                            credit_aliases.insert(key_lc.clone());
+                        }
+                        if let Some(ref alias) = alias_lc {
+                            credit_aliases.insert(alias.clone());
+                        }
+                    }
+                }
+            }
+
+            if is_group_agent {
+                if !key_lc.is_empty() {
+                    group_aliases.insert(key_lc);
+                }
+                if let Some(alias) = alias_lc {
+                    group_aliases.insert(alias);
+                }
+            }
+        }
+
+        Self {
+            credit_aliases,
+            group_aliases,
+            all_named_agents_are_credits: named_count > 0 && named_credit_count == named_count,
+        }
+    }
+
+    fn classify_raw_voice(&self, raw: Option<&str>, opposite_aligned: bool) -> RawVoiceTag {
+        if opposite_aligned {
+            return RawVoiceTag::ExplicitOpposite;
+        }
+        let Some(raw_str) = raw else {
+            return RawVoiceTag::None;
+        };
+        let s = raw_str.trim().to_ascii_lowercase();
+        if s.is_empty() {
+            return RawVoiceTag::None;
+        }
+        // Suppress synthetic studio-credit singer IDs emitted by KPOE's QQ Music backend
+        // (`voice1: Engineered by`, `voice2: Mixed by`, `voice3: Mastered by`, etc.).
+        if self.all_named_agents_are_credits || self.credit_aliases.contains(&s) {
+            return RawVoiceTag::None;
+        }
+        if matches!(s.as_str(), "v1000" | "group" | "all" | "both")
+            || self.group_aliases.contains(&s)
+        {
+            return RawVoiceTag::Both;
+        }
+        let digits: String = s.chars().filter(char::is_ascii_digit).collect();
+        match digits.parse::<u32>().ok() {
+            Some(n) if n >= 100 => RawVoiceTag::Both,
+            Some(n) if n > 0 => RawVoiceTag::Person(n),
+            _ => RawVoiceTag::None,
+        }
+    }
+}
+
+/// Maps an explicit voice tag (e.g. `v1`, `v2`, `v1000`) to a normalized singer slot
+/// (kept fixed for LRC `v1:`/`v2:`/`v1000:` tags where `v1` is explicitly primary).
+pub(crate) fn parse_singer_tag(raw: &str) -> Option<u8> {
+    let s = raw.trim().to_ascii_lowercase();
     if s.is_empty() {
-        return opposite_aligned.then_some(SINGER_OPPOSITE);
+        return None;
     }
     match s.as_str() {
         "v1000" | "group" | "all" | "both" => Some(SINGER_BOTH),
-        "v1" | "1" => Some(if opposite_aligned {
-            SINGER_OPPOSITE
-        } else {
-            SINGER_PRIMARY
-        }),
+        "v1" | "1" => Some(SINGER_PRIMARY),
         "v2" | "2" => Some(SINGER_OPPOSITE),
         _ => {
             let digits: String = s.chars().filter(char::is_ascii_digit).collect();
             match digits.parse::<u32>().ok() {
                 Some(n) if n >= 100 => Some(SINGER_BOTH),
                 Some(n) if n > 0 && n.is_multiple_of(2) => Some(SINGER_OPPOSITE),
-                Some(n) if n > 0 => Some(if opposite_aligned {
-                    SINGER_OPPOSITE
-                } else {
-                    SINGER_PRIMARY
-                }),
-                _ => opposite_aligned.then_some(SINGER_OPPOSITE),
+                Some(n) if n > 0 => Some(SINGER_PRIMARY),
+                _ => None,
             }
         }
     }
 }
 
-/// Maps an explicit voice tag (e.g. `v1`, `v2`, `v1000`) to a normalized singer slot.
-pub(crate) fn parse_singer_tag(raw: &str) -> Option<u8> {
-    map_singer_id(Some(raw), false)
+fn item_plain_text(item: &LyricsPlusLine) -> String {
+    if let Some(t) = item
+        .text
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        return t.to_string();
+    }
+    let mut out = String::new();
+    for s in &item.syllabus {
+        if let Some(t) = s.text.as_deref() {
+            out.push_str(t);
+        }
+    }
+    out.trim().to_string()
 }
 
 fn is_closing_punct(c: char) -> bool {
@@ -303,6 +428,7 @@ struct EmittedEntry {
     anchor_time: f64,
     item_idx: usize,
     sub_rank: usize,
+    voice: RawVoiceTag,
     line: LyricLine,
 }
 
@@ -316,6 +442,10 @@ pub fn parse_lyricsplus_json(bytes: &[u8]) -> Result<ParsedLyricsPlus, String> {
     let resp: LyricsPlusResponse =
         serde_json::from_slice(bytes).map_err(|e| format!("LyricsPlus JSON parse error: {e}"))?;
 
+    let classifier = AgentClassifier::from_agents(&resp.metadata.agents);
+    let mut in_leading_credits = true;
+    let mut seen_credit_aliases: HashSet<String> = HashSet::new();
+
     let mut emitted: Vec<EmittedEntry> =
         Vec::with_capacity(resp.lyrics.len().min(MAX_PARSED_LYRIC_LINES));
     for (item_idx, item) in resp.lyrics.iter().enumerate() {
@@ -325,22 +455,50 @@ pub fn parse_lyricsplus_json(bytes: &[u8]) -> Result<ParsedLyricsPlus, String> {
         let Some(line_start_ms) = item.time.filter(|t| t.is_finite() && *t >= 0.0) else {
             continue;
         };
+
+        // Strip leading KPOE QQ-style credit lines whose `<Role>:` prefix was moved into
+        // `metadata.agents.<id>.name` (e.g., `Engineered by`, `Mixed by`, `Mastered by`).
+        if in_leading_credits && item_idx < 18 {
+            let plain_probe = item_plain_text(item);
+            let raw_singer_key = item
+                .element
+                .singer
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            if is_metadata_credit_line(&plain_probe) {
+                if !raw_singer_key.is_empty() {
+                    seen_credit_aliases.insert(raw_singer_key);
+                }
+                continue;
+            }
+            if !raw_singer_key.is_empty()
+                && classifier.credit_aliases.contains(&raw_singer_key)
+                && seen_credit_aliases.insert(raw_singer_key)
+                && item_idx + 1 < resp.lyrics.len()
+            {
+                continue;
+            }
+            in_leading_credits = false;
+        }
+
         let line_is_bg = item.is_background || item.element.is_background;
         let opposite_aligned = item.opposite_aligned.unwrap_or(false)
             || item.element.opposite_aligned.unwrap_or(false);
-        let singer = map_singer_id(item.element.singer.as_deref(), opposite_aligned);
+        let voice = classifier.classify_raw_voice(item.element.singer.as_deref(), opposite_aligned);
 
         if line_is_bg {
             if !item.syllabus.is_empty() {
                 let all: Vec<(&LyricsPlusSyllable, bool)> =
                     item.syllabus.iter().map(|s| (s, false)).collect();
                 if let Some(seg) =
-                    build_lyricsplus_segment(&all, line_start_ms, item.duration, true, singer)
+                    build_lyricsplus_segment(&all, line_start_ms, item.duration, true, None)
                 {
                     emitted.push(EmittedEntry {
                         anchor_time: seg.time_secs,
                         item_idx,
                         sub_rank: 0,
+                        voice,
                         line: seg,
                     });
                     continue;
@@ -383,7 +541,7 @@ pub fn parse_lyricsplus_json(bytes: &[u8]) -> Result<ParsedLyricsPlus, String> {
             }
 
             let lead_line = if !lead.is_empty() {
-                build_lyricsplus_segment(&lead, line_start_ms, item.duration, false, singer)
+                build_lyricsplus_segment(&lead, line_start_ms, item.duration, false, None)
             } else {
                 None
             };
@@ -395,6 +553,7 @@ pub fn parse_lyricsplus_json(bytes: &[u8]) -> Result<ParsedLyricsPlus, String> {
                     anchor_time: l.time_secs,
                     item_idx,
                     sub_rank: 0,
+                    voice,
                     line: l,
                 });
                 emitted_any = true;
@@ -404,7 +563,7 @@ pub fn parse_lyricsplus_json(bytes: &[u8]) -> Result<ParsedLyricsPlus, String> {
                     break;
                 }
                 if let Some(b) =
-                    build_lyricsplus_segment(run, line_start_ms, item.duration, true, singer)
+                    build_lyricsplus_segment(run, line_start_ms, item.duration, true, None)
                 {
                     // Glue child bg runs to their parent lead line; standalone bg runs sort by their own time.
                     let anchor_time = lead_anchor.unwrap_or(b.time_secs);
@@ -412,6 +571,7 @@ pub fn parse_lyricsplus_json(bytes: &[u8]) -> Result<ParsedLyricsPlus, String> {
                         anchor_time,
                         item_idx,
                         sub_rank: 1 + run_idx,
+                        voice,
                         line: b,
                     });
                     emitted_any = true;
@@ -437,13 +597,14 @@ pub fn parse_lyricsplus_json(bytes: &[u8]) -> Result<ParsedLyricsPlus, String> {
                 anchor_time: time_secs,
                 item_idx,
                 sub_rank: 0,
+                voice,
                 line: LyricLine {
                     time_secs,
                     end_secs,
                     text: txt.to_string(),
                     words: Vec::new(),
                     is_background: line_is_bg,
-                    singer,
+                    singer: None,
                 },
             });
         }
@@ -456,10 +617,40 @@ pub fn parse_lyricsplus_json(bytes: &[u8]) -> Result<ParsedLyricsPlus, String> {
             .then_with(|| a.sub_rank.cmp(&b.sub_rank))
     });
 
-    let out = strip_boundary_credits(emitted.into_iter().map(|e| e.line).collect());
-    if out.is_empty() {
+    let stripped = strip_boundary_credits_by(emitted, |e| e.line.text.as_str());
+    if stripped.is_empty() {
         return Err("LyricsPlus response contained no lyric lines".to_string());
     }
+
+    // Normalize whichever individual vocalist sings first (preferring lead lines) to
+    // `SINGER_PRIMARY` (left side) so Apple Music TTML files tagged `v2`-first never open
+    // on the right side before any left-side line appears.
+    let primary_person = stripped
+        .iter()
+        .find_map(|e| match (e.voice, e.line.is_background) {
+            (RawVoiceTag::Person(n), false) => Some(n),
+            _ => None,
+        })
+        .or_else(|| {
+            stripped.iter().find_map(|e| match e.voice {
+                RawVoiceTag::Person(n) => Some(n),
+                _ => None,
+            })
+        });
+
+    let out: Vec<LyricLine> = stripped
+        .into_iter()
+        .map(|mut entry| {
+            entry.line.singer = match entry.voice {
+                RawVoiceTag::None => None,
+                RawVoiceTag::Both => Some(SINGER_BOTH),
+                RawVoiceTag::ExplicitOpposite => Some(SINGER_OPPOSITE),
+                RawVoiceTag::Person(n) if Some(n) == primary_person => Some(SINGER_PRIMARY),
+                RawVoiceTag::Person(_) => Some(SINGER_OPPOSITE),
+            };
+            entry.line
+        })
+        .collect();
 
     let precision = detect_word_precision(&out);
     let selected = resp.processing_time.selected_song_metadata.as_ref();
@@ -556,22 +747,150 @@ mod tests {
     }
 
     #[test]
-    fn map_singer_id_handles_both_group_all_and_opposite_aligned() {
-        assert_eq!(map_singer_id(Some("v1000"), false), Some(SINGER_BOTH));
-        assert_eq!(map_singer_id(Some("group"), false), Some(SINGER_BOTH));
-        assert_eq!(map_singer_id(Some("ALL"), false), Some(SINGER_BOTH));
-        assert_eq!(map_singer_id(Some("both"), false), Some(SINGER_BOTH));
-        assert_eq!(map_singer_id(Some("v1"), false), Some(SINGER_PRIMARY));
-        assert_eq!(map_singer_id(Some("v1"), true), Some(SINGER_OPPOSITE));
-        assert_eq!(map_singer_id(Some("v2"), false), Some(SINGER_OPPOSITE));
-        assert_eq!(map_singer_id(Some("v3"), false), Some(SINGER_PRIMARY));
-        assert_eq!(map_singer_id(Some("v3"), true), Some(SINGER_OPPOSITE));
-        assert_eq!(map_singer_id(Some("v4"), false), Some(SINGER_OPPOSITE));
-        assert_eq!(map_singer_id(Some("v120"), false), Some(SINGER_BOTH));
-        assert_eq!(map_singer_id(None, true), Some(SINGER_OPPOSITE));
-        assert_eq!(map_singer_id(None, false), None);
-        assert_eq!(map_singer_id(Some(""), true), Some(SINGER_OPPOSITE));
-        assert_eq!(map_singer_id(Some("v0"), false), None);
+    fn parse_singer_tag_handles_both_group_all_and_voice_numbers() {
+        assert_eq!(parse_singer_tag("v1000"), Some(SINGER_BOTH));
+        assert_eq!(parse_singer_tag("group"), Some(SINGER_BOTH));
+        assert_eq!(parse_singer_tag("ALL"), Some(SINGER_BOTH));
+        assert_eq!(parse_singer_tag("both"), Some(SINGER_BOTH));
+        assert_eq!(parse_singer_tag("v1"), Some(SINGER_PRIMARY));
+        assert_eq!(parse_singer_tag("v2"), Some(SINGER_OPPOSITE));
+        assert_eq!(parse_singer_tag("v3"), Some(SINGER_PRIMARY));
+        assert_eq!(parse_singer_tag("v4"), Some(SINGER_OPPOSITE));
+        assert_eq!(parse_singer_tag("v120"), Some(SINGER_BOTH));
+        assert_eq!(parse_singer_tag(""), None);
+        assert_eq!(parse_singer_tag("v0"), None);
+    }
+
+    #[test]
+    fn parse_lyricsplus_normalizes_v2_first_duet_and_strips_qq_credit_agents() {
+        // 1. Apple Music TTML duet opening on `v2` (e.g. Die With A Smile):
+        //    opening singer normalizes to `SINGER_PRIMARY` (left side), reply to right side.
+        let v2_first = br#"{
+            "metadata": {
+                "source": "Apple",
+                "agents": {
+                    "v1": {"type": "person", "name": "", "alias": "v1"},
+                    "v2": {"type": "person", "name": "", "alias": "v2"},
+                    "v1000": {"type": "group", "name": "", "alias": "v1000"}
+                }
+            },
+            "lyrics": [
+                {"time": 3400, "duration": 2000, "text": "Opening ooh", "element": {"singer": "v2"}},
+                {"time": 9100, "duration": 3000, "text": "Verse one lead", "element": {"singer": "v2"}},
+                {"time": 25000, "duration": 3000, "text": "Verse two reply", "element": {"singer": "v1"}},
+                {"time": 42000, "duration": 3000, "text": "Chorus together", "element": {"singer": "v1000"}}
+            ]
+        }"#;
+        let parsed_duet = parse_lyricsplus_json(v2_first).expect("parse v2-first duet");
+        assert_eq!(parsed_duet.lines[0].singer, Some(SINGER_PRIMARY));
+        assert_eq!(parsed_duet.lines[1].singer, Some(SINGER_PRIMARY));
+        assert_eq!(parsed_duet.lines[2].singer, Some(SINGER_OPPOSITE));
+        assert_eq!(parsed_duet.lines[3].singer, Some(SINGER_BOTH));
+        let track_duet = TrackLyrics {
+            track_id: 101,
+            synced: parsed_duet.lines,
+            plain: None,
+            instrumental: false,
+            source: Some("LyricsPlus".into()),
+            precision: parsed_duet.precision,
+        };
+        assert!(track_duet.has_duet());
+
+        // 2. QQ Music `1.0-LPlusBcknd` multi-credit payload:
+        //    KPOE moves `<Role>:` into `metadata.agents.<id>.name` and inherits `v3` onto lyrics.
+        let qq_multi_credit = r#"{
+            "metadata": {
+                "source": "QQ Music",
+                "agents": {
+                    "voice1": {"type": "person", "name": "Engineered by", "alias": "v1"},
+                    "voice2": {"type": "person", "name": "Mixed by", "alias": "v2"},
+                    "voice3": {"type": "person", "name": "Mastered by", "alias": "v3"}
+                }
+            },
+            "lyrics": [
+                {"time": 4394, "duration": 259, "text": "Charles Moniz", "element": {"singer": "v1"}},
+                {"time": 4653, "duration": 645, "text": "Assistant Engineered by：Alex Resoagli", "element": {"singer": "v1"}},
+                {"time": 5558, "duration": 1680, "text": "Serban Ghenea at MixStar", "element": {"singer": "v2"}},
+                {"time": 7496, "duration": 1034, "text": "Randy Merrill at Sterling Sound", "element": {"singer": "v3"}},
+                {"time": 12000, "duration": 2500, "text": "First real sung lyric", "element": {"singer": "v3"}},
+                {"time": 15000, "duration": 2500, "text": "Second real sung lyric", "element": {"singer": "v3"}}
+            ]
+        }"#
+        .as_bytes();
+        let parsed_qq = parse_lyricsplus_json(qq_multi_credit).expect("parse qq multi-credit");
+        assert_eq!(parsed_qq.lines.len(), 2);
+        assert_eq!(parsed_qq.lines[0].text, "First real sung lyric");
+        assert_eq!(parsed_qq.lines[0].singer, None);
+        assert_eq!(parsed_qq.lines[1].text, "Second real sung lyric");
+        assert_eq!(parsed_qq.lines[1].singer, None);
+        let track_qq = TrackLyrics {
+            track_id: 102,
+            synced: parsed_qq.lines,
+            plain: None,
+            instrumental: false,
+            source: Some("LyricsPlus".into()),
+            precision: parsed_qq.precision,
+        };
+        assert!(!track_qq.has_duet());
+
+        // 3. QQ Music single-credit payload (`Lyrics by` on `v1`): credit stripped, solo lyrics kept.
+        let qq_single_credit = br#"{
+            "metadata": {
+                "source": "QQ Music",
+                "agents": {
+                    "voice1": {"type": "person", "name": "Lyrics by", "alias": "v1"}
+                }
+            },
+            "lyrics": [
+                {"time": 1000, "duration": 500, "text": "Taylor Swift", "element": {"singer": "v1"}},
+                {"time": 5000, "duration": 2000, "text": "Fever dream high", "element": {"singer": "v1"}},
+                {"time": 7500, "duration": 2000, "text": "In the quiet of the night", "element": {"singer": "v1"}}
+            ]
+        }"#;
+        let parsed_single =
+            parse_lyricsplus_json(qq_single_credit).expect("parse qq single-credit");
+        assert_eq!(parsed_single.lines.len(), 2);
+        assert_eq!(parsed_single.lines[0].text, "Fever dream high");
+        assert_eq!(parsed_single.lines[0].singer, None);
+        assert_eq!(parsed_single.lines[1].singer, None);
+
+        // 4. Colon-retaining credit line (`Lyrics by: ...`) marks alias seen so next lyric stays.
+        let colon_credit = br#"{
+            "metadata": {
+                "source": "QQ Music",
+                "agents": {
+                    "voice1": {"type": "person", "name": "Lyrics by", "alias": "v1"}
+                }
+            },
+            "lyrics": [
+                {"time": 1000, "duration": 500, "text": "Lyrics by: Taylor Swift", "element": {"singer": "v1"}},
+                {"time": 5000, "duration": 2000, "text": "Fever dream high", "element": {"singer": "v1"}},
+                {"time": 7500, "duration": 2000, "text": "In the quiet of the night", "element": {"singer": "v1"}}
+            ]
+        }"#;
+        let parsed_colon = parse_lyricsplus_json(colon_credit).expect("parse colon credit");
+        assert_eq!(parsed_colon.lines.len(), 2);
+        assert_eq!(parsed_colon.lines[0].text, "Fever dream high");
+        assert_eq!(parsed_colon.lines[0].singer, None);
+
+        // 5. TTML track naming its singer agent "Vocals" must NOT be mistaken for a credit role.
+        let vocals_agent = br#"{
+            "metadata": {
+                "source": "Apple",
+                "agents": {
+                    "v1": {"type": "person", "name": "Vocals", "alias": "v1"}
+                }
+            },
+            "lyrics": [
+                {"time": 2000, "duration": 2000, "text": "First real line", "element": {"singer": "v1"}},
+                {"time": 4500, "duration": 2000, "text": "Second real line", "element": {"singer": "v1"}}
+            ]
+        }"#;
+        let parsed_vocals = parse_lyricsplus_json(vocals_agent).expect("parse Vocals agent");
+        assert_eq!(parsed_vocals.lines.len(), 2);
+        assert_eq!(parsed_vocals.lines[0].text, "First real line");
+        assert_eq!(parsed_vocals.lines[0].singer, Some(SINGER_PRIMARY));
+        assert_eq!(parsed_vocals.lines[1].singer, Some(SINGER_PRIMARY));
     }
 
     #[test]
