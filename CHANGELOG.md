@@ -4,6 +4,16 @@ All notable changes to **MotlySCL** are summarized below. Detailed bilingual rel
 
 ## [Unreleased]
 
+## [v1.9.0] — 2026-12-27
+
+Full bilingual notes & checksums: [`docs/releases/v1.9.0.md`](docs/releases/v1.9.0.md) · [GitHub Release](https://github.com/motly-suana/MotlySCL/releases/tag/v1.9.0)
+
+- **Smart Lyrics & Duets:** Modular lyrics engine (`LRCLIB v2`, `NetEase`, `Lyrist`, `Lyrics.ovh`, opt-in `LyricsPlus KPOE`) (`#62`, `#67`, `#85`); left/right duet layout with backing vocals (`#87`, `#88`, `#97`); lyrics style presets in Settings (`#89`, `#94`, `#96`); synchronized scrolling and credit-line cleanup (`#96`, `#97`).
+- **Audio & DSP:** Bass Boost and Space Reverb (`#55`, `#56`); polyphase Kaiser-sinc resampler and limiter polish (`#58`); DSP clipping fixes (`#75`); lower audio CPU and safer seeking (`#72`, `#76`, `#77`, `#78`); Windows 7.1 output, touchpad scroll, and multi-monitor DPI fixes (`#68`).
+- **UI, Queue & Controls:** Redesigned Settings and Changelog (`#92`); Living Mesh backdrop and `on.soundcloud.com` links (`#53`); seek bar hover time and 256-bar waveform (`#51`, `#66`); smart manual queue and Miniplayer lyrics (`#69`); shuffle restore, MPRIS Raise, and `Ctrl+L` (`#70`); per-artist clickable links (`#79`).
+- **Storage, Privacy & Build Size:** Unified Setup and Portable storage with one-click reset (`#60`); Inno Setup OneDrive path fix (`#59`); opt-out switches for `crash.log` and play-history sync plus lazy Discover loading (`#91`); smaller build with dead code and unused dependencies pruned (`#95`).
+- **Performance & Platform:** Lower Tray and idle memory across Windows, Linux, and macOS (`#81`, `#83`, `#84`, `#86`); smoother Sidebar and GPU pacing (`#63`, `#64`, `#71`, `#73`, `#74`); Wayland tray freeze fix on KDE Plasma (`#82`).
+
 ## [v1.9.0-rc.3] — 2026-12-18
 
 Full bilingual notes & checksums: [`docs/releases/v1.9.0-rc.3.md`](docs/releases/v1.9.0-rc.3.md) · [GitHub Release](https://github.com/motly-suana/MotlySCL/releases/tag/v1.9.0-rc.3)

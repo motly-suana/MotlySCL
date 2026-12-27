@@ -4,7 +4,7 @@
 
 **Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).**
 
-> **Current Status:** Application submitted / pending [SignPath Foundation](https://signpath.org/) approval. Windows binaries up to `v1.9.0-rc.3` are currently unsigned and verified via [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/latest) and `motly-scl --verify-sha256`. Once approved, official Windows release builds published through GitHub Actions will be Authenticode-signed via SignPath.io with a certificate issued to **SignPath Foundation**.
+> **Current Status:** Application submitted / pending [SignPath Foundation](https://signpath.org/) approval (targeted for `v1.10`). Windows binaries up to `v1.9.0` are currently unsigned and verified via [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/latest) and `motly-scl --verify-sha256`. Once approved, official Windows release builds published through GitHub Actions will be Authenticode-signed via SignPath.io with a certificate issued to **SignPath Foundation**.
 
 ---
 
@@ -20,6 +20,7 @@
 Code signing via SignPath.io applies **exclusively** to official Windows release binaries built from this public repository (`https://github.com/motly-suana/MotlySCL`) via GitHub Actions (`.github/workflows/release.yml`):
 
 - `MotlySCL-Setup-x64.exe` — Official Windows x64 per-user Inno Setup installer (and the `motly-scl.exe` binary bundled inside it)
+- `MotlySCL-Portable-x64.zip` — Official Windows x64 portable archive (containing signed `motly-scl.exe`)
 - `motly-scl.exe` — Official Windows x64 portable executable
 
 **Strict Exclusions:**
@@ -61,7 +62,7 @@ Full details are documented in our **[Privacy Policy](PRIVACY.md)** ([`motlysuan
 - This program will not transfer any information to other networked systems unless required for its core SoundCloud playback functionality or specifically requested by the user or the person installing or operating it:
   - **Core streaming:** Connects directly via pure-Rust TLS (`rustls`) to official SoundCloud endpoints (`soundcloud.com`, `api-v2.soundcloud.com`, and SoundCloud media/artwork CDNs).
   - **Optional 1-Click Browser OAuth:** Connects strictly to the open-source Go OAuth 2.1 PKCE gateway [`https://motlysuana.org`](https://motlysuana.org) ([`motly-suana/motly-auth-api`](https://github.com/motly-suana/motly-auth-api), AGPL-3.0) or a user-configured self-hosted HTTPS instance — with **zero** third-party fallback hosts and zero audio proxying (HTTP `302` direct to SoundCloud CDN). Direct token paste and Guest mode do not contact `motlysuana.org` at all, and MotlySCL never reads browser profile or cookie databases.
-  - **Optional user-triggered modules:** Synced lyrics (`lrclib.net`), allowlisted public playlist importer, local LAN Wi-Fi Speakers (Google Cast/DLNA over RFC1918 LAN IPs), local Discord IPC Rich Presence, and a toggleable one-shot 0-byte `HEAD` update check to GitHub Releases. None of these ever receive SoundCloud credentials, and every optional module can be disabled independently in **Settings → Performance**.
+  - **Optional user-triggered modules:** Synced & karaoke lyrics (built-in `lrclib.net`, `music.163.com`, `lyrist.vercel.app`, `api.lyrics.ovh`, plus opt-in LyricsPlus KPOE disabled by default), allowlisted public playlist importer, local LAN Wi-Fi Speakers (Google Cast/DLNA over RFC1918 LAN IPs), local Discord IPC Rich Presence, and a toggleable one-shot 0-byte `HEAD` update check to GitHub Releases. None of these ever receive SoundCloud credentials, and every optional module can be disabled independently in **Settings → Performance**.
 
 ---
 
@@ -101,7 +102,7 @@ motly-scl --verify-sha256 MotlySCL-Setup-x64.exe SHA256SUMS.txt
 
 **Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).**
 
-- **Trạng thái hiện tại:** Dự án đang gửi hồ sơ đăng ký chữ ký số mã nguồn mở miễn phí từ **SignPath Foundation**. Các bản Windows tới `v1.9.0-rc.3` hiện xác thực qua [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/latest) và `motly-scl --verify-sha256`; ngay khi được phê duyệt, các bản phát hành Windows chính thức từ GitHub Actions (`MotlySCL-Setup-x64.exe` và `motly-scl.exe`) sẽ được ký Authenticode với tên nhà phát hành **SignPath Foundation**.
+- **Trạng thái hiện tại:** Dự án đang gửi hồ sơ đăng ký chữ ký số mã nguồn mở miễn phí từ **SignPath Foundation** (dự kiến áp dụng từ `v1.10`). Các bản Windows tới `v1.9.0` hiện xác thực qua [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/latest) và `motly-scl --verify-sha256`; ngay khi được phê duyệt, các bản phát hành Windows chính thức từ GitHub Actions (`MotlySCL-Setup-x64.exe`, `MotlySCL-Portable-x64.zip` và `motly-scl.exe`) sẽ được ký Authenticode với tên nhà phát hành **SignPath Foundation**.
 - **Phân quyền dự án:** Do là dự án mã nguồn mở cá nhân duy trì độc lập, [`@motly-suana`](https://github.com/motly-suana) đảm nhận cả 3 vai trò **Committers / Authors**, **Reviewers** và **Approvers** (bắt buộc bật bảo mật 2 lớp MFA/2FA trên GitHub & SignPath, duyệt thủ công từng yêu cầu ký).
 - **Quy trình build sạch:** Chỉ ký tệp biên dịch trên GitHub Actions (`.github/workflows/release.yml`, khóa chặt `Cargo.lock` với `--locked`) từ thẻ tag phát hành chính thức; tuyệt đối không ký file build trên máy cá nhân hay pull request chưa duyệt.
 - **Quyền riêng tư & Giấy phép:** 100% mã nguồn mở **GPL-3.0**, hoàn toàn miễn phí, không telemetry/quảng cáo (xem chi tiết tại [`PRIVACY.md`](PRIVACY.md) và [`SECURITY.md`](SECURITY.md)).

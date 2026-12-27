@@ -2,7 +2,7 @@
 
 [English](#english) · [Tiếng Việt](#tiếng-việt) · [Code signing policy](CODE_SIGNING_POLICY.md) · [Terms of Use](TERMS.md) · [Security Policy](SECURITY.md) · [Website (`motlysuana.org/privacy`)](https://motlysuana.org/privacy)
 
-**Last Updated:** December 18, 2026  
+**Last Updated:** December 27, 2026  
 **Project:** MotlySCL (Desktop App, GPL-3.0) & Motly Auth API (`motlysuana.org`, AGPL-3.0)  
 **Maintainer:** Motlysuana (Open Source)
 
@@ -23,7 +23,7 @@ MotlySCL is an independent open-source desktop SoundCloud client. We built Motly
 Because software cannot work without network requests, below is the exact data processed only when you use each feature:
 
 ### A. SoundCloud Playback & Library Access
-- **Direct Mode (`oauth_token` or Guest mode):** Requests go directly from your PC over pure-Rust TLS (`rustls`) to SoundCloud (`soundcloud.com`, `api-v2.soundcloud.com`, and official SoundCloud CDNs). No `motlysuana.org` gateway server is contacted. When signed in with a direct `oauth_token` and **Sync play history with SoundCloud** (`sync_play_history`, ON by default in **Settings → About → Privacy & Diagnostics**) is enabled, MotlySCL also fetches your last 50 SoundCloud plays (`GET /me/play-history/tracks`) on sign-in/refresh to merge into local `recent_history.json` for personalized **Made For You** mixes, and reports a single lightweight `POST /me/play-history` (~300 bytes) after 30s of active playback (never in Guest mode; disabling `sync_play_history` skips all client-side play-history pulls and reports).
+- **Direct Mode (`oauth_token` or Guest mode):** Requests go directly from your PC over pure-Rust TLS (`rustls`) to SoundCloud (`soundcloud.com`, `api-v2.soundcloud.com`, and official SoundCloud CDNs). No `motlysuana.org` gateway server is contacted, and Discover shelves are fetched lazily only when you open the Discover tab. When signed in with a direct `oauth_token` and **Sync play history with SoundCloud** (`sync_play_history`, ON by default in **Settings → About → Privacy & Diagnostics**) is enabled, MotlySCL also fetches your last 50 SoundCloud plays (`GET /me/play-history/tracks`) on sign-in/refresh to merge into local `recent_history.json` for personalized **Made For You** mixes, and reports a single lightweight `POST /me/play-history` (~300 bytes) after 30s of active playback (never in Guest mode; disabling `sync_play_history` skips all client-side play-history pulls and reports).
 - **1-Click Browser OAuth Mode (`motlysuana.org` or self-hosted `motly-auth-api`):**
   - During sign-in, the gateway creates a temporary PKCE login request (`code_verifier`, `state`) expiring in `LOGIN_TTL_MINUTES` (default `10` minutes).
   - Once you click **Allow** on SoundCloud, the gateway stores your SoundCloud OAuth `access_token` and single-use `refresh_token` encrypted at rest using **AES-256-GCM** inside `/data/sessions.enc` (and optionally encrypted inside Upstash Redis over HTTPS when the server operator sets `UPSTASH_REDIS_REST_URL`), bound to an opaque random `session_id` sent strictly to `https://motlysuana.org` (or your own configured self-hosted HTTPS gateway via `custom_oauth_api_host` / `MOTLY_AUTH_API_HOST`).
