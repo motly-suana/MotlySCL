@@ -914,7 +914,8 @@ pub fn resolve_and_validate_startup_paths() -> Result<AppPaths, String> {
     Ok(paths)
 }
 
-/// Resolves default paths without CLI parsing (used by fallback helpers & tests).
+/// Resolves default paths without CLI parsing (used by fallback helpers on Linux/macOS).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn resolve_default_app_paths() -> AppPaths {
     let exe = std::env::current_exe().ok();
     let appimage = std::env::var_os("APPIMAGE");
