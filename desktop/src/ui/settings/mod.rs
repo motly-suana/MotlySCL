@@ -29,14 +29,13 @@ use crate::updater::{InstallChannel, UpdateInfo};
 
 pub use self::disclosure::{
     disclosure_cluster_body, disclosure_cluster_header, disclosure_inline_toggle,
-    ClusterToggleState, DisclosureClusterResult,
+    ClusterToggleState,
 };
 pub use self::primitives::{
-    about_kv_row, contrasting_fg, framed_text_input, framed_text_input_opts,
-    render_gpu_fallback_hint, section_card, section_card_with_footer, segmented_control,
-    setting_toggle_row, setting_toggle_row_badged, settings_button, settings_button_enabled,
-    settings_choice_btn, settings_danger_button, settings_surface, with_slider_width,
-    SettingsSurface, RADIUS_CTRL, RADIUS_GROUP, RADIUS_MICRO, SETTINGS_CTRL_H,
+    contrasting_fg, framed_text_input_opts, pick_lang, render_gpu_fallback_hint, section_card,
+    section_card_with_footer, segmented_control, setting_toggle_row, setting_toggle_row_badged,
+    settings_button, settings_button_enabled, settings_choice_btn, with_slider_width, RADIUS_CTRL,
+    RADIUS_MICRO,
 };
 
 use self::about::render_about_tab;
@@ -269,7 +268,7 @@ fn render_settings_detail_scroll(
     max_h: f32,
 ) {
     ScrollArea::vertical()
-        .id_salt(("motly_settings_scroll", *props.active_tab))
+        .id_salt(("motly_settings_scroll", *props.active_tab as u8))
         .max_height(max_h)
         .auto_shrink([false, false])
         .show(ui, |ui| {

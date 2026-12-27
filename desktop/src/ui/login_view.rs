@@ -78,10 +78,14 @@ fn render_signed_in_profile(
     u: &User,
 ) {
     let s = tr(props.lang);
-    let row_w = ui.available_width().max(180.0);
-    let info_w = (row_w - 56.0).max(110.0);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 12.0;
+    let row_w = ui.available_width();
+    let info_w = if row_w >= 180.0 {
+        (row_w - 56.0).max(110.0)
+    } else {
+        row_w.max(110.0)
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(12.0, 6.0);
         let (av, _) = ui.allocate_exact_size(vec2(42.0, 42.0), Sense::hover());
         ui.painter().circle_filled(
             av.center(),

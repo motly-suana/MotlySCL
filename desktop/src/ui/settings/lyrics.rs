@@ -10,8 +10,8 @@ use crate::api::lyrics::DEFAULT_LYRICSPLUS_MIRROR;
 use crate::config::{AppConfig, LyricsStyle};
 use crate::i18n::tr;
 use crate::ui::settings::primitives::{
-    about_kv_row, framed_text_input, section_card, setting_toggle_row, settings_button,
-    settings_choice_btn,
+    about_kv_row, section_card, setting_toggle_row, settings_button, settings_choice_btn,
+    text_input_save_reset_row,
 };
 use crate::ui::settings::SettingsAction;
 use crate::ui::theme::{regular, semibold, ui_text_muted, ui_text_primary, ui_text_secondary};
@@ -146,31 +146,23 @@ pub fn render_lyrics_tab(
             .wrap(),
         );
         ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-            let max_box_w = ui.available_width().max(140.0);
-            let box_w = if max_box_w >= 360.0 {
-                (max_box_w - 180.0).clamp(160.0, 380.0)
-            } else {
-                max_box_w
-            };
-            let edit = framed_text_input(
-                ui,
-                "lyricsplus_mirror_input",
-                lyricsplus_mirror_input,
-                DEFAULT_LYRICSPLUS_MIRROR,
-                box_w,
-                accent,
-            );
-            let submitted = settings_button(ui, s.lyricsplus_save_btn, true, accent).clicked()
-                || (edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-            if submitted {
-                action.save_lyricsplus_mirror = true;
-            }
-            if settings_button(ui, s.lyricsplus_reset_btn, false, accent).clicked() {
-                action.reset_lyricsplus_mirror = true;
-            }
-        });
+        let (save, reset) = text_input_save_reset_row(
+            ui,
+            "lyricsplus_mirror_input",
+            lyricsplus_mirror_input,
+            DEFAULT_LYRICSPLUS_MIRROR,
+            s.lyricsplus_save_btn,
+            s.lyricsplus_reset_btn,
+            160.0,
+            380.0,
+            accent,
+        );
+        if save {
+            action.save_lyricsplus_mirror = true;
+        }
+        if reset {
+            action.reset_lyricsplus_mirror = true;
+        }
         ui.add_space(6.0);
         ui.add(
             egui::Label::new(

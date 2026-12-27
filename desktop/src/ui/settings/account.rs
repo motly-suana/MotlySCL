@@ -4,7 +4,7 @@
 //! Settings -> Account tab: SoundCloud OAuth / Token login card, Discord Rich Presence,
 //! and System Tray close behavior.
 
-use egui::{vec2, Color32, Ui};
+use egui::{Color32, Ui};
 
 use crate::config::AppConfig;
 use crate::i18n::tr;
@@ -12,7 +12,7 @@ use crate::models::{LoginBrowserTab, User};
 use crate::presence::discord::DEFAULT_DISCORD_APP_ID;
 use crate::ui::login_view::{render_account_login_card, LoginViewProps};
 use crate::ui::settings::primitives::{
-    framed_text_input, section_card, setting_toggle_row, settings_button,
+    section_card, setting_toggle_row, text_input_save_reset_row,
 };
 use crate::ui::settings::SettingsAction;
 use crate::ui::theme::{regular, ui_text_muted};
@@ -48,31 +48,23 @@ fn render_discord_card(
             .wrap(),
         );
         ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-            let max_box_w = ui.available_width().max(140.0);
-            let box_w = if max_box_w >= 360.0 {
-                (max_box_w - 180.0).clamp(150.0, 360.0)
-            } else {
-                max_box_w
-            };
-            let edit = framed_text_input(
-                ui,
-                "discord_client_id_input",
-                discord_id_input,
-                DEFAULT_DISCORD_APP_ID,
-                box_w,
-                accent,
-            );
-            let submitted = settings_button(ui, s.discord_save_id_btn, true, accent).clicked()
-                || (edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-            if submitted {
-                action.save_discord_id = true;
-            }
-            if settings_button(ui, s.discord_reset_id_btn, false, accent).clicked() {
-                action.reset_discord_id = true;
-            }
-        });
+        let (save, reset) = text_input_save_reset_row(
+            ui,
+            "discord_client_id_input",
+            discord_id_input,
+            DEFAULT_DISCORD_APP_ID,
+            s.discord_save_id_btn,
+            s.discord_reset_id_btn,
+            150.0,
+            360.0,
+            accent,
+        );
+        if save {
+            action.save_discord_id = true;
+        }
+        if reset {
+            action.reset_discord_id = true;
+        }
     });
 }
 

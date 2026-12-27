@@ -102,6 +102,14 @@ impl ChangeItem {
         }
     }
 
+    const fn security(en: &'static str, vi: &'static str) -> Self {
+        Self {
+            tag: ChangeTag::Security,
+            en,
+            vi,
+        }
+    }
+
     pub fn text(self, lang: Language) -> &'static str {
         match lang {
             Language::Vietnamese => self.vi,
@@ -204,31 +212,26 @@ pub const RELEASES: &[ReleaseNote] = &[
         summary_en: "Seamless Liked Tracks browsing, resilient Shuffle playback, native Windows Taskbar hover controls, smart Miniplayer docking, and bulletproof System Tray restore.",
         summary_vi: "Cuộn vô hạn danh sách Yêu thích, tự bỏ qua bài Go+ lỗi khi phát ngẫu nhiên, nút điều khiển trên Taskbar Windows, nhớ vị trí Miniplayer và sửa triệt để lỗi khôi phục từ Tray.",
         items: &[
-            ChangeItem {
-                tag: ChangeTag::New,
-                en: "Automatic Infinite Scroll for Liked Tracks across List, Grid, and Wave layouts with single-flight deduplication and fallback Load More button.",
-                vi: "Tự động tải tiếp (Infinite Scroll) cho mục Yêu thích ở cả 3 chế độ List, Grid và Wave, chống gửi trùng request và giữ nút tải thêm dự phòng.",
-            },
-            ChangeItem {
-                tag: ChangeTag::New,
-                en: "Automatic Go+ / unplayable track skipping during Shuffle and Auto-advance with a bounded loop guard.",
-                vi: "Tự động nhảy qua bài Go+ không phát được khi Shuffle / chuyển bài tự động (kèm bộ đếm chặn vòng lặp vô hạn).",
-            },
-            ChangeItem {
-                tag: ChangeTag::New,
-                en: "Native Windows Taskbar Thumbnail media buttons (Previous / Play-Pause / Next) with live Play/Pause icon updates.",
-                vi: "Thêm 3 nút điều khiển nhạc (Trước / Phát-Dừng / Tiếp) trực tiếp trên khung xem trước Taskbar Windows, tự đổi icon Phát/Tạm dừng.",
-            },
-            ChangeItem {
-                tag: ChangeTag::Improved,
-                en: "Miniplayer auto-docks to bottom-right work area on first open, remembers custom drag position, and restores full main window geometry and Maximized state.",
-                vi: "Miniplayer tự đặt gọn góc dưới bên phải lần đầu, ghi nhớ vị trí bạn kéo và khôi phục nguyên vẹn kích thước/vị trí/phóng to của cửa sổ chính khi thoát.",
-            },
-            ChangeItem {
-                tag: ChangeTag::Fixed,
-                en: "Reliable System Tray window restore without double-click bounce or frameless window style loss.",
-                vi: "Sửa triệt để lỗi ẩn xuống khay hệ thống (System Tray) không mở lại được giao diện và loại bỏ hiện tượng giật nháy khi bấm đúp.",
-            },
+            ChangeItem::new(
+                "Automatic Infinite Scroll for Liked Tracks across List, Grid, and Wave layouts with single-flight deduplication and fallback Load More button.",
+                "Tự động tải tiếp (Infinite Scroll) cho mục Yêu thích ở cả 3 chế độ List, Grid và Wave, chống gửi trùng request và giữ nút tải thêm dự phòng.",
+            ),
+            ChangeItem::new(
+                "Automatic Go+ / unplayable track skipping during Shuffle and Auto-advance with a bounded loop guard.",
+                "Tự động nhảy qua bài Go+ không phát được khi Shuffle / chuyển bài tự động (kèm bộ đếm chặn vòng lặp vô hạn).",
+            ),
+            ChangeItem::new(
+                "Native Windows Taskbar Thumbnail media buttons (Previous / Play-Pause / Next) with live Play/Pause icon updates.",
+                "Thêm 3 nút điều khiển nhạc (Trước / Phát-Dừng / Tiếp) trực tiếp trên khung xem trước Taskbar Windows, tự đổi icon Phát/Tạm dừng.",
+            ),
+            ChangeItem::improved(
+                "Miniplayer auto-docks to bottom-right work area on first open, remembers custom drag position, and restores full main window geometry and Maximized state.",
+                "Miniplayer tự đặt gọn góc dưới bên phải lần đầu, ghi nhớ vị trí bạn kéo và khôi phục nguyên vẹn kích thước/vị trí/phóng to của cửa sổ chính khi thoát.",
+            ),
+            ChangeItem::fixed(
+                "Reliable System Tray window restore without double-click bounce or frameless window style loss.",
+                "Sửa triệt để lỗi ẩn xuống khay hệ thống (System Tray) không mở lại được giao diện và loại bỏ hiện tượng giật nháy khi bấm đúp.",
+            ),
         ],
     },
     ReleaseNote {
@@ -241,31 +244,26 @@ pub const RELEASES: &[ReleaseNote] = &[
         summary_en: "Multi-shelf Made For You mixes, Dual-Auth Web Boost, real SoundCloud audio waveforms, Track Bookmarks with A-B Loop, virtualized scrolling, and major security hardening.",
         summary_vi: "Khám phá Made For You nhiều kệ, chế độ tăng cường Web Boost, sóng âm thật từ SoundCloud, đánh dấu mốc nhạc + lặp A-B, cuộn ảo hóa và siết chặt bảo mật.",
         items: &[
-            ChangeItem {
-                tag: ChangeTag::New,
-                en: "Personalized SoundCloud Discover shelves (Made For You / Mixed for You), modern Web JWT auth support, and optional Dual-Auth Web Boost.",
-                vi: "Trang Khám phá cá nhân hóa (Made For You / Mixed for You), hỗ trợ token JWT SoundCloud mới và tùy chọn ghép Dual-Auth Web Boost.",
-            },
-            ChangeItem {
-                tag: ChangeTag::New,
-                en: "Global List / Grid / Wave layouts with lazy real SoundCloud waveforms (wave.sndcdn.com, ~3 KB LRU) and Artist Profile Reposts tab.",
-                vi: "Chuyển đổi toàn cục 3 kiểu hiển thị List / Grid / Wave với sóng âm thật (~3 KB LRU) và tab Reposts trong trang Nghệ sĩ.",
-            },
-            ChangeItem {
-                tag: ChangeTag::New,
-                en: "Local Track Timestamp Bookmarks (bookmarks.json), right-drag seekbar A-B Loop, remove-from-any-list controls, and cross-device Play History sync.",
-                vi: "Đánh dấu mốc thời gian bài hát (bookmarks.json), kéo chuột phải trên thanh tua để lặp A-B, xóa bài khỏi mọi danh sách và đồng bộ lịch sử nghe.",
-            },
-            ChangeItem {
-                tag: ChangeTag::Improved,
-                en: "Virtualized track list rendering, unified neutral reqwest::Client + shared rustls config, and trimmed audio decoders.",
-                vi: "Ảo hóa danh sách dài (show_rows), hợp nhất HTTP client trung lập dùng chung rustls và tinh gọn bộ giải mã âm thanh.",
-            },
-            ChangeItem {
-                tag: ChangeTag::Security,
-                en: "Removed legacy browser cookie scanner completely (zero browser profile/DB access), added Build Provenance Attestations, VirusTotal scanning, CodeQL, Semgrep, and SPDX GPL-3.0-only.",
-                vi: "Gỡ bỏ hoàn toàn bộ quét cookie trình duyệt cũ, bổ sung chứng thực Build Provenance, quét VirusTotal, CodeQL, Semgrep và chuẩn giấy phép SPDX GPL-3.0-only.",
-            },
+            ChangeItem::new(
+                "Personalized SoundCloud Discover shelves (Made For You / Mixed for You), modern Web JWT auth support, and optional Dual-Auth Web Boost.",
+                "Trang Khám phá cá nhân hóa (Made For You / Mixed for You), hỗ trợ token JWT SoundCloud mới và tùy chọn ghép Dual-Auth Web Boost.",
+            ),
+            ChangeItem::new(
+                "Global List / Grid / Wave layouts with lazy real SoundCloud waveforms (wave.sndcdn.com, ~3 KB LRU) and Artist Profile Reposts tab.",
+                "Chuyển đổi toàn cục 3 kiểu hiển thị List / Grid / Wave với sóng âm thật (~3 KB LRU) và tab Reposts trong trang Nghệ sĩ.",
+            ),
+            ChangeItem::new(
+                "Local Track Timestamp Bookmarks (bookmarks.json), right-drag seekbar A-B Loop, remove-from-any-list controls, and cross-device Play History sync.",
+                "Đánh dấu mốc thời gian bài hát (bookmarks.json), kéo chuột phải trên thanh tua để lặp A-B, xóa bài khỏi mọi danh sách và đồng bộ lịch sử nghe.",
+            ),
+            ChangeItem::improved(
+                "Virtualized track list rendering, unified neutral reqwest::Client + shared rustls config, and trimmed audio decoders.",
+                "Ảo hóa danh sách dài (show_rows), hợp nhất HTTP client trung lập dùng chung rustls và tinh gọn bộ giải mã âm thanh.",
+            ),
+            ChangeItem::security(
+                "Removed legacy browser cookie scanner completely (zero browser profile/DB access), added Build Provenance Attestations, VirusTotal scanning, CodeQL, Semgrep, and SPDX GPL-3.0-only.",
+                "Gỡ bỏ hoàn toàn bộ quét cookie trình duyệt cũ, bổ sung chứng thực Build Provenance, quét VirusTotal, CodeQL, Semgrep và chuẩn giấy phép SPDX GPL-3.0-only.",
+            ),
         ],
     },
     ReleaseNote {
@@ -278,21 +276,18 @@ pub const RELEASES: &[ReleaseNote] = &[
         summary_en: "Exportable local Motly Wrapped cards, per-user Windows installer, Linux .deb/.rpm packages, full playlist hydration, and strict OAuth host pinning.",
         summary_vi: "Xuất thẻ thống kê Motly Wrapped cục bộ, bộ cài Windows không cần quyền Admin, gói .deb/.rpm Linux, tải đủ toàn bộ playlist và khóa chặt host OAuth.",
         items: &[
-            ChangeItem {
-                tag: ChangeTag::New,
-                en: "Local Motly Wrapped (1080x1350 PNG recap card), Windows per-user Inno Setup installer (no UAC), native Linux .deb/.rpm packages, and --verify-sha256 CLI.",
-                vi: "Thẻ tổng kết Motly Wrapped cục bộ (ảnh PNG 1080x1350), bộ cài Windows không cần UAC, gói .deb/.rpm Linux và lệnh --verify-sha256.",
-            },
-            ChangeItem {
-                tag: ChangeTag::Improved,
-                en: "Full playlist/album track hydration beyond SoundCloud's 5-track inline preview and lower open-window RAM spikes.",
-                vi: "Tải đầy đủ toàn bộ bài trong album/playlist (vượt giới hạn 5 bài mặc định của SoundCloud) và giảm đỉnh RAM khi mở cửa sổ.",
-            },
-            ChangeItem {
-                tag: ChangeTag::Security,
-                en: "Eliminated all third-party OAuth fallback hosts — browser OAuth connects strictly to motlysuana.org or your own self-hosted gateway.",
-                vi: "Loại bỏ hoàn toàn máy chủ OAuth dự phòng bên thứ ba — chỉ kết nối motlysuana.org hoặc gateway tự host do bạn chỉ định.",
-            },
+            ChangeItem::new(
+                "Local Motly Wrapped (1080x1350 PNG recap card), Windows per-user Inno Setup installer (no UAC), native Linux .deb/.rpm packages, and --verify-sha256 CLI.",
+                "Thẻ tổng kết Motly Wrapped cục bộ (ảnh PNG 1080x1350), bộ cài Windows không cần UAC, gói .deb/.rpm Linux và lệnh --verify-sha256.",
+            ),
+            ChangeItem::improved(
+                "Full playlist/album track hydration beyond SoundCloud's 5-track inline preview and lower open-window RAM spikes.",
+                "Tải đầy đủ toàn bộ bài trong album/playlist (vượt giới hạn 5 bài mặc định của SoundCloud) và giảm đỉnh RAM khi mở cửa sổ.",
+            ),
+            ChangeItem::security(
+                "Eliminated all third-party OAuth fallback hosts — browser OAuth connects strictly to motlysuana.org or your own self-hosted gateway.",
+                "Loại bỏ hoàn toàn máy chủ OAuth dự phòng bên thứ ba — chỉ kết nối motlysuana.org hoặc gateway tự host do bạn chỉ định.",
+            ),
         ],
     },
     ReleaseNote {
@@ -305,21 +300,18 @@ pub const RELEASES: &[ReleaseNote] = &[
         summary_en: "YouTube-style per-track resume timestamps, on-demand Following Feed, 6 native UI languages with Arabic RTL support, and expired-session cleanup.",
         summary_vi: "Nhớ chính xác giây đang nghe cho từng bài, tab Đang theo dõi tải theo yêu cầu, 6 ngôn ngữ giao diện kèm chữ phải-sang-trái (RTL).",
         items: &[
-            ChangeItem {
-                tag: ChangeTag::New,
-                en: "Playback Progress Resume (playback_progress.json, ~4.8 KB RAM cap) and on-demand Following Feed (uploads + reposts).",
-                vi: "Tự nhớ mốc giây nghe dở (playback_progress.json, ~4.8 KB RAM) và tab Đang theo dõi tải theo nhu cầu.",
-            },
-            ChangeItem {
-                tag: ChangeTag::New,
-                en: "6 native UI languages (EN, VI, DE, RU, ES, zh-CN) plus Arabic RTL text shaping.",
-                vi: "Hỗ trợ 6 ngôn ngữ giao diện (Anh, Việt, Đức, Nga, Tây Ban Nha, Trung giản thể) và hiển thị chữ Ả Rập RTL.",
-            },
-            ChangeItem {
-                tag: ChangeTag::Fixed,
-                en: "Automatic cleanup of expired HTTP 401 OAuth credentials instead of repeating failed sign-in loops.",
-                vi: "Tự động dọn phiên OAuth hết hạn (HTTP 401) thay vì lặp lỗi đăng nhập mỗi lần mở app.",
-            },
+            ChangeItem::new(
+                "Playback Progress Resume (playback_progress.json, ~4.8 KB RAM cap) and on-demand Following Feed (uploads + reposts).",
+                "Tự nhớ mốc giây nghe dở (playback_progress.json, ~4.8 KB RAM) và tab Đang theo dõi tải theo nhu cầu.",
+            ),
+            ChangeItem::new(
+                "6 native UI languages (EN, VI, DE, RU, ES, zh-CN) plus Arabic RTL text shaping.",
+                "Hỗ trợ 6 ngôn ngữ giao diện (Anh, Việt, Đức, Nga, Tây Ban Nha, Trung giản thể) và hiển thị chữ Ả Rập RTL.",
+            ),
+            ChangeItem::fixed(
+                "Automatic cleanup of expired HTTP 401 OAuth credentials instead of repeating failed sign-in loops.",
+                "Tự động dọn phiên OAuth hết hạn (HTTP 401) thay vì lặp lỗi đăng nhập mỗi lần mở app.",
+            ),
         ],
     },
     ReleaseNote {
@@ -332,21 +324,18 @@ pub const RELEASES: &[ReleaseNote] = &[
         summary_en: "Major pure-Rust memory cuts via OS font mmap, YouTube/Spotify/Deezer/Apple playlist import, persistent local library cache, and Linux ChaCha20 fallback keystore.",
         summary_vi: "Cắt giảm RAM lớn bằng nạp font hệ thống mmap, nhập playlist từ YouTube/Spotify/Deezer/Apple Music, cache thư viện cục bộ và kho khóa dự phòng ChaCha20 trên Linux.",
         items: &[
-            ChangeItem {
-                tag: ChangeTag::New,
-                en: "Public Playlist Importer (YouTube, YouTube Music, Spotify, Deezer, Apple Music, Tidal, Amazon, Resso) and persistent local history/library cache.",
-                vi: "Trình nhập Playlist công khai (YouTube, Spotify, Deezer, Apple Music, Tidal, Amazon, Resso) và lưu bộ đệm lịch sử/thư viện cục bộ.",
-            },
-            ChangeItem {
-                tag: ChangeTag::Improved,
-                en: "Read-only OS font mmap, disabled bundled default fonts, CJK font deduplication, leaner streaming disk cache, and macOS App Nap playback assertion.",
-                vi: "Nạp font hệ thống chỉ-đọc qua mmap, tắt font mặc định thừa, chống trùng font CJK, tinh gọn cache đĩa và giữ phát ổn định trước macOS App Nap.",
-            },
-            ChangeItem {
-                tag: ChangeTag::Security,
-                en: "Automatic ChaCha20-Poly1305 encrypted fallback keystore on Linux when no desktop Secret Service daemon is running.",
-                vi: "Tự động mã hóa token bằng ChaCha20-Poly1305 dự phòng trên Linux khi không có Secret Service.",
-            },
+            ChangeItem::new(
+                "Public Playlist Importer (YouTube, YouTube Music, Spotify, Deezer, Apple Music, Tidal, Amazon, Resso) and persistent local history/library cache.",
+                "Trình nhập Playlist công khai (YouTube, Spotify, Deezer, Apple Music, Tidal, Amazon, Resso) và lưu bộ đệm lịch sử/thư viện cục bộ.",
+            ),
+            ChangeItem::improved(
+                "Read-only OS font mmap, disabled bundled default fonts, CJK font deduplication, leaner streaming disk cache, and macOS App Nap playback assertion.",
+                "Nạp font hệ thống chỉ-đọc qua mmap, tắt font mặc định thừa, chống trùng font CJK, tinh gọn cache đĩa và giữ phát ổn định trước macOS App Nap.",
+            ),
+            ChangeItem::security(
+                "Automatic ChaCha20-Poly1305 encrypted fallback keystore on Linux when no desktop Secret Service daemon is running.",
+                "Tự động mã hóa token bằng ChaCha20-Poly1305 dự phòng trên Linux khi không có Secret Service.",
+            ),
         ],
     },
     ReleaseNote {
@@ -359,16 +348,14 @@ pub const RELEASES: &[ReleaseNote] = &[
         summary_en: "Prebuilt Apple Silicon + Intel macOS builds, local IPC Discord Rich Presence, and modular feature toggles for low-spec PCs.",
         summary_vi: "Hỗ trợ macOS Universal (Apple Silicon + Intel), Discord Rich Presence qua IPC cục bộ và bộ công tắc hiệu năng tắt/bật từng tính năng.",
         items: &[
-            ChangeItem {
-                tag: ChangeTag::New,
-                en: "Prebuilt macOS 11+ Universal (arm64 + x86_64) .dmg/.zip releases, Discord Rich Presence over local IPC, and modular Performance toggles.",
-                vi: "Bản phát hành macOS 11+ Universal (.dmg/.zip), Discord Rich Presence qua IPC cục bộ và mục Cài đặt Hiệu năng bật/tắt độc lập.",
-            },
-            ChangeItem {
-                tag: ChangeTag::Improved,
-                en: "PipeWire idle poll suppression on Linux and expanded AppImage runtime library bundling.",
-                vi: "Giảm thức CPU khi rảnh trên Linux PipeWire và hoàn thiện thư viện đóng gói trong AppImage.",
-            },
+            ChangeItem::new(
+                "Prebuilt macOS 11+ Universal (arm64 + x86_64) .dmg/.zip releases, Discord Rich Presence over local IPC, and modular Performance toggles.",
+                "Bản phát hành macOS 11+ Universal (.dmg/.zip), Discord Rich Presence qua IPC cục bộ và mục Cài đặt Hiệu năng bật/tắt độc lập.",
+            ),
+            ChangeItem::improved(
+                "PipeWire idle poll suppression on Linux and expanded AppImage runtime library bundling.",
+                "Giảm thức CPU khi rảnh trên Linux PipeWire và hoàn thiện thư viện đóng gói trong AppImage.",
+            ),
         ],
     },
     ReleaseNote {
@@ -381,16 +368,14 @@ pub const RELEASES: &[ReleaseNote] = &[
         summary_en: "Encrypted OS credential storage, Linux AppImage port, BPM AutoMix & Loudness Normalization, LAN Google Cast/DLNA streaming, and one-shot update checking.",
         summary_vi: "Mã hóa thông tin đăng nhập chuẩn hệ điều hành, bản Linux AppImage, hòa âm AutoMix & cân bằng âm lượng, phát loa Wi-Fi LAN và kiểm tra cập nhật 1 lần.",
         items: &[
-            ChangeItem {
-                tag: ChangeTag::New,
-                en: "Linux x86_64 AppImage port, AutoMix / Crossfade / -14 dBFS Loudness Normalization, Google Cast & DLNA/UPnP LAN speakers, and one-shot GitHub update check.",
-                vi: "Bản Linux x86_64 AppImage, AutoMix / Crossfade / Cân bằng âm lượng -14 dBFS, phát loa Wi-Fi Google Cast / DLNA nội bộ và kiểm tra cập nhật 1 lần.",
-            },
-            ChangeItem {
-                tag: ChangeTag::Security,
-                en: "Windows DPAPI & Linux Secret Service token encryption plus hardened single-instance IPC lock.",
-                vi: "Mã hóa token bằng Windows DPAPI & Linux Secret Service cùng khóa chạy đơn tiến trình an toàn.",
-            },
+            ChangeItem::new(
+                "Linux x86_64 AppImage port, AutoMix / Crossfade / -14 dBFS Loudness Normalization, Google Cast & DLNA/UPnP LAN speakers, and one-shot GitHub update check.",
+                "Bản Linux x86_64 AppImage, AutoMix / Crossfade / Cân bằng âm lượng -14 dBFS, phát loa Wi-Fi Google Cast / DLNA nội bộ và kiểm tra cập nhật 1 lần.",
+            ),
+            ChangeItem::security(
+                "Windows DPAPI & Linux Secret Service token encryption plus hardened single-instance IPC lock.",
+                "Mã hóa token bằng Windows DPAPI & Linux Secret Service cùng khóa chạy đơn tiến trình an toàn.",
+            ),
         ],
     },
     ReleaseNote {
@@ -402,15 +387,14 @@ pub const RELEASES: &[ReleaseNote] = &[
         title_vi: "Nền tảng thuần Rust, Equalizer 10 dải & OAuth 1 chạm",
         summary_en: "Initial pure-Rust SoundCloud desktop client with native audio DSP, zero-spin rendering, HLS AES-128 streaming, and 1-click browser OAuth.",
         summary_vi: "Phiên bản đầu tiên của ứng dụng SoundCloud thuần Rust với bộ xử lý EQ/Speed/Pitch, vẽ không lãng phí CPU, phát HLS AES-128 và đăng nhập OAuth 1 chạm.",
-        items: &[ChangeItem {
-            tag: ChangeTag::New,
-            en: "Pure-Rust native desktop client (winit + glutin + egui_glow + rodio + rustls), 10-band Graphic EQ, WSOLA Speed/Pitch DSP, 1-click browser OAuth (motlysuana.org), and HLS AES-128 playback.",
-            vi: "Ứng dụng desktop thuần Rust (winit + glutin + egui_glow + rodio + rustls), Equalizer 10 dải, chỉnh Speed/Pitch WSOLA, OAuth 1 chạm và phát HLS AES-128.",
-        }],
+        items: &[ChangeItem::new(
+            "Pure-Rust native desktop client (winit + glutin + egui_glow + rodio + rustls), 10-band Graphic EQ, WSOLA Speed/Pitch DSP, 1-click browser OAuth (motlysuana.org), and HLS AES-128 playback.",
+            "Ứng dụng desktop thuần Rust (winit + glutin + egui_glow + rodio + rustls), Equalizer 10 dải, chỉnh Speed/Pitch WSOLA, OAuth 1 chạm và phát HLS AES-128.",
+        )],
     },
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ChangelogTab {
     WhatsNew,
     Compare,

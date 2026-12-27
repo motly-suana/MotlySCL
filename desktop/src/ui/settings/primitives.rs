@@ -12,6 +12,7 @@ use egui::{
 };
 
 use crate::config::ThemePreset;
+use crate::i18n::Language;
 use crate::ui::icons::{paint_lucide, LUCIDE_COPY};
 use crate::ui::theme::{
     active_theme, anim_bool, backdrop_effects_enabled, ease_out_cubic, glass, is_light_theme,
@@ -538,6 +539,55 @@ pub fn segmented_control(
     picked
 }
 
+/// Picks one of 6 localized strings `[EN, VI, DE, RU, ES, ZH-CN]` concisely.
+pub fn pick_lang<'a>(lang: Language, labels: [&'a str; 6]) -> &'a str {
+    match lang {
+        Language::English => labels[0],
+        Language::Vietnamese => labels[1],
+        Language::German => labels[2],
+        Language::Russian => labels[3],
+        Language::Spanish => labels[4],
+        Language::ChineseSimplified => labels[5],
+    }
+}
+
+/// Shared responsive input + Save + Reset action row reused by Account (Discord App ID)
+/// and Lyrics (LyricsPlus mirror). Returns `(save_triggered, reset_triggered)`.
+#[allow(clippy::too_many_arguments)]
+pub fn text_input_save_reset_row(
+    ui: &mut Ui,
+    widget_id: &str,
+    buf: &mut String,
+    hint: &str,
+    save_label: &str,
+    reset_label: &str,
+    min_inline_w: f32,
+    max_inline_w: f32,
+    accent: Color32,
+) -> (bool, bool) {
+    let mut save = false;
+    let mut reset = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+        let max_box_w = ui.available_width().max(140.0);
+        let box_w = if max_box_w >= 360.0 {
+            (max_box_w - 180.0).clamp(min_inline_w, max_inline_w)
+        } else {
+            max_box_w
+        };
+        let edit = framed_text_input(ui, widget_id, buf, hint, box_w, accent);
+        if settings_button(ui, save_label, true, accent).clicked()
+            || (edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+        {
+            save = true;
+        }
+        if settings_button(ui, reset_label, false, accent).clicked() {
+            reset = true;
+        }
+    });
+    (save, reset)
+}
+
 /// Shared clean single-line text input (`SETTINGS_CTRL_H = 30px`, `RADIUS_CTRL = 7`).
 pub fn framed_text_input(
     ui: &mut Ui,
@@ -550,7 +600,7 @@ pub fn framed_text_input(
     framed_text_input_opts(ui, widget_id, buf, hint, width, false, accent)
 }
 
-/// Extended single-line text input with optional password masking, shared across Settings and
+/// Extended single-line text input with optional character masking, shared across Settings and
 /// `login_view.rs` so token fields and Discord/Lyrics inputs stay visually identical.
 pub fn framed_text_input_opts(
     ui: &mut Ui,
@@ -558,7 +608,7 @@ pub fn framed_text_input_opts(
     buf: &mut String,
     hint: &str,
     width: f32,
-    password: bool,
+    mask_input: bool,
     accent: Color32,
 ) -> Response {
     let (rect, click) =
@@ -593,7 +643,7 @@ pub fn framed_text_input_opts(
         egui::TextEdit::singleline(buf)
             .id(tid)
             .frame(false)
-            .password(password)
+            .password(mask_input)
             .font(regular(12.5))
             .text_color(ui_text_primary())
             .hint_text(

@@ -15,9 +15,9 @@ use crate::config::{AppConfig, ArtworkMode, PERF_FEATURE_COUNT};
 use crate::i18n::{perf_custom_status_label, tr, Language};
 use crate::ui::icons::{LUCIDE_AUDIO_LINES, LUCIDE_COMPASS, LUCIDE_LAYOUT_GRID, LUCIDE_SLIDERS};
 use crate::ui::settings_view::{
-    disclosure_cluster_body, disclosure_cluster_header, render_gpu_fallback_hint, section_card,
-    section_card_with_footer, segmented_control, setting_toggle_row_badged, ClusterToggleState,
-    SettingsAction,
+    disclosure_cluster_body, disclosure_cluster_header, pick_lang, render_gpu_fallback_hint,
+    section_card, section_card_with_footer, segmented_control, setting_toggle_row_badged,
+    ClusterToggleState, SettingsAction,
 };
 use crate::ui::theme::{regular, semibold, ui_text_muted, ui_text_primary, ui_text_secondary};
 use crate::ui::widgets::card_divider;
@@ -54,6 +54,13 @@ pub(crate) fn apply_balanced_profile(config: &mut AppConfig) {
     config.enable_following_feed = false;
     config.enable_wifi_cast = false;
     config.enable_discord_rpc = false;
+}
+
+/// Returns `true` strictly when the exact Ultra-Lite preset (`NowPlayingOnly` artwork +
+/// all 20 performance features disabled) is active so choosing `ArtworkMode::Off` inside
+/// Ultra-Lite still lets clicking the Ultra-Lite segment restore `NowPlayingOnly`.
+pub(crate) fn is_exact_ultra_lite_profile(config: &AppConfig) -> bool {
+    config.is_ultra_lite() && config.artwork_mode == ArtworkMode::NowPlayingOnly
 }
 
 /// Checks ALL 20 performance feature flags so `Balanced` highlights strictly when the exact
@@ -182,7 +189,7 @@ pub fn render_performance_tab(
 
     let disabled_cnt = config.disabled_feature_count();
     let enabled_cnt = PERF_FEATURE_COUNT.saturating_sub(disabled_cnt);
-    let is_lite = config.is_ultra_lite();
+    let is_lite = is_exact_ultra_lite_profile(config);
     let is_bal = is_balanced_profile(config);
     let is_full = disabled_cnt == 0;
 
@@ -197,30 +204,39 @@ pub fn render_performance_tab(
     };
 
     let mode_labels = [
-        match lang {
-            Language::Vietnamese => "Siêu nhẹ",
-            Language::German => "Ultra-Lite",
-            Language::Russian => "Ультра-лайт",
-            Language::Spanish => "Ultra-Lite",
-            Language::ChineseSimplified => "超轻量",
-            Language::English => "Ultra-Lite",
-        },
-        match lang {
-            Language::Vietnamese => "Cân bằng",
-            Language::German => "Ausgewogen",
-            Language::Russian => "Сбалансированный",
-            Language::Spanish => "Equilibrado",
-            Language::ChineseSimplified => "均衡模式",
-            Language::English => "Balanced",
-        },
-        match lang {
-            Language::Vietnamese => "Đầy đủ",
-            Language::German => "Vollständig",
-            Language::Russian => "Полный",
-            Language::Spanish => "Completo",
-            Language::ChineseSimplified => "完整功能",
-            Language::English => "Full",
-        },
+        pick_lang(
+            lang,
+            [
+                "Ultra-Lite",
+                "Siêu nhẹ",
+                "Ultra-Lite",
+                "Ультра-лайт",
+                "Ultra-Lite",
+                "超轻量",
+            ],
+        ),
+        pick_lang(
+            lang,
+            [
+                "Balanced",
+                "Cân bằng",
+                "Ausgewogen",
+                "Сбалансированный",
+                "Equilibrado",
+                "均衡模式",
+            ],
+        ),
+        pick_lang(
+            lang,
+            [
+                "Full",
+                "Đầy đủ",
+                "Vollständig",
+                "Полный",
+                "Completo",
+                "完整功能",
+            ],
+        ),
     ];
 
     let active_desc = if is_lite {
@@ -787,12 +803,18 @@ mod tests {
             ClusterToggleState::AllOn
         );
 
-        // Turning off every cluster reproduces Ultra-Lite cleanly
+        // Turning off every cluster reproduces exact Ultra-Lite cleanly
         set_visual_cluster(&mut cfg, false);
         set_audio_cluster(&mut cfg, false);
         set_network_cluster(&mut cfg, false);
         set_interface_cluster(&mut cfg, false);
+        assert!(is_exact_ultra_lite_profile(&cfg));
+        // Switching artwork to Off must unselect Ultra-Lite so clicking it restores NowPlayingOnly
+        cfg.artwork_mode = ArtworkMode::Off;
         assert!(cfg.is_ultra_lite());
+        assert!(!is_exact_ultra_lite_profile(&cfg));
+        cfg.artwork_mode = ArtworkMode::NowPlayingOnly;
+        assert!(is_exact_ultra_lite_profile(&cfg));
         assert_eq!(visual_cluster_counts(&cfg).0, 0);
         assert_eq!(audio_cluster_counts(&cfg).0, 0);
         assert_eq!(network_cluster_counts(&cfg).0, 0);

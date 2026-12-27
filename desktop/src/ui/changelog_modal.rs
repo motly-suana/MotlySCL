@@ -21,7 +21,7 @@ use crate::ui::icons::{
 };
 use crate::ui::overlays::{popover_circle_icon_btn, render_centered_glass_modal};
 use crate::ui::settings_view::{
-    contrasting_fg, segmented_control, settings_button, RADIUS_CTRL, RADIUS_MICRO,
+    contrasting_fg, pick_lang, segmented_control, settings_button, RADIUS_CTRL, RADIUS_MICRO,
 };
 use crate::ui::theme::{
     anim_bool, bold, ease_out_cubic, glass, is_light_theme, lerp_color, regular, semibold,
@@ -207,30 +207,39 @@ pub fn render_changelog_modal(
 
             // ── Flat Native Segmented Tab Switcher ────────────────────────────
             let tab_labels = [
-                match lang {
-                    Language::Vietnamese => "Có gì mới",
-                    Language::German => "Neuigkeiten",
-                    Language::Russian => "Что нового",
-                    Language::Spanish => "Novedades",
-                    Language::ChineseSimplified => "最新亮点",
-                    Language::English => "What's New",
-                },
-                match lang {
-                    Language::Vietnamese => "So sánh phiên bản",
-                    Language::German => "Vergleichen",
-                    Language::Russian => "Сравнение",
-                    Language::Spanish => "Comparar",
-                    Language::ChineseSimplified => "版本对比",
-                    Language::English => "Compare",
-                },
-                match lang {
-                    Language::Vietnamese => "Lịch sử",
-                    Language::German => "Verlauf",
-                    Language::Russian => "История",
-                    Language::Spanish => "Historial",
-                    Language::ChineseSimplified => "历史版本",
-                    Language::English => "History",
-                },
+                pick_lang(
+                    lang,
+                    [
+                        "What's New",
+                        "Có gì mới",
+                        "Neuigkeiten",
+                        "Что нового",
+                        "Novedades",
+                        "最新亮点",
+                    ],
+                ),
+                pick_lang(
+                    lang,
+                    [
+                        "Compare",
+                        "So sánh phiên bản",
+                        "Vergleichen",
+                        "Сравнение",
+                        "Comparar",
+                        "版本对比",
+                    ],
+                ),
+                pick_lang(
+                    lang,
+                    [
+                        "History",
+                        "Lịch sử",
+                        "Verlauf",
+                        "История",
+                        "Historial",
+                        "历史版本",
+                    ],
+                ),
             ];
             let cur_tab = match props.state.tab {
                 ChangelogTab::WhatsNew => 0,
