@@ -38,13 +38,14 @@ use crate::config::LyricsStyle;
 use crate::i18n::{tr, Language};
 use crate::ui::display_text::{display_text, needs_arabic_layout};
 use crate::ui::lyrics_stage::{
-    active_interlude_progress, compute_cascade_y_offset, compute_queue_depth_targets,
+    active_interlude_progress, compute_lead_ranks, compute_queue_depth_targets,
     explicit_line_end_secs, interlude_dots_anchor, is_line_active_at, is_line_past_at,
     karaoke_unsung_ratio, natural_line_duration_secs, next_lead_time_after, next_lyric_wake_secs,
     resolve_focal_index, resolve_row_align, resolve_row_spacing, resolve_row_wrap_width,
-    row_text_origin_and_pivot, smoothstep, snap_to_pixel, vertical_edge_dissolve,
-    vertical_focal_proximity, LyricAlign, BASE_FONT_SIZE, BG_FONT_SIZE, BG_WORD_FLOAT_PX,
-    FOCAL_ANCHOR_RATIO, LEAD_WORD_FLOAT_PX, MAX_DEPTH_SCALE, MAX_OVERLAP_LOOKBACK, ROW_PAD_X,
+    row_text_origin_and_pivot, smoothstep, snap_to_pixel, step_row_scroll_lag,
+    vertical_edge_dissolve, vertical_focal_proximity, LyricAlign, BASE_FONT_SIZE, BG_FONT_SIZE,
+    BG_WORD_FLOAT_PX, FOCAL_ANCHOR_RATIO, LEAD_WORD_FLOAT_PX, LYRICS_SCROLL_RATE, MAX_DEPTH_SCALE,
+    MAX_OVERLAP_LOOKBACK, ROW_PAD_X,
 };
 use crate::ui::theme::{
     anim_bool, backdrop_effects_enabled, bold, ease_out_cubic, lerp_color, regular, semibold,
@@ -60,8 +61,7 @@ const PLL_CLOCK_ID: &str = "motly_lyrics_pll_clock_v2";
 const LAYOUT_CACHE_ID: &str = "motly_lyrics_layout_cache_v3";
 const PLAIN_LAYOUT_CACHE_ID: &str = "motly_lyrics_plain_layout_cache_v1";
 const SCROLL_META_ID: &str = "motly_lyrics_scroll_meta_v2";
-const CASCADE_STATE_ID: &str = "motly_lyrics_cascade_state_v2";
-const ROW_MOTION_ID: &str = "motly_lyrics_row_motion_v1";
+const ROW_MOTION_ID: &str = "motly_lyrics_row_motion_v2";
 const MAX_SLOT_COUNT_ID: &str = "motly_lyrics_max_slot_count_v1";
 const PLAIN_TRACK_ID: &str = "motly_lyrics_plain_track_v2";
 
@@ -140,6 +140,7 @@ struct LyricsLayoutCache {
     has_duet: bool,
     rows: Vec<CachedLyricRow>,
     row_tops: Vec<f32>,
+    lead_ranks: Vec<usize>,
     total_rows_h: f32,
 }
 
@@ -208,21 +209,21 @@ struct LyricsScrollMeta {
     needs_reset: bool,
 }
 
-/// Compact per-row animated `(scale, alpha, act)` slot (12 B/line while Lyrics is open; 0 B when closed).
-/// `scale == 0.0` marks an uninitialized / offscreen slot so newly entering rows snap cleanly
-/// onto their exact queue target with zero pop-in or stale carry-over across tracks.
+/// Compact per-row animated `(scale, alpha, act, row_lag)` slot (16 B/line while Lyrics is
+/// open; 0 B when closed). `scale == 0.0` marks an uninitialized / offscreen slot so newly
+/// entering rows snap cleanly onto their exact queue target with zero pop-in or stale carry-over.
 #[derive(Clone, Copy, Debug, Default)]
 struct RowMotion {
     scale: f32,
     alpha: f32,
     act: f32,
+    row_lag: f32,
 }
 
 #[derive(Clone, Default)]
 struct LyricsRowMotionCache {
     track_id: u64,
     data_gen: u64,
-    last_time: f64,
     rows: Vec<RowMotion>,
 }
 
@@ -244,24 +245,26 @@ fn step_row_motion(
         slot.act = target_act;
         return false;
     }
-    // Snappy zoom-in when a line activates (`16 rad/s` -> ~90% within 140 ms), calm glide
-    // when stepping up in the queue (`11.5 rad/s`) or relaxing into past rows (`10.5 rad/s`).
-    // Matching `act_rate = 15.0` with `alpha_rate = 15.0` on activation keeps karaoke unsung
-    // luminance flat across the transition (zero dark-dip or brightness hump) and lowers
-    // word-float smoothly at `10.5 rad/s` on deactivation without hanging at 1.0.
+    // Tightly synchronized with `LYRICS_SCROLL_RATE = 11.0 rad/s`:
+    // - Active line zooms + brightens + activates together at `12.0 rad/s` (matching scroll
+    //   arrival within ~12 ms so slide, zoom, and luminous sweep land on the exact same beat).
+    // - Upcoming queue steps forward at exact `11.0 rad/s` lockstep with `ScrollArea`.
+    // - Past lines relax scale & word-float smoothly together at `10.5 rad/s`.
+    // Keeping `act_rate == alpha_rate` (`12.0`) on activation prevents any dark-dip or
+    // brightness hump across the karaoke unsung-ratio handoff.
     let scale_rate = if is_active && target_scale > slot.scale {
-        16.0_f32
+        12.0_f32
     } else if target_scale > slot.scale {
-        11.5_f32
+        LYRICS_SCROLL_RATE
     } else {
         10.5_f32
     };
     let alpha_rate = if is_active || hovered {
-        15.0_f32
+        12.0_f32
     } else {
-        11.0_f32
+        LYRICS_SCROLL_RATE
     };
-    let act_rate = if is_active { 15.0_f32 } else { 10.5_f32 };
+    let act_rate = if is_active { 12.0_f32 } else { 10.5_f32 };
     let ks = 1.0 - (-dt * scale_rate).exp();
     let ka = 1.0 - (-dt * alpha_rate).exp();
     let kact = 1.0 - (-dt * act_rate).exp();
@@ -286,58 +289,6 @@ fn step_row_motion(
         moving = true;
     }
     moving
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-struct CascadePulse {
-    anchor_idx: usize,
-    trigger_time: f64,
-    scroll_delta_y: f32,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-struct LyricsCascadeState {
-    track_id: u64,
-    last_focal_idx: Option<usize>,
-    pulses: [CascadePulse; 4],
-    next_slot: usize,
-}
-
-impl LyricsCascadeState {
-    fn push_pulse(&mut self, anchor_idx: usize, trigger_time: f64, scroll_delta_y: f32) {
-        self.pulses[self.next_slot] = CascadePulse {
-            anchor_idx,
-            trigger_time,
-            scroll_delta_y,
-        };
-        self.next_slot = (self.next_slot + 1) & 3;
-    }
-
-    fn is_active(&self, now: f64) -> bool {
-        self.pulses.iter().any(|p| {
-            let elapsed = (now - p.trigger_time).max(0.0) as f32;
-            p.scroll_delta_y.abs() >= 0.5 && elapsed < 0.90
-        })
-    }
-
-    fn row_offset(&self, row_idx: usize, now: f64, damp: f32) -> f32 {
-        if damp <= 0.005 {
-            return 0.0;
-        }
-        let mut sum = 0.0_f32;
-        for p in &self.pulses {
-            if p.scroll_delta_y.abs() < 0.5 {
-                continue;
-            }
-            let elapsed = (now - p.trigger_time).max(0.0) as f32;
-            sum += compute_cascade_y_offset(
-                row_idx.saturating_sub(p.anchor_idx),
-                p.scroll_delta_y,
-                elapsed,
-            );
-        }
-        (sum * damp).clamp(-120.0, 120.0)
-    }
 }
 
 /// Computes exact wall-clock scroll step `dt` (clamped cleanly to 1..=66 ms so brief frame
@@ -407,11 +358,9 @@ pub fn clear_lyrics_cache(ctx: &egui::Context) {
     }
     clear_lyrics_layout_cache(ctx);
     ctx.animate_bool_with_time(Id::new("motly_lyr_manual_scroll"), false, 0.0);
-    ctx.animate_bool_with_time(Id::new("motly_lyr_cascade_damp"), false, 0.0);
     ctx.data_mut(|d| {
         d.remove_temp::<SmoothLyricsClock>(Id::new(PLL_CLOCK_ID));
         d.remove_temp::<LyricsScrollMeta>(Id::new(SCROLL_META_ID));
-        d.remove_temp::<LyricsCascadeState>(Id::new(CASCADE_STATE_ID));
         d.remove_temp::<LyricsRowMotionCache>(Id::new(ROW_MOTION_ID));
         d.remove_temp::<usize>(Id::new(MAX_SLOT_COUNT_ID));
         d.remove_temp::<u64>(Id::new(PLAIN_TRACK_ID));
@@ -483,17 +432,28 @@ fn advance_smooth_clock(
     }
 
     let frame_dt = raw_dt.min(0.10);
-    let extrap_dt = (now - anchor_time).clamp(0.0, 1.5);
-    let target = anchor_pos + extrap_dt * rate;
+    // Cap stale-snapshot extrapolation to 0.20 song-seconds (well above 10-30ms WASAPI/CPAL
+    // buffer quanta and well below the 0.45s seek snap cliff across all playback speeds 0.5x-2.0x)
+    // so brief audio stalls coast gently to the cap and wait instead of racing into a reverse snap.
+    let stale_song = (now - anchor_time).max(0.0) * rate;
+    let target = anchor_pos + stale_song.min(0.20);
 
     let predicted = p.visual_pos + frame_dt * rate;
     let err = target - predicted;
-    // Deadband + slew-rate-limited phase lock: absorbs 10-25ms WASAPI/CPAL buffer quanta
-    // without visible sweep velocity surges or braking, while gently correcting real drift.
-    let pull_rate = if err.abs() < 0.022 { 1.2 } else { 3.2 };
+    // Two-tier phase lock: gentle deadband absorbs 10-25ms WASAPI/CPAL buffer quanta with
+    // zero velocity wobble, while genuine drift (>= 25ms) converges back onto audio within
+    // ~0.4-0.5s instead of lagging behind the vocal for nearly 2 seconds.
+    let (pull_rate, slew_limit) = if err.abs() < 0.025 {
+        (1.5, 0.15)
+    } else {
+        (6.5, 0.50)
+    };
     let raw_corr = err * (1.0 - (-frame_dt * pull_rate).exp());
-    let max_corr = frame_dt * rate * 0.14;
-    let corrected = predicted + raw_corr.clamp(-max_corr, max_corr);
+    let max_corr = frame_dt * rate * slew_limit;
+    let mut corrected = predicted + raw_corr.clamp(-max_corr, max_corr);
+    if stale_song >= 0.20 {
+        corrected = corrected.min(target.max(p.visual_pos));
+    }
 
     // Monotonic guard: never step backwards on audio-buffer jitter
     let visual_pos = corrected.max(p.visual_pos);
@@ -781,6 +741,7 @@ fn get_or_build_layout_cache(
         });
     }
 
+    let lead_ranks = compute_lead_ranks(&lyr.synced);
     let cache = Arc::new(LyricsLayoutCache {
         track_id: lyr.track_id,
         data_gen,
@@ -794,6 +755,7 @@ fn get_or_build_layout_cache(
         has_duet,
         rows,
         row_tops,
+        lead_ranks,
         total_rows_h: cursor_y,
     });
     ui.ctx().data_mut(|d| {
@@ -1416,43 +1378,10 @@ fn render_synced_depth_lyrics(
     let user_holding_sharp = !meta.needs_reset && props.time < meta.manual_until;
     let auto_scroll_allowed = !user_holding_sharp && desired_tgt.is_some();
     let prev_off = meta.cur_off;
-
-    // O(1) 2-pulse Mochy staggered cascade ring (`MochyDepth` preset only, 0 B when closed):
-    // overlapping pulses keep decaying smoothly on fast verses/rap without 1-frame teleports.
-    let cascade_id = Id::new(CASCADE_STATE_ID);
-    let mut cascade = lyr_ui
-        .ctx()
-        .data(|d| d.get_temp::<LyricsCascadeState>(cascade_id))
-        .filter(|c| c.track_id == lyr.track_id)
-        .unwrap_or(LyricsCascadeState {
-            track_id: lyr.track_id,
-            last_focal_idx: focal_idx,
-            pulses: [CascadePulse::default(); 4],
-            next_slot: 0,
-        });
+    // One single clamped wall-clock `frame_dt` drives `ScrollArea`, monotonic waterfall lag,
+    // and per-row `(scale, alpha, act)` easing in exact lockstep (zero multi-clock drift).
+    let frame_dt = scroll_step_dt(props.time, meta.last_anim_time);
     let cascade_enabled = props.lyrics_style.uses_cascade() && backdrop_effects_enabled();
-    if meta.needs_reset || !cascade_enabled {
-        cascade.last_focal_idx = focal_idx;
-        cascade.pulses = [CascadePulse::default(); 4];
-    } else if !user_holding_sharp && focal_idx != cascade.last_focal_idx {
-        if let (Some(new_f), Some(tgt)) = (focal_idx, desired_tgt) {
-            let delta = tgt - prev_off;
-            if delta.abs() > 1.0 && delta.abs() < 260.0 {
-                cascade.push_pulse(new_f, props.time, delta);
-            }
-        }
-        cascade.last_focal_idx = focal_idx;
-    } else if user_holding_sharp {
-        cascade.last_focal_idx = focal_idx;
-    }
-    let cascade_damp_dur = if meta.needs_reset { 0.0 } else { 0.10 };
-    let cascade_damp = anim_bool(
-        lyr_ui.ctx(),
-        Id::new("motly_lyr_cascade_damp"),
-        cascade_enabled && !user_holding_sharp,
-        cascade_damp_dur,
-    );
-    let cascade_active = cascade_enabled && cascade_damp > 0.005 && cascade.is_active(props.time);
 
     let mut sa = ScrollArea::vertical()
         .id_salt(scroll_id)
@@ -1460,27 +1389,37 @@ fn render_synced_depth_lyrics(
         .auto_shrink([false, false]);
 
     let mut scroll_animating = false;
-    if meta.needs_reset {
-        sa = sa.vertical_scroll_offset(initial_target.max(0.0));
+    let planned_scroll_off = if meta.needs_reset {
+        let off = initial_target.max(0.0);
+        sa = sa.vertical_scroll_offset(off);
+        off
     } else if auto_scroll_allowed {
         if let Some(tgt) = desired_tgt {
             let diff = tgt - prev_off;
             if diff.abs() > 0.20 {
-                let dt = scroll_step_dt(props.time, meta.last_anim_time);
-                // Crisp, silky Apple Music exponential glide (10.0 rad/s -> responsive on fast duets)
-                let k = 1.0 - (-dt * 10.0).exp();
+                // Unified Apple Music exponential glide (`LYRICS_SCROLL_RATE = 11.0 rad/s`).
+                let k = 1.0 - (-frame_dt * LYRICS_SCROLL_RATE).exp();
                 let next_off = (prev_off + diff * k).max(0.0);
                 sa = sa.vertical_scroll_offset(next_off);
                 scroll_animating = true;
+                next_off
             } else if diff.abs() > 0.01 {
-                sa = sa.vertical_scroll_offset(tgt.max(0.0));
+                let off = tgt.max(0.0);
+                sa = sa.vertical_scroll_offset(off);
+                off
+            } else {
+                prev_off
             }
+        } else {
+            prev_off
         }
-    }
+    } else {
+        prev_off
+    };
 
     let karaoke_on = props.karaoke_enabled;
     let bright_rgb = lerp_color(Color32::WHITE, props.accent, 0.10);
-    let mut row_animating = cascade_active;
+    let mut row_animating = false;
     let effects_on = backdrop_effects_enabled();
     let manual_scroll_dur = if meta.needs_reset {
         0.0
@@ -1503,6 +1442,8 @@ fn render_synced_depth_lyrics(
     let inactive_lead_scale = props.lyrics_style.inactive_lead_scale();
     let inactive_bg_scale = props.lyrics_style.inactive_bg_scale();
     let style_uses_float = props.lyrics_style.uses_word_float();
+    let focal_rank = focal_idx.and_then(|f| cache.lead_ranks.get(f).copied());
+    let scroll_target_off = desired_tgt.unwrap_or(planned_scroll_off);
 
     let motion_id = Id::new(ROW_MOTION_ID);
     let data_gen = cache.data_gen;
@@ -1518,10 +1459,8 @@ fn render_synced_depth_lyrics(
         .unwrap_or_else(|| LyricsRowMotionCache {
             track_id: lyr.track_id,
             data_gen,
-            last_time: props.time,
             rows: vec![RowMotion::default(); lyr.synced.len()],
         });
-    let motion_dt = scroll_step_dt(props.time, motion.last_time);
 
     let out = sa.show(lyr_ui, |ui| {
         ui.add_space(top_pad);
@@ -1575,17 +1514,12 @@ fn render_synced_depth_lyrics(
             let cached_row = &cache.rows[i];
             let line = &lyr.synced[i];
             let top_y = rows_origin_y + cache.row_tops[i];
-            let cascade_y = if cascade_active {
-                cascade.row_offset(i, props.time, cascade_damp)
-            } else {
-                0.0
-            };
-            let row_rect = Rect::from_min_size(
-                pos2(rows_rect.left(), top_y + cascade_y),
+            let base_row_rect = Rect::from_min_size(
+                pos2(rows_rect.left(), top_y),
                 vec2(avail_w, cached_row.slot_height),
             );
-            if row_rect.bottom() < viewport.top() - 48.0
-                || row_rect.top() > viewport.bottom() + 48.0
+            if base_row_rect.bottom() < viewport.top() - 48.0
+                || base_row_rect.top() > viewport.bottom() + 48.0
             {
                 if let Some(slot) = motion.rows.get_mut(i) {
                     *slot = RowMotion::default();
@@ -1596,10 +1530,11 @@ fn render_synced_depth_lyrics(
             let is_active = is_line_active_at(&lyr.synced, i, focal_idx, effective_pos);
             let is_past = is_line_past_at(line, i, focal_idx, effective_pos, is_active);
             // Slot-indexed ID (independent of track_id) caps AnimationManager entries to O(lines)
-            // instead of growing unboundedly across tracks over long sessions.
+            // instead of growing unboundedly across tracks over long sessions. Interact on the
+            // canonical un-cascaded `base_row_rect` so pointer hitboxes never overlap or flicker.
             let row_id = Id::new(("motly_lyr_row_slot", i));
             let row_resp = ui
-                .interact(row_rect, row_id, Sense::click())
+                .interact(base_row_rect, row_id, Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand);
             let hovered = row_resp.hovered();
 
@@ -1654,15 +1589,12 @@ fn render_synced_depth_lyrics(
                 }
             });
 
-            let (mut text_origin, pivot) = row_text_origin_and_pivot(
-                row_rect,
-                cached_row.pad_top,
-                cached_row.text_height,
-                cached_row.align,
-            );
+            let row_rank = cache.lead_ranks.get(i).copied().unwrap_or(i);
+            let rel_lead_rows =
+                focal_rank.map_or(row_rank.saturating_add(1), |fr| row_rank.saturating_sub(fr));
             let target = compute_queue_depth_targets(
-                i,
-                focal_idx,
+                row_rank,
+                focal_rank,
                 is_active,
                 is_past,
                 cached_row.is_background,
@@ -1672,21 +1604,37 @@ fn render_synced_depth_lyrics(
                 inactive_lead_scale,
                 inactive_bg_scale,
             );
-            let (scale, alpha, act_t) = if let Some(slot) = motion.rows.get_mut(i) {
-                if step_row_motion(
-                    slot,
-                    target,
-                    motion_dt,
-                    is_active,
-                    hovered,
-                    meta.needs_reset,
-                ) {
+            let (scale, alpha, act_t, cascade_y) = if let Some(slot) = motion.rows.get_mut(i) {
+                let first_entry_snap = meta.needs_reset || slot.scale <= 0.0;
+                let (next_lag, lag_moving) = step_row_scroll_lag(
+                    slot.row_lag,
+                    prev_off,
+                    planned_scroll_off,
+                    scroll_target_off,
+                    rel_lead_rows,
+                    frame_dt,
+                    cascade_enabled,
+                    auto_scroll_allowed,
+                    first_entry_snap,
+                );
+                slot.row_lag = next_lag;
+                if lag_moving {
                     row_animating = true;
                 }
-                (slot.scale, slot.alpha, slot.act)
+                if step_row_motion(slot, target, frame_dt, is_active, hovered, meta.needs_reset) {
+                    row_animating = true;
+                }
+                (slot.scale, slot.alpha, slot.act, slot.row_lag)
             } else {
-                (target.0, target.1, if is_active { 1.0 } else { 0.0 })
+                (target.0, target.1, if is_active { 1.0 } else { 0.0 }, 0.0)
             };
+            let row_rect = base_row_rect.translate(vec2(0.0, cascade_y));
+            let (mut text_origin, pivot) = row_text_origin_and_pivot(
+                row_rect,
+                cached_row.pad_top,
+                cached_row.text_height,
+                cached_row.align,
+            );
             // Snap resting 1:1 lines onto exact physical pixel boundaries so glyphs stay razor-sharp
             // on 100% / 125% Windows displays; skip Y-snapping during active scroll glide so the
             // focal line never steps 1 px at a time while sliding into place.
@@ -1872,10 +1820,8 @@ fn render_synced_depth_lyrics(
     }
     meta.cur_off = out.state.offset.y;
     meta.last_anim_time = props.time;
-    motion.last_time = props.time;
     lyr_ui.ctx().data_mut(|d| {
         d.insert_temp(meta_id, meta);
-        d.insert_temp(cascade_id, cascade);
         d.insert_temp(motion_id, motion);
     });
 
@@ -2085,8 +2031,8 @@ mod tests {
         let mut clock = advance_smooth_clock(None, track_id, 10.0, 100.0, true, 1.0);
         assert!((clock.visual_pos - 10.0).abs() < 1e-6);
 
-        // Advance smoothly across 15 frames (240ms) without a new audio tick
-        for step in 1..=15 {
+        // Advance smoothly across 12 frames (192ms) without a new audio tick
+        for step in 1..=12 {
             let now = 100.0 + f64::from(step) * 0.016;
             let next = advance_smooth_clock(Some(clock), track_id, 10.0, now, true, 1.0);
             assert!(
@@ -2095,7 +2041,38 @@ mod tests {
             );
             clock = next;
         }
-        assert!(clock.visual_pos > 10.20);
+        assert!(clock.visual_pos > 10.17);
+
+        // Extended audio stall (1.0s without snapshot advance) stays bounded below the 450ms
+        // seek-snap cliff so visual_pos never snaps backwards when buffering finishes.
+        let mut stalled = clock;
+        for step in 13..=75 {
+            let now = 100.0 + f64::from(step) * 0.016;
+            let next = advance_smooth_clock(Some(stalled), track_id, 10.0, now, true, 1.0);
+            assert!(
+                next.visual_pos >= stalled.visual_pos,
+                "audio stall must never trigger a reverse seek-snap at step={step}"
+            );
+            assert!(
+                next.visual_pos - 10.0 < 0.40,
+                "stalled extrapolation must stay safely below 0.45s snap threshold"
+            );
+            stalled = next;
+        }
+
+        // Genuine 250ms drift converges tightly back onto live audio within ~0.55s
+        let mut drifted = advance_smooth_clock(None, track_id, 10.0, 200.0, true, 1.0);
+        for step in 1..=36 {
+            let now = 200.0 + f64::from(step) * 0.016;
+            let live_audio = 10.25 + f64::from(step) * 0.016;
+            drifted = advance_smooth_clock(Some(drifted), track_id, live_audio, now, true, 1.0);
+        }
+        let final_audio = 10.25 + 36.0 * 0.016;
+        assert!(
+            (final_audio - drifted.visual_pos).abs() < 0.025,
+            "250ms drift must converge within ~0.58s, residual={}",
+            final_audio - drifted.visual_pos
+        );
 
         // Late watcher tick arrives reporting slightly behind extrapolated visual_pos (10.17s)
         let after_jitter = advance_smooth_clock(Some(clock), track_id, 10.17, 100.256, true, 1.0);
@@ -2139,13 +2116,20 @@ mod tests {
         assert!((slot.alpha - 0.52).abs() < 1e-5);
         assert!(slot.act.abs() < 1e-5);
 
-        // Activating zooms snappily toward 1.00 / 1.00 / 1.00 without dipping unsung luminance
+        // Activating zooms & brightens in lockstep with `LYRICS_SCROLL_RATE` without dark-dip
         let mut mid_moving = false;
+        let mut sim_scroll = 0.0_f32;
         for _ in 0..8 {
+            sim_scroll += (1.0 - sim_scroll) * (1.0 - (-0.016_f32 * LYRICS_SCROLL_RATE).exp());
             mid_moving = step_row_motion(&mut slot, (1.00, 1.00), 0.016, true, false, false);
             assert!(
                 slot.alpha * karaoke_unsung_ratio(slot.act) >= 0.52 - 1e-4,
                 "active transition must never dark-dip unsung luminance"
+            );
+            let scale_prog = (slot.scale - 0.91) / (1.00 - 0.91);
+            assert!(
+                (scale_prog - sim_scroll).abs() < 0.05,
+                "active zoom ({scale_prog}) and scroll ({sim_scroll}) must stay tightly synchronized"
             );
         }
         assert!(
@@ -2153,13 +2137,13 @@ mod tests {
             "motion should still be smoothly settling at 128ms"
         );
         assert!(
-            slot.scale > 0.985,
-            "active zoom should reach >98.5% within ~128ms, got {}",
+            slot.scale > 0.975,
+            "active zoom should reach >97.5% within ~128ms, got {}",
             slot.scale
         );
         assert!(
-            slot.alpha > 0.92,
-            "active alpha should rise snappily within ~128ms, got {}",
+            slot.alpha > 0.88,
+            "active alpha should rise cleanly with scroll within ~128ms, got {}",
             slot.alpha
         );
         let mut still_moving = true;
@@ -2488,12 +2472,12 @@ mod tests {
                 LyricsRowMotionCache {
                     track_id: 42,
                     data_gen: 1,
-                    last_time: 100.0,
                     rows: vec![
                         RowMotion {
                             scale: 1.0,
                             alpha: 1.0,
                             act: 1.0,
+                            row_lag: 4.0,
                         };
                         3
                     ],

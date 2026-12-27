@@ -26,6 +26,14 @@ pub(crate) const OVERLAP_LINGER_SECS: f64 = 0.16;
 pub(crate) const BG_LINGER_SECS: f64 = 0.18;
 pub(crate) const INTERLUDE_MIN_GAP_SECS: f64 = 5.0;
 pub(crate) const MAX_OVERLAP_LOOKBACK: usize = 4;
+/// Unified exponential glide rate (`rad/s`) shared by master `ScrollArea` travel,
+/// per-row monotonic waterfall trails, and stepped queue scaling so scroll + zoom +
+/// brightness arrive together in one choreography (`t_80 ≈ 146 ms`, aligned with `LEAD_IN_SECS`).
+pub(crate) const LYRICS_SCROLL_RATE: f32 = 11.0;
+/// Maximum elastic vertical trail (logical px) a lower row may lag behind the master
+/// `ScrollArea` during forward auto-scroll. Strictly smaller than the minimum possible
+/// row pitch (`~30 px`), guaranteeing zero row overlap even on large forward seeks.
+pub(crate) const MAX_CASCADE_LAG_PX: f32 = 24.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LyricAlign {
@@ -468,28 +476,94 @@ pub(crate) fn vertical_edge_dissolve(y: f32, viewport: Rect) -> f32 {
     (top_fade * bot_fade).clamp(0.0, 1.0)
 }
 
-/// Computes C1-smooth Mochy-style elastic micro-cascade scroll offset for row `rel_row` below
-/// the focal anchor (`0` at `elapsed = 0`, subtle `18 ms/row` elastic trail up to 5 rows with
-/// smooth ease-in so lower rows never freeze dead still or snap into motion).
-#[inline]
-pub(crate) fn compute_cascade_y_offset(
-    rel_row: usize,
-    scroll_delta_y: f32,
-    elapsed_secs: f32,
-) -> f32 {
-    const CASCADE_LAG_PER_ROW_SECS: f32 = 0.018;
-    const CASCADE_MAX_ROWS: usize = 5;
-    const SCROLL_RATE: f32 = 10.0;
-
-    if rel_row == 0 || elapsed_secs <= 0.0 || elapsed_secs >= 0.90 || scroll_delta_y.abs() < 0.5 {
-        return 0.0;
+/// Pre-computes a lead-vocal ordinal rank for every lyric row so tucked backing vocals
+/// inherit their parent lead's queue tier and waterfall offset instead of pushing the
+/// immediate next lead vocal down to `dist = 2`.
+///
+/// Falls back to `0..lines.len()` if an upstream track contains only background rows.
+pub(crate) fn compute_lead_ranks(lines: &[LyricLine]) -> Vec<usize> {
+    if !lines.iter().any(|l| !l.is_background) {
+        return (0..lines.len()).collect();
     }
-    let tau = (rel_row.min(CASCADE_MAX_ROWS) as f32) * CASCADE_LAG_PER_ROW_SECS;
-    let ramp = smoothstep(0.0, tau * 1.4, elapsed_secs);
-    let delayed = (elapsed_secs - tau * ramp).max(0.0);
-    let raw =
-        scroll_delta_y * ((-SCROLL_RATE * delayed).exp() - (-SCROLL_RATE * elapsed_secs).exp());
-    raw.clamp(-120.0, 120.0)
+    let mut ranks = Vec::with_capacity(lines.len());
+    let mut next_lead_rank = 0usize;
+    for line in lines {
+        if line.is_background {
+            ranks.push(next_lead_rank.saturating_sub(1));
+        } else {
+            ranks.push(next_lead_rank);
+            next_lead_rank += 1;
+        }
+    }
+    ranks
+}
+
+/// Advances one lyric row's monotonic vertical scroll lag (`cascade_y = scroll_off - row_off`)
+/// in strict lockstep with the master `ScrollArea` (`scroll_off` chasing `target_off` at
+/// `LYRICS_SCROLL_RATE`).
+///
+/// Rendering row `i` at `visual_y = base_y + row_lag` algebraically cancels `scroll_off`
+/// (`visual_y = viewport_top + top_pad + row_tops[i] - row_off`), guaranteeing:
+/// - **Strictly monotonic upward motion** (`d(visual_y)/dt <= 0`) on every frame including
+///   Frame 0 (zero backward bounce, zero multi-pulse double-counting on rapid verses/rap).
+/// - **Zero row overlap on backward seeks** (`target_off < prev_row_off`): every row chases
+///   uniformly at `LYRICS_SCROLL_RATE`, preserving `row_off[i] >= row_off[i+1]` for all `t >= 0`.
+/// - **Instant 1:1 manual scrolling**: during manual scroll or non-cascade presets, `row_lag`
+///   decays smoothly at `22 rad/s` while `ScrollArea` tracks user wheel input directly.
+///
+/// Returns `(next_row_lag, still_moving)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn step_row_scroll_lag(
+    prev_row_lag: f32,
+    prev_scroll_off: f32,
+    scroll_off: f32,
+    target_off: f32,
+    rel_lead_rows_below_focal: usize,
+    dt: f32,
+    cascade_active: bool,
+    auto_scroll_allowed: bool,
+    snap_now: bool,
+) -> (f32, bool) {
+    if snap_now {
+        return (0.0, false);
+    }
+    if !auto_scroll_allowed || !cascade_active {
+        if prev_row_lag.abs() <= 0.12 {
+            return (0.0, false);
+        }
+        let next_lag = prev_row_lag * (-dt * 22.0_f32).exp();
+        if next_lag.abs() <= 0.12 {
+            return (0.0, false);
+        }
+        return (next_lag.clamp(0.0, MAX_CASCADE_LAG_PX), true);
+    }
+
+    let prev_row_off = prev_scroll_off - prev_row_lag;
+    let next_row_off = if target_off >= prev_row_off {
+        // Forward auto-scroll: lower lead rows trail slightly behind at monotonically decreasing
+        // exponential rates (`11.0 -> 10.19 -> 9.48 -> 8.87 -> 8.33 -> 7.86 rad/s`), clamped so
+        // lag never exceeds `MAX_CASCADE_LAG_PX` or overtakes `scroll_off`.
+        let rel = rel_lead_rows_below_focal.min(5) as f32;
+        let rate = LYRICS_SCROLL_RATE / (1.0 + 0.08 * rel);
+        let k = 1.0 - (-dt * rate).exp();
+        let stepped = prev_row_off + (target_off - prev_row_off) * k;
+        let lo = scroll_off - MAX_CASCADE_LAG_PX;
+        let hi = scroll_off.max(lo);
+        stepped.clamp(lo, hi)
+    } else {
+        // Backward seek / rewind: uniform `LYRICS_SCROLL_RATE` across every row preserves
+        // non-overlapping order (`row_off[i] >= row_off[i+1]`) and decays residual lag cleanly.
+        let k = 1.0 - (-dt * LYRICS_SCROLL_RATE).exp();
+        prev_row_off + (target_off - prev_row_off) * k
+    };
+
+    let lag = (scroll_off - next_row_off).clamp(0.0, MAX_CASCADE_LAG_PX);
+    let still_moving = lag > 0.12 || (target_off - next_row_off).abs() > 0.20;
+    if still_moving {
+        (lag, true)
+    } else {
+        (0.0, false)
+    }
 }
 
 /// Raised-cosine focal proximity `0.0..=1.0` around `FOCAL_ANCHOR_RATIO` for smooth plain-lyrics dimming.
@@ -521,8 +595,8 @@ pub(crate) fn vertical_focal_proximity(row_center_y: f32, viewport: Rect) -> f32
 /// and pointer hover (`hover_t`) brings any row into clear click-to-seek focus.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_queue_depth_targets(
-    row_idx: usize,
-    focal_idx: Option<usize>,
+    row_rank: usize,
+    focal_rank: Option<usize>,
     is_active: bool,
     is_past: bool,
     is_background: bool,
@@ -542,11 +616,11 @@ pub(crate) fn compute_queue_depth_targets(
             (MAX_DEPTH_SCALE, 1.00_f32)
         }
     } else {
-        // During song intro (`focal_idx == None`), line 0 sits at queue step 1 (`0.91× / 0.52`)
-        // so it pops immediately to `1.00× / 1.00` when singing begins.
-        let dist = match focal_idx {
-            Some(f) => row_idx.abs_diff(f),
-            None => row_idx.saturating_add(1),
+        // During song intro (`focal_rank == None`), lead rank 0 sits at queue step 1
+        // (`0.91× / 0.52`) so it pops immediately to `1.00× / 1.00` when singing begins.
+        let dist = match focal_rank {
+            Some(f) => row_rank.abs_diff(f),
+            None => row_rank.saturating_add(1),
         };
         if use_queue_depth {
             if is_background {
@@ -1176,7 +1250,7 @@ mod tests {
     }
 
     #[test]
-    fn cascade_scroll_and_focal_proximity_behave_smoothly_without_jumps() {
+    fn monotonic_cascade_scroll_focal_proximity_and_lead_ranks_stay_in_sync() {
         // Raised-cosine focal proximity peaks at 1.0 at focal anchor and decays smoothly
         let viewport = Rect::from_min_max(pos2(0.0, 100.0), pos2(500.0, 700.0));
         let focal_y = viewport.top() + viewport.height() * FOCAL_ANCHOR_RATIO;
@@ -1185,20 +1259,166 @@ mod tests {
         let p_far = vertical_focal_proximity(focal_y + 280.0, viewport);
         assert!(p_near > p_far && p_far < 0.25);
 
-        // Silky C1 micro-cascade: exact 0.0 at t=0, gentle elastic trail, decays monotonically
-        assert!((compute_cascade_y_offset(3, 60.0, 0.0)).abs() < 1e-6);
-        assert!((compute_cascade_y_offset(0, 60.0, 0.10)).abs() < 1e-6);
-        let peak = compute_cascade_y_offset(3, 60.0, 0.08);
-        let mid = compute_cascade_y_offset(3, 60.0, 0.25);
-        let late = compute_cascade_y_offset(3, 60.0, 0.60);
-        assert!(
-            peak > 10.0 && peak <= 45.0,
-            "unexpected cascade peak {peak}"
+        // 1. Lead ranks ignore tucked backing vocals so the next lead stays at dist == 1
+        let lines = vec![
+            make_line(1.0, Some(4.0), "Lead 0", false, Some(1)),
+            make_line(2.0, Some(3.5), "(echo a)", true, Some(1)),
+            make_line(3.0, Some(4.0), "(echo b)", true, Some(1)),
+            make_line(5.0, Some(8.0), "Lead 1", false, Some(2)),
+            make_line(9.0, Some(12.0), "Lead 2", false, Some(1)),
+        ];
+        let ranks = compute_lead_ranks(&lines);
+        assert_eq!(ranks, vec![0, 0, 0, 1, 2]);
+        let (s_next, a_next) = compute_queue_depth_targets(
+            ranks[3],
+            Some(ranks[0]),
+            false,
+            false,
+            false,
+            0.0,
+            0.0,
+            true,
+            0.91,
+            0.86,
         );
-        assert!(mid > 0.0 && mid < peak);
-        assert!(late > 0.0 && late < mid);
-        assert!((compute_cascade_y_offset(3, 60.0, 0.95)).abs() < 1e-6);
-        // Huge seek delta is bounded cleanly
-        assert!(compute_cascade_y_offset(5, 1000.0, 0.15) <= 120.0);
+        assert!((s_next - 0.91).abs() < 1e-4 && (a_next - 0.52).abs() < 1e-4);
+
+        // 2. Strict screen-Y monotonicity at both 60 Hz and 100 Hz for ALL rows rel = 0..=6:
+        //    zero Frame-0 jump and zero backward bounce on every single frame!
+        for dt in [1.0_f32 / 60.0, 1.0_f32 / 100.0] {
+            let target = 72.0_f32;
+            let mut scroll_off = 0.0_f32;
+            let mut lags = [0.0_f32; 7];
+            let base_y = [200.0_f32, 260.0, 320.0, 380.0, 440.0, 500.0, 560.0];
+            let mut prev_screen_y = base_y;
+            let mut max_lag_rel5 = 0.0_f32;
+
+            for frame in 0..120 {
+                let prev_scroll = scroll_off;
+                let diff = target - prev_scroll;
+                scroll_off = if diff.abs() > 0.20 {
+                    prev_scroll + diff * (1.0 - (-dt * LYRICS_SCROLL_RATE).exp())
+                } else {
+                    target
+                };
+
+                for rel in 0..7usize {
+                    let (next_lag, _) = step_row_scroll_lag(
+                        lags[rel],
+                        prev_scroll,
+                        scroll_off,
+                        target,
+                        rel,
+                        dt,
+                        true,
+                        true,
+                        false,
+                    );
+                    lags[rel] = next_lag;
+                    let screen_y = base_y[rel] - scroll_off + next_lag;
+                    assert!(
+                        screen_y <= prev_screen_y[rel] + 1e-4,
+                        "backward bounce detected at dt={dt}, frame={frame}, rel={rel}: {} -> {}",
+                        prev_screen_y[rel],
+                        screen_y
+                    );
+                    if rel > 0 {
+                        let prev_row_y = base_y[rel - 1] - scroll_off + lags[rel - 1];
+                        assert!(
+                            screen_y > prev_row_y + 30.0,
+                            "rows collided at frame={frame}, rel={rel}"
+                        );
+                    }
+                    prev_screen_y[rel] = screen_y;
+                }
+                max_lag_rel5 = max_lag_rel5.max(lags[5]);
+            }
+            // Lower rows exhibit a visible gentle elastic trail (~5–15 px), then settle to 0
+            assert!(
+                max_lag_rel5 > 4.0 && max_lag_rel5 <= MAX_CASCADE_LAG_PX,
+                "unexpected cascade peak {max_lag_rel5}"
+            );
+            assert!(lags.iter().all(|&l| l.abs() < 1e-5));
+        }
+
+        // 3. Rapid consecutive line changes (every 200ms) never double-count or bounce backward
+        let dt = 1.0_f32 / 60.0;
+        let mut scroll_off = 0.0_f32;
+        let mut target = 0.0_f32;
+        let mut lag = 0.0_f32;
+        let mut prev_y = 400.0_f32;
+        for frame in 0..100 {
+            if frame % 12 == 0 {
+                target += 64.0;
+            }
+            let prev_scroll = scroll_off;
+            scroll_off += (target - prev_scroll) * (1.0 - (-dt * LYRICS_SCROLL_RATE).exp());
+            let (next_lag, _) = step_row_scroll_lag(
+                lag,
+                prev_scroll,
+                scroll_off,
+                target,
+                4,
+                dt,
+                true,
+                true,
+                false,
+            );
+            lag = next_lag;
+            let screen_y = 400.0 - scroll_off + lag;
+            assert!(
+                screen_y <= prev_y + 1e-4,
+                "rapid verses bounced backwards at frame={frame}"
+            );
+            assert!(lag <= MAX_CASCADE_LAG_PX + 1e-4);
+            prev_y = screen_y;
+        }
+
+        // 4. Backward seek preserves non-overlapping ordering and decays residual lag to 0
+        let mut scroll_off = 300.0_f32;
+        let mut lags = [0.0_f32, 3.0, 6.0, 9.0];
+        let base_y = [200.0_f32, 232.0, 264.0, 296.0];
+        for frame in 0..90 {
+            let prev_scroll = scroll_off;
+            let diff = 40.0 - prev_scroll;
+            scroll_off = if diff.abs() > 0.20 {
+                prev_scroll + diff * (1.0 - (-dt * LYRICS_SCROLL_RATE).exp())
+            } else {
+                40.0
+            };
+            let mut ys = [0.0_f32; 4];
+            for r in 0..4 {
+                let (nl, _) = step_row_scroll_lag(
+                    lags[r],
+                    prev_scroll,
+                    scroll_off,
+                    40.0,
+                    r,
+                    dt,
+                    true,
+                    true,
+                    false,
+                );
+                lags[r] = nl;
+                ys[r] = base_y[r] - scroll_off + nl;
+            }
+            for w in ys.windows(2) {
+                assert!(
+                    w[1] >= w[0] + 30.0,
+                    "backward seek overlapped rows at frame={frame}: {:?}",
+                    ys
+                );
+            }
+        }
+        assert!(lags.iter().all(|&l| l.abs() < 1e-5));
+
+        // 5. Manual scroll interruption decays residual lag smoothly without 1-frame snap
+        let (mid_lag, moving) =
+            step_row_scroll_lag(10.0, 100.0, 140.0, 180.0, 3, dt, true, false, false);
+        assert!(moving && mid_lag > 4.0 && mid_lag < 10.0);
+        // SmoothWave / non-cascade steady state returns exact 0.0 / false
+        let (flat_lag, flat_moving) =
+            step_row_scroll_lag(0.0, 100.0, 120.0, 180.0, 3, dt, false, true, false);
+        assert!(!flat_moving && flat_lag.abs() < 1e-6);
     }
 }

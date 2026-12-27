@@ -198,28 +198,28 @@ impl LyricsStyle {
 
     pub fn label(self, lang: Language) -> &'static str {
         match (lang, self) {
-            (Language::Vietnamese, Self::MochyDepth) => "Xếp hàng chiều sâu (Mặc định)",
-            (Language::Vietnamese, Self::SmoothWave) => "Sóng mượt (Smooth Wave)",
+            (Language::Vietnamese, Self::MochyDepth) => "Nâng chữ & Mờ xa (Mặc định)",
+            (Language::Vietnamese, Self::SmoothWave) => "Mượt không nâng & Mờ xa",
             (Language::Vietnamese, Self::CleanFocus) => "Tập trung sắc nét",
             (Language::Vietnamese, Self::Minimal) => "Tối giản (Ít chuyển động)",
-            (Language::German, Self::MochyDepth) => "Tiefen-Warteschlange (Standard)",
-            (Language::German, Self::SmoothWave) => "Sanfte Welle",
+            (Language::German, Self::MochyDepth) => "Schwebend & Tiefe (Standard)",
+            (Language::German, Self::SmoothWave) => "Sanft ohne Anheben & Tiefe",
             (Language::German, Self::CleanFocus) => "Klarer Fokus",
             (Language::German, Self::Minimal) => "Minimal",
-            (Language::Russian, Self::MochyDepth) => "Очередь глубины (По умолч.)",
-            (Language::Russian, Self::SmoothWave) => "Плавная волна",
+            (Language::Russian, Self::MochyDepth) => "Подъём слов и глубина (По умолч.)",
+            (Language::Russian, Self::SmoothWave) => "Плавный без подъёма и глубина",
             (Language::Russian, Self::CleanFocus) => "Чёткий фокус",
             (Language::Russian, Self::Minimal) => "Минимализм",
-            (Language::Spanish, Self::MochyDepth) => "Cola en profundidad (Predet.)",
-            (Language::Spanish, Self::SmoothWave) => "Onda suave",
+            (Language::Spanish, Self::MochyDepth) => "Flotante y profundidad (Predet.)",
+            (Language::Spanish, Self::SmoothWave) => "Suave sin elevar y profundidad",
             (Language::Spanish, Self::CleanFocus) => "Enfoque nítido",
             (Language::Spanish, Self::Minimal) => "Minimalista",
-            (Language::ChineseSimplified, Self::MochyDepth) => "队列景深缩放（默认）",
-            (Language::ChineseSimplified, Self::SmoothWave) => "柔光扫词",
+            (Language::ChineseSimplified, Self::MochyDepth) => "浮词景深（默认）",
+            (Language::ChineseSimplified, Self::SmoothWave) => "平滑无浮词景深",
             (Language::ChineseSimplified, Self::CleanFocus) => "清晰聚焦",
             (Language::ChineseSimplified, Self::Minimal) => "极简静谧",
-            (_, Self::MochyDepth) => "Queue Depth (Default)",
-            (_, Self::SmoothWave) => "Smooth Wave",
+            (_, Self::MochyDepth) => "Float & Depth (Default)",
+            (_, Self::SmoothWave) => "Smooth Flat & Depth",
             (_, Self::CleanFocus) => "Clean Focus",
             (_, Self::Minimal) => "Minimal",
         }
@@ -228,76 +228,76 @@ impl LyricsStyle {
     pub fn description(self, lang: Language) -> &'static str {
         match (lang, self) {
             (Language::Vietnamese, Self::MochyDepth) => {
-                "Câu đang hát phóng to nổi bật, dòng kế tiếp rõ vừa và các dòng xa nhỏ, mờ dần kiểu xếp hàng — kèm cuộn thác nước & nâng nhẹ từng chữ (0 B VRAM)."
+                "Chữ nâng nhẹ từng từ khi hát, câu đang hát phóng to nổi bật và các dòng xa nhỏ, mờ dần kiểu xếp hàng — cuộn thác nước đồng bộ (0 B VRAM)."
             }
             (Language::Vietnamese, Self::SmoothWave) => {
-                "Phóng to xếp hàng theo khoảng cách, cuộn liền khối êm mượt và quét sáng karaoke không nhấp nhô (0 B VRAM)."
+                "Chữ lướt mượt không nâng lên, vẫn phóng to xếp hàng theo khoảng cách, cuộn liền khối đồng bộ và mờ dần các dòng ở xa (0 B VRAM)."
             }
             (Language::Vietnamese, Self::CleanFocus) => {
-                "Giữ cỡ chữ đồng đều êm mắt, chỉ làm mờ dần độ sáng các dòng ở xa (0 B VRAM)."
+                "Giữ cỡ chữ đồng đều không nâng, chỉ làm mờ dần độ sáng các dòng ở xa (0 B VRAM)."
             }
             (Language::Vietnamese, Self::Minimal) => {
-                "Tỉ lệ chữ 1:1 tĩnh lặng, tắt cuộn lệch nhịp và tắt nâng chữ (0 B VRAM)."
+                "Tỉ lệ chữ 1:1 tĩnh lặng, không phóng to và không nâng chữ (0 B VRAM)."
             }
             (Language::German, Self::MochyDepth) => {
-                "Aktive Zeile zoomt sofort scharf heran, nächste Zeile bleibt klar lesbar, ferne Zeilen verkleinern und verblassen stufenweise mit Kaskaden-Scroll (0 B VRAM)."
+                "Wörter schweben beim Singen leicht nach oben, die aktive Zeile zoomt synchron heran und entfernte Zeilen verkleinern und verblassen stufenweise (0 B VRAM)."
             }
             (Language::German, Self::SmoothWave) => {
-                "Stufenweise Tiefenskalierung mit gleichmäßigem Scrollen und glatter Lichtwelle ohne vertikales Hüpfen (0 B VRAM)."
+                "Gleichmäßiger Fluss ohne vertikales Anheben — behält stufenweise Tiefenskalierung, synchrones Scrollen und sanftes Verblassen in der Ferne bei (0 B VRAM)."
             }
             (Language::German, Self::CleanFocus) => {
-                "Ruhige einheitliche Schriftgröße mit sanftem Ausblenden entfernter Zeilen (0 B VRAM)."
+                "Ruhige einheitliche Schriftgröße ohne Anheben mit sanftem Ausblenden entfernter Zeilen (0 B VRAM)."
             }
             (Language::German, Self::Minimal) => {
                 "Ruhige 1:1-Skalierung mit minimaler Bewegung (0 B VRAM)."
             }
             (Language::Russian, Self::MochyDepth) => {
-                "Активная строка сразу увеличивается, следующая остаётся чёткой, а дальние плавно уменьшаются и тускнеют очередью с каскадной прокруткой (0 Б VRAM)."
+                "Слова плавно приподнимаются во время пения, активная строка синхронно увеличивается, а дальние уменьшаются и тускнеют очередью (0 Б VRAM)."
             }
             (Language::Russian, Self::SmoothWave) => {
-                "Ступенчатый масштаб по дистанции, единая плавная прокрутка и световая волна без подъёма слов (0 Б VRAM)."
+                "Плавная подсветка без подъёма слов — сохраняет ступенчатую глубину, синхронную прокрутку и мягкое затухание дальних строк (0 Б VRAM)."
             }
             (Language::Russian, Self::CleanFocus) => {
-                "Спокойный единый масштаб и плавное затухание дальних строк (0 Б VRAM)."
+                "Спокойный единый масштаб без подъёма слов и плавное затухание дальних строк (0 Б VRAM)."
             }
             (Language::Russian, Self::Minimal) => {
                 "Спокойный масштаб 1:1 с минимумом анимаций (0 Б VRAM)."
             }
             (Language::Spanish, Self::MochyDepth) => {
-                "La línea activa crece al instante, la siguiente se mantiene nítida y las lejanas se reducen y atenúan en cola con desplazamiento en cascada (0 B VRAM)."
+                "Cada palabra flota suavemente al cantarse, la línea activa crece de forma sincronizada y las lejanas se reducen y atenúan en cola (0 B VRAM)."
             }
             (Language::Spanish, Self::SmoothWave) => {
-                "Escala escalonada por distancia, desplazamiento unificado y onda luminosa suave sin elevación vertical (0 B VRAM)."
+                "Flujo suave sin elevación vertical: mantiene escala escalonada, desplazamiento sincronizado y atenuación de líneas lejanas (0 B VRAM)."
             }
             (Language::Spanish, Self::CleanFocus) => {
-                "Escala uniforme y atenuación limpia de líneas lejanas para lectura sin distracciones (0 B VRAM)."
+                "Escala uniforme sin elevación y atenuación limpia de líneas lejanas (0 B VRAM)."
             }
             (Language::Spanish, Self::Minimal) => {
                 "Escala fija 1:1 con movimiento mínimo (0 B VRAM)."
             }
             (Language::ChineseSimplified, Self::MochyDepth) => {
-                "当前句即时放大清晰聚焦，下一句保持清晰易读，远处歌词按队列逐级缩小淡出，搭配瀑布错峰滚动与微浮唱词（0 B 显存）。"
+                "唱词逐字微浮，当前句同步清晰聚焦，远处歌词按队列逐级缩小淡出，顺滑瀑布滚动（0 B 显存）。"
             }
             (Language::ChineseSimplified, Self::SmoothWave) => {
-                "按距离逐级队列缩放，整体平滑滚动与柔光扫词，无上下浮动（0 B 显存）。"
+                "歌词平顺无上下浮动，保留队列景深缩放、整体同步滚动与远处柔和淡出（0 B 显存）。"
             }
             (Language::ChineseSimplified, Self::CleanFocus) => {
-                "统一平稳字号，仅按距离柔和淡出远处歌词（0 B 显存）。"
+                "统一平稳字号且无浮词，仅按距离柔和淡出远处歌词（0 B 显存）。"
             }
             (Language::ChineseSimplified, Self::Minimal) => {
                 "固定 1:1 字号，关闭错峰与浮动动画（0 B 显存）。"
             }
             (_, Self::MochyDepth) => {
-                "Active line zooms immediately to 1:1, next line stays crisp and medium-large, and distant lines step smaller and softer in a smooth queue with cascade scroll (0 B VRAM)."
+                "Sung words float up gently while the active line zooms in sync and distant lines step smaller and softer in a smooth monotonic queue (0 B VRAM)."
             }
             (_, Self::SmoothWave) => {
-                "Stepped queue depth zoom with unified smooth scroll and luminous karaoke sweep (0 B VRAM)."
+                "Silky flat sweep with zero word float — keeps stepped queue depth zoom, unified synchronized scroll, and smooth distant fade (0 B VRAM)."
             }
             (_, Self::CleanFocus) => {
-                "Calm uniform scale with clean distant opacity fade (0 B VRAM)."
+                "Calm uniform scale with zero word float and smooth distant opacity fade (0 B VRAM)."
             }
             (_, Self::Minimal) => {
-                "Calm uniform 1:1 scale with minimal motion (0 B VRAM)."
+                "Calm uniform 1:1 scale with minimal motion and distant fade (0 B VRAM)."
             }
         }
     }
@@ -3227,6 +3227,10 @@ mod tests {
         assert!(!LyricsStyle::Minimal.uses_queue_depth());
         assert!(LyricsStyle::MochyDepth.uses_cascade());
         assert!(LyricsStyle::MochyDepth.uses_word_float());
+        assert!(!LyricsStyle::SmoothWave.uses_cascade());
+        assert!(!LyricsStyle::SmoothWave.uses_word_float());
+        assert!(!LyricsStyle::CleanFocus.uses_word_float());
+        assert!(!LyricsStyle::Minimal.uses_word_float());
 
         // Every LyricsStyle variant round-trips cleanly through snake_case JSON
         for style in LyricsStyle::ALL {
