@@ -540,7 +540,7 @@ pub fn segmented_control(
 }
 
 /// Picks one of 6 localized strings `[EN, VI, DE, RU, ES, ZH-CN]` concisely.
-pub fn pick_lang<'a>(lang: Language, labels: [&'a str; 6]) -> &'a str {
+pub fn pick_lang(lang: Language, labels: [&str; 6]) -> &str {
     match lang {
         Language::English => labels[0],
         Language::Vietnamese => labels[1],

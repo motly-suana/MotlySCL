@@ -99,11 +99,11 @@ fn visual_cluster_counts(config: &AppConfig) -> (usize, usize) {
 }
 
 fn set_visual_cluster(config: &mut AppConfig, enabled: bool) {
-    config.artwork_mode = if enabled {
-        ArtworkMode::Full
-    } else {
-        ArtworkMode::NowPlayingOnly
-    };
+    if enabled {
+        config.artwork_mode = ArtworkMode::Full;
+    } else if config.artwork_mode == ArtworkMode::Full {
+        config.artwork_mode = ArtworkMode::NowPlayingOnly;
+    }
     config.enable_cjk_fonts = enabled;
     config.enable_liquid_glass_shader = enabled;
     config.enable_backdrop_effects = enabled;
@@ -809,10 +809,12 @@ mod tests {
         set_network_cluster(&mut cfg, false);
         set_interface_cluster(&mut cfg, false);
         assert!(is_exact_ultra_lite_profile(&cfg));
-        // Switching artwork to Off must unselect Ultra-Lite so clicking it restores NowPlayingOnly
+        // Switching artwork to Off must unselect Ultra-Lite and stay Off when turning visual cluster off
         cfg.artwork_mode = ArtworkMode::Off;
         assert!(cfg.is_ultra_lite());
         assert!(!is_exact_ultra_lite_profile(&cfg));
+        set_visual_cluster(&mut cfg, false);
+        assert_eq!(cfg.artwork_mode, ArtworkMode::Off);
         cfg.artwork_mode = ArtworkMode::NowPlayingOnly;
         assert!(is_exact_ultra_lite_profile(&cfg));
         assert_eq!(visual_cluster_counts(&cfg).0, 0);
