@@ -1057,6 +1057,7 @@ impl MotlyApp {
                         self.lyrics_error = None;
                         self.scan_lyrics_scripts(&lyrics);
                         self.lyrics = Some(lyrics);
+                        crate::ui::lyrics_view::notify_lyrics_data_changed();
                     }
                 }
                 AppEvent::LyricsFailed {

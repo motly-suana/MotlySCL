@@ -23,6 +23,7 @@
 //! 5. **Strict O(log N) viewport culling**: Only the ~8–12 visible rows are tessellated and
 //!    drawn per frame; offscreen lines perform zero layout, mesh, or interaction work.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use egui::epaint::{Mesh, Vertex};
@@ -117,18 +118,21 @@ struct CachedLyricRow {
     total_word_chars: usize,
 }
 
+/// Monotonic generation bumped whenever `MotlyApp` replaces or clears `self.lyrics` so
+/// `get_or_build_layout_cache` can skip 60 Hz full-song hashing in O(1) with zero ABA risk.
+static LYRICS_DATA_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// Signals that active `TrackLyrics` data changed (loaded, refreshed, or cleared).
+pub fn notify_lyrics_data_changed() {
+    LYRICS_DATA_GEN.fetch_add(1, Ordering::AcqRel);
+}
+
 #[derive(Clone, Default)]
 struct LyricsLayoutCache {
     track_id: u64,
+    data_gen: u64,
     line_count: usize,
     synced_ptr: usize,
-    synced_cap: usize,
-    source_ptr: usize,
-    precision_tag: u8,
-    first_time_bits: u64,
-    last_time_bits: u64,
-    first_text_len: usize,
-    last_text_len: usize,
     content_sig: u64,
     wrap_w_bucket: i32,
     ppp_bits: u32,
@@ -604,14 +608,8 @@ fn get_or_build_layout_cache(
     let ppp_bits = ui.ctx().pixels_per_point().to_bits();
     let font_atlas_epoch = crate::ui::theme::active_font_atlas_generation(ui.ctx());
     let light_theme = crate::ui::theme::is_light_theme();
+    let data_gen = LYRICS_DATA_GEN.load(Ordering::Acquire);
     let synced_ptr = lyr.synced.as_ptr() as usize;
-    let synced_cap = lyr.synced.capacity();
-    let source_ptr = lyr.source.as_deref().map_or(0, |s| s.as_ptr() as usize);
-    let precision_tag = lyr.precision as u8;
-    let first_time_bits = lyr.synced.first().map_or(0, |l| l.time_secs.to_bits());
-    let last_time_bits = lyr.synced.last().map_or(0, |l| l.time_secs.to_bits());
-    let first_text_len = lyr.synced.first().map_or(0, |l| l.text.len());
-    let last_text_len = lyr.synced.last().map_or(0, |l| l.text.len());
     let cache_id = Id::new(LAYOUT_CACHE_ID);
 
     let cached_opt = ui
@@ -619,18 +617,12 @@ fn get_or_build_layout_cache(
         .data(|d| d.get_temp::<Arc<LyricsLayoutCache>>(cache_id));
 
     // O(1) hot-frame fast path: skip full-song FNV-1a hashing and `has_duet` scan at 60 Hz
-    // when the exact immutable `TrackLyrics` backing slice & viewport parameters are unchanged.
+    // while `LYRICS_DATA_GEN` proves the active `TrackLyrics` has not been replaced or refreshed.
     if let Some(ref cached) = cached_opt {
-        if cached.track_id == lyr.track_id
+        if cached.data_gen == data_gen
+            && cached.track_id == lyr.track_id
             && cached.line_count == lyr.synced.len()
             && cached.synced_ptr == synced_ptr
-            && cached.synced_cap == synced_cap
-            && cached.source_ptr == source_ptr
-            && cached.precision_tag == precision_tag
-            && cached.first_time_bits == first_time_bits
-            && cached.last_time_bits == last_time_bits
-            && cached.first_text_len == first_text_len
-            && cached.last_text_len == last_text_len
             && cached.wrap_w_bucket == wrap_w_bucket
             && cached.ppp_bits == ppp_bits
             && cached.font_atlas_epoch == font_atlas_epoch
@@ -653,7 +645,13 @@ fn get_or_build_layout_cache(
             && cached.is_light_theme == light_theme
             && cached.has_duet == has_duet
         {
-            return cached;
+            let mut refreshed = (*cached).clone();
+            refreshed.data_gen = data_gen;
+            refreshed.synced_ptr = synced_ptr;
+            let refreshed = Arc::new(refreshed);
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(cache_id, Arc::clone(&refreshed)));
+            return refreshed;
         }
     }
 
@@ -706,15 +704,9 @@ fn get_or_build_layout_cache(
 
     let cache = Arc::new(LyricsLayoutCache {
         track_id: lyr.track_id,
+        data_gen,
         line_count: lyr.synced.len(),
         synced_ptr,
-        synced_cap,
-        source_ptr,
-        precision_tag,
-        first_time_bits,
-        last_time_bits,
-        first_text_len,
-        last_text_len,
         content_sig,
         wrap_w_bucket,
         ppp_bits,
