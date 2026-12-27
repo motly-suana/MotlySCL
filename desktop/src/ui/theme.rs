@@ -203,6 +203,16 @@ pub fn resolve_accent(mode: AccentMode, extracted: Option<Color32>) -> Color32 {
     resolve_accent_for(mode, extracted, active_theme(), is_light_theme())
 }
 
+/// Resolves a readable accent for forced-dark cinema surfaces (Miniplayer, Now Playing)
+/// without mutating the stored light-theme accent color.
+pub fn dark_surface_accent(mode: AccentMode, current: Color32) -> Color32 {
+    if mode == AccentMode::Monochrome {
+        Color32::from_rgb(238, 240, 246)
+    } else {
+        current
+    }
+}
+
 /// Smoothly interpolates colors and guarantees exact convergence (prevents u8 fixed-point stalls).
 pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);

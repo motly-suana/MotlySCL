@@ -408,9 +408,10 @@ fn custom_preset_chip(
     } else {
         regular(12.0)
     };
+    let shaped_name = crate::ui::display_text::display_text(name);
     let name_galley =
         ui.painter()
-            .layout_no_wrap(name.to_string(), font.clone(), Color32::PLACEHOLDER);
+            .layout_no_wrap(shaped_name.into_owned(), font.clone(), Color32::PLACEHOLDER);
     let measured_w = name_galley.size().x;
     let del_w = 22.0;
     let total_w = (measured_w + 18.0 + del_w).min(ui.available_width().max(80.0));

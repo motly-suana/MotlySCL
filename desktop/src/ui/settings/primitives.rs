@@ -904,7 +904,7 @@ pub fn about_kv_row(ui: &mut Ui, label: &str, value: &str, copyable: bool) -> bo
 mod tests {
     use super::{accent_ink_for, contrasting_fg, segmented_control_needs_wrap};
     use crate::config::{AccentMode, ThemePreset};
-    use crate::ui::theme::resolve_accent_for;
+    use crate::ui::theme::{dark_surface_accent, resolve_accent_for};
     use egui::Color32;
 
     #[test]
@@ -929,6 +929,13 @@ mod tests {
         );
         // Must resolve to dark charcoal on Pearl Light (never near-white #EEF0F6)
         assert!(mono_light.r() < 80 && mono_light.g() < 80 && mono_light.b() < 80);
+        // Forced-dark surfaces (Miniplayer, Now Playing) still receive crisp off-white Monochrome
+        assert_eq!(
+            dark_surface_accent(AccentMode::Monochrome, mono_light),
+            Color32::from_rgb(238, 240, 246)
+        );
+        let crimson = Color32::from_rgb(239, 68, 92);
+        assert_eq!(dark_surface_accent(AccentMode::Crimson, crimson), crimson);
         // Dark themes must keep original crisp off-white Monochrome
         let mono_dark = resolve_accent_for(
             AccentMode::Monochrome,

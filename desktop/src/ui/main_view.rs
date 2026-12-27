@@ -362,7 +362,10 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                     lyrics_busy: props.lyrics_busy,
                     lyrics_error: props.lyrics_error,
                     compact_rows: props.config.compact_rows,
-                    accent: props.accent,
+                    accent: crate::ui::theme::dark_surface_accent(
+                        props.config.accent_mode,
+                        props.accent,
+                    ),
                     time: props.time,
                     slide_t: props.now_playing_t,
                     dock_art_rect: props.dock_art_rect,

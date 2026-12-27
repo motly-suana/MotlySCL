@@ -3084,7 +3084,10 @@ impl NativeApp for MotlyApp {
                     lyrics: mini_lyrics,
                     lyrics_busy: show_mini_lyrics && self.lyrics_busy,
                     lyrics_offset_secs: mini_lyrics_offset,
-                    accent: self.accent_color,
+                    accent: crate::ui::theme::dark_surface_accent(
+                        self.config.accent_mode,
+                        self.accent_color,
+                    ),
                     dominant_tint: self.dominant_tint,
                     lang: self.config.language,
                 },
