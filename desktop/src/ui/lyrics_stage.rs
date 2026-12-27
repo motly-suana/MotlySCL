@@ -308,10 +308,10 @@ pub(crate) fn is_line_past_at(
 
 /// Blends karaoke unsung-glyph opacity multiplier continuously between `1.0` (`act_t = 0`,
 /// matching inactive row alpha with zero dark-dip flicker on activation or alpha flash on exit)
-/// and `0.42` (`act_t = 1`, crisp Apple Music active unsung contrast).
+/// and `0.48` (`act_t = 1`, crisp Apple Music active unsung contrast above upcoming alpha).
 #[inline]
 pub(crate) fn karaoke_unsung_ratio(act_t: f32) -> f32 {
-    (1.0 - 0.58 * act_t.clamp(0.0, 1.0)).clamp(0.42, 1.0)
+    (1.0 - 0.52 * act_t.clamp(0.0, 1.0)).clamp(0.48, 1.0)
 }
 
 /// Finds the start timestamp of the next lead vocal strictly after `lines[idx]`.
@@ -488,8 +488,8 @@ pub(crate) fn vertical_edge_dissolve(y: f32, viewport: Rect) -> f32 {
 }
 
 /// Classifies a lyric row's target optical depth-of-field blur tier based purely on
-/// structural distance from the focal row (continuous `compute_row_blur_mix` handles smooth
-/// hover/activation crossfades with zero 1-frame pops).
+/// structural distance from the focal row: `dist == 0` stays `Sharp` even during interludes,
+/// `dist == 1` gets gentle `Near` softness, and `dist >= 2` gets readable `Far` bokeh.
 #[inline]
 pub(crate) fn resolve_blur_tier(idx: usize, focal_idx: Option<usize>) -> BlurTier {
     let Some(f) = focal_idx else {
@@ -499,10 +499,10 @@ pub(crate) fn resolve_blur_tier(idx: usize, focal_idx: Option<usize>) -> BlurTie
             _ => BlurTier::Far,
         };
     };
-    if idx.abs_diff(f) <= 1 {
-        BlurTier::Near
-    } else {
-        BlurTier::Far
+    match idx.abs_diff(f) {
+        0 => BlurTier::Sharp,
+        1 => BlurTier::Near,
+        _ => BlurTier::Far,
     }
 }
 
@@ -542,27 +542,28 @@ pub(crate) fn split_blur_sharp_alphas(target_alpha: f32, blur_mix: f32) -> (f32,
     (blur_a, sharp_a)
 }
 
-/// Computes continuous Mochy-style staggered cascade scroll offset for row `rel_row` below the
-/// focal anchor (`0` at `elapsed = 0`, lags `45 ms/row` up to 8 rows, then decays monotonically
-/// back to `0.0` with zero overshoot and O(1) memory).
+/// Computes C1-smooth Mochy-style elastic micro-cascade scroll offset for row `rel_row` below
+/// the focal anchor (`0` at `elapsed = 0`, subtle `18 ms/row` elastic trail up to 5 rows with
+/// smooth ease-in so lower rows never freeze dead still or snap into motion).
 #[inline]
 pub(crate) fn compute_cascade_y_offset(
     rel_row: usize,
     scroll_delta_y: f32,
     elapsed_secs: f32,
 ) -> f32 {
-    const CASCADE_LAG_PER_ROW_SECS: f32 = 0.045;
-    const CASCADE_MAX_ROWS: usize = 8;
+    const CASCADE_LAG_PER_ROW_SECS: f32 = 0.018;
+    const CASCADE_MAX_ROWS: usize = 5;
     const SCROLL_RATE: f32 = 10.0;
 
-    if rel_row == 0 || elapsed_secs <= 0.0 || elapsed_secs >= 1.25 || scroll_delta_y.abs() < 0.5 {
+    if rel_row == 0 || elapsed_secs <= 0.0 || elapsed_secs >= 0.90 || scroll_delta_y.abs() < 0.5 {
         return 0.0;
     }
     let tau = (rel_row.min(CASCADE_MAX_ROWS) as f32) * CASCADE_LAG_PER_ROW_SECS;
-    let delayed = (elapsed_secs - tau).max(0.0);
+    let ramp = smoothstep(0.0, tau * 1.4, elapsed_secs);
+    let delayed = (elapsed_secs - tau * ramp).max(0.0);
     let raw =
         scroll_delta_y * ((-SCROLL_RATE * delayed).exp() - (-SCROLL_RATE * elapsed_secs).exp());
-    raw.clamp(-64.0, 64.0)
+    raw.clamp(-120.0, 120.0)
 }
 
 /// Computes calm, Apple Music / Mochy-faithful typography scale and luminance hierarchy
@@ -594,17 +595,17 @@ pub(crate) fn compute_depth_focus_with_scales(
     let (scale, inactive_alpha, active_alpha, hover_floor) = if is_background {
         let scale = inactive_bg_scale + (1.00 - inactive_bg_scale) * act;
         let inactive_alpha = if is_past {
-            0.09 + 0.05 * proximity
+            0.12 + 0.06 * proximity
         } else {
-            0.14 + 0.08 * proximity
+            0.18 + 0.09 * proximity
         };
         (scale, inactive_alpha, 0.84_f32, 0.78 * hov)
     } else {
         let scale = inactive_lead_scale + (MAX_DEPTH_SCALE - inactive_lead_scale) * act;
         let inactive_alpha = if is_past {
-            0.14 + 0.07 * proximity
+            0.18 + 0.08 * proximity
         } else {
-            0.24 + 0.10 * proximity
+            0.30 + 0.12 * proximity
         };
         (scale, inactive_alpha, 1.00_f32, 0.86 * hov)
     };
@@ -1037,10 +1038,10 @@ mod tests {
         assert!((lead_far_upcoming.scale - MIN_DEPTH_SCALE).abs() < 1e-4);
         assert!((lead_past.scale - MIN_DEPTH_SCALE).abs() < 1e-4);
 
-        // Opacity ladder: past < upcoming < active unsung (0.42) < active sung (1.00)
+        // Opacity ladder: past < upcoming < active unsung (0.48) < active sung (1.00)
         assert!(lead_past.alpha < lead_near_upcoming.alpha);
-        assert!(lead_near_upcoming.alpha < 0.40);
-        assert!(lead_past.alpha >= 0.14 && lead_past.alpha <= 0.22);
+        assert!(lead_near_upcoming.alpha < 0.46);
+        assert!(lead_past.alpha >= 0.18 && lead_past.alpha <= 0.27);
 
         // Backing vocal hierarchy: 0.86 inactive -> 1.00 active, alpha 0.84 active < 1.00 lead
         assert!((bg_active.scale - 1.00).abs() < 1e-4);
@@ -1049,10 +1050,10 @@ mod tests {
         assert!(bg_past.alpha < bg_upcoming.alpha);
         assert!(bg_upcoming.alpha < lead_near_upcoming.alpha);
 
-        // Continuous unsung ratio keeps exact inactive alpha at act_t=0 and 0.42 at act_t=1,
+        // Continuous unsung ratio keeps exact inactive alpha at act_t=0 and 0.48 at act_t=1,
         // preventing dark-dip flicker on line entry and alpha pop on line exit.
         assert!((karaoke_unsung_ratio(0.0) - 1.0).abs() < 1e-5);
-        assert!((karaoke_unsung_ratio(1.0) - 0.42).abs() < 1e-5);
+        assert!((karaoke_unsung_ratio(1.0) - 0.48).abs() < 1e-5);
         for step in 0..=10 {
             let t = step as f32 / 10.0;
             let entering = compute_depth_focus(focal_y + 40.0, viewport, t, 0.0, false, false);
@@ -1099,9 +1100,9 @@ mod tests {
 
     #[test]
     fn blur_tier_and_cascade_scroll_behave_smoothly_without_jumps() {
-        // Structural distance tiers
+        // Structural distance tiers: dist=0 stays Sharp even in interludes
         assert_eq!(resolve_blur_tier(2, Some(3)), BlurTier::Near);
-        assert_eq!(resolve_blur_tier(3, Some(3)), BlurTier::Near);
+        assert_eq!(resolve_blur_tier(3, Some(3)), BlurTier::Sharp);
         assert_eq!(resolve_blur_tier(4, Some(3)), BlurTier::Near);
         assert_eq!(resolve_blur_tier(5, Some(3)), BlurTier::Far);
         assert_eq!(resolve_blur_tier(0, Some(3)), BlurTier::Far);
@@ -1128,17 +1129,20 @@ mod tests {
             );
         }
 
-        // Staggered cascade: exact 0.0 at t=0 (C0 continuous), trails below anchor, decays monotonically
+        // Silky C1 micro-cascade: exact 0.0 at t=0, gentle elastic trail, decays monotonically
         assert!((compute_cascade_y_offset(3, 60.0, 0.0)).abs() < 1e-6);
         assert!((compute_cascade_y_offset(0, 60.0, 0.10)).abs() < 1e-6);
-        let peak = compute_cascade_y_offset(3, 60.0, 0.135);
-        let mid = compute_cascade_y_offset(3, 60.0, 0.30);
-        let late = compute_cascade_y_offset(3, 60.0, 0.70);
-        assert!(peak > 15.0 && peak <= 60.0);
+        let peak = compute_cascade_y_offset(3, 60.0, 0.08);
+        let mid = compute_cascade_y_offset(3, 60.0, 0.25);
+        let late = compute_cascade_y_offset(3, 60.0, 0.60);
+        assert!(
+            peak > 10.0 && peak <= 45.0,
+            "unexpected cascade peak {peak}"
+        );
         assert!(mid > 0.0 && mid < peak);
         assert!(late > 0.0 && late < mid);
-        assert!((compute_cascade_y_offset(3, 60.0, 1.30)).abs() < 1e-6);
+        assert!((compute_cascade_y_offset(3, 60.0, 0.95)).abs() < 1e-6);
         // Huge seek delta is bounded cleanly
-        assert!(compute_cascade_y_offset(8, 1000.0, 0.36) <= 64.0);
+        assert!(compute_cascade_y_offset(5, 1000.0, 0.15) <= 120.0);
     }
 }

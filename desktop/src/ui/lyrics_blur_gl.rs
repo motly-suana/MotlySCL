@@ -1,26 +1,25 @@
 // SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Dedicated 2-tier OpenGL Depth-of-Field blur renderer for distant Lyrics rows.
+//! Dedicated 1-FBO OpenGL Depth-of-Field blur renderer for distant Lyrics rows.
 //!
 //! Architecture & resource invariants:
-//! - **Shared 2-FBO Transparent RGBA Dual Kawase** (NEVER per-row offscreen surfaces):
-//!   - `blur_a`: half-res RGBA8 capped at `<= 480 × 512` (`<= 983,040 B`)
-//!   - `blur_b`: quarter-res RGBA8 capped at `<= 240 × 256` (`<= 245,760 B`)
-//!   - Total hard VRAM cap (FBOs + dynamic VBO/EBO): **`<= 1.25 MiB`** even on 4K HiDPI
-//!     (`~0.50 MiB` on 1× desktop), and **`0 B` RAM & VRAM** when in Tray, on Cover/Library
-//!     tabs, disabled, or Ultra-Lite.
-//! - **2 Optical Depth Tiers** (matching Mochy Music / Apple Music depth-of-field):
-//!   - **Far tier (`dist >= 2`)**: glyphs -> `blur_a` -> RGBA Kawase Down (`blur_b`) ->
-//!     RGBA Kawase Up (`blur_a`) -> RGBA Kawase Up composite onto screen (~10–12 px optical blur).
-//!   - **Near tier (`dist == 1`)**: glyphs -> `blur_a` -> RGBA Kawase Up composite directly
-//!     onto screen (~3.5–5 px soft optical blur).
+//! - **Single Shared Half-Res Transparent FBO + 9-Tap Center-Weighted Gaussian** (NEVER
+//!   per-row surfaces, NEVER quarter-res 4× crushing, NEVER zero-center hollow ring kernels):
+//!   - `blur_fbo`: half-res RGBA8 capped at `<= 512 × 576` (`<= 1,179,648 B` = `1.125 MiB`)
+//!   - Zero `quarter_fbo` and zero downsample shader — strictly lower VRAM, 33% fewer GPU
+//!     passes (max 4 vs 6), and faster cold-start shader compilation.
+//!   - **Single combined VBO/EBO upload per frame**: both `far` and `near` meshes are packed
+//!     into one contiguous upload before drawing, eliminating mid-callback buffer overwrites
+//!     and Windows WGL pipeline stalls.
+//! - **2 Readable Optical Depth Tiers** (matching Mochy Music / Apple Music legibility):
+//!   - **Near tier (`dist == 1`)**: glyphs -> `blur_fbo` -> 9-tap Gaussian (`offset = 0.55`,
+//!     ~92% peak alpha retention, ~6 px soft optical halo) so the immediate next line stays
+//!     effortlessly readable at a glance.
+//!   - **Far tier (`dist >= 2`)**: glyphs -> `blur_fbo` -> 9-tap Gaussian (`offset = 1.30`,
+//!     gentle `1.20×` energy preservation, ~72% peak alpha retention, ~9 px silky bokeh) so
+//!     upcoming lines stay clearly legible with genuine optical depth instead of vanishing.
 //!   - **Active tier (`dist == 0`) & manual scroll**: rendered 100% sharp via normal `egui`.
-//! - **Zero Atlas Bleed & Zero Premultiplied Fringe**:
-//!   - Glyph quads are first rendered 1:1 with standard bilinear font-atlas sampling onto a
-//!     transparent `vec4(0)` FBO (`v_color * texture(u_font_tex, v_uv)`, matching `egui_glow`
-//!     gamma premultiplied semantics). Kawase blur runs strictly on the transparent FBO across
-//!     all 4 RGBA channels (`sum * 0.125`, `sum / 12.0`).
 //! - **Cross-OS Safe**: OpenGL 3.2 Core (`#version 150`, macOS/Windows/Linux) & GLES 3.0
 //!   (`#version 300 es`, Wayland/ANGLE) with zero `layout(location=...)` qualifiers, zero
 //!   `pow(...)`, full GL state restoration, and automatic `0 B` fallback on legacy GL.
@@ -38,14 +37,21 @@ use crate::ui::glass_gl::{
     restore_egui_callback_state, setup_egui_callback_pass, UnusedGpuAction, FULLSCREEN_VERT_BODY,
 };
 
-const MAX_HALF_W: u32 = 480;
-const MAX_HALF_H: u32 = 512;
+const MAX_HALF_W: u32 = 512;
+const MAX_HALF_H: u32 = 576;
 const MIN_HALF_SIDE: u32 = 64;
 const FBO_QUANT: u32 = 32;
 const VERTEX_STRIDE_BYTES: i32 = 20;
-/// Hard per-tier GPU upload cap leaving total owned FBOs (`<= 1,228,800 B`) + VBO/EBO strictly
-/// under `1.25 MiB` (`1,310,720 B`) even on pathological single-line lengths.
-const MAX_MESH_UPLOAD_BYTES: usize = 81_920;
+/// Generous transient per-frame geometry upload ceiling (256 KiB ~= ~2,500 visible glyphs) so
+/// dense verses never pop abruptly between blurred and sharp while remaining tightly bounded.
+const MAX_MESH_UPLOAD_BYTES: usize = 262_144;
+
+/// Gentle Near (`dist == 1`) & silky Far (`dist >= 2`) 9-tap Gaussian radii in half-res texels.
+const NEAR_BLUR_OFFSET: f32 = 0.55;
+const FAR_BLUR_OFFSET: f32 = 1.30;
+/// Mild alpha-energy preservation on Far blurred strokes over transparent `vec4(0)` so
+/// thin glyphs keep comfortable readability (~25% peak) instead of dissolving into faint fog.
+const FAR_ENERGY_GAIN: f32 = 1.20;
 
 static BLUR_ENABLED: AtomicBool = AtomicBool::new(true);
 static BLUR_GPU_OK: AtomicBool = AtomicBool::new(true);
@@ -133,47 +139,47 @@ pub fn forget_gpu_resources() {
     BLUR_FALLBACK_REPAINT.store(false, Ordering::Release);
 }
 
-/// Quantized half-res (`blur_a`) and quarter-res (`blur_b`) FBO dimensions for the Lyrics column.
+/// Quantized half-res FBO dimensions for the Lyrics column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LyricsFboDims {
     pub half_w: u32,
     pub half_h: u32,
-    pub quarter_w: u32,
-    pub quarter_h: u32,
 }
 
-/// Computes quantized 32px-aligned FBO dimensions capped at `480×544` + `240×272` (`<= 1.25 MiB`).
+/// Computes quantized 32px-aligned FBO dimensions capped at `512×576` (`<= 1.125 MiB` VRAM).
 pub fn compute_lyrics_fbo_dims(viewport_px: [u32; 2]) -> LyricsFboDims {
     let quant = |raw: u32, max_side: u32| -> u32 {
         let half = (raw / 2).clamp(MIN_HALF_SIDE, max_side);
         let q = half.div_ceil(FBO_QUANT) * FBO_QUANT;
         q.clamp(MIN_HALF_SIDE, max_side)
     };
-    let half_w = quant(viewport_px[0], MAX_HALF_W);
-    let half_h = quant(viewport_px[1], MAX_HALF_H);
-    let quarter_w = (half_w / 2).max(32);
-    let quarter_h = (half_h / 2).max(32);
     LyricsFboDims {
-        half_w,
-        half_h,
-        quarter_w,
-        quarter_h,
+        half_w: quant(viewport_px[0], MAX_HALF_W),
+        half_h: quant(viewport_px[1], MAX_HALF_H),
     }
 }
 
-#[derive(Clone)]
-struct PackedMeshBytes {
+/// Contiguous single-upload GPU batch holding optional `far` (`[0..far_index_count]`) and
+/// `near` (`[near_index_offset_bytes..]`) lyric meshes so both tiers draw from ONE VBO/EBO
+/// upload with zero mid-callback buffer overwrites.
+struct PackedBlurBatch {
     vertices: Vec<u8>,
     indices: Vec<u8>,
-    index_count: i32,
+    far_index_count: i32,
+    near_index_offset_bytes: i32,
+    near_index_count: i32,
 }
 
-fn pack_mesh_bytes(mesh: &Mesh) -> Option<PackedMeshBytes> {
+fn append_mesh_bytes(
+    mesh: &Mesh,
+    vertices: &mut Vec<u8>,
+    indices: &mut Vec<u8>,
+    base_vertex: u32,
+) -> Option<i32> {
     if mesh.vertices.is_empty() || mesh.indices.is_empty() || !mesh.is_valid() {
         return None;
     }
-    let index_count = i32::try_from(mesh.indices.len()).ok()?;
-    let mut vertices = Vec::with_capacity(mesh.vertices.len() * (VERTEX_STRIDE_BYTES as usize));
+    let idx_count = i32::try_from(mesh.indices.len()).ok()?;
     for v in &mesh.vertices {
         vertices.extend_from_slice(&v.pos.x.to_ne_bytes());
         vertices.extend_from_slice(&v.pos.y.to_ne_bytes());
@@ -181,23 +187,65 @@ fn pack_mesh_bytes(mesh: &Mesh) -> Option<PackedMeshBytes> {
         vertices.extend_from_slice(&v.uv.y.to_ne_bytes());
         vertices.extend_from_slice(&v.color.to_array());
     }
-    let mut indices = Vec::with_capacity(mesh.indices.len() * 4);
     for &idx in &mesh.indices {
-        indices.extend_from_slice(&idx.to_ne_bytes());
+        let shifted = idx.checked_add(base_vertex)?;
+        indices.extend_from_slice(&shifted.to_ne_bytes());
     }
-    Some(PackedMeshBytes {
+    Some(idx_count)
+}
+
+fn pack_blur_batch(far_mesh: Option<&Mesh>, near_mesh: Option<&Mesh>) -> Option<PackedBlurBatch> {
+    let far_valid = far_mesh.filter(|m| !m.vertices.is_empty() && !m.indices.is_empty());
+    let near_valid = near_mesh.filter(|m| !m.vertices.is_empty() && !m.indices.is_empty());
+    if far_valid.is_none() && near_valid.is_none() {
+        return None;
+    }
+    let total_verts =
+        far_valid.map_or(0, |m| m.vertices.len()) + near_valid.map_or(0, |m| m.vertices.len());
+    let total_indices =
+        far_valid.map_or(0, |m| m.indices.len()) + near_valid.map_or(0, |m| m.indices.len());
+    let total_bytes = total_verts
+        .saturating_mul(VERTEX_STRIDE_BYTES as usize)
+        .saturating_add(total_indices.saturating_mul(4));
+    if total_bytes == 0 || total_bytes > MAX_MESH_UPLOAD_BYTES {
+        return None;
+    }
+
+    let mut vertices = Vec::with_capacity(total_verts * (VERTEX_STRIDE_BYTES as usize));
+    let mut indices = Vec::with_capacity(total_indices * 4);
+
+    let mut far_index_count = 0_i32;
+    let mut base_vertex = 0_u32;
+    if let Some(fm) = far_valid {
+        far_index_count = append_mesh_bytes(fm, &mut vertices, &mut indices, 0)?;
+        base_vertex = u32::try_from(fm.vertices.len()).ok()?;
+    }
+
+    let near_index_offset_bytes = far_index_count.checked_mul(4)?;
+    let mut near_index_count = 0_i32;
+    if let Some(nm) = near_valid {
+        near_index_count = append_mesh_bytes(nm, &mut vertices, &mut indices, base_vertex)?;
+    }
+
+    if far_index_count == 0 && near_index_count == 0 {
+        return None;
+    }
+
+    Some(PackedBlurBatch {
         vertices,
         indices,
-        index_count,
+        far_index_count,
+        near_index_offset_bytes,
+        near_index_count,
     })
 }
 
-/// Schedules a single GPU `PaintCallback` that renders and optically blurs near (`dist == 1`)
-/// and far (`dist >= 2`) lyric meshes into transparent half/quarter-res FBOs and composites
-/// them back onto `viewport` with premultiplied alpha.
+/// Schedules a single GPU `PaintCallback` that uploads near (`dist == 1`) and far (`dist >= 2`)
+/// lyric geometry once and composites each tier through a shared half-res FBO + 9-tap
+/// center-weighted Gaussian blur with premultiplied alpha.
 ///
 /// Returns `true` when scheduled on GPU; returns `false` if GPU blur is disabled/unsupported
-/// or both meshes are empty so the caller can fall back cleanly to sharp `egui` drawing.
+/// or both meshes are empty so the caller falls back cleanly to sharp `egui` drawing.
 pub fn paint_lyrics_blur(
     painter: &Painter,
     viewport: Rect,
@@ -209,33 +257,15 @@ pub fn paint_lyrics_blur(
     if !should_use_blur() || !viewport.is_positive() || blur_strength <= 0.02 || opacity <= 0.004 {
         return false;
     }
-    let near = near_mesh.and_then(pack_mesh_bytes);
-    let far = far_mesh.and_then(pack_mesh_bytes);
-    if near.is_none() && far.is_none() {
+    let Some(batch) = pack_blur_batch(far_mesh, near_mesh) else {
         return false;
-    }
-    let total_upload_bytes = near
-        .as_ref()
-        .map_or(0, |p| p.vertices.len() + p.indices.len())
-        + far
-            .as_ref()
-            .map_or(0, |p| p.vertices.len() + p.indices.len());
-    if total_upload_bytes > MAX_MESH_UPLOAD_BYTES {
-        return false;
-    }
+    };
 
     let strength = blur_strength.clamp(0.0, 1.0);
     let alpha = opacity.clamp(0.0, 1.0);
 
     let cb = egui_glow::CallbackFn::new(move |info, painter_gl| {
-        execute_lyrics_blur(
-            &info,
-            painter_gl,
-            near.as_ref(),
-            far.as_ref(),
-            strength,
-            alpha,
-        );
+        execute_lyrics_blur(&info, painter_gl, &batch, strength, alpha);
     });
     painter.add(Shape::Callback(PaintCallback {
         rect: viewport,
@@ -275,7 +305,7 @@ struct GlyphProgram {
     a_color: u32,
 }
 
-struct KawaseProgram {
+struct BlurCompositeProgram {
     program: glow::Program,
     u_tex: Option<glow::UniformLocation>,
     u_texel_size: Option<glow::UniformLocation>,
@@ -283,32 +313,27 @@ struct KawaseProgram {
     u_opacity: Option<glow::UniformLocation>,
 }
 
-struct FboPair {
+struct BlurFbo {
     dims: LyricsFboDims,
-    half_fbo: glow::Framebuffer,
-    half_tex: glow::Texture,
-    quarter_fbo: glow::Framebuffer,
-    quarter_tex: glow::Texture,
+    fbo: glow::Framebuffer,
+    tex: glow::Texture,
 }
 
-impl FboPair {
+impl BlurFbo {
     unsafe fn destroy(self, gl: &glow::Context) {
-        gl.delete_framebuffer(self.half_fbo);
-        gl.delete_texture(self.half_tex);
-        gl.delete_framebuffer(self.quarter_fbo);
-        gl.delete_texture(self.quarter_tex);
+        gl.delete_framebuffer(self.fbo);
+        gl.delete_texture(self.tex);
     }
 }
 
 struct LyricsBlurGpu {
     glyph_prog: GlyphProgram,
-    down_prog: KawaseProgram,
-    up_prog: KawaseProgram,
+    blur_prog: BlurCompositeProgram,
     glyph_vao: glow::VertexArray,
     fs_vao: glow::VertexArray,
     vbo: glow::Buffer,
     ebo: glow::Buffer,
-    fbos: Option<FboPair>,
+    fbo: Option<BlurFbo>,
 }
 
 impl LyricsBlurGpu {
@@ -337,45 +362,27 @@ impl LyricsBlurGpu {
             a_color,
         };
 
-        let down_program =
-            match compile_and_link(gl, header, FULLSCREEN_VERT_BODY, KAWASE_RGBA_DOWN_FRAG) {
+        let blur_program =
+            match compile_and_link(gl, header, FULLSCREEN_VERT_BODY, GAUSSIAN_9TAP_FRAG) {
                 Ok(p) => p,
                 Err(e) => {
                     gl.delete_program(glyph_prog.program);
                     return Err(e);
                 }
             };
-        let down_prog = KawaseProgram {
-            u_tex: gl.get_uniform_location(down_program, "u_tex"),
-            u_texel_size: gl.get_uniform_location(down_program, "u_texel_size"),
-            u_offset: gl.get_uniform_location(down_program, "u_offset"),
-            u_opacity: None,
-            program: down_program,
-        };
-
-        let up_program =
-            match compile_and_link(gl, header, FULLSCREEN_VERT_BODY, KAWASE_RGBA_UP_FRAG) {
-                Ok(p) => p,
-                Err(e) => {
-                    gl.delete_program(glyph_prog.program);
-                    gl.delete_program(down_prog.program);
-                    return Err(e);
-                }
-            };
-        let up_prog = KawaseProgram {
-            u_tex: gl.get_uniform_location(up_program, "u_tex"),
-            u_texel_size: gl.get_uniform_location(up_program, "u_texel_size"),
-            u_offset: gl.get_uniform_location(up_program, "u_offset"),
-            u_opacity: gl.get_uniform_location(up_program, "u_opacity"),
-            program: up_program,
+        let blur_prog = BlurCompositeProgram {
+            u_tex: gl.get_uniform_location(blur_program, "u_tex"),
+            u_texel_size: gl.get_uniform_location(blur_program, "u_texel_size"),
+            u_offset: gl.get_uniform_location(blur_program, "u_offset"),
+            u_opacity: gl.get_uniform_location(blur_program, "u_opacity"),
+            program: blur_program,
         };
 
         let glyph_vao = match gl.create_vertex_array() {
             Ok(v) => v,
             Err(e) => {
                 gl.delete_program(glyph_prog.program);
-                gl.delete_program(down_prog.program);
-                gl.delete_program(up_prog.program);
+                gl.delete_program(blur_prog.program);
                 return Err(e);
             }
         };
@@ -384,8 +391,7 @@ impl LyricsBlurGpu {
             Err(e) => {
                 gl.delete_vertex_array(glyph_vao);
                 gl.delete_program(glyph_prog.program);
-                gl.delete_program(down_prog.program);
-                gl.delete_program(up_prog.program);
+                gl.delete_program(blur_prog.program);
                 return Err(e);
             }
         };
@@ -395,8 +401,7 @@ impl LyricsBlurGpu {
                 gl.delete_vertex_array(fs_vao);
                 gl.delete_vertex_array(glyph_vao);
                 gl.delete_program(glyph_prog.program);
-                gl.delete_program(down_prog.program);
-                gl.delete_program(up_prog.program);
+                gl.delete_program(blur_prog.program);
                 return Err(e);
             }
         };
@@ -407,8 +412,7 @@ impl LyricsBlurGpu {
                 gl.delete_vertex_array(fs_vao);
                 gl.delete_vertex_array(glyph_vao);
                 gl.delete_program(glyph_prog.program);
-                gl.delete_program(down_prog.program);
-                gl.delete_program(up_prog.program);
+                gl.delete_program(blur_prog.program);
                 return Err(e);
             }
         };
@@ -450,74 +454,65 @@ impl LyricsBlurGpu {
 
         Ok(Self {
             glyph_prog,
-            down_prog,
-            up_prog,
+            blur_prog,
             glyph_vao,
             fs_vao,
             vbo,
             ebo,
-            fbos: None,
+            fbo: None,
         })
     }
 
-    unsafe fn ensure_fbos(
+    unsafe fn ensure_fbo(
         &mut self,
         gl: &glow::Context,
         dims: LyricsFboDims,
-    ) -> Result<&FboPair, String> {
-        let needs_alloc = self.fbos.as_ref().is_none_or(|pair| pair.dims != dims);
+    ) -> Result<(LyricsFboDims, glow::Framebuffer, glow::Texture), String> {
+        let needs_alloc = self.fbo.as_ref().is_none_or(|b| b.dims != dims);
         if needs_alloc {
-            if let Some(old) = self.fbos.take() {
+            if let Some(old) = self.fbo.take() {
                 old.destroy(gl);
             }
-            let (half_fbo, half_tex) = create_rgba8_fbo(gl, dims.half_w, dims.half_h)?;
-            let (quarter_fbo, quarter_tex) =
-                match create_rgba8_fbo(gl, dims.quarter_w, dims.quarter_h) {
-                    Ok(pair) => pair,
-                    Err(e) => {
-                        gl.delete_framebuffer(half_fbo);
-                        gl.delete_texture(half_tex);
-                        return Err(e);
-                    }
-                };
-            self.fbos = Some(FboPair {
-                dims,
-                half_fbo,
-                half_tex,
-                quarter_fbo,
-                quarter_tex,
-            });
+            let (fbo, tex) = create_rgba8_fbo(gl, dims.half_w, dims.half_h)?;
+            self.fbo = Some(BlurFbo { dims, fbo, tex });
         }
-        self.fbos
+        let b = self
+            .fbo
             .as_ref()
-            .ok_or_else(|| "missing lyrics blur FBO pair".to_owned())
+            .ok_or_else(|| "missing lyrics blur FBO".to_owned())?;
+        Ok((b.dims, b.fbo, b.tex))
     }
 
     unsafe fn destroy(self, gl: &glow::Context) {
-        if let Some(fbos) = self.fbos {
-            fbos.destroy(gl);
+        if let Some(fbo) = self.fbo {
+            fbo.destroy(gl);
         }
         gl.delete_buffer(self.ebo);
         gl.delete_buffer(self.vbo);
         gl.delete_vertex_array(self.fs_vao);
         gl.delete_vertex_array(self.glyph_vao);
-        gl.delete_program(self.up_prog.program);
-        gl.delete_program(self.down_prog.program);
+        gl.delete_program(self.blur_prog.program);
         gl.delete_program(self.glyph_prog.program);
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-unsafe fn render_glyphs_to_half_fbo(
+unsafe fn render_tier_to_fbo_and_composite(
     gl: &glow::Context,
     gpu: &LyricsBlurGpu,
-    fbo: glow::Framebuffer,
+    info: &PaintCallbackInfo,
+    target_fbo: Option<glow::Framebuffer>,
+    blur_fbo: glow::Framebuffer,
+    blur_tex: glow::Texture,
     dims: LyricsFboDims,
-    vp_rect: Rect,
     font_tex: glow::Texture,
-    mesh: &PackedMeshBytes,
+    index_offset_bytes: i32,
+    index_count: i32,
+    blur_offset: f32,
+    composite_opacity: f32,
 ) {
-    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+    // Pass A: rasterize glyph slice cleanly onto transparent half-res FBO
+    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(blur_fbo));
     gl.disable(glow::SCISSOR_TEST);
     gl.viewport(0, 0, dims.half_w as i32, dims.half_h as i32);
     gl.clear_color(0.0, 0.0, 0.0, 0.0);
@@ -535,53 +530,38 @@ unsafe fn render_glyphs_to_half_fbo(
     gl.use_program(Some(gpu.glyph_prog.program));
     gl.uniform_4_f32(
         gpu.glyph_prog.u_vp_rect.as_ref(),
-        vp_rect.min.x,
-        vp_rect.min.y,
-        vp_rect.width().max(1.0),
-        vp_rect.height().max(1.0),
+        info.viewport.min.x,
+        info.viewport.min.y,
+        info.viewport.width().max(1.0),
+        info.viewport.height().max(1.0),
     );
     gl.active_texture(glow::TEXTURE0);
     gl.bind_texture(glow::TEXTURE_2D, Some(font_tex));
     gl.uniform_1_i32(gpu.glyph_prog.u_font_tex.as_ref(), 0);
 
     gl.bind_vertex_array(Some(gpu.glyph_vao));
-    gl.bind_buffer(glow::ARRAY_BUFFER, Some(gpu.vbo));
-    gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &mesh.vertices, glow::STREAM_DRAW);
-    gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(gpu.ebo));
-    gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, &mesh.indices, glow::STREAM_DRAW);
-
-    gl.draw_elements(glow::TRIANGLES, mesh.index_count, glow::UNSIGNED_INT, 0);
-
-    gl.bind_vertex_array(None);
-    gl.bind_buffer(glow::ARRAY_BUFFER, None);
-    gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None);
-}
-
-#[allow(clippy::too_many_arguments)]
-unsafe fn run_kawase_pass(
-    gl: &glow::Context,
-    fs_vao: glow::VertexArray,
-    prog: &KawaseProgram,
-    src_tex: glow::Texture,
-    src_w: u32,
-    src_h: u32,
-    offset: f32,
-    opacity: f32,
-) {
-    gl.use_program(Some(prog.program));
-    gl.active_texture(glow::TEXTURE0);
-    gl.bind_texture(glow::TEXTURE_2D, Some(src_tex));
-    gl.uniform_1_i32(prog.u_tex.as_ref(), 0);
-    gl.uniform_2_f32(
-        prog.u_texel_size.as_ref(),
-        1.0 / (src_w.max(1) as f32),
-        1.0 / (src_h.max(1) as f32),
+    gl.draw_elements(
+        glow::TRIANGLES,
+        index_count,
+        glow::UNSIGNED_INT,
+        index_offset_bytes,
     );
-    gl.uniform_1_f32(prog.u_offset.as_ref(), offset);
-    if let Some(loc) = prog.u_opacity.as_ref() {
-        gl.uniform_1_f32(Some(loc), opacity);
-    }
-    gl.bind_vertex_array(Some(fs_vao));
+    gl.bind_vertex_array(None);
+
+    // Pass B: center-weighted 9-tap Gaussian composite onto target screen
+    let _ = setup_egui_callback_pass(gl, info, target_fbo);
+    gl.use_program(Some(gpu.blur_prog.program));
+    gl.active_texture(glow::TEXTURE0);
+    gl.bind_texture(glow::TEXTURE_2D, Some(blur_tex));
+    gl.uniform_1_i32(gpu.blur_prog.u_tex.as_ref(), 0);
+    gl.uniform_2_f32(
+        gpu.blur_prog.u_texel_size.as_ref(),
+        1.0 / (dims.half_w.max(1) as f32),
+        1.0 / (dims.half_h.max(1) as f32),
+    );
+    gl.uniform_1_f32(gpu.blur_prog.u_offset.as_ref(), blur_offset);
+    gl.uniform_1_f32(gpu.blur_prog.u_opacity.as_ref(), composite_opacity);
+    gl.bind_vertex_array(Some(gpu.fs_vao));
     gl.draw_arrays(glow::TRIANGLES, 0, 3);
     gl.bind_vertex_array(None);
 }
@@ -589,8 +569,7 @@ unsafe fn run_kawase_pass(
 fn execute_lyrics_blur(
     info: &PaintCallbackInfo,
     painter_gl: &egui_glow::Painter,
-    near: Option<&PackedMeshBytes>,
-    far: Option<&PackedMeshBytes>,
+    batch: &PackedBlurBatch,
     blur_strength: f32,
     opacity: f32,
 ) {
@@ -625,21 +604,13 @@ fn execute_lyrics_blur(
         }
     }
 
-    let fbos = {
+    let fbo_res = {
         let Some(gpu) = guard.gpu.as_mut() else {
             return;
         };
-        unsafe { gpu.ensure_fbos(gl, dims) }.map(|pair| {
-            (
-                pair.dims,
-                pair.half_fbo,
-                pair.half_tex,
-                pair.quarter_fbo,
-                pair.quarter_tex,
-            )
-        })
+        unsafe { gpu.ensure_fbo(gl, dims) }
     };
-    let (dims, half_fbo, half_tex, quarter_fbo, quarter_tex) = match fbos {
+    let (dims, blur_fbo, blur_tex) = match fbo_res {
         Ok(vals) => vals,
         Err(_) => {
             guard.release_all_gpu(gl);
@@ -657,67 +628,53 @@ fn execute_lyrics_blur(
     };
 
     unsafe {
-        // Tier 2 (Far rows, dist >= 2): glyphs -> half_fbo -> Kawase Down -> quarter_fbo
-        // -> Kawase Up -> half_fbo -> Kawase Up directly onto target screen (~10–12 px blur).
-        if let Some(far_mesh) = far {
-            render_glyphs_to_half_fbo(gl, gpu, half_fbo, dims, info.viewport, font_tex, far_mesh);
+        // Upload BOTH Far and Near geometry in ONE contiguous VBO/EBO call before drawing
+        // so Windows WGL drivers never stall on a mid-callback buffer overwrite.
+        gl.bind_vertex_array(Some(gpu.glyph_vao));
+        gl.bind_buffer(glow::ARRAY_BUFFER, Some(gpu.vbo));
+        gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &batch.vertices, glow::STREAM_DRAW);
+        gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(gpu.ebo));
+        gl.buffer_data_u8_slice(
+            glow::ELEMENT_ARRAY_BUFFER,
+            &batch.indices,
+            glow::STREAM_DRAW,
+        );
+        gl.bind_vertex_array(None);
+        gl.bind_buffer(glow::ARRAY_BUFFER, None);
+        gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None);
 
-            gl.disable(glow::BLEND);
-            gl.disable(glow::SCISSOR_TEST);
-
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(quarter_fbo));
-            gl.viewport(0, 0, dims.quarter_w as i32, dims.quarter_h as i32);
-            run_kawase_pass(
+        // Tier 2 (Far rows, dist >= 2): readable silky bokeh (~9 px spread, ~72% peak retention)
+        if batch.far_index_count > 0 {
+            render_tier_to_fbo_and_composite(
                 gl,
-                gpu.fs_vao,
-                &gpu.down_prog,
-                half_tex,
-                dims.half_w,
-                dims.half_h,
-                1.45 * blur_strength,
-                1.0,
-            );
-
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(half_fbo));
-            gl.viewport(0, 0, dims.half_w as i32, dims.half_h as i32);
-            run_kawase_pass(
-                gl,
-                gpu.fs_vao,
-                &gpu.up_prog,
-                quarter_tex,
-                dims.quarter_w,
-                dims.quarter_h,
-                1.40 * blur_strength,
-                1.0,
-            );
-
-            let _ = setup_egui_callback_pass(gl, info, target_fbo);
-            run_kawase_pass(
-                gl,
-                gpu.fs_vao,
-                &gpu.up_prog,
-                half_tex,
-                dims.half_w,
-                dims.half_h,
-                1.15 * blur_strength,
-                opacity,
+                gpu,
+                info,
+                target_fbo,
+                blur_fbo,
+                blur_tex,
+                dims,
+                font_tex,
+                0,
+                batch.far_index_count,
+                FAR_BLUR_OFFSET * blur_strength,
+                opacity * FAR_ENERGY_GAIN,
             );
         }
 
-        // Tier 1 (Near rows, dist == 1): glyphs -> half_fbo -> soft Kawase Up directly onto
-        // target screen (~3.5–5 px silky optical blur, only 2 draw calls).
-        if let Some(near_mesh) = near {
-            render_glyphs_to_half_fbo(gl, gpu, half_fbo, dims, info.viewport, font_tex, near_mesh);
-
-            let _ = setup_egui_callback_pass(gl, info, target_fbo);
-            run_kawase_pass(
+        // Tier 1 (Near rows, dist == 1): whisper-soft depth halo (~6 px spread, ~92% peak)
+        if batch.near_index_count > 0 {
+            render_tier_to_fbo_and_composite(
                 gl,
-                gpu.fs_vao,
-                &gpu.up_prog,
-                half_tex,
-                dims.half_w,
-                dims.half_h,
-                0.85 * blur_strength,
+                gpu,
+                info,
+                target_fbo,
+                blur_fbo,
+                blur_tex,
+                dims,
+                font_tex,
+                batch.near_index_offset_bytes,
+                batch.near_index_count,
+                NEAR_BLUR_OFFSET * blur_strength,
                 opacity,
             );
         }
@@ -757,33 +714,9 @@ void main() {
 }
 "#;
 
-// 4-channel premultiplied RGBA Dual Kawase Downsample with transparent DECAL bounds
-// (eliminates CLAMP_TO_EDGE streaks at viewport edges across GL 3.2 Core & GLES 3.0).
-const KAWASE_RGBA_DOWN_FRAG: &str = r#"
-in vec2 v_uv;
-out vec4 frag_color;
-uniform sampler2D u_tex;
-uniform vec2 u_texel_size;
-uniform float u_offset;
-
-vec4 sample_decal(vec2 uv) {
-    float mask = step(0.0, uv.x) * step(uv.x, 1.0) * step(0.0, uv.y) * step(uv.y, 1.0);
-    return texture(u_tex, clamp(uv, vec2(0.0), vec2(1.0))) * mask;
-}
-
-void main() {
-    vec2 o = u_texel_size * u_offset;
-    vec4 sum = sample_decal(v_uv) * 4.0;
-    sum += sample_decal(v_uv - o);
-    sum += sample_decal(v_uv + o);
-    sum += sample_decal(v_uv + vec2(o.x, -o.y));
-    sum += sample_decal(v_uv - vec2(o.x, -o.y));
-    frag_color = sum * 0.125;
-}
-"#;
-
-// 4-channel premultiplied RGBA Dual Kawase Upsample with DECAL bounds & final-pass opacity.
-const KAWASE_RGBA_UP_FRAG: &str = r#"
+// 4-channel premultiplied RGBA 9-tap center-weighted Gaussian [1,2,1; 2,4,2; 1,2,1] / 16
+// with transparent DECAL bounds (zero hollow-letter ring artifacts, zero edge streaks).
+const GAUSSIAN_9TAP_FRAG: &str = r#"
 in vec2 v_uv;
 out vec4 frag_color;
 uniform sampler2D u_tex;
@@ -798,16 +731,16 @@ vec4 sample_decal(vec2 uv) {
 
 void main() {
     vec2 o = u_texel_size * u_offset;
-    vec4 sum = vec4(0.0);
-    sum += sample_decal(v_uv + vec2(-o.x * 2.0, 0.0));
-    sum += sample_decal(v_uv + vec2(-o.x, o.y)) * 2.0;
-    sum += sample_decal(v_uv + vec2(0.0, o.y * 2.0));
-    sum += sample_decal(v_uv + vec2(o.x, o.y)) * 2.0;
-    sum += sample_decal(v_uv + vec2(o.x * 2.0, 0.0));
-    sum += sample_decal(v_uv + vec2(o.x, -o.y)) * 2.0;
-    sum += sample_decal(v_uv + vec2(0.0, -o.y * 2.0));
-    sum += sample_decal(v_uv + vec2(-o.x, -o.y)) * 2.0;
-    frag_color = (sum / 12.0) * u_opacity;
+    vec4 sum = sample_decal(v_uv) * 4.0;
+    sum += (sample_decal(v_uv + vec2(-o.x, 0.0))
+          + sample_decal(v_uv + vec2( o.x, 0.0))
+          + sample_decal(v_uv + vec2(0.0, -o.y))
+          + sample_decal(v_uv + vec2(0.0,  o.y))) * 2.0;
+    sum += sample_decal(v_uv + vec2(-o.x, -o.y))
+         + sample_decal(v_uv + vec2( o.x, -o.y))
+         + sample_decal(v_uv + vec2(-o.x,  o.y))
+         + sample_decal(v_uv + vec2( o.x,  o.y));
+    frag_color = min(sum * (0.0625 * u_opacity), vec4(1.0));
 }
 "#;
 
@@ -817,21 +750,42 @@ mod tests {
     use egui::epaint::Vertex;
     use egui::{pos2, Color32};
 
+    fn sample_tri(offset_x: f32) -> Mesh {
+        let mut m = Mesh::with_texture(TextureId::default());
+        m.vertices.extend_from_slice(&[
+            Vertex {
+                pos: pos2(10.0 + offset_x, 20.0),
+                uv: pos2(0.1, 0.2),
+                color: Color32::from_rgba_premultiplied(200, 200, 200, 200),
+            },
+            Vertex {
+                pos: pos2(30.0 + offset_x, 20.0),
+                uv: pos2(0.5, 0.2),
+                color: Color32::WHITE,
+            },
+            Vertex {
+                pos: pos2(10.0 + offset_x, 40.0),
+                uv: pos2(0.1, 0.8),
+                color: Color32::WHITE,
+            },
+        ]);
+        m.indices.extend_from_slice(&[0, 1, 2]);
+        m
+    }
+
     #[test]
     fn fbo_dimensions_respect_hard_vram_cap_and_32px_quantization() {
-        // 4K HiDPI lyrics column (1600×2000 physical px) stays capped at <= 1.25 MiB total
+        // 4K HiDPI lyrics column (1600×2000 physical px) stays capped at <= 1.125 MiB total
         let hi = compute_lyrics_fbo_dims([1600, 2000]);
         assert_eq!(hi.half_w, MAX_HALF_W);
         assert_eq!(hi.half_h, MAX_HALF_H);
-        assert_eq!(hi.quarter_w, MAX_HALF_W / 2);
-        assert_eq!(hi.quarter_h, MAX_HALF_H / 2);
-        let total_vram = (hi.half_w * hi.half_h + hi.quarter_w * hi.quarter_h) * 4;
+        let total_vram = hi.half_w * hi.half_h * 4;
         assert!(
-            total_vram <= 1_230_000,
-            "lyrics blur FBO VRAM must leave >= 80 KiB headroom under 1.25 MiB for VBO/EBO, got {total_vram} B"
+            total_vram <= 1_180_000,
+            "single lyrics blur FBO VRAM must stay <= 1.125 MiB, got {total_vram} B"
         );
 
-        // Standard 1× lyrics column (600×700 px) uses ~0.55 MiB quantized to 32px steps
+        // Standard 1× lyrics column (600×700 px) uses ~0.43 MiB quantized to 32px steps
         let std = compute_lyrics_fbo_dims([600, 700]);
         assert_eq!(std.half_w % FBO_QUANT, 0);
         assert_eq!(std.half_h % FBO_QUANT, 0);
@@ -842,41 +796,31 @@ mod tests {
         let tiny = compute_lyrics_fbo_dims([0, 12]);
         assert_eq!(tiny.half_w, MIN_HALF_SIDE);
         assert_eq!(tiny.half_h, MIN_HALF_SIDE);
-        assert_eq!(tiny.quarter_w, MIN_HALF_SIDE / 2);
     }
 
     #[test]
-    fn pack_mesh_bytes_serializes_exact_20_byte_vertices_and_rejects_invalid_meshes() {
+    fn pack_blur_batch_combines_far_and_near_with_shifted_indices_and_caps_size() {
         let empty = Mesh::with_texture(TextureId::default());
-        assert!(pack_mesh_bytes(&empty).is_none());
+        assert!(pack_blur_batch(Some(&empty), None).is_none());
+        assert!(pack_blur_batch(None, None).is_none());
 
-        let mut valid = Mesh::with_texture(TextureId::default());
-        valid.vertices.extend_from_slice(&[
-            Vertex {
-                pos: pos2(10.0, 20.0),
-                uv: pos2(0.1, 0.2),
-                color: Color32::from_rgba_premultiplied(200, 200, 200, 200),
-            },
-            Vertex {
-                pos: pos2(30.0, 20.0),
-                uv: pos2(0.5, 0.2),
-                color: Color32::WHITE,
-            },
-            Vertex {
-                pos: pos2(10.0, 40.0),
-                uv: pos2(0.1, 0.8),
-                color: Color32::WHITE,
-            },
-        ]);
-        valid.indices.extend_from_slice(&[0, 1, 2]);
-        let packed = pack_mesh_bytes(&valid).expect("valid triangle packs cleanly");
-        assert_eq!(packed.vertices.len(), 3 * (VERTEX_STRIDE_BYTES as usize));
-        assert_eq!(packed.indices.len(), 3 * 4);
-        assert_eq!(packed.index_count, 3);
+        let far = sample_tri(0.0);
+        let near = sample_tri(50.0);
+        let batch = pack_blur_batch(Some(&far), Some(&near)).expect("combined batch packs");
+        assert_eq!(batch.vertices.len(), 6 * (VERTEX_STRIDE_BYTES as usize));
+        assert_eq!(batch.indices.len(), 6 * 4);
+        assert_eq!(batch.far_index_count, 3);
+        assert_eq!(batch.near_index_offset_bytes, 12);
+        assert_eq!(batch.near_index_count, 3);
+        // Verify near indices were shifted by far.vertices.len() (3 -> [3, 4, 5])
+        let near_i0 = u32::from_ne_bytes(batch.indices[12..16].try_into().unwrap());
+        let near_i2 = u32::from_ne_bytes(batch.indices[20..24].try_into().unwrap());
+        assert_eq!(near_i0, 3);
+        assert_eq!(near_i2, 5);
 
         // Oversized mesh (> MAX_MESH_UPLOAD_BYTES) is rejected cleanly before GPU upload
         let mut huge = Mesh::with_texture(TextureId::default());
-        for quad in 0..900u32 {
+        for quad in 0..2_800u32 {
             let base = quad * 4;
             let x = quad as f32;
             huge.vertices.extend_from_slice(&[
@@ -910,7 +854,6 @@ mod tests {
                 base + 3,
             ]);
         }
-        let huge_packed = pack_mesh_bytes(&huge).expect("valid large mesh packs");
-        assert!(huge_packed.vertices.len() + huge_packed.indices.len() > MAX_MESH_UPLOAD_BYTES);
+        assert!(pack_blur_batch(Some(&huge), None).is_none());
     }
 }

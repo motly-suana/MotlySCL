@@ -743,12 +743,55 @@ const GPU_IDLE_RELEASE_DELAY: Duration = Duration::from_secs(8);
 /// before releasing offscreen Liquid Glass FBOs (preserving compiled shader programs) and
 /// Ambient GPU resources.
 const OCCLUDED_GPU_RELEASE_DELAY: Duration = Duration::from_secs(20);
-/// Smooth Lyrics / Karaoke frame pacing caps: 13 ms focused (fits strictly inside one
-/// Windows 15.625 ms timer tick so 120–240 Hz displays never quantize down to 32 FPS while
-/// 60 Hz displays lock natively to hardware 60.0 FPS VSync via `SwapInterval::Wait(1)`)
+/// Smooth Lyrics / Karaoke frame pacing caps: 10 ms focused (paired with scoped 1 ms
+/// Windows `timeBeginPeriod(1)` strictly during active focused animation so 60 Hz displays
+/// lock natively to hardware 60.0 FPS VSync with ~6.6 ms headroom and never drop to 30 FPS
+/// on DWM triple-buffered early swaps, while 120–240 Hz displays glide smoothly at ~90–100 FPS)
 /// and 33 ms (~30 FPS) when unfocused.
-const SMOOTH_LYRICS_FOCUSED_INTERVAL: Duration = Duration::from_millis(13);
+const SMOOTH_LYRICS_FOCUSED_INTERVAL: Duration = Duration::from_millis(10);
 const SMOOTH_LYRICS_UNFOCUSED_INTERVAL: Duration = Duration::from_millis(33);
+
+/// Scoped RAII Windows multimedia timer (`timeBeginPeriod(1)` / `timeEndPeriod(1)`).
+/// Enabled strictly while focused Lyrics or active UI spring animations are visible so
+/// `ControlFlow::WaitUntil` wakes within ±1 ms instead of Windows' 15.625 ms tick; immediately
+/// released on pause, unfocus, minimize, occlusion, Tray sleep, or exit (`0%` idle power cost).
+#[cfg(target_os = "windows")]
+#[derive(Default)]
+struct ScopedHiResTimer {
+    active: bool,
+}
+
+#[cfg(target_os = "windows")]
+impl ScopedHiResTimer {
+    fn set(&mut self, enable: bool) {
+        if self.active == enable {
+            return;
+        }
+        #[link(name = "winmm")]
+        extern "system" {
+            fn timeBeginPeriod(u_period: u32) -> u32;
+            fn timeEndPeriod(u_period: u32) -> u32;
+        }
+        // SAFETY: Standard Win32 `winmm` timer resolution API with balanced begin/end guarded by `self.active`.
+        unsafe {
+            if enable {
+                if timeBeginPeriod(1) == 0 {
+                    self.active = true;
+                }
+            } else {
+                timeEndPeriod(1);
+                self.active = false;
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for ScopedHiResTimer {
+    fn drop(&mut self) {
+        self.set(false);
+    }
+}
 /// Interval for checking whether a maximized/fullscreen foreground window still completely
 /// covers MotlySCL on Windows (low-power ~3 Hz check; 0% GPU while covered).
 #[cfg(target_os = "windows")]
@@ -996,6 +1039,8 @@ struct ActiveRunner {
     occluded_gpu_released: bool,
     #[cfg(target_os = "windows")]
     last_cover_check: Instant,
+    #[cfg(target_os = "windows")]
+    hi_res_timer: ScopedHiResTimer,
     shutdown_done: bool,
     suppress_repaint_cb: Arc<AtomicBool>,
     #[cfg(feature = "demo-capture")]
@@ -1150,6 +1195,8 @@ impl MotlyRunner {
             return;
         }
         st.shutdown_done = true;
+        #[cfg(target_os = "windows")]
+        st.hi_res_timer.set(false);
         st.app
             .on_exit(st.session.as_ref().map(|s| &s.gl_state.window));
         Self::tear_down_window_session(st);
@@ -1303,6 +1350,8 @@ impl MotlyRunner {
         st.gpu_idle_release_at = None;
         st.redraw_queued_at = None;
         st.last_smooth_lyrics_paint = None;
+        #[cfg(target_os = "windows")]
+        st.hi_res_timer.set(false);
 
         if should_park_windowless_for_tray(st.is_wayland) {
             // Wayland true Windowless Headless Tray:
@@ -1370,6 +1419,8 @@ impl MotlyRunner {
         st.gpu_idle_release_at = None;
         st.redraw_queued_at = None;
         st.last_smooth_lyrics_paint = None;
+        #[cfg(target_os = "windows")]
+        st.hi_res_timer.set(false);
 
         // Release GPU textures, heavy CJK fonts, and trim working set while keeping
         // the Taskbar button intact and routing track changes via HeadlessController.
@@ -2345,6 +2396,8 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             occluded_gpu_released: false,
             #[cfg(target_os = "windows")]
             last_cover_check: Instant::now(),
+            #[cfg(target_os = "windows")]
+            hi_res_timer: ScopedHiResTimer::default(),
             shutdown_done: false,
             suppress_repaint_cb,
             #[cfg(feature = "demo-capture")]
@@ -2724,6 +2777,8 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
         }
 
         if self.window_hidden.load(Ordering::Acquire) || st.session.is_none() || is_minimized {
+            #[cfg(target_os = "windows")]
+            st.hi_res_timer.set(false);
             st.next_repaint = None;
             st.redraw_queued_at = None;
             let now = Instant::now();
@@ -2879,6 +2934,8 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
                 let _ = Self::refresh_windows_cover_state(st, now);
             }
             if !Self::is_gpu_occluded(st) {
+                #[cfg(target_os = "windows")]
+                st.hi_res_timer.set(focused);
                 st.next_repaint = None;
                 let due_at = smooth_lyrics_next_due(st.last_smooth_lyrics_paint, focused, now);
                 if now >= due_at {
@@ -2905,6 +2962,8 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             }
             // Fully covered / occluded while playing Lyrics: skip GPU work and wake lightly
             // (~3 Hz) so closing a maximized window (e.g. Task Manager) resumes immediately.
+            #[cfg(target_os = "windows")]
+            st.hi_res_timer.set(false);
             st.redraw_queued_at = None;
             st.last_smooth_lyrics_paint = None;
             if st.next_repaint.is_some_and(|w| w <= now) {
@@ -2951,6 +3010,9 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             st.next_repaint = Some(now);
             st.redraw_queued_at = None;
         }
+        #[cfg(target_os = "windows")]
+        st.hi_res_timer
+            .set(focused && active_ui_anim && !Self::is_gpu_occluded(st));
 
         let redraw_timeout = if active_ui_anim {
             SMOOTH_LYRICS_WATCHDOG
@@ -3281,7 +3343,7 @@ mod tests {
     fn smooth_lyrics_pacing_caps_to_60fps_focused_and_30fps_unfocused() {
         assert_eq!(
             smooth_lyrics_frame_interval(true),
-            Duration::from_millis(13)
+            Duration::from_millis(10)
         );
         assert_eq!(
             smooth_lyrics_frame_interval(false),
@@ -3290,12 +3352,12 @@ mod tests {
 
         let t0 = Instant::now();
         assert_eq!(smooth_lyrics_next_due(None, true, t0), t0);
-        // High-refresh display (e.g. 144 Hz, ~7ms swap): next frame waits until t0 + 13ms
-        // (<= 15.625ms Windows OS tick so it never double-ticks down to 32 FPS).
+        // High-refresh display (e.g. 144 Hz, ~7ms swap): next frame waits until t0 + 10ms
+        // (paired with scoped 1ms Windows timer so 60 Hz displays hit VSync with headroom).
         let after_fast_swap = t0 + Duration::from_millis(7);
         assert_eq!(
             smooth_lyrics_next_due(Some(t0), true, after_fast_swap),
-            t0 + Duration::from_millis(13)
+            t0 + Duration::from_millis(10)
         );
         assert!(after_fast_swap < smooth_lyrics_next_due(Some(t0), true, after_fast_swap));
         // Blocking 60 Hz VSync swap (~16.7ms since frame_start): next frame is due immediately

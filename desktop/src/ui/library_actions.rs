@@ -917,6 +917,7 @@ impl MotlyApp {
         self.lyrics_gen = self.lyrics_gen.wrapping_add(1);
         self.abort_inflight_lyrics();
         self.lyrics = None;
+        crate::ui::lyrics_view::notify_lyrics_data_changed();
         self.lyrics_error = None;
     }
 

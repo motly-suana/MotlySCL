@@ -23,6 +23,7 @@
 //! 5. **Strict O(log N) viewport culling**: Only the ~8–12 visible rows are tessellated and
 //!    drawn per frame; offscreen lines perform zero layout, mesh, or interaction work.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use egui::epaint::{Mesh, Vertex};
@@ -117,10 +118,21 @@ struct CachedLyricRow {
     total_word_chars: usize,
 }
 
+/// Monotonic generation bumped whenever `MotlyApp` replaces or clears `self.lyrics` so
+/// `get_or_build_layout_cache` can skip 60 Hz full-song hashing in O(1) with zero ABA risk.
+static LYRICS_DATA_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// Signals that active `TrackLyrics` data changed (loaded, refreshed, or cleared).
+pub fn notify_lyrics_data_changed() {
+    LYRICS_DATA_GEN.fetch_add(1, Ordering::AcqRel);
+}
+
 #[derive(Clone, Default)]
 struct LyricsLayoutCache {
     track_id: u64,
+    data_gen: u64,
     line_count: usize,
+    synced_ptr: usize,
     content_sig: u64,
     wrap_w_bucket: i32,
     ppp_bits: u32,
@@ -208,7 +220,7 @@ struct CascadePulse {
 struct LyricsCascadeState {
     track_id: u64,
     last_focal_idx: Option<usize>,
-    pulses: [CascadePulse; 2],
+    pulses: [CascadePulse; 4],
     next_slot: usize,
 }
 
@@ -219,13 +231,13 @@ impl LyricsCascadeState {
             trigger_time,
             scroll_delta_y,
         };
-        self.next_slot ^= 1;
+        self.next_slot = (self.next_slot + 1) & 3;
     }
 
     fn is_active(&self, now: f64) -> bool {
         self.pulses.iter().any(|p| {
             let elapsed = (now - p.trigger_time).max(0.0) as f32;
-            p.scroll_delta_y.abs() >= 0.5 && elapsed < 1.25
+            p.scroll_delta_y.abs() >= 0.5 && elapsed < 0.90
         })
     }
 
@@ -245,23 +257,23 @@ impl LyricsCascadeState {
                 elapsed,
             );
         }
-        (sum * damp).clamp(-64.0, 64.0)
+        (sum * damp).clamp(-120.0, 120.0)
     }
 }
 
-/// Computes exact wall-clock scroll step `dt` (clamped cleanly to 1..=33 ms, using 16 ms
-/// on the first frame waking from sparse sleep) instead of relying on `egui`'s lagged
-/// rolling-average `stable_dt`, preventing abrupt first-frame jumps when lines advance.
+/// Computes exact wall-clock scroll step `dt` (clamped cleanly to 1..=66 ms so brief frame
+/// hitches catch up smoothly instead of dragging in slow motion, using 16 ms when waking
+/// from sparse sleep > 250 ms).
 #[inline]
 fn scroll_step_dt(now: f64, last_anim_time: f64) -> f32 {
     if last_anim_time <= 0.0 || now <= last_anim_time {
         return 0.016;
     }
     let raw = now - last_anim_time;
-    if raw > 0.12 {
+    if raw > 0.25 {
         0.016
     } else {
-        (raw as f32).clamp(0.001, 0.033)
+        (raw as f32).clamp(0.001, 0.066)
     }
 }
 
@@ -596,14 +608,34 @@ fn get_or_build_layout_cache(
     let ppp_bits = ui.ctx().pixels_per_point().to_bits();
     let font_atlas_epoch = crate::ui::theme::active_font_atlas_generation(ui.ctx());
     let light_theme = crate::ui::theme::is_light_theme();
-    let has_duet = lyr.has_duet();
-    let content_sig = synced_lyrics_content_sig(lyr);
+    let data_gen = LYRICS_DATA_GEN.load(Ordering::Acquire);
+    let synced_ptr = lyr.synced.as_ptr() as usize;
     let cache_id = Id::new(LAYOUT_CACHE_ID);
 
-    if let Some(cached) = ui
+    let cached_opt = ui
         .ctx()
-        .data(|d| d.get_temp::<Arc<LyricsLayoutCache>>(cache_id))
-    {
+        .data(|d| d.get_temp::<Arc<LyricsLayoutCache>>(cache_id));
+
+    // O(1) hot-frame fast path: skip full-song FNV-1a hashing and `has_duet` scan at 60 Hz
+    // while `LYRICS_DATA_GEN` proves the active `TrackLyrics` has not been replaced or refreshed.
+    if let Some(ref cached) = cached_opt {
+        if cached.data_gen == data_gen
+            && cached.track_id == lyr.track_id
+            && cached.line_count == lyr.synced.len()
+            && cached.synced_ptr == synced_ptr
+            && cached.wrap_w_bucket == wrap_w_bucket
+            && cached.ppp_bits == ppp_bits
+            && cached.font_atlas_epoch == font_atlas_epoch
+            && cached.is_light_theme == light_theme
+        {
+            return Arc::clone(cached);
+        }
+    }
+
+    let has_duet = lyr.has_duet();
+    let content_sig = synced_lyrics_content_sig(lyr);
+
+    if let Some(cached) = cached_opt {
         if cached.track_id == lyr.track_id
             && cached.line_count == lyr.synced.len()
             && cached.content_sig == content_sig
@@ -613,7 +645,13 @@ fn get_or_build_layout_cache(
             && cached.is_light_theme == light_theme
             && cached.has_duet == has_duet
         {
-            return cached;
+            let mut refreshed = (*cached).clone();
+            refreshed.data_gen = data_gen;
+            refreshed.synced_ptr = synced_ptr;
+            let refreshed = Arc::new(refreshed);
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(cache_id, Arc::clone(&refreshed)));
+            return refreshed;
         }
     }
 
@@ -666,7 +704,9 @@ fn get_or_build_layout_cache(
 
     let cache = Arc::new(LyricsLayoutCache {
         track_id: lyr.track_id,
+        data_gen,
         line_count: lyr.synced.len(),
+        synced_ptr,
         content_sig,
         wrap_w_bucket,
         ppp_bits,
@@ -1308,13 +1348,13 @@ fn render_synced_depth_lyrics(
         .unwrap_or(LyricsCascadeState {
             track_id: lyr.track_id,
             last_focal_idx: focal_idx,
-            pulses: [CascadePulse::default(); 2],
+            pulses: [CascadePulse::default(); 4],
             next_slot: 0,
         });
     let cascade_enabled = props.lyrics_style.uses_cascade() && backdrop_effects_enabled();
     if meta.needs_reset || !cascade_enabled {
         cascade.last_focal_idx = focal_idx;
-        cascade.pulses = [CascadePulse::default(); 2];
+        cascade.pulses = [CascadePulse::default(); 4];
     } else if !user_holding_sharp && focal_idx != cascade.last_focal_idx {
         if let (Some(new_f), Some(tgt)) = (focal_idx, desired_tgt) {
             let delta = tgt - prev_off;
@@ -1536,10 +1576,13 @@ fn render_synced_depth_lyrics(
                 inactive_bg_scale,
             );
             // Snap resting 1:1 lines onto exact physical pixel boundaries so glyphs stay razor-sharp
-            // on 100% / 125% Windows displays without fractional Y shimmer.
+            // on 100% / 125% Windows displays; skip Y-snapping during active scroll glide so the
+            // focal line never steps 1 px at a time while sliding into place.
             if (style.scale - 1.0).abs() < 1e-4 && cascade_y.abs() <= 0.01 {
                 text_origin.x = snap_to_pixel(text_origin.x, ppp);
-                text_origin.y = snap_to_pixel(text_origin.y, ppp);
+                if !scroll_animating {
+                    text_origin.y = snap_to_pixel(text_origin.y, ppp);
+                }
             }
             let blur_tier = resolve_blur_tier(i, focal_idx);
             let galley = Arc::clone(&cached_row.galley);
