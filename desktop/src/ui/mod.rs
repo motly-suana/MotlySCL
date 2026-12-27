@@ -1986,25 +1986,37 @@ impl MotlyApp {
             self.scan_loaded_scripts();
         }
 
+        let fallback_tab = if self.user.is_some() {
+            NavTab::Likes
+        } else {
+            NavTab::Search
+        };
+
         if !self.config.enable_discover {
             self.clear_discover_state();
             if self.active_tab == NavTab::Discover {
-                self.active_tab = if self.user.is_some() {
-                    NavTab::Likes
-                } else {
-                    NavTab::Search
-                };
+                self.active_tab = fallback_tab;
+            }
+            if let Some(rp) = self
+                .return_page
+                .as_mut()
+                .filter(|rp| rp.tab == NavTab::Discover)
+            {
+                rp.tab = fallback_tab;
             }
         }
 
         if !self.config.enable_following_feed {
             self.clear_feed_state();
             if self.active_tab == NavTab::Following {
-                self.active_tab = if self.user.is_some() {
-                    NavTab::Likes
-                } else {
-                    NavTab::Search
-                };
+                self.active_tab = fallback_tab;
+            }
+            if let Some(rp) = self
+                .return_page
+                .as_mut()
+                .filter(|rp| rp.tab == NavTab::Following)
+            {
+                rp.tab = fallback_tab;
             }
         }
 

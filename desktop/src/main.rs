@@ -540,10 +540,10 @@ mod unix_tests {
 mod crash_log_privacy_tests {
     use super::{is_crash_log_enabled, set_crash_log_enabled, write_panic_log_entry_if_enabled};
 
-    struct RestoreCrashLogGuard;
+    struct RestoreCrashLogGuard(bool);
     impl Drop for RestoreCrashLogGuard {
         fn drop(&mut self) {
-            set_crash_log_enabled(true);
+            set_crash_log_enabled(self.0);
         }
     }
 
@@ -579,7 +579,8 @@ mod crash_log_privacy_tests {
 
     #[test]
     fn crash_log_atomic_flag_toggles_cleanly() {
-        let _guard = RestoreCrashLogGuard;
+        let _guard = RestoreCrashLogGuard(is_crash_log_enabled());
+        set_crash_log_enabled(true);
         assert!(is_crash_log_enabled());
         set_crash_log_enabled(false);
         assert!(!is_crash_log_enabled());
