@@ -928,7 +928,7 @@ fn render_shade(ctx: &egui::Context, props: MiniplayerProps<'_>) -> MiniplayerAc
             let synced_line = if props.lyrics_enabled && props.show_lyrics {
                 props
                     .lyrics
-                    .filter(|l| !l.synced.is_empty())
+                    .filter(|l| l.has_non_blank_synced())
                     .and_then(|l| resolve_active_lyric_pair(l, pos, props.lyrics_offset_secs))
                     .map(|sn| {
                         action.next_lyric_change_secs = sn.next_change_secs;

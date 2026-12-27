@@ -201,12 +201,19 @@ impl PlaybackProgressStore {
         if track_id == 0 {
             return false;
         }
+        let mut session_cleared = false;
+        if let Some(ref mut sess) = self.last_session {
+            if sess.track.id == track_id && sess.position_secs > 0.0 {
+                sess.position_secs = 0.0;
+                session_cleared = true;
+            }
+        }
         let mut dur_ms = secs_to_ms_u32(duration_secs);
         if let Some(idx) = self.entries.iter().position(|e| e.track_id == track_id) {
             let prev = self.entries[idx];
             dur_ms = dur_ms.max(prev.duration_ms);
             if idx == 0 && prev.completed && prev.position_ms == 0 && prev.duration_ms == dur_ms {
-                return false;
+                return session_cleared;
             }
             self.entries.remove(idx);
         }
@@ -253,8 +260,7 @@ impl PlaybackProgressStore {
         let secs = entry.position_ms as f64 / 1000.0;
         if entry.duration_ms > 0 {
             let dur = entry.duration_ms as f64 / 1000.0;
-            let done_threshold = (dur - COMPLETED_TAIL_SECS).max(dur * COMPLETED_RATIO);
-            if secs >= done_threshold {
+            if secs >= completed_threshold_secs(dur) {
                 return 0.0;
             }
             secs.min((dur - 2.0).max(0.0))

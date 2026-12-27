@@ -1198,6 +1198,8 @@ impl MotlyApp {
                         self.active_load_gen = generation;
                         self.is_buffering = false;
                         self.consecutive_unplayable_skips = 0;
+                        let prev_was_preview =
+                            self.current_quality == Some(StreamQuality::Preview);
                         self.current_quality = Some(quality);
                         self.drag_seek_secs = None;
                         self.last_media_playing = Some(true);
@@ -1207,9 +1209,11 @@ impl MotlyApp {
                             let bytes = {
                                 let mut store =
                                     self.progress.lock().unwrap_or_else(|e| e.into_inner());
-                                if let Some((old_id, old_dur)) = prev_active_meta {
-                                    if old_id != track.id {
-                                        store.mark_completed(old_id, old_dur);
+                                if !prev_was_preview {
+                                    if let Some((old_id, old_dur)) = prev_active_meta {
+                                        if old_id != track.id {
+                                            store.mark_completed(old_id, old_dur);
+                                        }
                                     }
                                 }
                                 if !quality.is_preview() {

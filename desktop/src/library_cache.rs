@@ -270,7 +270,12 @@ mod tests {
 
     #[test]
     fn load_library_cache_shrinks_oversized_vectors_after_truncation() {
-        let dir = temp_dir();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "motly_libcache_shrink_{}_{}",
+            std::process::id(),
+            seq
+        ));
         fs::create_dir_all(&dir).expect("create dir");
         let cfg_path = dir.join("config.json");
         let oversized = CachedLibrary {

@@ -1270,7 +1270,7 @@ pub fn render_lyrics_column(
         return action;
     }
 
-    if !lyr.synced.is_empty() {
+    if lyr.has_non_blank_synced() {
         render_synced_depth_lyrics(&mut lyr_ui, rect, lyr, &props, &mut action);
     } else if let Some(ref plain) = lyr.plain {
         render_plain_lyrics(&mut lyr_ui, rect, lyr, plain, props.lang, props.accent);
@@ -1832,7 +1832,7 @@ fn render_synced_depth_lyrics(
         ui.add_space(bottom_pad);
     });
 
-    if !lyr.synced.is_empty() {
+    if lyr.has_non_blank_synced() {
         meta.needs_reset = false;
     }
     meta.cur_off = out.state.offset.y;

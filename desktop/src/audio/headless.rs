@@ -702,6 +702,7 @@ fn handle_bg_action(
                     g.quality = Some(quality);
                     g.load_error = None;
                     g.consecutive_unplayable_skips = 0;
+                    let outgoing_preview = g.is_preview;
                     g.is_preview = quality.is_preview();
                     g.dirty = true;
                     let tr_opt = g.queue.get(idx).cloned();
@@ -730,7 +731,7 @@ fn handle_bg_action(
                         hint,
                         tr_opt,
                         g.artwork_off,
-                        prev_track.filter(|p| p.id != track_id),
+                        prev_track.filter(|p| p.id != track_id && !outgoing_preview),
                         g.progress_enabled,
                     )
                 } else {

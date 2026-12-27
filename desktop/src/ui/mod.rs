@@ -1195,7 +1195,7 @@ impl MotlyApp {
             is_demo = true;
             app.frameless = true;
             app.user = Some(d.user);
-            app.likes_tracks = d.tracks.clone();
+            app.likes_tracks = Arc::new(d.tracks.clone());
             app.playlists = d.playlists;
             app.discover_tracks = d.discover_tracks;
             app.discover_playlists = d.discover_playlists;
