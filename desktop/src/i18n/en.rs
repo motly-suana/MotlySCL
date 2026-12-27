@@ -272,7 +272,7 @@ pub(super) static STRINGS: Strings = Strings {
     lyrics_style_sub: "Choose motion feel, scroll cascade, and depth focus for synced lyrics.",
     lyrics_blur_toggle_title: "Distant-Line Depth Blur",
     lyrics_blur_toggle_sub: "Progressively blurs distant lines (<= 1.25 MiB VRAM only while Lyrics is open; sharpens instantly while scrolling; 0 B in Tray).",
-    lyrics_blur_disabled_hint: "Depth Blur is inactive for this preset or while Dynamic Backdrop / Ultra-Lite is turned OFF.",
+    lyrics_blur_disabled_hint: "Depth Blur is inactive for this preset, while Dynamic Backdrop is OFF, or while Ultra-Lite is ON.",
     lyrics_default_sources_label: "Built-in default sources",
     lyricsplus_card_title: "LyricsPlus (KPOE) — Optional Karaoke Source",
     lyricsplus_card_sub: "Opt-in community karaoke mirror providing syllable timings, backing vocals, and duet alignment.",

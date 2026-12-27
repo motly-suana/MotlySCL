@@ -272,7 +272,7 @@ pub(super) static STRINGS: Strings = Strings {
     lyrics_style_sub: "Chọn kiểu chuyển động, cuộn thác nước và chiều sâu cho tab Lời bài hát.",
     lyrics_blur_toggle_title: "Làm mờ dòng ở xa (Depth Blur)",
     lyrics_blur_toggle_sub: "Làm mờ quang học theo khoảng cách (≤ 1.25 MiB VRAM chỉ khi mở Lời; tự nét ngay khi cuộn tay; 0 B khi ở Tray).",
-    lyrics_blur_disabled_hint: "Làm mờ chiều sâu đang tạm tắt do kiểu giao diện này không dùng blur hoặc Hiệu ứng nền / Ultra-Lite đang TẮT.",
+    lyrics_blur_disabled_hint: "Làm mờ chiều sâu đang tạm tắt do kiểu giao diện này không dùng blur, Hiệu ứng nền đang TẮT hoặc Ultra-Lite đang BẬT.",
     lyrics_default_sources_label: "Nguồn mặc định tích hợp",
     lyricsplus_card_title: "LyricsPlus (KPOE) — Nguồn Karaoke tùy chọn",
     lyricsplus_card_sub: "Mirror cộng đồng tùy chọn (opt-in) hỗ trợ karaoke từng âm tiết, giọng bè và căn lề song ca (duet).",

@@ -272,7 +272,7 @@ pub(super) static STRINGS: Strings = Strings {
     lyrics_style_sub: "Elige el estilo de movimiento, desplazamiento en cascada y enfoque de profundidad.",
     lyrics_blur_toggle_title: "Desenfoque de profundidad en líneas lejanas",
     lyrics_blur_toggle_sub: "Desenfoca progresivamente las líneas lejanas (<= 1,25 MiB VRAM solo con Letras abiertas; nítido al desplazar; 0 B en bandeja).",
-    lyrics_blur_disabled_hint: "El desenfoque está inactivo para este estilo o mientras los efectos de fondo / Ultra-Lite están desactivados.",
+    lyrics_blur_disabled_hint: "El desenfoque está inactivo para este estilo, cuando los efectos de fondo están desactivados o cuando Ultra-Lite está activado.",
     lyrics_default_sources_label: "Fuentes predeterminadas",
     lyricsplus_card_title: "LyricsPlus (KPOE) — Fuente Karaoke opcional",
     lyricsplus_card_sub: "Mirror comunitario opcional (opt-in) con tiempos por sílaba, coros y alineación de duetos.",

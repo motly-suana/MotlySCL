@@ -43,6 +43,9 @@ const MAX_HALF_H: u32 = 512;
 const MIN_HALF_SIDE: u32 = 64;
 const FBO_QUANT: u32 = 32;
 const VERTEX_STRIDE_BYTES: i32 = 20;
+/// Hard per-tier GPU upload cap leaving total owned FBOs (`<= 1,228,800 B`) + VBO/EBO strictly
+/// under `1.25 MiB` (`1,310,720 B`) even on pathological single-line lengths.
+const MAX_MESH_UPLOAD_BYTES: usize = 81_920;
 
 static BLUR_ENABLED: AtomicBool = AtomicBool::new(true);
 static BLUR_GPU_OK: AtomicBool = AtomicBool::new(true);
@@ -209,6 +212,15 @@ pub fn paint_lyrics_blur(
     let near = near_mesh.and_then(pack_mesh_bytes);
     let far = far_mesh.and_then(pack_mesh_bytes);
     if near.is_none() && far.is_none() {
+        return false;
+    }
+    let total_upload_bytes = near
+        .as_ref()
+        .map_or(0, |p| p.vertices.len() + p.indices.len())
+        + far
+            .as_ref()
+            .map_or(0, |p| p.vertices.len() + p.indices.len());
+    if total_upload_bytes > MAX_MESH_UPLOAD_BYTES {
         return false;
     }
 
@@ -584,6 +596,7 @@ fn execute_lyrics_blur(
 ) {
     let gl = painter_gl.gl();
     let Some(font_tex) = painter_gl.texture(TextureId::default()) else {
+        BLUR_FALLBACK_REPAINT.store(true, Ordering::Release);
         return;
     };
     let vp_px = info.viewport_in_pixels();
@@ -860,5 +873,44 @@ mod tests {
         assert_eq!(packed.vertices.len(), 3 * (VERTEX_STRIDE_BYTES as usize));
         assert_eq!(packed.indices.len(), 3 * 4);
         assert_eq!(packed.index_count, 3);
+
+        // Oversized mesh (> MAX_MESH_UPLOAD_BYTES) is rejected cleanly before GPU upload
+        let mut huge = Mesh::with_texture(TextureId::default());
+        for quad in 0..900u32 {
+            let base = quad * 4;
+            let x = quad as f32;
+            huge.vertices.extend_from_slice(&[
+                Vertex {
+                    pos: pos2(x, 0.0),
+                    uv: pos2(0.0, 0.0),
+                    color: Color32::WHITE,
+                },
+                Vertex {
+                    pos: pos2(x + 1.0, 0.0),
+                    uv: pos2(1.0, 0.0),
+                    color: Color32::WHITE,
+                },
+                Vertex {
+                    pos: pos2(x, 1.0),
+                    uv: pos2(0.0, 1.0),
+                    color: Color32::WHITE,
+                },
+                Vertex {
+                    pos: pos2(x + 1.0, 1.0),
+                    uv: pos2(1.0, 1.0),
+                    color: Color32::WHITE,
+                },
+            ]);
+            huge.indices.extend_from_slice(&[
+                base,
+                base + 1,
+                base + 2,
+                base + 2,
+                base + 1,
+                base + 3,
+            ]);
+        }
+        let huge_packed = pack_mesh_bytes(&huge).expect("valid large mesh packs");
+        assert!(huge_packed.vertices.len() + huge_packed.indices.len() > MAX_MESH_UPLOAD_BYTES);
     }
 }

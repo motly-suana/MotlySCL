@@ -1124,6 +1124,9 @@ impl MotlyRunner {
             let _ = crate::ui::glass_gl::release_gpu_resources(&sess.gl_state.gl);
             let _ = crate::ui::ambient_gl::release_gpu_resources(&sess.gl_state.gl);
             let _ = crate::ui::lyrics_blur_gl::release_gpu_resources(&sess.gl_state.gl);
+            // Reset context-scoped failure latches so a replacement GL context (e.g. Wayland tray
+            // reopen) can retry blur cleanly after a transient failure on the destroyed context.
+            crate::ui::lyrics_blur_gl::forget_gpu_resources();
             sess.painter.destroy();
             unsafe {
                 sess.gl_state.gl.finish();

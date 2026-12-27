@@ -224,7 +224,7 @@ pub(crate) fn lead_line_end_secs(lines: &[LyricLine], idx: usize) -> f64 {
 /// keeping 1:1 glyphs crisp on 100%, 125%, 150%, and 200% Windows/Linux/macOS displays.
 #[inline]
 pub(crate) fn snap_to_pixel(val: f32, pixels_per_point: f32) -> f32 {
-    let ppp = pixels_per_point.max(1.0);
+    let ppp = pixels_per_point.max(0.25);
     (val * ppp).round() / ppp
 }
 

@@ -272,7 +272,7 @@ pub(super) static STRINGS: Strings = Strings {
     lyrics_style_sub: "Wähle Bewegungsgefühl, Kaskaden-Scroll und Tiefenfokus für synchronisierte Songtexte.",
     lyrics_blur_toggle_title: "Tiefenunschärfe für ferne Zeilen",
     lyrics_blur_toggle_sub: "Zeichnet entfernte Zeilen weich (<= 1,25 MiB VRAM nur bei geöffneten Songtexten; sofort scharf beim Scrollen; 0 B im Tray).",
-    lyrics_blur_disabled_hint: "Tiefenunschärfe ist für diesen Stil oder bei deaktivierten Hintergrundeffekten / Ultra-Lite inaktiv.",
+    lyrics_blur_disabled_hint: "Tiefenunschärfe ist für diesen Stil, bei deaktivierten Hintergrundeffekten oder bei aktiviertem Ultra-Lite inaktiv.",
     lyrics_default_sources_label: "Integrierte Standardquellen",
     lyricsplus_card_title: "LyricsPlus (KPOE) — Optionale Karaoke-Quelle",
     lyricsplus_card_sub: "Opt-in-Community-Mirror mit Silben-Timing, Hintergrundgesang und Duett-Ausrichtung.",

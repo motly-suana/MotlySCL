@@ -543,7 +543,7 @@ fn render_unified_wide_stage(
     // (pixel-snapped on X so bitmap glyphs never shimmer horizontally on 100%/125% displays).
     let right_alpha = (split_t * chrome_alpha).clamp(0.0, 1.0);
     if right_alpha > 0.02 {
-        let ppp = ui.ctx().pixels_per_point().max(1.0);
+        let ppp = ui.ctx().pixels_per_point().max(0.25);
         let slide_in_x = (((1.0 - split_t) * 28.0) * ppp).round() / ppp;
         let right_rect = Rect::from_min_max(
             pos2(left_rect.right() + 32.0 + slide_in_x, content.top()),

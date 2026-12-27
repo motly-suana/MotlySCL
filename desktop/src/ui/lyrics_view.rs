@@ -1256,7 +1256,7 @@ fn render_synced_depth_lyrics(
     // During a song's intro (`focal_idx == None`), pre-center on line 0 (top of track)
     // so switching to a new track ALWAYS snaps cleanly to the start instead of carrying
     // over the previous track's mid-song ScrollArea offset.
-    let ppp = lyr_ui.ctx().pixels_per_point().max(1.0);
+    let ppp = lyr_ui.ctx().pixels_per_point().max(0.25);
     let target_idx = focal_idx.unwrap_or(0);
     let desired_tgt = cache.row_tops.get(target_idx).and_then(|&top| {
         let slot_h = cache.rows.get(target_idx)?.slot_height;
@@ -2397,8 +2397,9 @@ mod tests {
                 .is_none());
         });
 
-        // Pixel-aligned peak float amplitude is always an integer physical-pixel multiple.
-        for ppp in [1.0_f32, 1.25, 1.5, 2.0] {
+        // Pixel-aligned peak float amplitude is always an integer physical-pixel multiple
+        // (including zoomed-out 75% `ppp = 0.75` as well as 100%/125%/150%/200%).
+        for ppp in [0.75_f32, 1.0, 1.25, 1.5, 2.0] {
             let snapped = snap_to_pixel(LEAD_WORD_FLOAT_PX, ppp);
             assert!(
                 ((snapped * ppp) - (snapped * ppp).round()).abs() < 1e-5,

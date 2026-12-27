@@ -191,7 +191,7 @@ impl LyricsStyle {
 
     pub const fn inactive_bg_scale(self) -> f32 {
         match self {
-            Self::Minimal => 0.94,
+            Self::Minimal => 1.00,
             _ => 0.86,
         }
     }
@@ -3227,30 +3227,42 @@ mod tests {
 
         // Every LyricsStyle variant round-trips cleanly through snake_case JSON
         for style in LyricsStyle::ALL {
-            let mut cfg = AppConfig::default();
-            cfg.lyrics_style = style;
-            cfg.lyrics_blur = style.supports_blur();
+            let cfg = AppConfig {
+                lyrics_style: style,
+                lyrics_blur: style.supports_blur(),
+                ..AppConfig::default()
+            };
             let raw = serde_json::to_string(&cfg).expect("serialize config");
             let back: AppConfig = serde_json::from_str(&raw).expect("deserialize config");
             assert_eq!(back.lyrics_style, style);
             assert_eq!(back.lyrics_blur, style.supports_blur());
         }
+        assert!((LyricsStyle::Minimal.inactive_lead_scale() - 1.0).abs() < 1e-6);
+        assert!((LyricsStyle::Minimal.inactive_bg_scale() - 1.0).abs() < 1e-6);
 
         // Ultra-Lite disables backdrop effects & lyrics (automatically gating blur to 0 B VRAM)
-        // WITHOUT clobbering the user's explicit `lyrics_blur` preference or `disabled_feature_count`.
-        let mut cfg = AppConfig::default();
-        cfg.lyrics_blur = false;
-        cfg.apply_ultra_lite();
-        assert!(!cfg.enable_backdrop_effects);
-        assert!(!cfg.enable_lyrics);
-        assert!(!cfg.lyrics_blur);
-        assert_eq!(cfg.disabled_feature_count(), PERF_FEATURE_COUNT);
-        cfg.restore_all_features();
-        assert!(cfg.enable_backdrop_effects);
-        assert!(
-            !cfg.lyrics_blur,
-            "restore_all_features must preserve explicit lyrics_blur = false"
-        );
-        assert_eq!(cfg.disabled_feature_count(), 0);
+        // WITHOUT clobbering the user's explicit `lyrics_blur` preference (true OR false) or
+        // `disabled_feature_count`.
+        for explicit_blur in [true, false] {
+            let mut cfg = AppConfig {
+                lyrics_blur: explicit_blur,
+                ..AppConfig::default()
+            };
+            cfg.apply_ultra_lite();
+            assert!(!cfg.enable_backdrop_effects);
+            assert!(!cfg.enable_lyrics);
+            assert_eq!(
+                cfg.lyrics_blur, explicit_blur,
+                "apply_ultra_lite must preserve explicit lyrics_blur={explicit_blur}"
+            );
+            assert_eq!(cfg.disabled_feature_count(), PERF_FEATURE_COUNT);
+            cfg.restore_all_features();
+            assert!(cfg.enable_backdrop_effects);
+            assert_eq!(
+                cfg.lyrics_blur, explicit_blur,
+                "restore_all_features must preserve explicit lyrics_blur={explicit_blur}"
+            );
+            assert_eq!(cfg.disabled_feature_count(), 0);
+        }
     }
 }
