@@ -142,7 +142,7 @@ assets = [
 
 [package.metadata.generate-rpm]
 name = "motly-scl"
-version = "1.9.0~rc.3"
+version = "1.9.0"
 assets = [
     { source = "target/release/motly-scl", dest = "/usr/bin/motly-scl", mode = "755" },
     { source = "motly-scl.desktop", dest = "/usr/share/applications/motly-scl.desktop", mode = "644" },
