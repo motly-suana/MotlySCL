@@ -191,9 +191,7 @@ fn build_lyricsplus_segment(
             && !raw_txt.starts_with(char::is_whitespace)
             && !raw_txt.starts_with(is_closing_punct)
         {
-            if full_text.len() < 8_192 {
-                full_text.push(' ');
-            }
+            full_text.push(' ');
             if !exceeded_word_cap {
                 if let Some(last) = words.last_mut() {
                     last.text.push(' ');
@@ -203,9 +201,7 @@ fn build_lyricsplus_segment(
             }
         }
         let Some(start_ms) = s.time.filter(|t| t.is_finite() && *t >= 0.0) else {
-            if full_text.len().saturating_add(raw_txt.len()) <= 8_192 {
-                full_text.push_str(raw_txt);
-            }
+            full_text.push_str(raw_txt);
             if !exceeded_word_cap {
                 if let Some(last) = words.last_mut() {
                     last.text.push_str(raw_txt);
@@ -223,9 +219,7 @@ fn build_lyricsplus_segment(
         let d_s = (dur_ms / 1000.0).clamp(0.04, 15.0);
         min_start = min_start.min(t_s);
         max_end = max_end.max(t_s + d_s);
-        if full_text.len().saturating_add(raw_txt.len()) <= 8_192 {
-            full_text.push_str(raw_txt);
-        }
+        full_text.push_str(raw_txt);
         if exceeded_word_cap || words.len() >= MAX_WORDS_PER_LINE {
             exceeded_word_cap = true;
             continue;
@@ -360,12 +354,15 @@ pub fn parse_lyricsplus_json(bytes: &[u8]) -> Result<ParsedLyricsPlus, String> {
                     let mut bg_carried_space = false;
                     if !current_bg.is_empty() {
                         let first_ws = current_bg
-                            .first()
-                            .and_then(|(b, _)| b.text.as_deref())
+                            .iter()
+                            .filter_map(|(b, _)| b.text.as_deref())
+                            .find(|t| !t.is_empty())
                             .is_some_and(|t| t.starts_with(char::is_whitespace));
                         let last_ws = current_bg
-                            .last()
-                            .and_then(|(b, _)| b.text.as_deref())
+                            .iter()
+                            .rev()
+                            .filter_map(|(b, _)| b.text.as_deref())
+                            .find(|t| !t.is_empty())
                             .is_some_and(|t| t.ends_with(char::is_whitespace));
                         bg_carried_space = first_ws || last_ws;
                         bg_runs.push(std::mem::take(&mut current_bg));
@@ -854,6 +851,35 @@ mod tests {
         let cjk = parse_lyricsplus_json(cjk_interrupted).expect("cjk bg interruption");
         assert_eq!(cjk.lines[0].text, "你好");
         assert_eq!(cjk.lines[1].text, "(oh yeah)");
+
+        // Trailing empty token inside bg run must NOT mask trailing boundary whitespace
+        let bg_trailing_empty = br#"{
+            "lyrics": [
+                {
+                    "time": 10000,
+                    "duration": 2500,
+                    "text": "a (x) b",
+                    "syllabus": [
+                        {"time": 10000, "duration": 500, "text": "a"},
+                        {"time": 10200, "duration": 300, "text": "(x) ", "isBackground": true},
+                        {"time": 10500, "duration": 100, "text": "", "isBackground": true},
+                        {"time": 11000, "duration": 500, "text": "b"}
+                    ]
+                }
+            ]
+        }"#;
+        let bte = parse_lyricsplus_json(bg_trailing_empty).expect("bg trailing empty");
+        assert_eq!(bte.lines[0].text, "a b");
+
+        // Segment > 8 KiB inside response limit keeps full_text and words 100% consistent
+        let big_word = "x".repeat(8_200);
+        let big_json = format!(
+            r#"{{"lyrics":[{{"time":1000,"duration":2000,"text":"big","syllabus":[{{"time":1000,"duration":1000,"text":"{big_word} "}},{{"time":2000,"duration":500,"text":"FINAL"}}]}}]}}"#
+        );
+        let big = parse_lyricsplus_json(big_json.as_bytes()).expect("large segment");
+        assert!(big.lines[0].text.ends_with("FINAL"));
+        assert_eq!(big.lines[0].words.len(), 2);
+        assert_eq!(big.lines[0].words[1].text, "FINAL");
 
         // Segment exceeding MAX_WORDS_PER_LINE preserves full text & end_secs via line-timed fallback
         let mut sylls_json =

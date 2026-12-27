@@ -35,16 +35,16 @@ use crate::api::lyrics::{LyricLine, SyncPrecision, TrackLyrics};
 use crate::i18n::{tr, Language};
 use crate::ui::display_text::{display_text, needs_arabic_layout};
 use crate::ui::lyrics_stage::{
-    active_interlude_progress, compute_depth_focus, explicit_line_end_secs, interlude_dots_anchor,
-    is_line_active_at, natural_line_duration_secs, next_lead_time_after, next_lyric_wake_secs,
-    resolve_focal_index, resolve_row_align, resolve_row_spacing, resolve_row_wrap_width,
-    row_text_origin_and_pivot, smoothstep, vertical_edge_dissolve, DepthFocusStyle, LyricAlign,
-    BASE_FONT_SIZE, BG_FONT_SIZE, FOCAL_ANCHOR_RATIO, MAX_DEPTH_SCALE, MAX_OVERLAP_LOOKBACK,
-    ROW_PAD_X,
+    active_interlude_progress, compute_depth_focus, explicit_line_end_secs, finite_line_end_secs,
+    interlude_dots_anchor, is_line_active_at, natural_line_duration_secs, next_lead_time_after,
+    next_lyric_wake_secs, resolve_focal_index, resolve_row_align, resolve_row_spacing,
+    resolve_row_wrap_width, row_text_origin_and_pivot, smoothstep, vertical_edge_dissolve,
+    DepthFocusStyle, LyricAlign, BASE_FONT_SIZE, BG_FONT_SIZE, BG_WORD_FLOAT_PX,
+    FOCAL_ANCHOR_RATIO, LEAD_WORD_FLOAT_PX, MAX_DEPTH_SCALE, MAX_OVERLAP_LOOKBACK, ROW_PAD_X,
 };
 use crate::ui::theme::{
-    anim_bool, bold, ease_out_cubic, lerp_color, regular, semibold, with_alpha, NP_TEXT_MUTED,
-    NP_TEXT_SECONDARY,
+    anim_bool, backdrop_effects_enabled, bold, ease_out_cubic, lerp_color, regular, semibold,
+    with_alpha, NP_TEXT_MUTED, NP_TEXT_SECONDARY,
 };
 use crate::ui::widgets::{chip_toggle, paint_spinner};
 
@@ -511,10 +511,10 @@ fn get_or_build_layout_cache(
     lyr: &TrackLyrics,
     text_max_w: f32,
 ) -> Arc<LyricsLayoutCache> {
-    // Wrap at slightly narrower width so scaling up to MAX_DEPTH_SCALE (1.08x) never clips
-    // the edges of the lyrics column, even in narrow windows.
+    // MAX_DEPTH_SCALE is 1.00 (1:1 crisp atlas rendering), so we reclaim the full column width
+    // without reserving horizontal bloat margin.
     let safe_wrap_w =
-        ((text_max_w / (MAX_DEPTH_SCALE + 0.01)).floor() / WRAP_BUCKET_PX).floor() * WRAP_BUCKET_PX;
+        ((text_max_w / MAX_DEPTH_SCALE).floor() / WRAP_BUCKET_PX).floor() * WRAP_BUCKET_PX;
     let safe_wrap_w = safe_wrap_w.max(24.0);
     let wrap_w_bucket = safe_wrap_w as i32;
     let ppp_bits = ui.ctx().pixels_per_point().to_bits();
@@ -564,13 +564,12 @@ fn get_or_build_layout_cache(
         };
         let mut job = egui::text::LayoutJob::simple(visual, font, Color32::WHITE, row_wrap_w);
         job.halign = match align {
-            LyricAlign::Left => egui::Align::LEFT,
+            LyricAlign::Left | LyricAlign::LeftFull => egui::Align::LEFT,
             LyricAlign::Right => egui::Align::RIGHT,
-            LyricAlign::Center => egui::Align::Center,
         };
         let galley = ui.painter().layout_job(job);
         let text_h = galley.size().y.max(min_h);
-        let spacing = resolve_row_spacing(&lyr.synced, i, text_h);
+        let spacing = resolve_row_spacing(&lyr.synced, i);
         let slot_height = text_h + spacing.pad_top + spacing.pad_bot;
         let (word_char_counts, total_word_chars) = precompute_word_char_counts(line);
 
@@ -695,6 +694,7 @@ fn build_scaled_placed_row_mesh(
     text_origin: Pos2,
     pivot: Pos2,
     scale: f32,
+    y_offset: f32,
     tint_rgb: Color32,
     base_alpha: f32,
     viewport: Rect,
@@ -714,7 +714,8 @@ fn build_scaled_placed_row_mesh(
     let glyph_range = &placed_row.row.visuals.glyph_vertex_range;
     for (vi, v) in src_mesh.vertices.iter().enumerate() {
         let raw_pos = raw_row_origin + v.pos.to_vec2();
-        let scaled_pos = pivot + (raw_pos - pivot) * scale;
+        let mut scaled_pos = pivot + (raw_pos - pivot) * scale;
+        scaled_pos.y += y_offset;
         let dissolve = vertical_edge_dissolve(scaled_pos.y, viewport);
         let a = (base_alpha * dissolve).clamp(0.0, 1.0);
         let col = if glyph_range.contains(&vi) {
@@ -730,7 +731,8 @@ fn build_scaled_placed_row_mesh(
     }
 }
 
-/// Paints a cached `Galley` with smooth scale around `pivot` and per-vertex viewport dissolve.
+/// Paints a cached `Galley` with smooth scale around `pivot`, optional vertical settle offset,
+/// and per-vertex viewport dissolve.
 #[allow(clippy::too_many_arguments)]
 fn paint_scaled_galley(
     painter: &egui::Painter,
@@ -738,6 +740,7 @@ fn paint_scaled_galley(
     text_origin: Pos2,
     pivot: Pos2,
     scale: f32,
+    y_offset: f32,
     tint_rgb: Color32,
     alpha: f32,
     viewport: Rect,
@@ -755,6 +758,7 @@ fn paint_scaled_galley(
             text_origin,
             pivot,
             scale,
+            y_offset,
             tint_rgb,
             alpha,
             viewport,
@@ -768,15 +772,16 @@ fn paint_scaled_galley(
 }
 
 /// Appends a single scaled Karaoke `PlacedRow` into `out` in ONE pass using hardware
-/// per-vertex sub-pixel color interpolation. Only the 1–2 glyph quads straddling the
-/// luminous feather wave are vertically split at exact floating-point X boundaries,
-/// completely eliminating integer-pixel `gl.scissor()` stepping and double-blended edge haloing.
+/// per-vertex sub-pixel color interpolation and per-glyph vertical float (`float_lift_px`).
+/// Evaluating vertical lift at each glyph quad's horizontal center keeps glyphs strictly
+/// upright (zero shear) while lifting each syllable smoothly as the luminous wave passes.
 #[allow(clippy::too_many_arguments)]
 fn build_scaled_karaoke_row_mesh(
     placed_row: &egui::epaint::text::PlacedRow,
     text_origin: Pos2,
     pivot: Pos2,
     scale: f32,
+    float_lift_px: f32,
     bright_rgb: Color32,
     unsung_alpha: f32,
     line_alpha: f32,
@@ -816,8 +821,13 @@ fn build_scaled_karaoke_row_mesh(
             let p_lb = pivot + (raw_row_origin + quad[2].pos.to_vec2() - pivot) * scale;
             let x0 = p_lt.x;
             let x1 = p_rt.x;
-            let y0 = p_lt.y;
-            let y1 = p_lb.y;
+            let quad_lift = if float_lift_px > 0.0 {
+                karaoke_glow_t(0.5 * (x0 + x1), sweep_x, feather_px) * float_lift_px
+            } else {
+                0.0
+            };
+            let y0 = p_lt.y - quad_lift;
+            let y1 = p_lb.y - quad_lift;
             let u0 = quad[0].uv.x * uv_norm.x;
             let u1 = quad[1].uv.x * uv_norm.x;
             let v0 = quad[0].uv.y * uv_norm.y;
@@ -883,7 +893,10 @@ fn build_scaled_karaoke_row_mesh(
         .extend(src_mesh.indices.iter().map(|&idx| idx + idx_offset));
     out.vertices.reserve(src_mesh.vertices.len());
     for v in &src_mesh.vertices {
-        let scaled_pos = pivot + (raw_row_origin + v.pos.to_vec2() - pivot) * scale;
+        let mut scaled_pos = pivot + (raw_row_origin + v.pos.to_vec2() - pivot) * scale;
+        if float_lift_px > 0.0 {
+            scaled_pos.y -= karaoke_glow_t(scaled_pos.x, sweep_x, feather_px) * float_lift_px;
+        }
         out.vertices.push(Vertex {
             pos: scaled_pos,
             uv: pos2(v.uv.x * uv_norm.x, v.uv.y * uv_norm.y),
@@ -905,6 +918,8 @@ fn build_scaled_karaoke_galley_mesh(
     text_origin: Pos2,
     pivot: Pos2,
     scale: f32,
+    float_lift_px: f32,
+    unsung_ratio: f32,
     bright_rgb: Color32,
     line_alpha: f32,
     viewport: Rect,
@@ -914,7 +929,7 @@ fn build_scaled_karaoke_galley_mesh(
         return None;
     }
 
-    let unsung_alpha = (line_alpha * 0.42).max(line_alpha.min(0.38));
+    let unsung_alpha = (line_alpha * unsung_ratio.clamp(0.0, 1.0)).clamp(0.0, line_alpha);
     let total_w: f32 = galley
         .rows
         .iter()
@@ -957,6 +972,7 @@ fn build_scaled_karaoke_galley_mesh(
             text_origin,
             pivot,
             scale,
+            float_lift_px,
             bright_rgb,
             unsung_alpha,
             line_alpha,
@@ -986,6 +1002,8 @@ fn paint_scaled_karaoke_galley(
     text_origin: Pos2,
     pivot: Pos2,
     scale: f32,
+    float_lift_px: f32,
+    unsung_ratio: f32,
     bright_rgb: Color32,
     line_alpha: f32,
     viewport: Rect,
@@ -1001,6 +1019,8 @@ fn paint_scaled_karaoke_galley(
         text_origin,
         pivot,
         scale,
+        float_lift_px,
+        unsung_ratio,
         bright_rgb,
         line_alpha,
         viewport,
@@ -1188,10 +1208,10 @@ fn render_synced_depth_lyrics(
     } else if auto_scroll_allowed {
         if let Some(tgt) = desired_tgt {
             let diff = tgt - prev_off;
-            if diff.abs() > 0.25 {
+            if diff.abs() > 0.20 {
                 let dt = scroll_step_dt(props.time, meta.last_anim_time);
-                // Smooth Apple Music exponential ease (8.5 rad/s -> silky 60 FPS glide)
-                let k = 1.0 - (-dt * 8.5).exp();
+                // Crisp, silky Apple Music exponential glide (10.0 rad/s -> responsive on fast duets)
+                let k = 1.0 - (-dt * 10.0).exp();
                 let next_off = (prev_off + diff * k).max(0.0);
                 sa = sa.vertical_scroll_offset(next_off);
                 scroll_animating = true;
@@ -1237,11 +1257,13 @@ fn render_synced_depth_lyrics(
             style: DepthFocusStyle,
             act_t: f32,
             is_active: bool,
+            is_past: bool,
             is_rtl: bool,
             hover_t: f32,
         }
 
         let mut visible_draws = Vec::with_capacity(last_vis.saturating_sub(first_vis));
+        let word_float_enabled = backdrop_effects_enabled();
 
         for i in first_vis..last_vis {
             let cached_row = &cache.rows[i];
@@ -1258,6 +1280,12 @@ fn render_synced_depth_lyrics(
             }
 
             let is_active = is_line_active_at(&lyr.synced, i, focal_idx, effective_pos);
+            let is_past = !is_active
+                && if line.is_background {
+                    effective_pos > finite_line_end_secs(line)
+                } else {
+                    focal_idx.is_some_and(|f| i < f)
+                };
             // Slot-indexed ID (independent of track_id) caps AnimationManager entries to O(lines)
             // instead of growing unboundedly across tracks over long sessions.
             let row_id = Id::new(("motly_lyr_row_slot", i));
@@ -1266,12 +1294,15 @@ fn render_synced_depth_lyrics(
                 .on_hover_cursor(CursorIcon::PointingHand);
             let hovered = row_resp.hovered();
 
-            let act_raw = anim_bool(ui.ctx(), row_id.with("act"), is_active, 0.42);
-            let hover_raw = anim_bool(ui.ctx(), row_id.with("hov"), hovered, 0.16);
+            // Crisp, decisive C1-continuous activation (200ms in / 260ms out) — no sluggish tail
+            // or abrupt end-of-curve drop when transitioning between alternating duet lines.
+            let act_dur = if is_active { 0.20 } else { 0.26 };
+            let act_raw = anim_bool(ui.ctx(), row_id.with("act"), is_active, act_dur);
+            let hover_raw = anim_bool(ui.ctx(), row_id.with("hov"), hovered, 0.14);
             if (act_raw > 0.005 && act_raw < 0.995) || (hover_raw > 0.005 && hover_raw < 0.995) {
                 row_animating = true;
             }
-            let act_t = ease_out_cubic(act_raw);
+            let act_t = smoothstep(0.0, 1.0, act_raw);
             let hover_t = ease_out_cubic(hover_raw);
 
             if row_resp.clicked() {
@@ -1322,8 +1353,14 @@ fn render_synced_depth_lyrics(
                 cached_row.text_height,
                 cached_row.align,
             );
-            let style =
-                compute_depth_focus(pivot.y, viewport, act_t, hover_t, cached_row.is_background);
+            let style = compute_depth_focus(
+                pivot.y,
+                viewport,
+                act_t,
+                hover_t,
+                cached_row.is_background,
+                is_past,
+            );
             let galley = Arc::clone(&cached_row.galley);
 
             visible_draws.push(VisibleDraw {
@@ -1337,6 +1374,7 @@ fn render_synced_depth_lyrics(
                 style,
                 act_t,
                 is_active,
+                is_past,
                 is_rtl: cached_row.is_rtl,
                 hover_t,
             });
@@ -1399,11 +1437,30 @@ fn render_synced_depth_lyrics(
                 }
             }
 
-            if item.is_active && karaoke_on && !item.is_rtl {
+            let float_amp = if !word_float_enabled || !karaoke_on || item.is_rtl {
+                0.0
+            } else if item.cached_row.is_background {
+                BG_WORD_FLOAT_PX
+            } else {
+                LEAD_WORD_FLOAT_PX
+            };
+
+            let render_karaoke_pass = karaoke_on
+                && !item.is_rtl
+                && (item.is_active || (item.is_past && item.act_t > 0.005));
+            if render_karaoke_pass {
                 let next_time = if item.line.is_background {
                     None
                 } else {
                     next_lead_time_after(&lyr.synced, item.idx)
+                };
+                // Keep decaying past lines on the karaoke pass while blending `unsung_ratio`
+                // smoothly from 0.42 -> 1.0 as `act_t -> 0`, eliminating mid-sweep alpha
+                // flashes and upward snaps on trailing unsung glyphs when lines hand off.
+                let unsung_ratio = if item.is_active {
+                    0.42
+                } else {
+                    0.42 + (1.0 - 0.42) * (1.0 - item.act_t)
                 };
                 paint_scaled_karaoke_galley(
                     painter,
@@ -1416,6 +1473,8 @@ fn render_synced_depth_lyrics(
                     item.text_origin,
                     item.pivot,
                     item.style.scale,
+                    float_amp * item.act_t,
+                    unsung_ratio,
                     bright_rgb,
                     item.style.alpha,
                     viewport,
@@ -1429,6 +1488,7 @@ fn render_synced_depth_lyrics(
                     item.text_origin,
                     item.pivot,
                     item.style.scale,
+                    0.0,
                     tint,
                     item.style.alpha,
                     viewport,
@@ -1613,7 +1673,7 @@ fn render_plain_lyrics(
         let painter = ui.painter();
         for (row_rect, text_h, galley) in &visible {
             let pivot = pos2(row_rect.left() + ROW_PAD_X, row_rect.center().y);
-            let style = compute_depth_focus(row_rect.center().y, rect, 0.35, 0.0, false);
+            let style = compute_depth_focus(row_rect.center().y, rect, 0.35, 0.0, false, false);
             let text_origin = pos2(
                 row_rect.left() + ROW_PAD_X,
                 row_rect.top() + (row_rect.height() - *text_h) * 0.5,
@@ -1623,9 +1683,10 @@ fn render_plain_lyrics(
                 galley,
                 text_origin,
                 pivot,
-                (style.scale * 0.96).clamp(0.82, 1.04),
+                1.0,
+                0.0,
                 Color32::WHITE,
-                (style.alpha * 1.15).clamp(0.18, 0.90),
+                (0.28 + 0.58 * style.proximity).clamp(0.22, 0.88),
                 rect,
                 uv_norm,
             );
@@ -1654,7 +1715,7 @@ fn render_plain_lyrics(
 mod tests {
     use super::*;
     use crate::api::lyrics::LyricWord;
-    use crate::ui::lyrics_stage::{finite_line_end_secs, MIN_DEPTH_SCALE};
+    use crate::ui::lyrics_stage::MIN_DEPTH_SCALE;
 
     #[test]
     fn smooth_clock_never_steps_backwards_on_audio_jitter_but_snaps_on_seek() {
@@ -1702,17 +1763,18 @@ mod tests {
         let viewport = Rect::from_min_max(pos2(0.0, 100.0), pos2(500.0, 700.0));
         let focal_y = viewport.top() + viewport.height() * FOCAL_ANCHOR_RATIO;
 
-        let center_active = compute_depth_focus(focal_y, viewport, 1.0, 0.0, false);
-        let near_inactive = compute_depth_focus(focal_y + 90.0, viewport, 0.0, 0.0, false);
-        let far_inactive = compute_depth_focus(focal_y + 290.0, viewport, 0.0, 0.0, false);
+        let center_active = compute_depth_focus(focal_y, viewport, 1.0, 0.0, false, false);
+        let near_upcoming = compute_depth_focus(focal_y + 90.0, viewport, 0.0, 0.0, false, false);
+        let far_upcoming = compute_depth_focus(focal_y + 290.0, viewport, 0.0, 0.0, false, false);
+        let near_past = compute_depth_focus(focal_y - 90.0, viewport, 0.0, 0.0, false, true);
 
-        assert!((center_active.scale - MAX_DEPTH_SCALE).abs() < 0.01);
-        assert!(center_active.scale > near_inactive.scale);
-        assert!(near_inactive.scale > far_inactive.scale);
-        assert!(far_inactive.scale >= MIN_DEPTH_SCALE - 0.001);
+        assert!((center_active.scale - MAX_DEPTH_SCALE).abs() < 1e-4);
+        assert!((near_upcoming.scale - MIN_DEPTH_SCALE).abs() < 1e-4);
+        assert!((far_upcoming.scale - MIN_DEPTH_SCALE).abs() < 1e-4);
 
-        assert!(center_active.alpha > near_inactive.alpha);
-        assert!(near_inactive.alpha > far_inactive.alpha);
+        assert!(center_active.alpha > near_upcoming.alpha);
+        assert!(near_upcoming.alpha > far_upcoming.alpha);
+        assert!(near_past.alpha < near_upcoming.alpha);
 
         // Edge dissolve reaches 0.0 at viewport edges and 1.0 in the focal interior
         assert!(vertical_edge_dissolve(viewport.top(), viewport) < 0.001);
@@ -2034,7 +2096,7 @@ mod tests {
     }
 
     #[test]
-    fn gpu_mesh_geometry_aligns_right_and_center_wrapped_galleys_with_clean_karaoke_sweep() {
+    fn gpu_mesh_geometry_aligns_right_and_left_full_wrapped_galleys_with_clean_karaoke_sweep() {
         let ctx = egui::Context::default();
         // Load OS system fonts (MotlySCL disables egui `default_fonts` for low RAM) and
         // run one pass so the font atlas is initialized in headless CI tests.
@@ -2046,15 +2108,14 @@ mod tests {
         let right_edge = row_rect.right() - ROW_PAD_X;
         let left_edge = row_rect.left() + ROW_PAD_X;
         let text_max_w = row_rect.width() - ROW_PAD_X * 2.0;
-        let safe_wrap_w = ((text_max_w / (MAX_DEPTH_SCALE + 0.01)).floor() / WRAP_BUCKET_PX)
-            .floor()
-            * WRAP_BUCKET_PX;
+        let safe_wrap_w =
+            ((text_max_w / MAX_DEPTH_SCALE).floor() / WRAP_BUCKET_PX).floor() * WRAP_BUCKET_PX;
         let wrap_right = resolve_row_wrap_width(safe_wrap_w, LyricAlign::Right, true);
-        let wrap_center = resolve_row_wrap_width(safe_wrap_w, LyricAlign::Center, true);
+        let wrap_full = resolve_row_wrap_width(safe_wrap_w, LyricAlign::LeftFull, true);
         let sample_text =
             "When the midnight neon lights reflect across the quiet avenue tonight".to_owned();
 
-        let (galley_right, galley_center) = ctx.fonts_mut(|f| {
+        let (galley_right, galley_full) = ctx.fonts_mut(|f| {
             let mut job_r = egui::text::LayoutJob::simple(
                 sample_text.clone(),
                 bold(BASE_FONT_SIZE),
@@ -2064,16 +2125,16 @@ mod tests {
             job_r.halign = egui::Align::RIGHT;
             let gr = f.layout_job(job_r);
 
-            let mut job_c = egui::text::LayoutJob::simple(
+            let mut job_f = egui::text::LayoutJob::simple(
                 sample_text.clone(),
                 bold(BASE_FONT_SIZE),
                 Color32::WHITE,
-                wrap_center,
+                wrap_full,
             );
-            job_c.halign = egui::Align::Center;
-            let gc = f.layout_job(job_c);
+            job_f.halign = egui::Align::LEFT;
+            let gf = f.layout_job(job_f);
 
-            (gr, gc)
+            (gr, gf)
         });
         let font_sz = ctx.fonts(|f| f.font_image_size());
         let uv_norm = vec2(
@@ -2086,11 +2147,11 @@ mod tests {
             "test text must wrap into >= 2 rows for Align::RIGHT verification"
         );
         assert!(
-            galley_center.rows.len() >= 2,
-            "test text must wrap into >= 2 rows for Align::Center verification"
+            galley_full.rows.len() >= 2,
+            "test text must wrap into >= 2 rows for LeftFull verification"
         );
 
-        // 1. Align::RIGHT multi-line mesh at MAX_DEPTH_SCALE stays within bounds and flushes right
+        // 1. Align::RIGHT multi-line mesh at 1.00x stays within bounds and flushes right
         let (origin_r, pivot_r) =
             row_text_origin_and_pivot(row_rect, 10.0, galley_right.size().y, LyricAlign::Right);
         for (row_idx, placed) in galley_right.rows.iter().enumerate() {
@@ -2100,6 +2161,7 @@ mod tests {
                 origin_r,
                 pivot_r,
                 MAX_DEPTH_SCALE,
+                0.0,
                 Color32::WHITE,
                 1.0,
                 viewport,
@@ -2131,16 +2193,17 @@ mod tests {
             );
         }
 
-        // 2. Align::Center multi-line mesh stays symmetrically within bounds
-        let (origin_c, pivot_c) =
-            row_text_origin_and_pivot(row_rect, 10.0, galley_center.size().y, LyricAlign::Center);
-        for (row_idx, placed) in galley_center.rows.iter().enumerate() {
+        // 2. LeftFull (`v1000` unison) multi-line mesh flushes left across full column width
+        let (origin_f, pivot_f) =
+            row_text_origin_and_pivot(row_rect, 10.0, galley_full.size().y, LyricAlign::LeftFull);
+        for (row_idx, placed) in galley_full.rows.iter().enumerate() {
             let mut row_mesh = Mesh::with_texture(TextureId::default());
             build_scaled_placed_row_mesh(
                 placed,
-                origin_c,
-                pivot_c,
+                origin_f,
+                pivot_f,
                 MAX_DEPTH_SCALE,
+                0.0,
                 Color32::WHITE,
                 1.0,
                 viewport,
@@ -2160,18 +2223,17 @@ mod tests {
                 .fold(f32::NEG_INFINITY, f32::max);
             assert!(
                 min_x >= left_edge - 1.5 && max_x <= right_edge + 1.5,
-                "Align::Center row {row_idx} out of bounds: [{min_x}, {max_x}] vs [{left_edge}, {right_edge}]"
+                "LeftFull row {row_idx} out of bounds: [{min_x}, {max_x}] vs [{left_edge}, {right_edge}]"
             );
-            let mid_x = 0.5 * (min_x + max_x);
             assert!(
-                (mid_x - row_rect.center().x).abs() <= 6.0,
-                "Align::Center row {row_idx} must be centered: mid_x={mid_x}, center={}",
-                row_rect.center().x
+                (min_x - left_edge).abs() <= 6.0,
+                "LeftFull row {row_idx} must flush near left edge: min_x={min_x}, left_edge={left_edge}"
             );
         }
 
         // 3. Full multi-line `build_scaled_karaoke_galley_mesh` sweeps monotonically on BOTH
-        // Align::RIGHT and Align::Center wrapped galleys without clipping or inversion.
+        // Align::RIGHT and LeftFull wrapped galleys, applies non-skewing vertical word float
+        // when enabled, and disables float cleanly when `float_lift_px == 0.0` (reduced motion).
         let karaoke_line = LyricLine {
             time_secs: 10.0,
             end_secs: Some(14.0),
@@ -2184,10 +2246,14 @@ mod tests {
             let sum: f32 = m.vertices.iter().map(|v| f32::from(v.color.a())).sum();
             sum / m.vertices.len().max(1) as f32
         };
+        let avg_y = |m: &Mesh| -> f32 {
+            let sum: f32 = m.vertices.iter().map(|v| v.pos.y).sum();
+            sum / m.vertices.len().max(1) as f32
+        };
 
         for (label, galley, origin, pivot) in [
             ("Align::RIGHT", &galley_right, origin_r, pivot_r),
-            ("Align::Center", &galley_center, origin_c, pivot_c),
+            ("LeftFull", &galley_full, origin_f, pivot_f),
         ] {
             let m_start = build_scaled_karaoke_galley_mesh(
                 galley,
@@ -2199,6 +2265,8 @@ mod tests {
                 origin,
                 pivot,
                 MAX_DEPTH_SCALE,
+                LEAD_WORD_FLOAT_PX,
+                0.42,
                 Color32::WHITE,
                 1.0,
                 viewport,
@@ -2215,6 +2283,8 @@ mod tests {
                 origin,
                 pivot,
                 MAX_DEPTH_SCALE,
+                LEAD_WORD_FLOAT_PX,
+                0.42,
                 Color32::WHITE,
                 1.0,
                 viewport,
@@ -2231,12 +2301,32 @@ mod tests {
                 origin,
                 pivot,
                 MAX_DEPTH_SCALE,
+                LEAD_WORD_FLOAT_PX,
+                0.42,
                 Color32::WHITE,
                 1.0,
                 viewport,
                 uv_norm,
             )
             .expect("end karaoke mesh");
+            let m_end_reduced = build_scaled_karaoke_galley_mesh(
+                galley,
+                &karaoke_line,
+                &[],
+                0,
+                None,
+                14.5,
+                origin,
+                pivot,
+                MAX_DEPTH_SCALE,
+                0.0,
+                0.42,
+                Color32::WHITE,
+                1.0,
+                viewport,
+                uv_norm,
+            )
+            .expect("end reduced-motion karaoke mesh");
 
             for v in &m_mid.vertices {
                 assert!(
@@ -2245,12 +2335,25 @@ mod tests {
                     v.pos.x
                 );
             }
+            // Every quad slice in `m_mid` keeps top edge strictly horizontal (zero glyph skew)
+            for quad in m_mid.vertices.as_chunks::<4>().0 {
+                assert!(
+                    (quad[0].pos.y - quad[1].pos.y).abs() < 1e-4,
+                    "{label} karaoke word float must not skew glyph quads"
+                );
+            }
             let a0 = avg_alpha(&m_start);
             let a1 = avg_alpha(&m_mid);
             let a2 = avg_alpha(&m_end);
             assert!(
                 a0 < a1 && a1 < a2 && a2 > a0 + 100.0,
                 "{label} multi-line karaoke must brighten monotonically: start={a0}, mid={a1}, end={a2}"
+            );
+            // Sung line floats upward by ~LEAD_WORD_FLOAT_PX relative to reduced-motion mesh
+            let dy_float = avg_y(&m_end_reduced) - avg_y(&m_end);
+            assert!(
+                (dy_float - LEAD_WORD_FLOAT_PX).abs() < 0.25,
+                "{label} expected ~{LEAD_WORD_FLOAT_PX}px upward float, got {dy_float}"
             );
         }
     }
