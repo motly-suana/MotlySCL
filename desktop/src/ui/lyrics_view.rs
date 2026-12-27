@@ -38,11 +38,11 @@ use crate::config::LyricsStyle;
 use crate::i18n::{tr, Language};
 use crate::ui::display_text::{display_text, needs_arabic_layout};
 use crate::ui::lyrics_stage::{
-    active_interlude_progress, compute_lead_ranks, compute_queue_depth_targets,
-    explicit_line_end_secs, interlude_dots_anchor, is_line_active_at, is_line_past_at,
-    karaoke_unsung_ratio, natural_line_duration_secs, next_lead_time_after, next_lyric_wake_secs,
-    resolve_focal_index, resolve_row_align, resolve_row_spacing, resolve_row_wrap_width,
-    row_text_origin_and_pivot, smoothstep, snap_to_pixel, step_row_scroll_lag,
+    active_interlude_progress, advance_visible_row_lag, compute_lead_ranks,
+    compute_queue_depth_targets, explicit_line_end_secs, interlude_dots_anchor, is_line_active_at,
+    is_line_past_at, karaoke_unsung_ratio, natural_line_duration_secs, next_lead_time_after,
+    next_lyric_wake_secs, resolve_focal_index, resolve_row_align, resolve_row_spacing,
+    resolve_row_wrap_width, row_text_origin_and_pivot, smoothstep, snap_to_pixel,
     vertical_edge_dissolve, vertical_focal_proximity, LyricAlign, BASE_FONT_SIZE, BG_FONT_SIZE,
     BG_WORD_FLOAT_PX, FOCAL_ANCHOR_RATIO, LEAD_WORD_FLOAT_PX, LYRICS_SCROLL_RATE, MAX_DEPTH_SCALE,
     MAX_OVERLAP_LOOKBACK, ROW_PAD_X,
@@ -438,18 +438,24 @@ fn advance_smooth_clock(
     let stale_song = (now - anchor_time).max(0.0) * rate;
     let target = anchor_pos + stale_song.min(0.20);
 
-    let predicted = p.visual_pos + frame_dt * rate;
+    let advance = frame_dt * rate;
+    let predicted = p.visual_pos + advance;
     let err = target - predicted;
-    // Two-tier phase lock: gentle deadband absorbs 10-25ms WASAPI/CPAL buffer quanta with
-    // zero velocity wobble, while genuine drift (>= 25ms) converges back onto audio within
-    // ~0.4-0.5s instead of lagging behind the vocal for nearly 2 seconds.
-    let (pull_rate, slew_limit) = if err.abs() < 0.025 {
-        (1.5, 0.15)
+    // Two-tier phase lock:
+    // - Small audio-buffer jitter (`|err| < 25ms`) stays inside a silky deadband (`1.5 rad/s`,
+    //   15% slew) so 10-25ms WASAPI/CPAL quanta never wobble karaoke sweep velocity.
+    // - Genuine drift (`>= 25ms`) uses a speed-independent wall-clock correction ceiling so
+    //   250ms forward drift converges within ~0.55s across 0.5x/1.0x/2.0x, while negative
+    //   correction (post-buffering lead) brakes smoothly up to 85% of frame advance (strictly
+    //   monotonic, zero backward jump).
+    let (pull_rate, max_corr) = if err.abs() < 0.025 {
+        (1.5, advance * 0.15)
+    } else if err < 0.0 {
+        (6.5, (frame_dt * 0.50).min(advance * 0.85))
     } else {
-        (6.5, 0.50)
+        (6.5, frame_dt * 0.50)
     };
     let raw_corr = err * (1.0 - (-frame_dt * pull_rate).exp());
-    let max_corr = frame_dt * rate * slew_limit;
     let mut corrected = predicted + raw_corr.clamp(-max_corr, max_corr);
     if stale_song >= 0.20 {
         corrected = corrected.min(target.max(p.visual_pos));
@@ -1509,6 +1515,7 @@ fn render_synced_depth_lyrics(
 
         let mut visible_draws = Vec::with_capacity(last_vis.saturating_sub(first_vis));
         let word_float_enabled = effects_on && style_uses_float;
+        let mut prev_visible_lag = 0.0_f32;
 
         for i in first_vis..last_vis {
             let cached_row = &cache.rows[i];
@@ -1527,14 +1534,43 @@ fn render_synced_depth_lyrics(
                 continue;
             }
 
+            let row_rank = cache.lead_ranks.get(i).copied().unwrap_or(i);
+            let rel_lead_rows =
+                focal_rank.map_or(row_rank.saturating_add(1), |fr| row_rank.saturating_sub(fr));
+            // Advance monotonic waterfall lag BEFORE interaction so hit testing aligns 1:1 with
+            // displayed text while preserving strict disjoint ordering (`lag[i] >= lag[i-1]`).
+            let cascade_y = if let Some(slot) = motion.rows.get_mut(i) {
+                let (next_lag, lag_moving) = advance_visible_row_lag(
+                    slot.row_lag,
+                    prev_visible_lag,
+                    prev_off,
+                    planned_scroll_off,
+                    scroll_target_off,
+                    rel_lead_rows,
+                    frame_dt,
+                    cascade_enabled,
+                    auto_scroll_allowed,
+                    meta.needs_reset,
+                    slot.scale <= 0.0,
+                );
+                slot.row_lag = next_lag;
+                if lag_moving {
+                    row_animating = true;
+                }
+                next_lag
+            } else {
+                0.0
+            };
+            prev_visible_lag = cascade_y;
+
+            let row_rect = base_row_rect.translate(vec2(0.0, cascade_y));
             let is_active = is_line_active_at(&lyr.synced, i, focal_idx, effective_pos);
             let is_past = is_line_past_at(line, i, focal_idx, effective_pos, is_active);
             // Slot-indexed ID (independent of track_id) caps AnimationManager entries to O(lines)
-            // instead of growing unboundedly across tracks over long sessions. Interact on the
-            // canonical un-cascaded `base_row_rect` so pointer hitboxes never overlap or flicker.
+            // instead of growing unboundedly across tracks over long sessions.
             let row_id = Id::new(("motly_lyr_row_slot", i));
             let row_resp = ui
-                .interact(base_row_rect, row_id, Sense::click())
+                .interact(row_rect, row_id, Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand);
             let hovered = row_resp.hovered();
 
@@ -1589,9 +1625,6 @@ fn render_synced_depth_lyrics(
                 }
             });
 
-            let row_rank = cache.lead_ranks.get(i).copied().unwrap_or(i);
-            let rel_lead_rows =
-                focal_rank.map_or(row_rank.saturating_add(1), |fr| row_rank.saturating_sub(fr));
             let target = compute_queue_depth_targets(
                 row_rank,
                 focal_rank,
@@ -1604,31 +1637,14 @@ fn render_synced_depth_lyrics(
                 inactive_lead_scale,
                 inactive_bg_scale,
             );
-            let (scale, alpha, act_t, cascade_y) = if let Some(slot) = motion.rows.get_mut(i) {
-                let first_entry_snap = meta.needs_reset || slot.scale <= 0.0;
-                let (next_lag, lag_moving) = step_row_scroll_lag(
-                    slot.row_lag,
-                    prev_off,
-                    planned_scroll_off,
-                    scroll_target_off,
-                    rel_lead_rows,
-                    frame_dt,
-                    cascade_enabled,
-                    auto_scroll_allowed,
-                    first_entry_snap,
-                );
-                slot.row_lag = next_lag;
-                if lag_moving {
-                    row_animating = true;
-                }
+            let (scale, alpha, act_t) = if let Some(slot) = motion.rows.get_mut(i) {
                 if step_row_motion(slot, target, frame_dt, is_active, hovered, meta.needs_reset) {
                     row_animating = true;
                 }
-                (slot.scale, slot.alpha, slot.act, slot.row_lag)
+                (slot.scale, slot.alpha, slot.act)
             } else {
-                (target.0, target.1, if is_active { 1.0 } else { 0.0 }, 0.0)
+                (target.0, target.1, if is_active { 1.0 } else { 0.0 })
             };
-            let row_rect = base_row_rect.translate(vec2(0.0, cascade_y));
             let (mut text_origin, pivot) = row_text_origin_and_pivot(
                 row_rect,
                 cached_row.pad_top,
@@ -2060,19 +2076,58 @@ mod tests {
             stalled = next;
         }
 
-        // Genuine 250ms drift converges tightly back onto live audio within ~0.55s
-        let mut drifted = advance_smooth_clock(None, track_id, 10.0, 200.0, true, 1.0);
-        for step in 1..=36 {
-            let now = 200.0 + f64::from(step) * 0.016;
-            let live_audio = 10.25 + f64::from(step) * 0.016;
-            drifted = advance_smooth_clock(Some(drifted), track_id, live_audio, now, true, 1.0);
+        // Genuine 250ms forward drift AND post-stall buffering recovery converge tightly across
+        // 0.5x, 1.0x, and 2.0x playback speeds without ever stepping backwards.
+        for speed in [0.5_f32, 1.0, 2.0] {
+            let rate = f64::from(speed);
+            let mut drifted = advance_smooth_clock(None, track_id, 10.0, 200.0, true, speed);
+            for step in 1..=36 {
+                let now = 200.0 + f64::from(step) * 0.016;
+                let live_audio = 10.25 + f64::from(step) * 0.016 * rate;
+                let next =
+                    advance_smooth_clock(Some(drifted), track_id, live_audio, now, true, speed);
+                assert!(
+                    next.visual_pos >= drifted.visual_pos,
+                    "forward drift correction stepped backwards at speed={speed}"
+                );
+                drifted = next;
+            }
+            let final_audio = 10.25 + 36.0 * 0.016 * rate;
+            assert!(
+                (final_audio - drifted.visual_pos).abs() < 0.025,
+                "250ms drift must converge within ~0.58s at speed={speed}, residual={}",
+                final_audio - drifted.visual_pos
+            );
+
+            // Held playing snapshot for ~1.0s followed by normally advancing audio at `speed`
+            let mut stalled_s = advance_smooth_clock(None, track_id, 10.0, 300.0, true, speed);
+            for step in 1..=64 {
+                let now = 300.0 + f64::from(step) * 0.016;
+                let next = advance_smooth_clock(Some(stalled_s), track_id, 10.0, now, true, speed);
+                assert!(next.visual_pos >= stalled_s.visual_pos);
+                assert!(next.visual_pos - 10.0 <= 0.205);
+                stalled_s = next;
+            }
+            let t_resume = 300.0 + 64.0 * 0.016;
+            let mut resumed = stalled_s;
+            for step in 1..=35 {
+                let now = t_resume + f64::from(step) * 0.016;
+                let live_audio = 10.0 + f64::from(step) * 0.016 * rate;
+                let next =
+                    advance_smooth_clock(Some(resumed), track_id, live_audio, now, true, speed);
+                assert!(
+                    next.visual_pos >= resumed.visual_pos,
+                    "post-stall recovery stepped backwards at speed={speed}"
+                );
+                resumed = next;
+            }
+            let resumed_audio = 10.0 + 35.0 * 0.016 * rate;
+            assert!(
+                (resumed.visual_pos - resumed_audio).abs() < 0.030,
+                "post-stall lead must reconcile within ~0.56s at speed={speed}, lead={}",
+                resumed.visual_pos - resumed_audio
+            );
         }
-        let final_audio = 10.25 + 36.0 * 0.016;
-        assert!(
-            (final_audio - drifted.visual_pos).abs() < 0.025,
-            "250ms drift must converge within ~0.58s, residual={}",
-            final_audio - drifted.visual_pos
-        );
 
         // Late watcher tick arrives reporting slightly behind extrapolated visual_pos (10.17s)
         let after_jitter = advance_smooth_clock(Some(clock), track_id, 10.17, 100.256, true, 1.0);

@@ -31,8 +31,8 @@ pub(crate) const MAX_OVERLAP_LOOKBACK: usize = 4;
 /// brightness arrive together in one choreography (`t_80 ≈ 146 ms`, aligned with `LEAD_IN_SECS`).
 pub(crate) const LYRICS_SCROLL_RATE: f32 = 11.0;
 /// Maximum elastic vertical trail (logical px) a lower row may lag behind the master
-/// `ScrollArea` during forward auto-scroll. Strictly smaller than the minimum possible
-/// row pitch (`~30 px`), guaranteeing zero row overlap even on large forward seeks.
+/// `ScrollArea` during forward auto-scroll. Bounds visual waterfall depth; adjacent row
+/// non-overlap is preserved independently by monotonic per-row lag ordering (`lag[i] <= lag[i+1]`).
 pub(crate) const MAX_CASCADE_LAG_PX: f32 = 24.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -486,7 +486,9 @@ pub(crate) fn compute_lead_ranks(lines: &[LyricLine]) -> Vec<usize> {
         return (0..lines.len()).collect();
     }
     let mut ranks = Vec::with_capacity(lines.len());
-    let mut next_lead_rank = 0usize;
+    // When a track opens with leading background vocal(s), reserve rank 0 for them so
+    // the first lead vocal starts at rank 1 (`dist = 1` upcoming) instead of colliding at 0.
+    let mut next_lead_rank = usize::from(lines.first().is_some_and(|l| l.is_background));
     for line in lines {
         if line.is_background {
             ranks.push(next_lead_rank.saturating_sub(1));
@@ -513,7 +515,7 @@ pub(crate) fn compute_lead_ranks(lines: &[LyricLine]) -> Vec<usize> {
 ///
 /// Returns `(next_row_lag, still_moving)`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn step_row_scroll_lag(
+fn step_row_scroll_lag(
     prev_row_lag: f32,
     prev_scroll_off: f32,
     scroll_off: f32,
@@ -561,6 +563,62 @@ pub(crate) fn step_row_scroll_lag(
     let still_moving = lag > 0.12 || (target_off - next_row_off).abs() > 0.20;
     if still_moving {
         (lag, true)
+    } else {
+        (0.0, false)
+    }
+}
+
+/// Advances one visible lyric row's monotonic waterfall lag while guaranteeing strict
+/// non-overlapping vertical order (`lag[i] >= lag[i-1]`) against the visible row directly
+/// above it (`prev_visible_lag`).
+///
+/// - On track reset (`needs_reset`): resets cleanly to `(0.0, false)`.
+/// - On first entry into the cull window (`first_entry`): seeds from `prev_visible_lag`
+///   instead of zeroing to `0.0`, keeping freshly entering tightly tucked backing rows
+///   (`gap = 1 px`) cleanly separated from their visible parent lead above.
+/// - On steady frames: runs `step_row_scroll_lag` and clamps `lag >= prev_visible_lag`
+///   so displayed row rectangles remain strictly disjoint for accurate click-to-seek.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn advance_visible_row_lag(
+    prev_row_lag: f32,
+    prev_visible_lag: f32,
+    prev_scroll_off: f32,
+    scroll_off: f32,
+    target_off: f32,
+    rel_lead_rows_below_focal: usize,
+    dt: f32,
+    cascade_active: bool,
+    auto_scroll_allowed: bool,
+    needs_reset: bool,
+    first_entry: bool,
+) -> (f32, bool) {
+    if needs_reset {
+        return (0.0, false);
+    }
+    if first_entry {
+        let seed = prev_visible_lag.clamp(0.0, MAX_CASCADE_LAG_PX);
+        return if seed > 0.12 {
+            (seed, true)
+        } else {
+            (0.0, false)
+        };
+    }
+    let (next_lag, lag_moving) = step_row_scroll_lag(
+        prev_row_lag,
+        prev_scroll_off,
+        scroll_off,
+        target_off,
+        rel_lead_rows_below_focal,
+        dt,
+        cascade_active,
+        auto_scroll_allowed,
+        false,
+    );
+    let guarded = next_lag
+        .max(prev_visible_lag)
+        .clamp(0.0, MAX_CASCADE_LAG_PX);
+    if guarded > 0.12 || lag_moving {
+        (guarded, true)
     } else {
         (0.0, false)
     }
@@ -1283,6 +1341,29 @@ mod tests {
         );
         assert!((s_next - 0.91).abs() < 1e-4 && (a_next - 0.52).abs() < 1e-4);
 
+        // Leading background vocal gets rank 0 while the first lead starts at rank 1 (`dist = 1`)
+        let intro_bg_lines = vec![
+            make_line(1.0, Some(3.0), "(intro ooh)", true, Some(1)),
+            make_line(4.0, Some(7.0), "First Lead", false, Some(1)),
+            make_line(5.0, Some(6.5), "(tucked bg)", true, Some(1)),
+            make_line(8.0, Some(11.0), "Second Lead", false, Some(2)),
+        ];
+        let intro_ranks = compute_lead_ranks(&intro_bg_lines);
+        assert_eq!(intro_ranks, vec![0, 1, 1, 2]);
+        let (s_first_lead, a_first_lead) = compute_queue_depth_targets(
+            intro_ranks[1],
+            Some(intro_ranks[0]),
+            false,
+            false,
+            false,
+            0.0,
+            0.0,
+            true,
+            0.91,
+            0.86,
+        );
+        assert!((s_first_lead - 0.91).abs() < 1e-4 && (a_first_lead - 0.52).abs() < 1e-4);
+
         // 2. Strict screen-Y monotonicity at both 60 Hz and 100 Hz for ALL rows rel = 0..=6:
         //    zero Frame-0 jump and zero backward bounce on every single frame!
         for dt in [1.0_f32 / 60.0, 1.0_f32 / 100.0] {
@@ -1420,5 +1501,29 @@ mod tests {
         let (flat_lag, flat_moving) =
             step_row_scroll_lag(0.0, 100.0, 120.0, 180.0, 3, dt, false, true, false);
         assert!(!flat_moving && flat_lag.abs() < 1e-6);
+
+        // 6. Entering tightly tucked backing row (`gap = 1 px`) inherits parent lag at 12px & 24px
+        //    so displayed hitboxes never overlap and click targets stay unambiguously owned.
+        for parent_lag in [12.0_f32, MAX_CASCADE_LAG_PX] {
+            let lead_base = Rect::from_min_size(pos2(0.0, 300.0), egui::vec2(400.0, 40.0));
+            let bg_base = Rect::from_min_size(pos2(0.0, 341.0), egui::vec2(400.0, 28.0));
+            let (bg_lag, bg_moving) = advance_visible_row_lag(
+                0.0, parent_lag, 100.0, 112.0, 180.0, 4, dt, true, true, false, true,
+            );
+            assert!(bg_moving && (bg_lag - parent_lag).abs() < 1e-5);
+            let lead_rect = lead_base.translate(egui::vec2(0.0, parent_lag));
+            let bg_rect = bg_base.translate(egui::vec2(0.0, bg_lag));
+            assert!(
+                bg_rect.top() >= lead_rect.bottom() + 0.99,
+                "tucked bg overlapped lead at parent_lag={parent_lag}: lead_bot={}, bg_top={}",
+                lead_rect.bottom(),
+                bg_rect.top()
+            );
+            // Clicking midpoints of displayed lead & backing rows resolves exclusively to each row
+            assert!(
+                lead_rect.contains(lead_rect.center()) && !bg_rect.contains(lead_rect.center())
+            );
+            assert!(bg_rect.contains(bg_rect.center()) && !lead_rect.contains(bg_rect.center()));
+        }
     }
 }
