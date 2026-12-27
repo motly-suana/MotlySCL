@@ -533,8 +533,8 @@ pub(crate) async fn try_lrclib(
         }
         let get_url = format!(
             "https://lrclib.net/api/get?artist_name={}&track_name={}&duration={}",
-            urlencoding::encode(q_artist),
-            urlencoding::encode(q_title),
+            crate::api::percent_encode(q_artist),
+            crate::api::percent_encode(q_title),
             duration_param
         );
         let req = http.get(&get_url).header(USER_AGENT, LYRICS_USER_AGENT);
@@ -583,8 +583,8 @@ pub(crate) async fn try_lrclib(
         }
         let search_url = format!(
             "https://lrclib.net/api/v2/search?track_name={}&artist_name={}",
-            urlencoding::encode(q_title),
-            urlencoding::encode(q_artist)
+            crate::api::percent_encode(q_title),
+            crate::api::percent_encode(q_artist)
         );
         let req = http.get(&search_url).header(USER_AGENT, LYRICS_USER_AGENT);
         match send_and_read_capped(req, LyricsProviderId::Lrclib, MAX_LYRICS_BYTES).await {
@@ -621,7 +621,7 @@ pub(crate) async fn try_lrclib(
         for trimmed in plan.lrclib_fallback_queries.iter().take(2) {
             let search_url = format!(
                 "https://lrclib.net/api/v2/search?q={}",
-                urlencoding::encode(trimmed)
+                crate::api::percent_encode(trimmed)
             );
             let req = http.get(&search_url).header(USER_AGENT, LYRICS_USER_AGENT);
             match send_and_read_capped(req, LyricsProviderId::Lrclib, MAX_LYRICS_BYTES).await {
@@ -720,7 +720,7 @@ pub(crate) async fn try_lrclib(
         }
     } else if !v2_supported && out.synced.is_none() {
         if let Some(q) = plan.lrclib_fallback_queries.first() {
-            let search_url = format!("https://lrclib.net/api/search?q={}", urlencoding::encode(q));
+            let search_url = format!("https://lrclib.net/api/search?q={}", crate::api::percent_encode(q));
             let req = http.get(&search_url).header(USER_AGENT, LYRICS_USER_AGENT);
             match send_and_read_capped(req, LyricsProviderId::Lrclib, MAX_LYRICS_BYTES).await {
                 FetchBytesOutcome::Ok(bytes) => {
@@ -798,8 +798,8 @@ pub(crate) async fn try_lyricsplus(
         }
         let url = format!(
             "{base_url}/v2/lyrics/get?title={}&artist={}&duration={duration_param}",
-            urlencoding::encode(q_title),
-            urlencoding::encode(q_artist)
+            crate::api::percent_encode(q_title),
+            crate::api::percent_encode(q_artist)
         );
         let req = active_client
             .get(&url)
@@ -981,7 +981,7 @@ pub(crate) async fn try_netease(
         // now returns an AES-encrypted hex blob).
         let search_url = format!(
             "https://music.163.com/api/search/get?s={}&type=1&limit=8&offset=0",
-            urlencoding::encode(query.trim())
+            crate::api::percent_encode(query.trim())
         );
         let req = http
             .get(&search_url)
@@ -1127,8 +1127,8 @@ pub(crate) async fn try_plain_fallbacks(
         }
         let lyrist_url = format!(
             "https://lyrist.vercel.app/api/{}/{}",
-            urlencoding::encode(q_title),
-            urlencoding::encode(q_artist)
+            crate::api::percent_encode(q_title),
+            crate::api::percent_encode(q_artist)
         );
         let req = http.get(&lyrist_url).header(USER_AGENT, LYRICS_USER_AGENT);
         match send_and_read_capped(req, LyricsProviderId::Lyrist, MAX_LYRICS_BYTES).await {
@@ -1188,8 +1188,8 @@ pub(crate) async fn try_plain_fallbacks(
         }
         let ovh_url = format!(
             "https://api.lyrics.ovh/v1/{}/{}",
-            urlencoding::encode(q_artist),
-            urlencoding::encode(q_title)
+            crate::api::percent_encode(q_artist),
+            crate::api::percent_encode(q_title)
         );
         let req = http.get(&ovh_url).header(USER_AGENT, LYRICS_USER_AGENT);
         match send_and_read_capped(req, LyricsProviderId::LyricsOvh, MAX_LYRICS_BYTES).await {

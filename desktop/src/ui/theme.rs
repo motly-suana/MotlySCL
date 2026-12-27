@@ -140,7 +140,7 @@ const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color32 {
 // ── Liquid Glass Smoked Translucent Palette (soundcloud_mod inspired) ─────────
 pub const BG_BASE: Color32 = Color32::from_rgb(8, 9, 13);
 pub const GLASS_MODAL: Color32 = rgba(18, 19, 26, 238);
-pub const GLASS_INPUT: Color32 = rgba(255, 255, 255, 16);
+const GLASS_INPUT: Color32 = rgba(255, 255, 255, 16);
 
 pub const ACCENT: Color32 = Color32::from_rgb(255, 85, 0);
 pub const TEXT_PRIMARY: Color32 = rgba(247, 248, 252, 248);
@@ -156,9 +156,9 @@ pub const GREEN_GO: Color32 = Color32::from_rgb(52, 211, 153);
 pub const AMBER_PREVIEW: Color32 = Color32::from_rgb(251, 191, 36);
 pub const ERROR_RED: Color32 = Color32::from_rgb(248, 113, 113);
 
-pub const RADIUS_PANEL: CornerRadius = CornerRadius::same(20);
-pub const RADIUS_CARD: CornerRadius = CornerRadius::same(14);
-pub const RADIUS_ROW: CornerRadius = CornerRadius::same(11);
+const RADIUS_PANEL: CornerRadius = CornerRadius::same(20);
+const RADIUS_CARD: CornerRadius = CornerRadius::same(14);
+const RADIUS_ROW: CornerRadius = CornerRadius::same(11);
 
 pub fn glass(alpha: f32) -> Color32 {
     let a = alpha.clamp(0.0, 1.0);
@@ -258,13 +258,13 @@ pub fn regular(size: f32) -> FontId {
 static SEMIBOLD_FAMILY: OnceLock<FontFamily> = OnceLock::new();
 static BOLD_FAMILY: OnceLock<FontFamily> = OnceLock::new();
 
-pub const SCRIPT_JP: u8 = 1 << 0;
-pub const SCRIPT_KR: u8 = 1 << 1;
+const SCRIPT_JP: u8 = 1 << 0;
+const SCRIPT_KR: u8 = 1 << 1;
 pub const SCRIPT_CN: u8 = 1 << 2;
-pub const SCRIPT_SYM: u8 = 1 << 3;
-pub const SCRIPT_INTL: u8 = 1 << 4;
+const SCRIPT_SYM: u8 = 1 << 3;
+const SCRIPT_INTL: u8 = 1 << 4;
 pub const SCRIPT_ARABIC: u8 = 1 << 5;
-pub const SCRIPT_CJK_PUNCT: u8 = 1 << 6;
+const SCRIPT_CJK_PUNCT: u8 = 1 << 6;
 pub const ALL_SCRIPT_MASKS: u8 = SCRIPT_JP
     | SCRIPT_KR
     | SCRIPT_CN
@@ -503,40 +503,7 @@ fn insert_deduped_font(
         }
     }
 
-    // AppImages can bundle Noto Sans at this stable relative path. Arch-based
-    // systems (including CachyOS) also use /usr/share/fonts/noto rather than
-    // Debian's /usr/share/fonts/truetype/noto directory.
-    #[cfg(target_os = "linux")]
-    let filenames: &[&str] = match key {
-        "ui_regular" => &["NotoSans-Regular.ttf", "NotoSans-Regular.ttc"],
-        "ui_semibold" => &["NotoSans-Medium.ttf", "NotoSans-Medium.ttc"],
-        "ui_bold" => &["NotoSans-Bold.ttf", "NotoSans-Bold.ttc"],
-        _ => &[],
-    };
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    #[cfg(target_os = "linux")]
-    if !filenames.is_empty() {
-        let mut roots = Vec::new();
-        if let Some(appdir) = std::env::var_os("APPDIR") {
-            roots.push(PathBuf::from(appdir).join("usr/share/fonts/noto"));
-        }
-        if let Ok(executable) = std::env::current_exe() {
-            if let Some(bin_dir) = executable.parent() {
-                roots.push(bin_dir.join("../share/fonts/noto"));
-            }
-        }
-        roots.extend([
-            PathBuf::from("/usr/share/fonts/noto"),
-            PathBuf::from("/usr/share/fonts/truetype/noto"),
-            PathBuf::from("/usr/share/fonts/opentype/noto"),
-        ]);
-        for root in roots {
-            for filename in filenames {
-                candidates.push(root.join(filename));
-            }
-        }
-    }
-    candidates.extend(paths.iter().map(PathBuf::from));
+    let candidates: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
 
     for cand in candidates {
         let canonical = std::fs::canonicalize(&cand).unwrap_or_else(|_| cand.clone());

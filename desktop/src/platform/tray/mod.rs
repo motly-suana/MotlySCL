@@ -24,7 +24,7 @@ use crossbeam_channel::Sender;
 use crate::audio::headless::BgAction;
 
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos", test))]
-const ICON_PNG: &[u8] = include_bytes!("../../../assets/icon.png");
+use crate::APP_ICON_PNG as ICON_PNG;
 
 /// Maximum accepted byte length for a compositor-issued `XDG_ACTIVATION_TOKEN`.
 const MAX_ACTIVATION_TOKEN_LEN: usize = 256;

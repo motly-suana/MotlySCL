@@ -285,21 +285,14 @@ pub struct Strings {
     pub win_maximize: &'static str,
     pub win_restore: &'static str,
     pub win_close: &'static str,
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub tray_hide: &'static str,
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub tray_show: &'static str,
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
     pub tray_play_pause: &'static str,
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub tray_play: &'static str,
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub tray_pause: &'static str,
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub tray_next: &'static str,
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub tray_prev: &'static str,
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub tray_quit: &'static str,
 
     // Settings

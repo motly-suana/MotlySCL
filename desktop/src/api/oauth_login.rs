@@ -144,7 +144,7 @@ pub async fn run_browser_oauth_flow(
 
     let status_url = format!(
         "{active_host}/auth/login/status?id={}",
-        urlencoding::encode(&login.login_request_id)
+        crate::api::percent_encode(&login.login_request_id)
     );
     let deadline = Instant::now() + Duration::from_secs(OAUTH_TIMEOUT_SECS);
 

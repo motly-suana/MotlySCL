@@ -17,7 +17,7 @@
 //!      - **Made For You** (Daily Mix, Weekly Mix, Matches Your Taste, plus up to 5 Artist Mixes
 //!        grouped by the user's top listened/liked artists).
 //! - Security: every untrusted URN passes strict allowlist validation (`sanitize_system_playlist_urn`)
-//!   and `urlencoding::encode`, every seed ID is a non-zero `u64`, and all HTTP requests flow
+//!   and `crate::api::percent_encode`, every seed ID is a non-zero `u64`, and all HTTP requests flow
 //!   exclusively through `SoundCloudClient` (`https_only(true)`).
 //! - Low RAM & zero polling: shelf cards carry only lightweight metadata (~20 KB total); tracks
 //!   inside a mix are fetched strictly on click, and artwork textures are 2D-viewport-culled.
@@ -767,7 +767,7 @@ impl SoundCloudClient {
             .and_then(sanitize_system_playlist_urn)
         {
             had_native_source = true;
-            let encoded = urlencoding::encode(&clean_urn);
+            let encoded = crate::api::percent_encode(&clean_urn);
             let native_res = if self.oauth_token.read().await.is_some() {
                 let url = format!("{SC_API_V2}/system-playlists/{encoded}");
                 Some(

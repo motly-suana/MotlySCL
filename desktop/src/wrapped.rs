@@ -178,7 +178,7 @@ pub fn record_play_entry(stats: &mut WrappedStats, track: &Track, now_secs: u64)
 
 /// Serialized read-modify-write for `listening_stats.json` (0 resident RAM, race-free).
 /// Skips overwriting if an existing file cannot be read/parsed so transient I/O errors never wipe stats.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn record_play_on_disk(cfg_path: &Path, track: &Track) {
     let _guard = wrapped_io_lock().lock().unwrap_or_else(|e| e.into_inner());
     let Ok(mut stats) = load_wrapped_stats_unlocked(cfg_path) else {
@@ -613,12 +613,6 @@ pub fn wrapped_export_dir_for(mode: crate::paths::StorageMode, cfg_path: &Path) 
         .join("exports")
 }
 
-/// Resolves the output directory for exported Wrapped PNG cards (Setup default).
-#[allow(dead_code)]
-pub fn wrapped_export_dir(cfg_path: &Path) -> PathBuf {
-    wrapped_export_dir_for(crate::paths::StorageMode::Installed, cfg_path)
-}
-
 fn write_unique_png(out_dir: &Path, stamp: u64, png: &[u8]) -> Result<PathBuf, String> {
     fs::create_dir_all(out_dir)
         .map_err(|e| format!("Failed to create export folder {}: {e}", out_dir.display()))?;
@@ -658,21 +652,6 @@ pub fn export_wrapped_png_for(
     let png = render_wrapped_png(&summary)?;
     let out_dir = wrapped_export_dir_for(mode, cfg_path);
     write_unique_png(&out_dir, now_epoch_secs(), &png)
-}
-
-/// Generates and writes a local Motly Wrapped PNG card to disk, returning the saved path.
-#[allow(dead_code)]
-pub fn export_wrapped_png(
-    cfg_path: &Path,
-    recent_history: &[Track],
-    username: Option<&str>,
-) -> Result<PathBuf, String> {
-    export_wrapped_png_for(
-        crate::paths::StorageMode::Installed,
-        cfg_path,
-        recent_history,
-        username,
-    )
 }
 
 // ── Minimal Pure-Rust Raster Primitives & 5x7 Pixel Font ────────────────────

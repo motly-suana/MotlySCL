@@ -50,7 +50,7 @@ pub struct DlnaPositionInfo {
 pub fn build_lan_http_client() -> Result<Client, String> {
     Client::builder()
         .no_proxy()
-        .tls_built_in_root_certs(false)
+        .use_preconfigured_tls(crate::api::empty_roots_rustls_client_config())
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(4))
         .connect_timeout(Duration::from_secs(3))
@@ -746,5 +746,10 @@ mod tests {
 
         let st_xml = r#"<CurrentTransportState>PAUSED_PLAYBACK</CurrentTransportState>"#;
         assert_eq!(parse_transport_state_xml(st_xml), DlnaTransportState::Paused);
+    }
+
+    #[test]
+    fn lan_http_client_builds_cleanly_without_default_reqwest_provider() {
+        assert!(build_lan_http_client().is_ok());
     }
 }

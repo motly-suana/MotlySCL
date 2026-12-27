@@ -21,7 +21,7 @@ winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util", "net"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "gzip"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-manual-roots-no-provider", "stream", "gzip"] }
 # Already compiled for rustls on all platforms; used for encrypted local keystore, cast relay tokens, and release SHA-256 verification.
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
@@ -31,7 +31,6 @@ socket2 = "0.6"
 webbrowser = "1"
 futures-util = "0.3"
 url = "2"
-urlencoding = "2"
 unicode-normalization = "0.1"
 rodio = { version = "0.22.2", default-features = false, features = ["playback", "mp3", "mp4"] }
 cpal = "0.17"
@@ -74,23 +73,17 @@ souvlaki = "0.9"
 objc2 = { version = "0.6", features = ["exception"] }
 objc2-foundation = { version = "0.3", default-features = false, features = [
   "std",
-  "block2",
   "NSString",
   "NSProcessInfo",
-  "NSBundle",
-  "NSGeometry",
-  "NSThread",
 ] }
 objc2-app-kit = { version = "0.3", default-features = false, features = [
   "std",
-  "objc2-core-foundation",
   "NSApplication",
   "NSAppearance",
   "NSMenu",
   "NSMenuItem",
   "NSEvent",
   "NSResponder",
-  "NSWindow",
   "NSRunningApplication",
 ] }
 
@@ -107,7 +100,6 @@ windows-sys = { version = "0.61", features = [
   "Win32_Security_Cryptography",
   "Win32_Storage_FileSystem",
   "Win32_System_Com",
-  "Win32_System_IO",
   "Win32_System_LibraryLoader",
   "Win32_System_Memory",
   "Win32_System_Pipes",

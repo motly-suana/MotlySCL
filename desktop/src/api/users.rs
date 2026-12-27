@@ -188,7 +188,7 @@ impl SoundCloudClient {
         if trimmed.is_empty() {
             return Ok((Vec::new(), false));
         }
-        let encoded_q = urlencoding::encode(trimmed);
+        let encoded_q = crate::api::percent_encode(trimmed);
         let url = format!(
             "{SC_API_V2}/search/users?q={encoded_q}&limit={limit}&offset={offset}&linked_partitioning=1"
         );

@@ -17,7 +17,7 @@ use crate::api::catalog::{map_raw_track, normalize_nfc, RawTrackDto, RawUserDto}
 use crate::api::{SoundCloudClient, SC_API_V2};
 use crate::models::{FeedItem, FeedPage, Track};
 
-pub const FEED_PAGE_SIZE: usize = 30;
+const FEED_PAGE_SIZE: usize = 30;
 pub const MAX_FEED_ITEMS: usize = 200;
 
 const FEED_CURSOR_PREFIX: &str = "scnative_feed_page:";
