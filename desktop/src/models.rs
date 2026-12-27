@@ -40,7 +40,7 @@ pub struct UserProfile {
 }
 
 /// Core track metadata displayed in track lists and the player bar.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Track {
     pub id: u64,
     pub urn: String,

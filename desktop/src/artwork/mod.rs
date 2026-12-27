@@ -79,6 +79,7 @@ impl ArtworkPalette {
 struct LoadedArtwork {
     url: String,
     is_hero: bool,
+    fetch_gen: u64,
     hero_gen: u64,
     cancelled: bool,
     image: Option<ColorImage>,
@@ -379,6 +380,9 @@ impl ArtworkCache {
                 continue;
             }
 
+            if item.fetch_gen != self.fetch_gen.load(Ordering::Acquire) {
+                continue;
+            }
             self.inflight.remove(&item.url);
             if item.cancelled || self.mode != ArtworkMode::Full {
                 continue;
@@ -719,6 +723,7 @@ impl ArtworkCache {
                 let _ = tx.send(LoadedArtwork {
                     url,
                     is_hero,
+                    fetch_gen: expected_gen,
                     hero_gen: expected_hero_gen,
                     cancelled: true,
                     image: None,
@@ -735,6 +740,7 @@ impl ArtworkCache {
                 let _ = tx.send(LoadedArtwork {
                     url,
                     is_hero,
+                    fetch_gen: expected_gen,
                     hero_gen: expected_hero_gen,
                     cancelled: false,
                     image: None,
@@ -854,6 +860,7 @@ impl ArtworkCache {
             let _ = tx.send(LoadedArtwork {
                 url,
                 is_hero,
+                fetch_gen: expected_gen,
                 hero_gen: expected_hero_gen,
                 cancelled: false,
                 image,
@@ -1153,6 +1160,7 @@ mod tests {
         let _ = cache.tx.send(LoadedArtwork {
             url: "https://example.com/queued.jpg".to_string(),
             is_hero: false,
+            fetch_gen: 0,
             hero_gen: 0,
             cancelled: false,
             image: Some(ColorImage::new([4, 4], vec![Color32::RED; 16])),
@@ -1173,6 +1181,7 @@ mod tests {
         let _ = cache.tx.send(LoadedArtwork {
             url: "https://example.com/queued2.jpg".to_string(),
             is_hero: true,
+            fetch_gen: 0,
             hero_gen: 0,
             cancelled: false,
             image: Some(ColorImage::new([4, 4], vec![Color32::BLUE; 16])),
@@ -1421,6 +1430,7 @@ mod tests {
         let _ = cache.tx.send(LoadedArtwork {
             url: other_compact,
             is_hero: false,
+            fetch_gen: cache.fetch_gen.load(Ordering::Acquire),
             hero_gen: 0,
             cancelled: false,
             image: Some(ColorImage::new([2, 2], vec![Color32::WHITE; 4])),
@@ -1535,5 +1545,39 @@ mod tests {
             cache.color_meta.peek_lru().map(|(k, _)| k.as_str()),
             Some(key_a.as_str())
         );
+    }
+
+    #[test]
+    fn stale_thumbnail_after_thumb_size_switch_does_not_upload_or_clear_inflight() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let hidden = Arc::new(AtomicBool::new(false));
+        let mut cache =
+            ArtworkCache::new(rt.handle().clone(), crate::api::test_http_client(), hidden);
+        let ctx = Context::default();
+        let url = "https://i1.sndcdn.com/artworks-switch-t200x200.jpg".to_string();
+        let old_gen = cache.fetch_gen.load(Ordering::Acquire);
+
+        let _ = cache.tx.send(LoadedArtwork {
+            url: url.clone(),
+            is_hero: false,
+            fetch_gen: old_gen,
+            hero_gen: 0,
+            cancelled: false,
+            image: Some(ColorImage::new([4, 4], vec![Color32::GREEN; 16])),
+            accent: Some(Color32::GREEN),
+            palette: None,
+            ambient_64: None,
+        });
+
+        cache.set_thumb_size_px(THUMB_SIZE_GRID_PX);
+        cache.inflight.insert(url.clone());
+
+        let uploaded = cache.drain_ready(&ctx);
+        assert_eq!(uploaded, 0);
+        assert!(cache.inflight.contains(&url));
+        assert!(!cache.textures.contains(&url));
     }
 }

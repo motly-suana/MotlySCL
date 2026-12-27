@@ -332,7 +332,7 @@ fn record_bg_track_position(
         let tr = g.queue_index.and_then(|i| g.queue.get(i)).cloned();
         (g.progress_enabled, tr, g.is_preview)
     };
-    if !enabled {
+    if !enabled || is_preview {
         return;
     }
     let Some(track) = track_opt else {
@@ -702,6 +702,7 @@ fn handle_bg_action(
                     g.quality = Some(quality);
                     g.load_error = None;
                     g.consecutive_unplayable_skips = 0;
+                    let outgoing_preview = g.is_preview;
                     g.is_preview = quality.is_preview();
                     g.dirty = true;
                     let tr_opt = g.queue.get(idx).cloned();
@@ -730,7 +731,7 @@ fn handle_bg_action(
                         hint,
                         tr_opt,
                         g.artwork_off,
-                        prev_track.filter(|p| p.id != track_id),
+                        prev_track.filter(|p| p.id != track_id && !outgoing_preview),
                         g.progress_enabled,
                     )
                 } else {
@@ -745,9 +746,11 @@ fn handle_bg_action(
                         let dur = old.duration_ms as f64 / 1000.0;
                         flush |= store.mark_completed(old.id, dur);
                     }
-                    if let Some(ref cur) = presence_track {
-                        store.set_last_session(Some(cur.clone()), 0.0);
-                        flush = true;
+                    if !quality.is_preview() {
+                        if let Some(ref cur) = presence_track {
+                            store.set_last_session(Some(cur.clone()), 0.0);
+                            flush = true;
+                        }
                     }
                 }
                 if flush {

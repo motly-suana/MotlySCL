@@ -201,6 +201,8 @@ pub struct MainViewAction {
     pub start_import_playlist: Option<(String, String)>,
     pub play_track_in_list: Option<(usize, Vec<Track>)>,
     pub play_track_in_list_at: Option<(usize, Vec<Track>, f64)>,
+    pub play_likes_index: Option<usize>,
+    pub play_likes_index_at: Option<(usize, f64)>,
     pub toggle_play_pause: bool,
     pub seek_current_secs: Option<f64>,
     pub play_all_list: Option<Vec<Track>>,
@@ -273,6 +275,28 @@ impl MainViewAction {
         let mut sink = TrackListActions::default();
         sink.apply(track, current_id, r, make_queue);
         self.apply_track_list(sink);
+    }
+
+    fn apply_shared_likes_action(
+        &mut self,
+        track: &Track,
+        current_id: Option<u64>,
+        orig_idx: usize,
+        mut r: TrackRowAction,
+    ) {
+        if !r.toggle_play_pause {
+            if let Some(secs) = r.resolved_seek_secs(track) {
+                if current_id != Some(track.id) {
+                    self.play_likes_index_at = Some((orig_idx, secs));
+                    r.seek_fraction = None;
+                    r.play = false;
+                }
+            } else if r.play {
+                self.play_likes_index = Some(orig_idx);
+                r.play = false;
+            }
+        }
+        self.apply_track_action(track, current_id, r, || (0, Vec::new()));
     }
 
     fn apply_playlist_detail(&mut self, d: crate::ui::widgets::PlaylistDetailAction) {
@@ -1083,7 +1107,7 @@ fn render_search_tab(
                 if r.remove {
                     action.remove_list_track = Some(RemoveTrackTarget::Search(i));
                 }
-                action.apply_track_action(t, current_id, r, || (i, results.to_vec()));
+                action.apply_track_action(t, current_id, r, || (0, vec![t.clone()]));
             }
         }
         if has_more {
@@ -1189,7 +1213,7 @@ fn render_likes_tab(
                     action.play_shuffled_list = Some(tracks.to_vec());
                 }
                 if pill_button(ui, s.play_btn, true, accent).clicked() {
-                    action.play_track_in_list = Some((0, tracks.to_vec()));
+                    action.play_likes_index = Some(0);
                 }
             }
         });
@@ -1332,13 +1356,17 @@ fn render_likes_tab(
             if r.remove {
                 action.remove_list_track = Some(RemoveTrackTarget::Likes(orig_idx));
             }
-            action.apply_track_action(track, current_id, r, || {
-                let list: Vec<Track> = visible_indices
-                    .iter()
-                    .filter_map(|&i| tracks.get(i).cloned())
-                    .collect();
-                (display_idx, list)
-            });
+            if filter.trim().is_empty() && visible_indices.len() == tracks.len() {
+                action.apply_shared_likes_action(track, current_id, orig_idx, r);
+            } else {
+                action.apply_track_action(track, current_id, r, || {
+                    let list: Vec<Track> = visible_indices
+                        .iter()
+                        .filter_map(|&i| tracks.get(i).cloned())
+                        .collect();
+                    (display_idx, list)
+                });
+            }
         }
     }
     let auto_load_more =

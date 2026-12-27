@@ -135,6 +135,13 @@ pub struct ActiveLyricSnippet<'a> {
     pub next_change_secs: Option<f64>,
 }
 
+impl TrackLyrics {
+    /// Returns `true` when at least one timed line contains non-whitespace text.
+    pub fn has_non_blank_synced(&self) -> bool {
+        self.synced.iter().any(|l| !l.text.trim().is_empty())
+    }
+}
+
 /// Resolves the active lyric line and upcoming line for `playback_pos_secs` + `sync_offset_secs`
 /// without heap allocations.
 ///
@@ -155,7 +162,7 @@ pub fn resolve_active_lyric_pair(
         return None;
     }
 
-    if !lyrics.synced.is_empty() {
+    if lyrics.has_non_blank_synced() {
         let base_pos = if playback_pos_secs.is_finite() {
             playback_pos_secs.max(0.0)
         } else {
@@ -373,5 +380,20 @@ mod snippet_tests {
         assert_eq!(mid_bg.current, "(First echo)");
         assert_eq!(mid_bg.next, Some("(Middle echo)"));
         assert!((mid_bg.next_change_secs.unwrap() - 3.0).abs() < 0.01);
+
+        // Blank-only synced rows fall back to plain lyrics instead of returning None.
+        let blank_synced = TrackLyrics {
+            track_id: 5,
+            synced: vec![line(0.0, None, "   ", false)],
+            plain: Some("Plain first line\nPlain second line".to_string()),
+            instrumental: false,
+            source: Some("lrclib".to_string()),
+            precision: SyncPrecision::Line,
+        };
+        let fb = resolve_active_lyric_pair(&blank_synced, 5.0, 0.0)
+            .expect("plain fallback when timed lines are blank");
+        assert_eq!(fb.current, "Plain first line");
+        assert_eq!(fb.next, Some("Plain second line"));
+        assert_eq!(fb.next_change_secs, None);
     }
 }

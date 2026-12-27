@@ -188,6 +188,7 @@ fn synced_lyrics_content_sig(lyr: &TrackLyrics) -> u64 {
         h = fnv1a_update(h, &(line.words.len() as u32).to_le_bytes());
         for w in &line.words {
             h = fnv1a_update(h, &(w.text.len() as u32).to_le_bytes());
+            h = fnv1a_update(h, w.text.as_bytes());
             h = fnv1a_update(h, &w.time_secs.to_bits().to_le_bytes());
             h = fnv1a_update(h, &w.duration_secs.to_bits().to_le_bytes());
         }
@@ -1269,7 +1270,7 @@ pub fn render_lyrics_column(
         return action;
     }
 
-    if !lyr.synced.is_empty() {
+    if lyr.has_non_blank_synced() {
         render_synced_depth_lyrics(&mut lyr_ui, rect, lyr, &props, &mut action);
     } else if let Some(ref plain) = lyr.plain {
         render_plain_lyrics(&mut lyr_ui, rect, lyr, plain, props.lang, props.accent);
@@ -1831,7 +1832,7 @@ fn render_synced_depth_lyrics(
         ui.add_space(bottom_pad);
     });
 
-    if !lyr.synced.is_empty() {
+    if lyr.has_non_blank_synced() {
         meta.needs_reset = false;
     }
     meta.cur_off = out.state.offset.y;
@@ -2857,5 +2858,33 @@ mod tests {
                 "{label} expected ~{LEAD_WORD_FLOAT_PX}px upward float, got {dy_float}"
             );
         }
+    }
+
+    #[test]
+    fn synced_lyrics_content_sig_distinguishes_same_byte_len_word_tokens() {
+        let make = |word: &str| TrackLyrics {
+            track_id: 1,
+            synced: vec![LyricLine {
+                time_secs: 1.0,
+                end_secs: Some(2.0),
+                text: "fixed line".to_string(),
+                words: vec![LyricWord {
+                    time_secs: 1.0,
+                    duration_secs: 0.5,
+                    text: word.to_string(),
+                }],
+                is_background: false,
+                singer: None,
+            }],
+            plain: None,
+            instrumental: false,
+            source: Some("test".to_string()),
+            precision: SyncPrecision::Word,
+        };
+        assert_eq!("ab".len(), "é".len());
+        assert_ne!(
+            synced_lyrics_content_sig(&make("ab")),
+            synced_lyrics_content_sig(&make("é"))
+        );
     }
 }
