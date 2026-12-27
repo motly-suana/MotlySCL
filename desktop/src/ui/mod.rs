@@ -135,7 +135,6 @@ pub struct MotlyApp {
     cfg_path: PathBuf,
     cfg_path_str: String,
     cache_dir_str: String,
-    crash_log_path_str: String,
     config: AppConfig,
     client: SoundCloudClient,
     audio: AudioEngine,
@@ -407,7 +406,6 @@ impl MotlyApp {
         rt: tokio::runtime::Handle,
         cfg_path: PathBuf,
         cache_dir: PathBuf,
-        crash_log_path: PathBuf,
         config: AppConfig,
     ) -> Self {
         apply_theme(egui_ctx);
@@ -600,7 +598,6 @@ impl MotlyApp {
         let default_recent_tab = !recent_history.is_empty();
         let cfg_path_str = cfg_path.display().to_string();
         let cache_dir_str = cache_dir.display().to_string();
-        let crash_log_path_str = crash_log_path.display().to_string();
 
         let initial_discord_id = config.discord_client_id.clone().unwrap_or_default();
         let initial_prev_window_size = config
@@ -615,7 +612,6 @@ impl MotlyApp {
             cfg_path,
             cfg_path_str,
             cache_dir_str,
-            crash_log_path_str,
             config,
             client,
             audio,
@@ -2541,7 +2537,6 @@ impl NativeApp for MotlyApp {
                 cache_tracks: self.cache_tracks,
                 cfg_path: &self.cfg_path_str,
                 cache_path: &self.cache_dir_str,
-                crash_log_path: &self.crash_log_path_str,
                 current_track: current_track_cloned.as_ref(),
                 current_quality: self.current_quality,
                 snap: &snap,

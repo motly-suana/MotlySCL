@@ -6,7 +6,7 @@
 //! - Appearance (Backdrop style, Brightness, Dynamic/Fixed Accent color, Row density, Frameless titlebar)
 //! - Storage & Cache (Live disk usage, LRU ceiling, Clear Audio Cache)
 //! - Account & General (Close-to-Tray, OAuth token login, Profile card, Sync Library, Sign Out)
-//! - About & Diagnostics (Version, Native Rust architecture, config/crash log paths, MIT attribution)
+//! - About & Diagnostics (Version, Native Rust architecture, config/cache paths, crash log status, license)
 
 use egui::{
     pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, Id, Rect, ScrollArea, Sense, Shape,
@@ -59,7 +59,6 @@ pub struct SettingsViewProps<'a> {
     pub discord_id_input: &'a mut String,
     pub cfg_path: &'a str,
     pub cache_path: &'a str,
-    pub crash_log_path: &'a str,
     pub available_update: Option<&'a UpdateInfo>,
     pub install_channel: InstallChannel,
     pub update_check_busy: bool,
@@ -497,7 +496,6 @@ fn render_settings_detail_scroll(
                     props.config,
                     props.cfg_path,
                     props.cache_path,
-                    props.crash_log_path,
                     props.available_update,
                     props.install_channel,
                     props.update_check_busy,
@@ -2131,7 +2129,6 @@ fn render_about_tab(
     config: &mut AppConfig,
     cfg_path: &str,
     cache_path: &str,
-    crash_log_path: &str,
     available_update: Option<&UpdateInfo>,
     install_channel: InstallChannel,
     update_check_busy: bool,
@@ -2176,14 +2173,7 @@ fn render_about_tab(
             action.copy_text = Some(cache_path.to_string());
         }
         card_divider(ui);
-        if about_kv_row(
-            ui,
-            s.about_crash_prefix.trim_end_matches(':'),
-            crash_log_path,
-            true,
-        ) {
-            action.copy_text = Some(crash_log_path.to_string());
-        }
+        about_kv_row(ui, s.about_crash_prefix.trim_end_matches(':'), s.transition_mode_off, false);
         card_divider(ui);
         about_kv_row(ui, "License", s.about_license, false);
 

@@ -460,7 +460,7 @@ pub struct AppConfig {
     pub window_size: Option<[f32; 2]>,
     #[serde(default)]
     pub window_maximized: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub check_updates_on_startup: bool,
     #[serde(default)]
     pub dismissed_update_tag: Option<String>,
@@ -675,7 +675,7 @@ impl Default for AppConfig {
             sidebar_collapsed: true,
             window_size: None,
             window_maximized: false,
-            check_updates_on_startup: true,
+            check_updates_on_startup: false,
             dismissed_update_tag: None,
             show_changelog_on_update: true,
             last_seen_version: None,
@@ -2027,6 +2027,16 @@ mod tests {
         cfg.restore_all_features();
         assert!(cfg.enable_bookmarks);
         assert_eq!(cfg.disabled_feature_count(), 0);
+    }
+
+    #[test]
+    fn automatic_update_checks_require_opt_in() {
+        assert!(!AppConfig::default().check_updates_on_startup);
+        let old: AppConfig = serde_json::from_str("{}").unwrap();
+        assert!(!old.check_updates_on_startup);
+        let opted_in: AppConfig =
+            serde_json::from_str(r#"{"check_updates_on_startup":true}"#).unwrap();
+        assert!(opted_in.check_updates_on_startup);
     }
 
     #[test]

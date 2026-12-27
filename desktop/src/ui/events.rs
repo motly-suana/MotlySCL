@@ -175,9 +175,8 @@ impl MotlyApp {
                     self.rt.block_on(async {
                         client.set_web_discover_token(Some(token)).await;
                     });
-                    self.trigger_play_history_sync();
                     self.clear_discover_state();
-                    if self.config.enable_discover {
+                    if self.config.enable_discover && self.active_tab == NavTab::Discover {
                         self.trigger_discover();
                     }
                     let msg = tr(self.config.language).web_boost_connected_toast;
@@ -1294,8 +1293,11 @@ impl MotlyApp {
         self.user = Some(user);
         self.persist_library_cache();
         self.show_toast(ctx, ToastKind::Success, welcome);
-        self.trigger_likes(false);
-        self.trigger_playlists();
-        self.trigger_play_history_sync();
+        if self.active_tab == NavTab::Likes || self.likes_tracks.is_empty() {
+            self.trigger_likes(false);
+        }
+        if self.playlists.len() <= self.imported_playlists.len() {
+            self.trigger_playlists();
+        }
     }
 }
