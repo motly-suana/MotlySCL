@@ -408,19 +408,10 @@ pub(crate) fn is_netease_empty_placeholder(text: &str) -> bool {
     )
 }
 
-pub(crate) fn is_metadata_credit_line(text: &str) -> bool {
-    let trimmed = text.trim();
-    if trimmed.is_empty() || is_netease_empty_placeholder(trimmed) {
-        return true;
-    }
-    // Credit lines follow `<Role> : <Name>` / `<Role>：<Name>` in NetEase/QQ/KPOE payloads.
-    // Match the earliest ASCII `:` or full-width `：` so a later ASCII `:` in the value
-    // (e.g. `作词：张三 (ig:abc)`) never shifts the label slice.
-    let Some(idx) = trimmed.find([':', '\u{FF1A}']) else {
-        return false;
-    };
-    let label = trimmed[..idx].trim();
-    if label.is_empty() || label.chars().count() > 24 {
+/// Returns true if `raw_label` (without trailing colon) is a known studio/production credit role.
+pub(crate) fn is_metadata_credit_label(raw_label: &str) -> bool {
+    let label = raw_label.trim();
+    if label.is_empty() || label.chars().count() > 32 {
         return false;
     }
     let lower = label.to_ascii_lowercase();
@@ -479,47 +470,112 @@ pub(crate) fn is_metadata_credit_line(text: &str) -> bool {
             | "mastering"
             | "mixing engineer"
             | "mastering engineer"
+            | "mix engineer"
             | "recording engineer"
             | "engineer"
             | "engineered by"
+            | "assistant engineer"
+            | "assistant engineered by"
             | "recorded by"
+            | "recorded at"
             | "written by"
             | "music by"
             | "background vocals"
             | "backing vocals"
             | "vocals"
+            | "photography and design by"
+            | "photography by"
+            | "art direction"
+            | "art direction by"
+            | "design by"
     )
 }
 
-/// Strips contiguous leading/trailing production credit lines (e.g. `作词 : ...`,
-/// `Mixed by : ...`) and removes empty/no-lyrics placeholder rows.
-pub(crate) fn strip_boundary_credits(lines: Vec<LyricLine>) -> Vec<LyricLine> {
+pub(crate) fn is_metadata_credit_line(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || is_netease_empty_placeholder(trimmed) {
+        return true;
+    }
+    // Credit lines follow `<Role> : <Name>` / `<Role>：<Name>` in NetEase/QQ/KPOE payloads.
+    // Match the earliest ASCII `:` or full-width `：` so a later ASCII `:` in the value
+    // (e.g. `作词：张三 (ig:abc)`) never shifts the label slice.
+    let Some(idx) = trimmed.find([':', '\u{FF1A}']) else {
+        return false;
+    };
+    let label = trimmed[..idx].trim();
+    if !is_metadata_credit_label(label) {
+        return false;
+    }
+    let sep_len = if trimmed[idx..].starts_with('\u{FF1A}') {
+        '\u{FF1A}'.len_utf8()
+    } else {
+        1
+    };
+    let rhs = trimmed[idx + sep_len..].trim();
+    if rhs.is_empty()
+        || rhs.chars().count() > 96
+        || rhs.ends_with(['!', '?', '\u{FF01}', '\u{FF1F}'])
+    {
+        return false;
+    }
+    let has_cjk_or_spaced_colon =
+        trimmed[idx..].starts_with('\u{FF1A}') || trimmed[..idx].ends_with(char::is_whitespace);
+    let bare_ambiguous = matches!(
+        label.to_ascii_lowercase().as_str(),
+        "lyrics" | "vocals" | "art direction"
+    );
+    !(bare_ambiguous && !has_cjk_or_spaced_colon && rhs.split_whitespace().count() > 4)
+}
+
+/// Stricter variant of `is_metadata_credit_label` for `metadata.agents.<id>.name`:
+/// excludes generic vocal track names (`"vocals"`, `"background vocals"`, `"backing vocals"`,
+/// `"lyrics"`) so an Apple/TTML track naming its singer agent `"Vocals"` is never mistaken
+/// for a split-colon studio credit role.
+pub(crate) fn is_agent_credit_role(raw_label: &str) -> bool {
+    let trimmed = raw_label.trim();
+    !matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "vocals" | "background vocals" | "backing vocals" | "lyrics"
+    ) && is_metadata_credit_label(trimmed)
+}
+
+/// Strips contiguous leading/trailing production credit items and empty/placeholder rows.
+pub(crate) fn strip_boundary_credits_by<T>(items: Vec<T>, text_of: impl Fn(&T) -> &str) -> Vec<T> {
     const MAX_LEADING_CREDITS: usize = 18;
     const MAX_TRAILING_CREDITS: usize = 8;
 
     let mut start = 0usize;
-    while start < lines.len()
+    while start < items.len()
         && start < MAX_LEADING_CREDITS
-        && is_metadata_credit_line(&lines[start].text)
+        && is_metadata_credit_line(text_of(&items[start]))
     {
         start += 1;
     }
-    let mut end = lines.len();
+    let mut end = items.len();
     let mut stripped_tail = 0usize;
     while end > start
         && stripped_tail < MAX_TRAILING_CREDITS
-        && is_metadata_credit_line(&lines[end - 1].text)
+        && is_metadata_credit_line(text_of(&items[end - 1]))
     {
         end -= 1;
         stripped_tail += 1;
     }
 
-    lines
+    items
         .into_iter()
         .skip(start)
         .take(end - start)
-        .filter(|l| !l.text.trim().is_empty() && !is_netease_empty_placeholder(&l.text))
+        .filter(|item| {
+            let txt = text_of(item);
+            !txt.trim().is_empty() && !is_netease_empty_placeholder(txt)
+        })
         .collect()
+}
+
+/// Strips contiguous leading/trailing production credit lines (e.g. `作词 : ...`,
+/// `Mixed by : ...`) and removes empty/no-lyrics placeholder rows.
+pub(crate) fn strip_boundary_credits(lines: Vec<LyricLine>) -> Vec<LyricLine> {
+    strip_boundary_credits_by(lines, |l| l.text.as_str())
 }
 
 /// Strips contiguous leading and trailing NetEase production credit lines (e.g. `作词 : ...`,
@@ -1318,6 +1374,21 @@ lines:
             clean_netease_lines(credits_only),
             NetEaseCleanOutcome::Empty
         );
+
+        // Sung boundary lines starting with an ambiguous role label stay intact.
+        let sung_role_prefix = parse_lrc(
+            "[00:10.00]Art direction: moving through the neon shadows tonight\n[00:15.00]Next sung line\n",
+        );
+        match clean_netease_lines(sung_role_prefix) {
+            NetEaseCleanOutcome::Lines(lines) => {
+                assert_eq!(lines.len(), 2);
+                assert_eq!(
+                    lines[0].text,
+                    "Art direction: moving through the neon shadows tonight"
+                );
+            }
+            other => panic!("expected sung role-prefixed lines preserved, got {other:?}"),
+        }
     }
 
     #[test]

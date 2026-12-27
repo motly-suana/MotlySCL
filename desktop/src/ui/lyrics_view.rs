@@ -1634,6 +1634,7 @@ fn render_synced_depth_lyrics(
                 hover_t,
                 manual_scroll_t,
                 use_queue_depth,
+                cache.has_duet,
                 inactive_lead_scale,
                 inactive_bg_scale,
             );
@@ -1645,20 +1646,19 @@ fn render_synced_depth_lyrics(
             } else {
                 (target.0, target.1, if is_active { 1.0 } else { 0.0 })
             };
-            let (mut text_origin, pivot) = row_text_origin_and_pivot(
+            let (mut text_origin, mut pivot) = row_text_origin_and_pivot(
                 row_rect,
                 cached_row.pad_top,
                 cached_row.text_height,
                 cached_row.align,
             );
-            // Snap resting 1:1 lines onto exact physical pixel boundaries so glyphs stay razor-sharp
-            // on 100% / 125% Windows displays; skip Y-snapping during active scroll glide so the
-            // focal line never steps 1 px at a time while sliding into place.
-            if (scale - 1.0).abs() < 1e-4 && cascade_y.abs() <= 0.01 {
-                text_origin.x = snap_to_pixel(text_origin.x, ppp);
-                if !scroll_animating {
-                    text_origin.y = snap_to_pixel(text_origin.y, ppp);
-                }
+            // Unconditionally align horizontal anchor X & pivot X independently to physical pixels
+            // so fractional column splits or 125%/150% DPI never cause a 0.5-1 px horizontal twitch.
+            text_origin.x = snap_to_pixel(text_origin.x, ppp);
+            pivot.x = snap_to_pixel(pivot.x, ppp);
+            // Skip Y-snapping during active scroll glide so the focal line never steps 1 px at a time.
+            if (scale - 1.0).abs() < 1e-4 && cascade_y.abs() <= 0.01 && !scroll_animating {
+                text_origin.y = snap_to_pixel(text_origin.y, ppp);
             }
             let galley = Arc::clone(&cached_row.galley);
 

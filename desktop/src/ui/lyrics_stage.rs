@@ -15,6 +15,9 @@ pub(crate) const BASE_FONT_SIZE: f32 = 26.0;
 pub(crate) const BG_FONT_SIZE: f32 = 18.0;
 /// Active lead renders at exact 1:1 native atlas scale for razor-sharp typography.
 pub(crate) const MAX_DEPTH_SCALE: f32 = 1.00;
+/// Calm uniform inactive lead scale for multi-voice duets (`0.97× -> 1.00×`), preventing
+/// alternating Left/Right columns from pumping wider and narrower on every line change.
+pub(crate) const DUET_INACTIVE_LEAD_SCALE: f32 = 0.97;
 pub(crate) const LEAD_WORD_FLOAT_PX: f32 = 1.5;
 pub(crate) const BG_WORD_FLOAT_PX: f32 = 1.8;
 pub(crate) const DUET_WRAP_RATIO: f32 = 0.80;
@@ -642,12 +645,11 @@ pub(crate) fn vertical_focal_proximity(row_center_y: f32, viewport: Rect) -> f32
 ///
 /// When `use_queue_depth` is true (`MochyDepth` / `SmoothWave`):
 /// - Active line (`is_active`): crisp `1.00×` native atlas scale at `1.00` alpha (`0.86` for backing).
-/// - Immediate upcoming line (`dist == 1`, or intro line 0): medium-large `0.91×` at `0.52` alpha
-///   so the next lyric stays razor-sharp and effortlessly legible.
-/// - Stepped queue behind (`dist = 2, 3, 4+`): `0.85× -> 0.80× -> 0.77×` with smooth distant
-///   opacity fade (`0.32 -> 0.19 -> 0.11`).
-/// - Past lines above focal: relaxed scale (`0.93× -> 0.88× -> 0.83× -> 0.79×`) and dimmer
-///   opacity (`0.34 -> 0.25 -> 0.17 -> 0.11`) so the eye flows forward naturally.
+/// - On **solo** tracks (`!has_duet`): immediate upcoming line (`dist == 1`, or intro line 0)
+///   renders at `0.91×` / `0.52`, stepping down `0.85× -> 0.80× -> 0.77×` (`0.32 -> 0.19 -> 0.11`).
+/// - On **duet** tracks (`has_duet`): keeps 100% of the crisp stepped opacity fade while locking
+///   inactive lead scale to calm uniform `0.97×` (`1.00×` in `Minimal`) and backing scale to
+///   `inactive_bg_scale` so alternating Left/Right columns never pump horizontally.
 ///
 /// Manual scroll (`manual_scroll_t`) gently lifts distant readability without snapping,
 /// and pointer hover (`hover_t`) brings any row into clear click-to-seek focus.
@@ -661,11 +663,18 @@ pub(crate) fn compute_queue_depth_targets(
     hover_t: f32,
     manual_scroll_t: f32,
     use_queue_depth: bool,
+    has_duet: bool,
     inactive_lead_scale: f32,
     inactive_bg_scale: f32,
 ) -> (f32, f32) {
     let hov = hover_t.clamp(0.0, 1.0);
     let manual = manual_scroll_t.clamp(0.0, 1.0);
+    let effective_queue_scale = use_queue_depth && !has_duet;
+    let duet_lead_scale = if inactive_lead_scale >= 1.0 {
+        1.00_f32
+    } else {
+        DUET_INACTIVE_LEAD_SCALE
+    };
 
     let (mut scale, mut alpha) = if is_active {
         if is_background {
@@ -675,13 +684,13 @@ pub(crate) fn compute_queue_depth_targets(
         }
     } else {
         // During song intro (`focal_rank == None`), lead rank 0 sits at queue step 1
-        // (`0.91× / 0.52`) so it pops immediately to `1.00× / 1.00` when singing begins.
+        // (`0.91× / 0.52` solo, `0.97× / 0.52` duet) so it pops cleanly to `1.00` when singing begins.
         let dist = match focal_rank {
             Some(f) => row_rank.abs_diff(f),
             None => row_rank.saturating_add(1),
         };
         if use_queue_depth {
-            if is_background {
+            let (raw_scale, raw_alpha) = if is_background {
                 if is_past {
                     match dist {
                         0 | 1 => (0.85_f32, 0.20_f32),
@@ -709,7 +718,17 @@ pub(crate) fn compute_queue_depth_targets(
                     3 => (0.80_f32, 0.19_f32),
                     _ => (0.77_f32, 0.11_f32),
                 }
-            }
+            };
+            let calm_scale = if has_duet {
+                if is_background {
+                    inactive_bg_scale
+                } else {
+                    duet_lead_scale
+                }
+            } else {
+                raw_scale
+            };
+            (calm_scale, raw_alpha)
         } else if is_background {
             let bg_alpha = if is_past {
                 match dist {
@@ -741,7 +760,12 @@ pub(crate) fn compute_queue_depth_targets(
                     _ => 0.12_f32,
                 }
             };
-            (inactive_lead_scale, lead_alpha)
+            let lead_scale = if has_duet {
+                duet_lead_scale
+            } else {
+                inactive_lead_scale
+            };
+            (lead_scale, lead_alpha)
         }
     };
 
@@ -750,7 +774,7 @@ pub(crate) fn compute_queue_depth_targets(
         if alpha < min_alpha {
             alpha += (min_alpha - alpha) * manual;
         }
-        if use_queue_depth {
+        if effective_queue_scale {
             let min_scale = if is_background { 0.88_f32 } else { 0.91_f32 };
             if scale < min_scale {
                 scale += (min_scale - scale) * manual;
@@ -763,7 +787,7 @@ pub(crate) fn compute_queue_depth_targets(
         if hover_alpha > alpha {
             alpha = hover_alpha;
         }
-        if use_queue_depth {
+        if effective_queue_scale {
             scale = (scale + 0.04 * hov).min(MAX_DEPTH_SCALE);
         }
     }
@@ -1146,8 +1170,19 @@ mod tests {
     #[test]
     fn stepped_queue_depth_scales_and_fades_monotonically_with_crisp_next_line_and_zero_dark_dip() {
         // Active line renders at exact 1:1 native scale and full brightness
-        let (s_act, a_act) =
-            compute_queue_depth_targets(3, Some(3), true, false, false, 0.0, 0.0, true, 0.91, 0.86);
+        let (s_act, a_act) = compute_queue_depth_targets(
+            3,
+            Some(3),
+            true,
+            false,
+            false,
+            0.0,
+            0.0,
+            true,
+            false,
+            0.91,
+            0.86,
+        );
         assert!((s_act - 1.00).abs() < 1e-4);
         assert!((a_act - 1.00).abs() < 1e-4);
 
@@ -1161,6 +1196,7 @@ mod tests {
             0.0,
             0.0,
             true,
+            false,
             0.91,
             0.86,
         );
@@ -1173,6 +1209,7 @@ mod tests {
             0.0,
             0.0,
             true,
+            false,
             0.91,
             0.86,
         );
@@ -1185,6 +1222,7 @@ mod tests {
             0.0,
             0.0,
             true,
+            false,
             0.91,
             0.86,
         );
@@ -1197,6 +1235,7 @@ mod tests {
             0.0,
             0.0,
             true,
+            false,
             0.91,
             0.86,
         );
@@ -1209,23 +1248,58 @@ mod tests {
         assert!((a4 - 0.11).abs() < 1e-4);
 
         // Intro (focal == None): line 0 starts at dist=1 (0.91x / 0.52), line 1 at dist=2
-        let (s_intro0, a_intro0) =
-            compute_queue_depth_targets(0, None, false, false, false, 0.0, 0.0, true, 0.91, 0.86);
-        let (s_intro1, a_intro1) =
-            compute_queue_depth_targets(1, None, false, false, false, 0.0, 0.0, true, 0.91, 0.86);
+        let (s_intro0, a_intro0) = compute_queue_depth_targets(
+            0, None, false, false, false, 0.0, 0.0, true, false, 0.91, 0.86,
+        );
+        let (s_intro1, a_intro1) = compute_queue_depth_targets(
+            1, None, false, false, false, 0.0, 0.0, true, false, 0.91, 0.86,
+        );
         assert!((s_intro0 - 0.91).abs() < 1e-4 && (a_intro0 - 0.52).abs() < 1e-4);
         assert!((s_intro1 - 0.85).abs() < 1e-4 && (a_intro1 - 0.32).abs() < 1e-4);
 
         // Past lines are calmer/dimmer than equivalent upcoming lines
-        let (sp1, ap1) =
-            compute_queue_depth_targets(2, Some(3), false, true, false, 0.0, 0.0, true, 0.91, 0.86);
+        let (sp1, ap1) = compute_queue_depth_targets(
+            2,
+            Some(3),
+            false,
+            true,
+            false,
+            0.0,
+            0.0,
+            true,
+            false,
+            0.91,
+            0.86,
+        );
         assert!(sp1 < s1 && ap1 < a1);
 
         // Backing vocal hierarchy: active 1.00/0.86, upcoming dist=1 0.88/0.38 < lead next line
-        let (s_bg_act, a_bg_act) =
-            compute_queue_depth_targets(4, Some(3), true, false, true, 0.0, 0.0, true, 0.91, 0.86);
-        let (s_bg_up, a_bg_up) =
-            compute_queue_depth_targets(4, Some(3), false, false, true, 0.0, 0.0, true, 0.91, 0.86);
+        let (s_bg_act, a_bg_act) = compute_queue_depth_targets(
+            4,
+            Some(3),
+            true,
+            false,
+            true,
+            0.0,
+            0.0,
+            true,
+            false,
+            0.91,
+            0.86,
+        );
+        let (s_bg_up, a_bg_up) = compute_queue_depth_targets(
+            4,
+            Some(3),
+            false,
+            false,
+            true,
+            0.0,
+            0.0,
+            true,
+            false,
+            0.91,
+            0.86,
+        );
         assert!((s_bg_act - 1.00).abs() < 1e-4 && (a_bg_act - 0.86).abs() < 1e-4);
         assert!(s_bg_up < s1 && a_bg_up < a1);
 
@@ -1239,13 +1313,14 @@ mod tests {
             1.0,
             1.0,
             false,
+            false,
             1.00,
             1.00,
         );
         assert!((s_min - 1.00).abs() < 1e-4);
         assert!(a_min >= 0.85);
 
-        // Manual scroll lifts distant line readability cleanly
+        // Manual scroll lifts distant line readability cleanly on solo tracks
         let (s_man, a_man) = compute_queue_depth_targets(
             8,
             Some(3),
@@ -1255,6 +1330,7 @@ mod tests {
             0.0,
             1.0,
             true,
+            false,
             0.91,
             0.86,
         );
@@ -1271,6 +1347,101 @@ mod tests {
                 "activation must never dark-dip below upcoming alpha at t={t}"
             );
         }
+    }
+
+    #[test]
+    fn duet_tracks_lock_inactive_scale_calmly_while_preserving_stepped_opacity_fade() {
+        let mut prev_alpha = 1.01_f32;
+        for row_rank in 3..=8 {
+            let (s, a) = compute_queue_depth_targets(
+                row_rank,
+                Some(3),
+                false,
+                false,
+                false,
+                0.0,
+                0.0,
+                true,
+                true,
+                0.91,
+                0.86,
+            );
+            assert!(
+                (s - DUET_INACTIVE_LEAD_SCALE).abs() < 1e-4,
+                "duet upcoming row {row_rank} must stay locked at 0.97x, got {s}"
+            );
+            if row_rank <= 7 {
+                assert!(
+                    a < prev_alpha,
+                    "duet opacity must still fade monotonically across dist 0..=4: row {row_rank} ({a} vs {prev_alpha})"
+                );
+            }
+            prev_alpha = a;
+        }
+        // Past duet rows also stay locked at 0.97x (zero Left/Right accordion pumping)
+        for row_rank in 0..=3 {
+            let (sp, ap) = compute_queue_depth_targets(
+                row_rank,
+                Some(3),
+                false,
+                true,
+                false,
+                0.0,
+                0.0,
+                true,
+                true,
+                0.91,
+                0.86,
+            );
+            assert!((sp - DUET_INACTIVE_LEAD_SCALE).abs() < 1e-4);
+            assert!(ap <= 0.35);
+        }
+        // Manual scroll & hover lift opacity on duets WITHOUT pumping horizontal scale
+        let (s_hov, a_hov) = compute_queue_depth_targets(
+            7,
+            Some(3),
+            false,
+            false,
+            false,
+            1.0,
+            1.0,
+            true,
+            true,
+            0.91,
+            0.86,
+        );
+        assert!((s_hov - DUET_INACTIVE_LEAD_SCALE).abs() < 1e-4);
+        assert!(a_hov >= 0.85);
+        // Minimal mode (`inactive_lead_scale = 1.00`) stays exact 1.00x even on duets
+        let (s_min, _) = compute_queue_depth_targets(
+            6,
+            Some(3),
+            false,
+            false,
+            false,
+            0.0,
+            0.0,
+            false,
+            true,
+            1.00,
+            1.00,
+        );
+        assert!((s_min - 1.00).abs() < 1e-4);
+        // Inactive backing vocal in a duet stays at `inactive_bg_scale` (0.86x)
+        let (s_bg, _) = compute_queue_depth_targets(
+            4,
+            Some(3),
+            false,
+            false,
+            true,
+            0.0,
+            0.0,
+            true,
+            true,
+            0.91,
+            0.86,
+        );
+        assert!((s_bg - 0.86).abs() < 1e-4);
     }
 
     #[test]
@@ -1336,6 +1507,7 @@ mod tests {
             0.0,
             0.0,
             true,
+            false,
             0.91,
             0.86,
         );
@@ -1359,6 +1531,7 @@ mod tests {
             0.0,
             0.0,
             true,
+            false,
             0.91,
             0.86,
         );
