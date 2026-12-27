@@ -739,7 +739,7 @@ impl SoundCloudClient {
         if trimmed.is_empty() {
             return Ok((Vec::new(), false));
         }
-        let encoded_q = urlencoding::encode(trimmed);
+        let encoded_q = crate::api::percent_encode(trimmed);
         let url = format!(
             "{SC_API_V2}/search/tracks?q={encoded_q}&limit={limit}&offset={offset}&access=playable,preview,blocked&linked_partitioning=1"
         );
@@ -937,8 +937,8 @@ impl SoundCloudClient {
         let genre_urn = format!("soundcloud:genres:{genre}");
         let url = format!(
             "{SC_API_V2}/charts?kind={}&genre={}&limit={}&linked_partitioning=1",
-            urlencoding::encode(kind),
-            urlencoding::encode(&genre_urn),
+            crate::api::percent_encode(kind),
+            crate::api::percent_encode(&genre_urn),
             limit.clamp(10, 50)
         );
         if let Ok(resp) = self.api_request_json::<ChartsResponseDto>(Method::GET, &url).await {
@@ -1012,7 +1012,7 @@ impl SoundCloudClient {
             };
             let search_url = format!(
                 "{SC_API_V2}/search/playlists?q={}&limit={}&linked_partitioning=1",
-                urlencoding::encode(q),
+                crate::api::percent_encode(q),
                 limit.clamp(6, 20)
             );
             if let Ok(resp) = self.api_request_json::<PlaylistsResponse>(Method::GET, &search_url).await {
@@ -1108,7 +1108,7 @@ impl SoundCloudClient {
         let canonical = normalize_canonical_soundcloud_url(&resolved_url)?;
         let endpoint = format!(
             "{SC_API_V2}/resolve?url={}",
-            urlencoding::encode(&canonical)
+            crate::api::percent_encode(&canonical)
         );
         let val: serde_json::Value = self.api_request_json(Method::GET, &endpoint).await?;
         let kind = val.get("kind").and_then(|k| k.as_str()).unwrap_or("");

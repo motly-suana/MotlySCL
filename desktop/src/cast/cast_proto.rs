@@ -262,7 +262,7 @@ pub async fn write_cast_frame<W: AsyncWrite + Unpin>(
 }
 
 /// Reads a 4-byte big-endian length-prefixed CastV2 frame capped at `MAX_CAST_FRAME_BYTES`.
-#[allow(dead_code)]
+#[cfg(test)]
 pub async fn read_cast_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<CastMessage, String> {
     let mut len_buf = [0u8; 4];
     reader

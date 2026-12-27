@@ -37,7 +37,6 @@ pub fn is_protected_secret(value: &str) -> bool {
         || value.starts_with(LOCAL_PREFIX)
 }
 
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     if input.is_empty() {
@@ -66,7 +65,6 @@ fn encode_base64(input: &[u8]) -> String {
     out
 }
 
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn decode_base64(encoded: &str) -> Result<Vec<u8>, String> {
     if encoded.is_empty() {
         return Ok(Vec::new());
@@ -107,7 +105,6 @@ fn decode_base64(encoded: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn decode_b64_char(b: u8) -> Result<u8, String> {
     match b {
         b'A'..=b'Z' => Ok(b - b'A'),
@@ -342,6 +339,7 @@ mod imp {
         }
     }
 
+    #[cfg(test)]
     pub fn protect_secret_at(
         slot: &str,
         plaintext: &str,
@@ -372,16 +370,17 @@ mod imp {
         Ok(stored.to_string())
     }
 
+    #[cfg(test)]
     pub fn unprotect_secret_at(stored: &str, cfg_dir: Option<&Path>) -> Result<String, String> {
         unprotect_secret_for(crate::paths::StorageMode::Installed, stored, cfg_dir)
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn protect_secret(slot: &str, plaintext: &str) -> Result<String, String> {
         protect_secret_at(slot, plaintext, None)
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn unprotect_secret(stored: &str) -> Result<String, String> {
         unprotect_secret_at(stored, None)
     }
@@ -711,20 +710,10 @@ mod local_keystore {
         Ok(stored.to_string())
     }
 
-    #[allow(dead_code)]
-    pub fn protect_secret(slot: &str, plaintext: &str) -> Result<String, String> {
-        protect_secret_at(slot, plaintext, None)
-    }
-
-    #[allow(dead_code)]
+    #[cfg(all(test, target_os = "macos"))]
     pub fn unprotect_secret(stored: &str) -> Result<String, String> {
         unprotect_secret_at(stored, None)
     }
-
-    /// Nothing to purge outside `config.json`; the envelope disappears when the
-    /// config is rewritten without it.
-    #[allow(dead_code)]
-    pub fn delete_secret(_slot: &str) {}
 }
 
 #[cfg(target_os = "macos")]
@@ -802,14 +791,14 @@ pub fn delete_secret_for(mode: crate::paths::StorageMode, slot: &str) -> Result<
 
 /// Deletes any stored credential slot on the platform credential store
 /// (no-op on DPAPI-only targets, where the ciphertext lives in the config file).
-#[allow(dead_code)]
+#[cfg(all(test, target_os = "linux"))]
 pub fn delete_secret(slot: &str) {
     let _ = delete_secret_for(crate::paths::StorageMode::Installed, slot);
 }
 
 /// Encrypts `plaintext` for local persistence (`dpapi:v1:<base64>` on Windows,
 /// `secret-service:v1:<slot>` on Linux Installed, `local:v1:<base64>` on macOS & Linux Portable).
-#[allow(dead_code)]
+#[cfg(all(test, target_os = "linux"))]
 pub fn protect_secret(slot: &str, plaintext: &str) -> Result<String, String> {
     imp::protect_secret(slot, plaintext)
 }
@@ -838,7 +827,7 @@ pub fn protect_secret_for(
 }
 
 /// Encrypts `plaintext` using a keystore rooted beside `cfg_dir` when applicable (macOS/Linux).
-#[allow(dead_code)]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 pub fn protect_secret_at(
     slot: &str,
     plaintext: &str,
@@ -848,7 +837,7 @@ pub fn protect_secret_at(
 }
 
 /// Decrypts a persisted secret or returns legacy plaintext as-is.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn unprotect_secret(stored: &str) -> Result<String, String> {
     imp::unprotect_secret(stored)
 }
@@ -876,7 +865,7 @@ pub fn unprotect_secret_for(
 }
 
 /// Decrypts a persisted secret using a keystore rooted beside `cfg_dir` when applicable (macOS/Linux).
-#[allow(dead_code)]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 pub fn unprotect_secret_at(
     stored: &str,
     cfg_dir: Option<&std::path::Path>,

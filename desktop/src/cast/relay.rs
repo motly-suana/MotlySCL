@@ -679,7 +679,7 @@ mod tests {
         });
         assert!(!server.first_fetch_seen());
 
-        let client = reqwest::Client::new();
+        let client = crate::api::test_http_client();
         let base_url = format!("http://127.0.0.1:{}", server.port());
 
         // 1. Valid GET
@@ -792,7 +792,7 @@ mod tests {
         });
 
         let url = format!("http://127.0.0.1:{}{}", server.port(), rel_path);
-        let resp = reqwest::Client::new().get(url).send().await.expect("GET live");
+        let resp = crate::api::test_http_client().get(url).send().await.expect("GET live");
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
         let body = resp.bytes().await.expect("read live body");
         assert_eq!(body.len(), 1024);
@@ -873,7 +873,7 @@ mod tests {
 
         // 2. Speaker Range GET arriving BEFORE `promote_completed_path` still reads cleanly.
         let url = format!("http://127.0.0.1:{}{}", server.port(), rel_path);
-        let client = reqwest::Client::new();
+        let client = crate::api::test_http_client();
         let pre_resp = client
             .get(&url)
             .header("Range", "bytes=0-1023")

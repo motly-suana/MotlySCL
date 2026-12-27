@@ -1215,14 +1215,6 @@ pub fn normalize_oauth_token(raw: &str) -> Option<String> {
     }
 }
 
-/// Resolves the config file path and audio cache directory (compatibility wrapper over
-/// [`crate::paths::resolve_default_app_paths`]).
-#[allow(dead_code)]
-pub fn resolve_app_paths() -> (PathBuf, PathBuf) {
-    let paths = crate::paths::resolve_default_app_paths();
-    (paths.config_path, paths.audio_cache_dir)
-}
-
 #[cfg(all(test, target_os = "macos"))]
 fn migrate_legacy_config(legacy_cfg: &Path, new_cfg: &Path) {
     let _ = crate::migration::migrate_macos_legacy_config(legacy_cfg, new_cfg);
@@ -1430,7 +1422,7 @@ impl AppConfig {
         Ok(cfg)
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn load_from(path: &Path) -> Self {
         Self::load_from_with_mode(path, StorageMode::Installed)
     }
@@ -1657,7 +1649,7 @@ impl AppConfig {
     ///   credentials could not be protected (e.g. no Secret Service on Linux),
     ///   so they were left out and the user will be signed out next launch.
     /// - `Err` when the config file itself could not be written.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn save_to(&self, path: &Path) -> Result<Option<String>, String> {
         self.save_to_with_mode(path, StorageMode::Installed)
     }

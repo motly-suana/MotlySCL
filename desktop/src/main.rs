@@ -31,7 +31,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+pub(crate) const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 
 fn load_window_icon() -> Option<(Vec<u8>, u32, u32)> {
     let decoded = image::load_from_memory(APP_ICON_PNG).ok()?;

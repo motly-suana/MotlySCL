@@ -79,6 +79,46 @@ pub fn shared_rustls_client_config() -> &'static rustls::ClientConfig {
     })
 }
 
+/// Fail-closed zero-root `rustls::ClientConfig` for plain-HTTP LAN clients (e.g. DLNA UPnP)
+/// so `reqwest` with `rustls-tls-manual-roots-no-provider` never panics and allocates 0 root CAs.
+pub(crate) fn empty_roots_rustls_client_config() -> rustls::ClientConfig {
+    let provider = ring_crypto_provider();
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("valid default TLS versions")
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    tls
+}
+
+/// Shared unit-test `reqwest::Client` configured with `shared_rustls_client_config`
+/// (required when `reqwest` uses `rustls-tls-manual-roots-no-provider`).
+#[cfg(test)]
+pub(crate) fn test_http_client() -> Client {
+    Client::builder()
+        .use_preconfigured_tls(shared_rustls_client_config().clone())
+        .build()
+        .expect("valid test reqwest client")
+}
+
+/// RFC 3986 percent-encoder (`A-Za-z0-9-_.~` unreserved, UTF-8 uppercase `%XX`, space as `%20`)
+/// safe for both URL path segments and query parameter values.
+pub(crate) fn percent_encode(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
 fn build_neutral_default_headers() -> HeaderMap {
     let mut default_headers = HeaderMap::new();
     default_headers.insert(USER_AGENT, HeaderValue::from_static(SC_USER_AGENT));
@@ -297,12 +337,23 @@ impl SoundCloudClient {
         method: Method,
         url_without_cid: &str,
     ) -> Result<T, String> {
+        let (status, bytes) = self.api_request_bytes(method, url_without_cid).await?;
+        decode_json_body::<T>(status, &bytes)
+    }
+
+    /// Non-generic transport backing [`Self::api_request_json`] so the async auth/retry/read
+    /// state machine compiles once instead of monomorphizing per response DTO.
+    async fn api_request_bytes(
+        &self,
+        method: Method,
+        url_without_cid: &str,
+    ) -> Result<(StatusCode, Vec<u8>), String> {
         if !is_trusted_soundcloud_auth_url(url_without_cid) {
             return Err("Refusing untrusted SoundCloud API URL".to_string());
         }
         let cid = self.get_or_fetch_client_id().await?;
         match self
-            .send_json_with_cid::<T>(method.clone(), url_without_cid, &cid)
+            .send_bytes_with_cid(method.clone(), url_without_cid, &cid)
             .await
         {
             Ok(val) => Ok(val),
@@ -312,7 +363,7 @@ impl SoundCloudClient {
                     Ok(id) if id != cid => id,
                     _ => return Err(first_err),
                 };
-                self.send_json_with_cid::<T>(method, url_without_cid, &new_cid)
+                self.send_bytes_with_cid(method, url_without_cid, &new_cid)
                     .await
                     .map_err(|(_, e)| e)
             }
@@ -359,6 +410,17 @@ impl SoundCloudClient {
         url_without_cid: &str,
         token_override: Option<&str>,
     ) -> Result<T, WebDiscoverRequestError> {
+        let (status, bytes) = self
+            .api_request_web_discover_bytes(url_without_cid, token_override)
+            .await?;
+        decode_json_body::<T>(status, &bytes).map_err(WebDiscoverRequestError::Other)
+    }
+
+    async fn api_request_web_discover_bytes(
+        &self,
+        url_without_cid: &str,
+        token_override: Option<&str>,
+    ) -> Result<(StatusCode, Vec<u8>), WebDiscoverRequestError> {
         if !is_allowed_web_discover_url(url_without_cid) {
             return Err(WebDiscoverRequestError::Other(
                 "Refusing disallowed Web Discover API URL".to_string(),
@@ -376,7 +438,7 @@ impl SoundCloudClient {
             .await
             .map_err(WebDiscoverRequestError::Other)?;
         match self
-            .send_json_with_explicit_auth::<T>(Method::GET, url_without_cid, &cid, Some(&token))
+            .send_bytes_with_explicit_auth(Method::GET, url_without_cid, &cid, Some(&token))
             .await
         {
             Ok(val) => Ok(val),
@@ -388,7 +450,7 @@ impl SoundCloudClient {
                     _ => return Err(WebDiscoverRequestError::Unauthorized),
                 };
                 match self
-                    .send_json_with_explicit_auth::<T>(
+                    .send_bytes_with_explicit_auth(
                         Method::GET,
                         url_without_cid,
                         &new_cid,
@@ -411,24 +473,24 @@ impl SoundCloudClient {
         }
     }
 
-    async fn send_json_with_cid<T: DeserializeOwned>(
+    async fn send_bytes_with_cid(
         &self,
         method: Method,
         url: &str,
         cid: &str,
-    ) -> Result<T, (Option<StatusCode>, String)> {
+    ) -> Result<(StatusCode, Vec<u8>), (Option<StatusCode>, String)> {
         let tok = self.oauth_token.read().await.clone();
-        self.send_json_with_explicit_auth(method, url, cid, tok.as_deref())
+        self.send_bytes_with_explicit_auth(method, url, cid, tok.as_deref())
             .await
     }
 
-    async fn send_json_with_explicit_auth<T: DeserializeOwned>(
+    async fn send_bytes_with_explicit_auth(
         &self,
         method: Method,
         url: &str,
         cid: &str,
         oauth_tok: Option<&str>,
-    ) -> Result<T, (Option<StatusCode>, String)> {
+    ) -> Result<(StatusCode, Vec<u8>), (Option<StatusCode>, String)> {
         let full_url = append_client_id(url, cid);
         let tail = strip_https_prefix(&full_url).map_err(|e| (None, e))?;
         let https_url = format!("https://{tail}");
@@ -457,7 +519,7 @@ impl SoundCloudClient {
         let bytes = read_bounded_json_bytes(resp)
             .await
             .map_err(|e| (Some(status), e))?;
-        decode_json_body::<T>(status, &bytes).map_err(|e| (Some(status), e))
+        Ok((status, bytes))
     }
 
     async fn send_empty_with_cid(
@@ -493,6 +555,16 @@ impl SoundCloudClient {
         path: &str,
         body: Option<serde_json::Value>,
     ) -> Result<T, String> {
+        let (status, bytes) = self.scnative_request_bytes(method, path, body).await?;
+        decode_json_body::<T>(status, &bytes)
+    }
+
+    async fn scnative_request_bytes(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> Result<(StatusCode, Vec<u8>), String> {
         if !path.starts_with('/') || path.starts_with("//") {
             return Err("Invalid OAuth gateway request path".to_string());
         }
@@ -509,13 +581,17 @@ impl SoundCloudClient {
             .header("x-session-id", &sid)
             .timeout(Duration::from_secs(12));
         if let Some(ref b) = body {
-            req = req.header(CONTENT_TYPE, "application/json").json(b);
+            let payload = serde_json::to_vec(b)
+                .map_err(|e| format!("Failed to serialize request body: {e}"))?;
+            req = req
+                .header(CONTENT_TYPE, "application/json")
+                .body(payload);
         }
         match req.send().await {
             Ok(resp) if resp.status().is_success() => {
                 let status = resp.status();
                 let bytes = read_bounded_json_bytes(resp).await?;
-                decode_json_body::<T>(status, &bytes)
+                Ok((status, bytes))
             }
             Ok(resp) => Err(format!("HTTP {}", resp.status())),
             Err(e) => Err(format!("Network error: {e}")),
@@ -998,5 +1074,17 @@ mod tests {
         // Declared Content-Length strictly above max_bytes rejects immediately.
         assert!(checked_bounded_prealloc(Some(256 * 1024 + 1), 256 * 1024).is_err());
         assert!(checked_bounded_prealloc(Some(u64::MAX), MAX_API_JSON_BYTES).is_err());
+    }
+
+    #[test]
+    fn percent_encode_matches_rfc3986_for_paths_queries_and_utf8() {
+        assert_eq!(percent_encode(""), "");
+        assert_eq!(percent_encode("AZaz09-_.~"), "AZaz09-_.~");
+        assert_eq!(percent_encode("The Weeknd"), "The%20Weeknd");
+        assert_eq!(
+            percent_encode("soundcloud:system-playlists:mix:1/2?a=b&c=+"),
+            "soundcloud%3Asystem-playlists%3Amix%3A1%2F2%3Fa%3Db%26c%3D%2B"
+        );
+        assert_eq!(percent_encode("Lạc Trôi"), "L%E1%BA%A1c%20Tr%C3%B4i");
     }
 }

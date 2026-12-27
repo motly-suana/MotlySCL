@@ -1116,7 +1116,7 @@ mod tests {
     #[test]
     fn artwork_mode_off_and_now_playing_skip_list_requests() {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let http = reqwest::Client::new();
+        let http = crate::api::test_http_client();
         let hidden = Arc::new(AtomicBool::new(false));
         let mut cache = ArtworkCache::new(rt.handle().clone(), http, hidden);
         let ctx = Context::default();
@@ -1139,7 +1139,7 @@ mod tests {
     #[test]
     fn set_mode_off_and_release_gpu_textures_drain_channel_and_clear_failed() {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let http = reqwest::Client::new();
+        let http = crate::api::test_http_client();
         let hidden = Arc::new(AtomicBool::new(false));
         let mut cache = ArtworkCache::new(rt.handle().clone(), http, hidden);
 
@@ -1206,7 +1206,7 @@ mod tests {
     #[test]
     fn priority_hero_lane_is_isolated_from_saturated_list_thumbnail_semaphore() {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let http = reqwest::Client::new();
+        let http = crate::api::test_http_client();
         let hidden = Arc::new(AtomicBool::new(false));
         let mut cache = ArtworkCache::new(rt.handle().clone(), http, hidden.clone());
         let ctx = Context::default();
@@ -1233,7 +1233,7 @@ mod tests {
     #[test]
     fn offscreen_eviction_keeps_active_and_buffer_and_size_switch_clears_thumbs() {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let http = reqwest::Client::new();
+        let http = crate::api::test_http_client();
         let hidden = Arc::new(AtomicBool::new(false));
         let mut cache = ArtworkCache::new(rt.handle().clone(), http, hidden);
         let ctx = Context::default();
@@ -1311,7 +1311,7 @@ mod tests {
             .unwrap();
         let mut cache = ArtworkCache::new(
             rt.handle().clone(),
-            reqwest::Client::new(),
+            crate::api::test_http_client(),
             Arc::new(AtomicBool::new(false)),
         );
         let ctx = egui::Context::default();
@@ -1382,7 +1382,8 @@ mod tests {
             .build()
             .unwrap();
         let hidden = Arc::new(AtomicBool::new(false));
-        let mut cache = ArtworkCache::new(rt.handle().clone(), reqwest::Client::new(), hidden);
+        let mut cache =
+            ArtworkCache::new(rt.handle().clone(), crate::api::test_http_client(), hidden);
         let ctx = Context::default();
         let raw = "https://i1.sndcdn.com/artworks-abc123-large.jpg";
         let hero = hero_artwork_url(raw);
@@ -1438,7 +1439,8 @@ mod tests {
             .build()
             .unwrap();
         let hidden = Arc::new(AtomicBool::new(false));
-        let mut cache = ArtworkCache::new(rt.handle().clone(), reqwest::Client::new(), hidden);
+        let mut cache =
+            ArtworkCache::new(rt.handle().clone(), crate::api::test_http_client(), hidden);
         let ctx = Context::default();
 
         let active_raw = "https://i1.sndcdn.com/artworks-active-large.jpg";
@@ -1496,7 +1498,8 @@ mod tests {
             .build()
             .unwrap();
         let hidden = Arc::new(AtomicBool::new(false));
-        let mut cache = ArtworkCache::new(rt.handle().clone(), reqwest::Client::new(), hidden);
+        let mut cache =
+            ArtworkCache::new(rt.handle().clone(), crate::api::test_http_client(), hidden);
 
         let raw_a = "https://i1.sndcdn.com/artworks-meta-a-large.jpg";
         let raw_b = "https://i1.sndcdn.com/artworks-meta-b-large.jpg";

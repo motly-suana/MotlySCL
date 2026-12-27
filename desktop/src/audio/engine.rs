@@ -1916,11 +1916,6 @@ impl AudioEngine {
         self.cache.reset_estimated_bytes();
     }
 
-    #[allow(dead_code)]
-    pub fn selected_device(&self) -> Option<String> {
-        lock_unpoisoned(&self.selected_device).clone()
-    }
-
     /// Plays a track by ID cleanly from `req.start_offset_secs` (cached file first, else streaming `.part`).
     pub fn play_track(&self, client: SoundCloudClient, req: PlayTrackRequest) -> u64 {
         let start_secs = if req.start_offset_secs.is_finite() && req.start_offset_secs > 0.5 {

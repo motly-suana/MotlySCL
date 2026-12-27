@@ -121,12 +121,14 @@ async fn post_browse_json(
     body: &Value,
     platform: &str,
 ) -> Result<Value, String> {
+    let payload = serde_json::to_vec(body)
+        .map_err(|e| format!("{platform} request serialization failed: {e}"))?;
     tokio::time::timeout(YT_FETCH_TIMEOUT, async {
         let mut resp = no_redirect_http
             .post(endpoint)
             .header(ACCEPT, "application/json")
             .header(CONTENT_TYPE, "application/json")
-            .json(body)
+            .body(payload)
             .send()
             .await
             .map_err(|e| format!("{platform} request failed: {e}"))?;

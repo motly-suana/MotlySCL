@@ -62,7 +62,7 @@ pub fn load_library_cache_at(cache_path: &Path, legacy_cfg_path: &Path) -> Optio
 }
 
 /// Loads the last cached signed-in library snapshot (if present and valid JSON).
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn load_library_cache(cfg_path: &Path) -> Option<CachedLibrary> {
     load_library_cache_at(&library_cache_path(cfg_path), cfg_path)
 }
@@ -121,7 +121,7 @@ pub fn save_library_cache_refs_at(
 
 /// Atomically persists a bounded library snapshot from borrowed playlist references,
 /// avoiding redundant intermediate `Vec<Playlist>` clones and UI-blocking `sync_all`.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn save_library_cache_refs(
     cfg_path: &Path,
     user: Option<&User>,
@@ -141,7 +141,7 @@ pub fn clear_library_cache_at(cache_path: &Path, legacy_cfg_path: &Path) {
 }
 
 /// Removes the local library cache from disk (called on logout).
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn clear_library_cache(cfg_path: &Path) {
     let _ = fs::remove_file(library_cache_path(cfg_path));
 }

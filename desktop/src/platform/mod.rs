@@ -18,9 +18,8 @@ pub mod win_taskbar;
 pub mod window_geometry;
 
 pub use runner::{run_native_app, HiddenTrimFn, NativeApp, NativeWindowConfig, TraySyncFn};
-pub use single_instance::{
-    acquire_installed_app_mutex, acquire_or_activate_with_key, ActivateSlot, InstanceOutcome,
-};
+pub(crate) use single_instance::acquire_installed_app_mutex;
+pub use single_instance::{acquire_or_activate_with_key, ActivateSlot, InstanceOutcome};
 pub use tray::{TrayAction, TrayController, TrayWakeFn};
 
 /// Configures the OS heap allocator at startup before spawning background threads.
