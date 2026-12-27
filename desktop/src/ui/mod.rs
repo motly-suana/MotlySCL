@@ -6,6 +6,7 @@ pub mod artist_links;
 pub mod audio_fx_view;
 mod auth_actions;
 pub mod backdrop;
+pub mod changelog_data;
 pub mod changelog_modal;
 mod chrome;
 #[cfg(feature = "demo-capture")]
@@ -29,6 +30,7 @@ pub mod performance_view;
 mod playback_actions;
 pub mod player_bar;
 pub mod profile_view;
+pub mod settings;
 pub mod settings_view;
 pub mod sidebar;
 pub mod spring;
@@ -1247,10 +1249,10 @@ impl MotlyApp {
                 .unwrap_or_else(crate::artwork::ArtworkPalette::idle);
             app.backdrop.snap_to(pal);
             app.dominant_tint = pal.dominant;
-            app.accent_color =
-                resolve_accent(app.config.accent_mode, app.artwork.accent_for(cur_art_url));
             set_active_theme(app.config.theme_preset);
             sync_egui_theme(egui_ctx, app.config.theme_preset);
+            app.accent_color =
+                resolve_accent(app.config.accent_mode, app.artwork.accent_for(cur_art_url));
         }
 
         if app.config.check_updates_on_startup && !is_demo {
@@ -3082,7 +3084,10 @@ impl NativeApp for MotlyApp {
                     lyrics: mini_lyrics,
                     lyrics_busy: show_mini_lyrics && self.lyrics_busy,
                     lyrics_offset_secs: mini_lyrics_offset,
-                    accent: self.accent_color,
+                    accent: crate::ui::theme::dark_surface_accent(
+                        self.config.accent_mode,
+                        self.accent_color,
+                    ),
                     dominant_tint: self.dominant_tint,
                     lang: self.config.language,
                 },

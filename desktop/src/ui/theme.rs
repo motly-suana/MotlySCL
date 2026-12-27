@@ -178,16 +178,38 @@ pub fn with_alpha(c: Color32, alpha: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
 }
 
-pub fn resolve_accent(mode: AccentMode, extracted: Option<Color32>) -> Color32 {
+pub fn resolve_accent_for(
+    mode: AccentMode,
+    extracted: Option<Color32>,
+    theme: ThemePreset,
+    light: bool,
+) -> Color32 {
+    if mode == AccentMode::Monochrome && light {
+        return Color32::from_rgb(38, 42, 54);
+    }
     match mode.fixed_rgb() {
         Some([r, g, b]) => Color32::from_rgb(r, g, b),
-        None => extracted.unwrap_or_else(|| match active_theme() {
+        None => extracted.unwrap_or_else(|| match theme {
             ThemePreset::ApplePearlLight | ThemePreset::AppleMusicDark => {
                 Color32::from_rgb(250, 45, 72)
             }
             ThemePreset::DeezerDark => Color32::from_rgb(162, 56, 255),
             _ => ACCENT,
         }),
+    }
+}
+
+pub fn resolve_accent(mode: AccentMode, extracted: Option<Color32>) -> Color32 {
+    resolve_accent_for(mode, extracted, active_theme(), is_light_theme())
+}
+
+/// Resolves a readable accent for forced-dark cinema surfaces (Miniplayer, Now Playing)
+/// without mutating the stored light-theme accent color.
+pub fn dark_surface_accent(mode: AccentMode, current: Color32) -> Color32 {
+    if mode == AccentMode::Monochrome {
+        Color32::from_rgb(238, 240, 246)
+    } else {
+        current
     }
 }
 

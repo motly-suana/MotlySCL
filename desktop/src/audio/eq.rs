@@ -128,8 +128,41 @@ impl Coefs {
     }
 }
 
-/// Evaluates the combined frequency response curve in dB at frequency `f` Hz (48 kHz reference).
-pub fn response_db(gains: &Gains, f: f32) -> f32 {
+/// Evaluates the combined frequency response curve in dB across `N` logarithmically spaced
+/// points in `[min_hz, max_hz]` (48 kHz reference), precomputing all 10 biquad filter
+/// coefficients once instead of re-designing them at every sample point.
+pub fn sample_response_curve<const N: usize>(gains: &Gains, min_hz: f32, max_hz: f32) -> [f32; N] {
+    let mut out = [0.0_f32; N];
+    if N == 0 || gains.iter().all(|g| g.abs() <= 0.001) {
+        return out;
+    }
+    let rate = 48_000.0_f64;
+    let coefs: [Coefs; 10] = std::array::from_fn(|i| design(i, gains[i], rate));
+    let f_min = (min_hz as f64).clamp(15.0, 22_000.0);
+    let f_max = (max_hz as f64).clamp(f_min, 22_000.0);
+    let step = if N > 1 {
+        (f_max / f_min).powf(1.0 / (N - 1) as f64)
+    } else {
+        1.0
+    };
+    let mut f = f_min;
+    for slot in &mut out {
+        let p = phi(f.clamp(15.0, 22_000.0), rate);
+        let mut prod = 1.0_f64;
+        for (c, &db) in coefs.iter().zip(gains.iter()) {
+            if db.abs() > 0.001 {
+                prod *= c.power(p);
+            }
+        }
+        *slot = (10.0 * prod.max(1e-12).log10()) as f32;
+        f *= step;
+    }
+    out
+}
+
+/// Reference point-wise frequency response in dB (kept in tests to validate `sample_response_curve`).
+#[cfg(test)]
+fn response_db(gains: &Gains, f: f32) -> f32 {
     let rate = 48_000.0;
     let p = phi(f.clamp(15.0, 22_000.0) as f64, rate);
     let mut prod = 1.0f64;
@@ -599,6 +632,24 @@ mod tests {
                 assert!(
                     (fast - expected).abs() < 1e-4,
                     "headroom_db drifted on preset {name} @ {rate}Hz: fast={fast} vs expected={expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sample_response_curve_matches_pointwise_response_db() {
+        let f_min = 24.0_f32;
+        let f_max = 18_500.0_f32;
+        for &(name, gains) in &PRESETS {
+            let curve = sample_response_curve::<73>(&gains, f_min, f_max);
+            for (k, &db) in curve.iter().enumerate() {
+                let frac = k as f32 / 72.0;
+                let freq = f_min * (f_max / f_min).powf(frac);
+                let expected = response_db(&gains, freq);
+                assert!(
+                    (db - expected).abs() < 0.05,
+                    "curve mismatch on preset {name} sample {k} ({freq:.1}Hz): {db} vs {expected}"
                 );
             }
         }
