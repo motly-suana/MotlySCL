@@ -6,6 +6,7 @@ pub mod artist_links;
 pub mod audio_fx_view;
 mod auth_actions;
 pub mod backdrop;
+pub mod changelog_data;
 pub mod changelog_modal;
 mod chrome;
 #[cfg(feature = "demo-capture")]
