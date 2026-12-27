@@ -13,10 +13,14 @@ use crate::api::lyrics::{LyricLine, SINGER_BOTH, SINGER_OPPOSITE};
 
 pub(crate) const BASE_FONT_SIZE: f32 = 26.0;
 pub(crate) const BG_FONT_SIZE: f32 = 18.0;
-pub(crate) const MIN_DEPTH_SCALE: f32 = 0.76;
-pub(crate) const MAX_DEPTH_SCALE: f32 = 1.08;
-pub(crate) const DUET_WRAP_RATIO: f32 = 0.84;
-pub(crate) const BOTH_WRAP_RATIO: f32 = 0.94;
+/// Apple Music-faithful subtle lead presence (`0.97× -> 1.00×`): eliminates rubbery
+/// Left/Right duet pumping while rendering the active line at crisp 1:1 atlas scale.
+pub(crate) const MIN_DEPTH_SCALE: f32 = 0.97;
+pub(crate) const MAX_DEPTH_SCALE: f32 = 1.00;
+pub(crate) const BG_INACTIVE_SCALE: f32 = 0.86;
+pub(crate) const LEAD_WORD_FLOAT_PX: f32 = 1.5;
+pub(crate) const BG_WORD_FLOAT_PX: f32 = 1.8;
+pub(crate) const DUET_WRAP_RATIO: f32 = 0.80;
 pub(crate) const ROW_PAD_X: f32 = 12.0;
 pub(crate) const FOCAL_ANCHOR_RATIO: f32 = 0.36;
 pub(crate) const LEAD_IN_SECS: f64 = 0.14;
@@ -27,9 +31,12 @@ pub(crate) const MAX_OVERLAP_LOOKBACK: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LyricAlign {
+    /// Left-aligned primary side (narrowed to `DUET_WRAP_RATIO` in duets, full width in solo/RTL).
     Left,
+    /// Right-aligned opposite duet voice (`DUET_WRAP_RATIO`, `Align::RIGHT`).
     Right,
-    Center,
+    /// Full-width left-aligned unison / group chorus (`SINGER_BOTH` / `v1000`, Apple Music native).
+    LeftFull,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -78,13 +85,13 @@ pub(crate) fn resolve_row_align(
 
     match singer {
         Some(SINGER_OPPOSITE) => LyricAlign::Right,
-        Some(SINGER_BOTH) => LyricAlign::Center,
+        Some(SINGER_BOTH) => LyricAlign::LeftFull,
         _ => LyricAlign::Left,
     }
 }
 
-/// Computes the wrap width for a lyric row so duet sides leave clear visual
-/// separation while centered unison (`SINGER_BOTH`) lines span nearly full width,
+/// Computes the wrap width for a lyric row so duet sides leave a crisp 20% visual
+/// corridor while unison (`SINGER_BOTH` / `LeftFull`) and solo tracks span full width,
 /// never exceeding `safe_wrap_w` even in ultra-narrow columns.
 #[inline]
 pub(crate) fn resolve_row_wrap_width(safe_wrap_w: f32, align: LyricAlign, has_duet: bool) -> f32 {
@@ -94,14 +101,17 @@ pub(crate) fn resolve_row_wrap_width(safe_wrap_w: f32, align: LyricAlign, has_du
     }
     match align {
         LyricAlign::Left | LyricAlign::Right => (cap * DUET_WRAP_RATIO).max(24.0).min(cap),
-        LyricAlign::Center => (cap * BOTH_WRAP_RATIO).max(24.0).min(cap),
+        LyricAlign::LeftFull => cap,
     }
 }
 
-/// Computes constant vertical padding and trailing gap for `lines[idx]`, accounting
-/// for vertical `MAX_DEPTH_SCALE` expansion on multi-line wrapped lead rows followed
-/// by a tucked backing vocal so descenders never collide.
-pub(crate) fn resolve_row_spacing(lines: &[LyricLine], idx: usize, text_height: f32) -> RowSpacing {
+/// Computes constant vertical padding and trailing gap for `lines[idx]`.
+///
+/// Backing vocals tuck tightly beneath their temporally paired lead vocal (`pad_bot: 3.0,
+/// gap_after: 1.0` on the lead, `pad_top: 2.0, pad_bot: 5.0` on the backing row — leaving
+/// 6.0 px clearance above the `-1.8 px` backing word float while keeping zero downward
+/// expansion at `MAX_DEPTH_SCALE = 1.00`).
+pub(crate) fn resolve_row_spacing(lines: &[LyricLine], idx: usize) -> RowSpacing {
     let Some(cur) = lines.get(idx) else {
         return RowSpacing {
             pad_top: 10.0,
@@ -115,17 +125,15 @@ pub(crate) fn resolve_row_spacing(lines: &[LyricLine], idx: usize, text_height: 
             && n.time_secs - finite_line_end_secs(cur) < INTERLUDE_MIN_GAP_SECS
     });
     if cur.is_background {
-        let next_is_bg = next_is_tucked_bg;
         RowSpacing {
             pad_top: 2.0,
             pad_bot: 5.0,
-            gap_after: if next_is_bg { 2.0 } else { 14.0 },
+            gap_after: if next_is_tucked_bg { 2.0 } else { 14.0 },
         }
     } else if next_is_tucked_bg {
-        let scale_overflow = ((MAX_DEPTH_SCALE - 1.0) * 0.5 * text_height.max(0.0)).ceil();
         RowSpacing {
             pad_top: 10.0,
-            pad_bot: 3.0_f32.max(scale_overflow + 1.0),
+            pad_bot: 3.0,
             gap_after: 1.0,
         }
     } else {
@@ -226,6 +234,39 @@ pub(crate) fn is_line_active_at(
     } else {
         false
     }
+}
+
+/// Returns `true` when `line` has already passed and should render with past-line dimming.
+///
+/// - Active rows are never past.
+/// - Background rows become past only after their finite end timestamp so upcoming
+///   non-monotonic child rows at `idx < focal_idx` stay at upcoming opacity.
+/// - Lead rows require both `idx < focal_idx` AND having reached their start boundary
+///   (`time_secs <= effective_pos + LEAD_IN_SECS`) so a future parent lead isn't dimmed
+///   as past when an earlier-starting backing child temporarily holds `focal_idx`.
+pub(crate) fn is_line_past_at(
+    line: &LyricLine,
+    idx: usize,
+    focal_idx: Option<usize>,
+    effective_pos: f64,
+    is_active: bool,
+) -> bool {
+    if is_active {
+        return false;
+    }
+    if line.is_background {
+        effective_pos > finite_line_end_secs(line)
+    } else {
+        focal_idx.is_some_and(|f| idx < f) && line.time_secs <= effective_pos + LEAD_IN_SECS
+    }
+}
+
+/// Blends karaoke unsung-glyph opacity multiplier continuously between `1.0` (`act_t = 0`,
+/// matching inactive row alpha with zero dark-dip flicker on activation or alpha flash on exit)
+/// and `0.42` (`act_t = 1`, crisp Apple Music active unsung contrast).
+#[inline]
+pub(crate) fn karaoke_unsung_ratio(act_t: f32) -> f32 {
+    (1.0 - 0.58 * act_t.clamp(0.0, 1.0)).clamp(0.42, 1.0)
 }
 
 /// Finds the start timestamp of the next lead vocal strictly after `lines[idx]`.
@@ -396,15 +437,19 @@ pub(crate) fn vertical_edge_dissolve(y: f32, viewport: Rect) -> f32 {
     (top_fade * bot_fade).clamp(0.0, 1.0)
 }
 
-/// Computes continuous Apple Music depth-focus scale and base opacity from a row's vertical
-/// position relative to the focal anchor, smoothly blended with `act_t`, hover `hover_t`,
-/// and lead vs. backing vocal visual hierarchy.
+/// Computes calm, Apple Music-faithful typography scale and luminance hierarchy:
+/// - **Scale depends strictly on `act_t`** (never on vertical `proximity`), locking lead
+///   lines to `0.97× -> 1.00×` (crisp 1:1 atlas sharpness, zero Left/Right cluster pumping)
+///   and backing vocals to `0.86× -> 1.00×`.
+/// - **Opacity carries the hierarchy**: past lines (`~0.14–0.21`) < upcoming lines
+///   (`~0.24–0.34`) < active unsung (`0.42`) < active sung (`1.00`), with hover elevation.
 pub(crate) fn compute_depth_focus(
     row_center_y: f32,
     viewport: Rect,
     act_t: f32,
     hover_t: f32,
     is_background: bool,
+    is_past: bool,
 ) -> DepthFocusStyle {
     let h = viewport.height().max(160.0);
     let focal_y = viewport.top() + h * FOCAL_ANCHOR_RATIO;
@@ -420,19 +465,21 @@ pub(crate) fn compute_depth_focus(
     let hov = hover_t.clamp(0.0, 1.0);
 
     let (scale, inactive_alpha, active_alpha, hover_floor) = if is_background {
-        let focus_weight = (proximity * 0.42 + act * 0.58).clamp(0.0, 1.0);
-        let scale = 0.82 + (1.00 - 0.82) * focus_weight;
-        let inactive_alpha = 0.10 + 0.24 * proximity.powf(1.50);
-        let active_alpha = 0.44 + 0.44 * proximity.powf(0.65);
-        let hover_floor = 0.82 * hov;
-        (scale, inactive_alpha, active_alpha, hover_floor)
+        let scale = BG_INACTIVE_SCALE + (1.00 - BG_INACTIVE_SCALE) * act;
+        let inactive_alpha = if is_past {
+            0.09 + 0.05 * proximity
+        } else {
+            0.14 + 0.08 * proximity
+        };
+        (scale, inactive_alpha, 0.84_f32, 0.78 * hov)
     } else {
-        let focus_weight = (proximity * 0.48 + act * 0.52).clamp(0.0, 1.0);
-        let scale = MIN_DEPTH_SCALE + (MAX_DEPTH_SCALE - MIN_DEPTH_SCALE) * focus_weight;
-        let inactive_alpha = 0.12 + 0.36 * proximity.powf(1.50);
-        let active_alpha = 0.52 + 0.48 * proximity.powf(0.65);
-        let hover_floor = 0.86 * hov;
-        (scale, inactive_alpha, active_alpha, hover_floor)
+        let scale = MIN_DEPTH_SCALE + (MAX_DEPTH_SCALE - MIN_DEPTH_SCALE) * act;
+        let inactive_alpha = if is_past {
+            0.14 + 0.07 * proximity
+        } else {
+            0.24 + 0.10 * proximity
+        };
+        (scale, inactive_alpha, 1.00_f32, 0.86 * hov)
     };
 
     let mut alpha = inactive_alpha + (active_alpha - inactive_alpha) * act;
@@ -448,7 +495,7 @@ pub(crate) fn compute_depth_focus(
 }
 
 /// Computes `(text_origin, scale_pivot)` matching `epaint 0.33.3`'s `LayoutJob.halign`
-/// coordinate system (`LEFT`: `x = 0..w`, `RIGHT`: `x = -w..0`, `Center`: `x = -w/2..w/2`).
+/// coordinate system (`LEFT`: `x = 0..w`, `RIGHT`: `x = -w..0`).
 #[inline]
 pub(crate) fn row_text_origin_and_pivot(
     row_rect: Rect,
@@ -459,9 +506,8 @@ pub(crate) fn row_text_origin_and_pivot(
     let text_top = row_rect.top() + pad_top;
     let pivot_y = text_top + text_height * 0.5;
     let x = match align {
-        LyricAlign::Left => row_rect.left() + ROW_PAD_X,
+        LyricAlign::Left | LyricAlign::LeftFull => row_rect.left() + ROW_PAD_X,
         LyricAlign::Right => row_rect.right() - ROW_PAD_X,
-        LyricAlign::Center => row_rect.center().x,
     };
     (pos2(x, text_top), pos2(x, pivot_y))
 }
@@ -473,9 +519,8 @@ pub(crate) fn interlude_dots_anchor(rows_rect: Rect, dots_y: f32, align: LyricAl
     let min_x = rows_rect.left() + ROW_PAD_X + 6.0;
     let max_x = (rows_rect.right() - ROW_PAD_X - 34.0).max(min_x);
     let x = match align {
-        LyricAlign::Left => min_x,
+        LyricAlign::Left | LyricAlign::LeftFull => min_x,
         LyricAlign::Right => max_x,
-        LyricAlign::Center => (rows_rect.center().x - 14.0).clamp(min_x, max_x),
     };
     pos2(x, dots_y)
 }
@@ -521,14 +566,14 @@ mod tests {
         assert_eq!(resolve_row_align(&lines, 3, true, false), LyricAlign::Right);
         // Background vocal > 8.0s away from previous lead does not inherit stale singer
         assert_eq!(resolve_row_align(&lines, 4, true, false), LyricAlign::Left);
-        // SINGER_BOTH centers both lead and its tucked backing vocal
+        // SINGER_BOTH spans full-width left (Apple Music native unison chorus alignment)
         assert_eq!(
             resolve_row_align(&lines, 5, true, false),
-            LyricAlign::Center
+            LyricAlign::LeftFull
         );
         assert_eq!(
             resolve_row_align(&lines, 6, true, false),
-            LyricAlign::Center
+            LyricAlign::LeftFull
         );
 
         // Non-duet tracks and RTL lines always remain Left-aligned
@@ -539,7 +584,7 @@ mod tests {
     }
 
     #[test]
-    fn duet_wrap_width_narrows_sides_and_widens_center() {
+    fn duet_wrap_width_narrows_sides_and_keeps_unison_full_width() {
         assert!((resolve_row_wrap_width(400.0, LyricAlign::Left, false) - 400.0).abs() < 1e-4);
         assert!(
             (resolve_row_wrap_width(400.0, LyricAlign::Left, true) - 400.0 * DUET_WRAP_RATIO).abs()
@@ -550,11 +595,7 @@ mod tests {
                 .abs()
                 < 1e-4
         );
-        assert!(
-            (resolve_row_wrap_width(400.0, LyricAlign::Center, true) - 400.0 * BOTH_WRAP_RATIO)
-                .abs()
-                < 1e-4
-        );
+        assert!((resolve_row_wrap_width(400.0, LyricAlign::LeftFull, true) - 400.0).abs() < 1e-4);
         // Narrow safe_wrap_w never exceeds its own column cap
         assert!(
             (resolve_row_wrap_width(60.0, LyricAlign::Right, true) - 60.0 * DUET_WRAP_RATIO).abs()
@@ -573,18 +614,15 @@ mod tests {
         ];
 
         assert_eq!(
-            resolve_row_spacing(&lines, 0, 30.0),
+            resolve_row_spacing(&lines, 0),
             RowSpacing {
                 pad_top: 10.0,
                 pad_bot: 3.0,
                 gap_after: 1.0,
             }
         );
-        // Tall multi-line wrapped lead grows pad_bot enough to prevent 1.08x collision with bg
-        let tall = resolve_row_spacing(&lines, 0, 160.0);
-        assert!(tall.pad_bot >= 7.0);
         assert_eq!(
-            resolve_row_spacing(&lines, 1, 21.0),
+            resolve_row_spacing(&lines, 1),
             RowSpacing {
                 pad_top: 2.0,
                 pad_bot: 5.0,
@@ -592,7 +630,7 @@ mod tests {
             }
         );
         assert_eq!(
-            resolve_row_spacing(&lines, 2, 21.0),
+            resolve_row_spacing(&lines, 2),
             RowSpacing {
                 pad_top: 2.0,
                 pad_bot: 5.0,
@@ -600,7 +638,7 @@ mod tests {
             }
         );
         assert_eq!(
-            resolve_row_spacing(&lines, 3, 30.0),
+            resolve_row_spacing(&lines, 3),
             RowSpacing {
                 pad_top: 10.0,
                 pad_bot: 10.0,
@@ -614,7 +652,7 @@ mod tests {
             make_line(12.0, Some(14.0), "(post-interlude bg)", true, Some(1)),
         ];
         assert_eq!(
-            resolve_row_spacing(&detached, 0, 30.0),
+            resolve_row_spacing(&detached, 0),
             RowSpacing {
                 pad_top: 10.0,
                 pad_bot: 10.0,
@@ -686,6 +724,17 @@ mod tests {
             make_line(9.0, Some(10.0), "(bg at 9.0)", true, Some(2)),
         ];
         assert_eq!(resolve_focal_index(&non_mono_intro, 9.6), Some(1));
+        // Future parent lead at index 0 (starts 10.0s) must NOT be marked past while its
+        // earlier-starting backing child (9.5s) holds `focal_idx = Some(1)` at 9.6s.
+        let lead0_active = is_line_active_at(&non_mono_intro, 0, Some(1), 9.6);
+        assert!(!lead0_active);
+        assert!(
+            !is_line_past_at(&non_mono_intro[0], 0, Some(1), 9.6, lead0_active),
+            "future lead before its start boundary must stay upcoming even when focal_idx > idx"
+        );
+        // Once past Lead 1 (focal moves to Lead 2 at 12.0s), Lead 1 IS past while Lead 2 is active
+        assert!(is_line_past_at(&non_mono_intro[0], 0, Some(2), 12.5, false));
+        assert!(is_line_past_at(&non_mono_intro[1], 1, Some(2), 12.5, false));
     }
 
     #[test]
@@ -759,26 +808,52 @@ mod tests {
     }
 
     #[test]
-    fn depth_focus_gives_strong_lead_vs_backing_hierarchy() {
+    fn depth_focus_gives_calm_uniform_scale_and_crisp_past_upcoming_active_hierarchy() {
         let viewport = Rect::from_min_max(pos2(0.0, 100.0), pos2(500.0, 700.0));
         let focal_y = viewport.top() + viewport.height() * FOCAL_ANCHOR_RATIO;
 
-        let lead_active = compute_depth_focus(focal_y, viewport, 1.0, 0.0, false);
-        let lead_inactive = compute_depth_focus(focal_y + 180.0, viewport, 0.0, 0.0, false);
-        let bg_active = compute_depth_focus(focal_y, viewport, 1.0, 0.0, true);
-        let bg_inactive = compute_depth_focus(focal_y + 180.0, viewport, 0.0, 0.0, true);
+        let lead_active = compute_depth_focus(focal_y, viewport, 1.0, 0.0, false, false);
+        let lead_near_upcoming =
+            compute_depth_focus(focal_y + 40.0, viewport, 0.0, 0.0, false, false);
+        let lead_far_upcoming =
+            compute_depth_focus(focal_y + 260.0, viewport, 0.0, 0.0, false, false);
+        let lead_past = compute_depth_focus(focal_y - 40.0, viewport, 0.0, 0.0, false, true);
+        let bg_active = compute_depth_focus(focal_y, viewport, 1.0, 0.0, true, false);
+        let bg_upcoming = compute_depth_focus(focal_y + 40.0, viewport, 0.0, 0.0, true, false);
+        let bg_past = compute_depth_focus(focal_y - 40.0, viewport, 0.0, 0.0, true, true);
 
-        assert!((lead_active.scale - MAX_DEPTH_SCALE).abs() < 0.01);
-        assert!((lead_active.alpha - 1.0).abs() < 0.01);
-        assert!(lead_active.scale > lead_inactive.scale);
-        assert!(lead_inactive.scale >= MIN_DEPTH_SCALE - 0.001);
+        // Active lead renders at exact 1.00 (pixel-perfect) and full 1.00 alpha
+        assert!((lead_active.scale - 1.00).abs() < 1e-4);
+        assert!((lead_active.alpha - 1.00).abs() < 1e-4);
+        // Inactive scale is rock-solid 0.97 regardless of vertical proximity (zero cluster pumping!)
+        assert!((lead_near_upcoming.scale - MIN_DEPTH_SCALE).abs() < 1e-4);
+        assert!((lead_far_upcoming.scale - MIN_DEPTH_SCALE).abs() < 1e-4);
+        assert!((lead_past.scale - MIN_DEPTH_SCALE).abs() < 1e-4);
 
-        // Backing vocal peaks at scale 1.00 (18pt) and alpha 0.88 vs lead 1.08 (28.1pt) and 1.00
-        assert!((bg_active.scale - 1.00).abs() < 0.01);
-        assert!((bg_active.alpha - 0.88).abs() < 0.01);
-        assert!(bg_active.scale < lead_active.scale);
-        assert!(bg_active.alpha < lead_active.alpha);
-        assert!(bg_inactive.alpha < lead_inactive.alpha);
+        // Opacity ladder: past < upcoming < active unsung (0.42) < active sung (1.00)
+        assert!(lead_past.alpha < lead_near_upcoming.alpha);
+        assert!(lead_near_upcoming.alpha < 0.40);
+        assert!(lead_past.alpha >= 0.14 && lead_past.alpha <= 0.22);
+
+        // Backing vocal hierarchy: 0.86 inactive -> 1.00 active, alpha 0.84 active < 1.00 lead
+        assert!((bg_active.scale - 1.00).abs() < 1e-4);
+        assert!((bg_upcoming.scale - BG_INACTIVE_SCALE).abs() < 1e-4);
+        assert!((bg_active.alpha - 0.84).abs() < 1e-4);
+        assert!(bg_past.alpha < bg_upcoming.alpha);
+        assert!(bg_upcoming.alpha < lead_near_upcoming.alpha);
+
+        // Continuous unsung ratio keeps exact inactive alpha at act_t=0 and 0.42 at act_t=1,
+        // preventing dark-dip flicker on line entry and alpha pop on line exit.
+        assert!((karaoke_unsung_ratio(0.0) - 1.0).abs() < 1e-5);
+        assert!((karaoke_unsung_ratio(1.0) - 0.42).abs() < 1e-5);
+        for step in 0..=10 {
+            let t = step as f32 / 10.0;
+            let entering = compute_depth_focus(focal_y + 40.0, viewport, t, 0.0, false, false);
+            assert!(
+                entering.alpha * karaoke_unsung_ratio(t) >= lead_near_upcoming.alpha - 1e-4,
+                "activation must never dip below upcoming alpha at t={t}"
+            );
+        }
     }
 
     #[test]
@@ -794,9 +869,9 @@ mod tests {
         assert!((or.x - (500.0 - ROW_PAD_X)).abs() < 1e-4);
         assert!((pr.x - or.x).abs() < 1e-4);
 
-        let (oc, pc) = row_text_origin_and_pivot(row, 10.0, 30.0, LyricAlign::Center);
-        assert!((oc.x - 300.0).abs() < 1e-4);
-        assert!((pc.x - oc.x).abs() < 1e-4);
+        let (of, pf) = row_text_origin_and_pivot(row, 10.0, 30.0, LyricAlign::LeftFull);
+        assert!((of.x - (100.0 + ROW_PAD_X)).abs() < 1e-4);
+        assert!((pf.x - of.x).abs() < 1e-4);
 
         assert!(
             (interlude_dots_anchor(row, 190.0, LyricAlign::Left).x - (100.0 + ROW_PAD_X + 6.0))
@@ -809,7 +884,9 @@ mod tests {
                 < 1e-4
         );
         assert!(
-            (interlude_dots_anchor(row, 190.0, LyricAlign::Center).x - (300.0 - 14.0)).abs() < 1e-4
+            (interlude_dots_anchor(row, 190.0, LyricAlign::LeftFull).x - (100.0 + ROW_PAD_X + 6.0))
+                .abs()
+                < 1e-4
         );
     }
 }
