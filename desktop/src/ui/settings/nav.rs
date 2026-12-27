@@ -21,6 +21,7 @@ use crate::ui::theme::{
 };
 use crate::ui::widgets::{card_divider, text_elided};
 
+#[derive(Clone, Copy)]
 pub struct SettingsCategory {
     pub tab: SettingsTab,
     pub label: &'static str,
@@ -263,7 +264,7 @@ fn settings_account_header_row(
             ui.painter(),
             LUCIDE_USER,
             av_c,
-            13.5,
+            14.0,
             if active { accent } else { ui_text_secondary() },
         );
     }
@@ -332,7 +333,7 @@ fn settings_sidebar_row(
     } else {
         lerp_color(ui_text_muted(), ui_text_primary(), h)
     };
-    paint_lucide(ui.ctx(), ui.painter(), icon_path, icon_c, 14.5, icon_col);
+    paint_lucide(ui.ctx(), ui.painter(), icon_path, icon_c, 14.0, icon_col);
 
     let fg = lerp_color(ui_text_secondary(), ui_text_primary(), h.max(a));
     let tx = rect.left() + 33.0;
@@ -367,7 +368,7 @@ fn settings_compact_tab(
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_string(), font, Color32::PLACEHOLDER);
-    let size = vec2(galley.size().x + 34.0, 30.0);
+    let size = vec2(galley.size().x + 35.0, 30.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     let h = ease_out_cubic(anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12));
@@ -397,11 +398,11 @@ fn settings_compact_tab(
         ui.painter(),
         icon_path,
         pos2(rect.left() + 14.0, rect.center().y),
-        13.0,
+        14.0,
         icon_col,
     );
     ui.painter().galley(
-        pos2(rect.left() + 25.0, rect.center().y - galley.size().y * 0.5),
+        pos2(rect.left() + 26.0, rect.center().y - galley.size().y * 0.5),
         galley,
         if active {
             ui_text_primary()

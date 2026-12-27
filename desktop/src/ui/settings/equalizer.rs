@@ -347,14 +347,16 @@ pub fn render_equalizer_tab(
                     }
 
                     // dB readout top (y = top + 8), frequency label bottom (y = bottom - 8)
+                    const EQ_DB_LABELS: [&str; 25] = [
+                        "-12", "-11", "-10", "-9", "-8", "-7", "-6", "-5", "-4", "-3", "-2", "-1",
+                        "0", "+1", "+2", "+3", "+4", "+5", "+6", "+7", "+8", "+9", "+10", "+11",
+                        "+12",
+                    ];
+                    let db_idx = ((gain.round() as i32).clamp(-12, 12) + 12) as usize;
                     ui.painter().text(
                         pos2(col_x, sliders_rect.top() + 8.0),
                         Align2::CENTER_CENTER,
-                        if gain > 0.0 {
-                            format!("+{gain:.0}")
-                        } else {
-                            format!("{gain:.0}")
-                        },
+                        EQ_DB_LABELS[db_idx],
                         regular(10.5),
                         if gain.abs() > 0.05 && config.eq_enabled {
                             ui_text_primary()
@@ -406,11 +408,10 @@ fn custom_preset_chip(
     } else {
         regular(12.0)
     };
-    let measured_w = ui
-        .painter()
-        .layout_no_wrap(name.to_string(), font.clone(), Color32::PLACEHOLDER)
-        .size()
-        .x;
+    let name_galley =
+        ui.painter()
+            .layout_no_wrap(name.to_string(), font.clone(), Color32::PLACEHOLDER);
+    let measured_w = name_galley.size().x;
     let del_w = 22.0;
     let total_w = (measured_w + 18.0 + del_w).min(ui.available_width().max(80.0));
     let (rect, _) = ui.allocate_exact_size(vec2(total_w, 27.0), Sense::hover());
@@ -451,14 +452,25 @@ fn custom_preset_chip(
         Stroke::new(1.0_f32, border),
         StrokeKind::Inside,
     );
-    text_elided(
-        ui,
-        pos2(main_rect.left() + 8.0, rect.center().y - 7.5),
-        name,
-        font,
-        fg,
-        max_text_w,
-    );
+    if measured_w <= max_text_w {
+        ui.painter().galley(
+            pos2(
+                main_rect.left() + 8.0,
+                rect.center().y - name_galley.size().y * 0.5,
+            ),
+            name_galley,
+            fg,
+        );
+    } else {
+        text_elided(
+            ui,
+            pos2(main_rect.left() + 8.0, rect.center().y - 7.5),
+            name,
+            font,
+            fg,
+            max_text_w,
+        );
+    }
     ui.painter().vline(
         del_rect.left(),
         rect.top() + 5.0..=rect.bottom() - 5.0,
@@ -481,7 +493,7 @@ fn custom_preset_chip(
         ui.painter(),
         LUCIDE_X,
         del_rect.center(),
-        10.5,
+        12.0,
         x_col,
     );
 

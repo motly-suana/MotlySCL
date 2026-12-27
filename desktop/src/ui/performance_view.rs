@@ -163,18 +163,14 @@ fn set_interface_cluster(config: &mut AppConfig, enabled: bool) {
 }
 
 fn cluster_summary(lang: Language, on: usize, total: usize, impact_hint: &str) -> String {
-    let count_str = match lang {
-        Language::Vietnamese => format!("{on}/{total} đang bật"),
-        Language::German => format!("{on}/{total} aktiv"),
-        Language::Russian => format!("Вкл. {on}/{total}"),
-        Language::Spanish => format!("{on}/{total} activos"),
-        Language::ChineseSimplified => format!("已开启 {on}/{total}"),
-        Language::English => format!("{on}/{total} enabled"),
-    };
-    if impact_hint.is_empty() {
-        count_str
-    } else {
-        format!("{count_str}  ·  {impact_hint}")
+    let sep = if impact_hint.is_empty() { "" } else { "  ·  " };
+    match lang {
+        Language::Vietnamese => format!("{on}/{total} đang bật{sep}{impact_hint}"),
+        Language::German => format!("{on}/{total} aktiv{sep}{impact_hint}"),
+        Language::Russian => format!("Вкл. {on}/{total}{sep}{impact_hint}"),
+        Language::Spanish => format!("{on}/{total} activos{sep}{impact_hint}"),
+        Language::ChineseSimplified => format!("已开启 {on}/{total}{sep}{impact_hint}"),
+        Language::English => format!("{on}/{total} enabled{sep}{impact_hint}"),
     }
 }
 

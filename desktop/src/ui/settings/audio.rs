@@ -88,7 +88,7 @@ pub fn render_audio_tab(
                     ui.painter(),
                     LUCIDE_SPEAKER,
                     ir.center(),
-                    13.5,
+                    14.0,
                     ui_text_muted(),
                 );
                 ui.add(
@@ -141,12 +141,18 @@ pub fn render_audio_tab(
                 .wrap(),
             );
             ui.add_space(5.0);
+            const SPEED_PRESETS: [(&str, f32); 5] = [
+                ("0.75×", 0.75),
+                ("1.00×", 1.0),
+                ("1.25×", 1.25),
+                ("1.50×", 1.5),
+                ("2.00×", 2.0),
+            ];
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                for &preset in &[0.75f32, 1.0, 1.25, 1.5, 2.0] {
+                for &(lbl, preset) in &SPEED_PRESETS {
                     let active = (config.playback_speed - preset).abs() < 0.01;
-                    if settings_choice_btn(ui, &format!("{preset:.2}×"), active, accent).clicked()
-                    {
+                    if settings_choice_btn(ui, lbl, active, accent).clicked() {
                         config.playback_speed = preset;
                         action.speed_changed = Some(preset);
                         action.config_changed = true;
@@ -201,18 +207,18 @@ pub fn render_audio_tab(
                 .wrap(),
             );
             ui.add_space(5.0);
+            const PITCH_PRESETS: [(&str, f32); 5] = [
+                ("-4 st", -4.0),
+                ("-2 st", -2.0),
+                ("0 st", 0.0),
+                ("+2 st", 2.0),
+                ("+4 st", 4.0),
+            ];
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                for &semi in &[-4.0f32, -2.0, 0.0, 2.0, 4.0] {
+                for &(lbl, semi) in &PITCH_PRESETS {
                     let active = (config.playback_pitch - semi).abs() < 0.05;
-                    let lbl = if semi > 0.0 {
-                        format!("+{semi:.0} st")
-                    } else if semi == 0.0 {
-                        "0 st".to_string()
-                    } else {
-                        format!("{semi:.0} st")
-                    };
-                    if settings_choice_btn(ui, &lbl, active, accent).clicked() {
+                    if settings_choice_btn(ui, lbl, active, accent).clicked() {
                         config.playback_pitch = semi;
                         action.pitch_changed = Some(semi);
                         action.config_changed = true;
@@ -307,13 +313,12 @@ pub fn render_audio_tab(
                     .wrap(),
                 );
                 ui.add_space(5.0);
+                const CROSSFADE_PRESETS: [(&str, f32); 3] = [("3s", 3.0), ("5s", 5.0), ("8s", 8.0)];
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                    for &preset in &[3.0f32, 5.0, 8.0] {
+                    for &(lbl, preset) in &CROSSFADE_PRESETS {
                         let active = (config.transition_secs - preset).abs() < 0.05;
-                        if settings_choice_btn(ui, &format!("{preset:.0}s"), active, accent)
-                            .clicked()
-                        {
+                        if settings_choice_btn(ui, lbl, active, accent).clicked() {
                             config.transition_secs = preset;
                             action.transition_changed = true;
                             action.config_changed = true;

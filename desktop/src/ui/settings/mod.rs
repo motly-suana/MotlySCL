@@ -145,48 +145,55 @@ pub fn render_settings_view(ui: &mut Ui, mut props: SettingsViewProps<'_>) -> Se
         *props.active_tab = SettingsTab::Audio;
     }
 
-    // Categories shown in the sidebar list (Account is surfaced cleanly by the top profile row
-    // in split mode so it is never highlighted twice, and appended in compact horizontal mode).
-    let mut categories: Vec<SettingsCategory> = Vec::with_capacity(7);
-    categories.push(SettingsCategory {
+    // Categories shown in the sidebar list (stack-allocated to avoid per-frame Vec heap alloc;
+    // Account is surfaced cleanly by the top profile row in split mode and appended in compact).
+    let mut category_buf = [SettingsCategory {
         tab: SettingsTab::Audio,
         label: s.tab_audio,
         icon: LUCIDE_SPEAKER,
-    });
+    }; 7];
+    let mut cat_len = 1usize;
     if any_audio_fx_enabled {
-        categories.push(SettingsCategory {
+        category_buf[cat_len] = SettingsCategory {
             tab: SettingsTab::Equalizer,
             label: s.tab_equalizer,
             icon: LUCIDE_AUDIO_LINES,
-        });
+        };
+        cat_len += 1;
     }
-    categories.push(SettingsCategory {
+    category_buf[cat_len] = SettingsCategory {
         tab: SettingsTab::Appearance,
         label: s.tab_appearance,
         icon: LUCIDE_LAYOUT_GRID,
-    });
+    };
+    cat_len += 1;
     if props.config.enable_lyrics {
-        categories.push(SettingsCategory {
+        category_buf[cat_len] = SettingsCategory {
             tab: SettingsTab::Lyrics,
             label: s.lyrics_tab,
             icon: LUCIDE_MIC,
-        });
+        };
+        cat_len += 1;
     }
-    categories.push(SettingsCategory {
+    category_buf[cat_len] = SettingsCategory {
         tab: SettingsTab::Performance,
         label: s.tab_performance,
         icon: LUCIDE_SLIDERS,
-    });
-    categories.push(SettingsCategory {
+    };
+    cat_len += 1;
+    category_buf[cat_len] = SettingsCategory {
         tab: SettingsTab::Storage,
         label: s.tab_storage,
         icon: LUCIDE_PLAYLISTS,
-    });
-    categories.push(SettingsCategory {
+    };
+    cat_len += 1;
+    category_buf[cat_len] = SettingsCategory {
         tab: SettingsTab::About,
         label: s.tab_about,
         icon: LUCIDE_COMPASS,
-    });
+    };
+    cat_len += 1;
+    let categories = &category_buf[..cat_len];
 
     let avail_w = ui.available_width().max(280.0);
     let avail_h = ui.available_height().max(180.0);

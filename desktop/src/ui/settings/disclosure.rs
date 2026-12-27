@@ -14,7 +14,7 @@ use crate::ui::icons::{paint_lucide, LUCIDE_CHEVRON_DOWN, LUCIDE_CHEVRON_RIGHT};
 use crate::ui::settings::primitives::{RADIUS_CTRL, RADIUS_MICRO};
 use crate::ui::theme::{
     anim_bool, ease_out_cubic, glass, is_light_theme, lerp_color, regular, semibold, ui_text_muted,
-    ui_text_primary, ui_text_secondary, with_alpha,
+    ui_text_primary, ui_text_secondary,
 };
 
 /// Tri-state summary for a collapsible feature cluster master toggle.
@@ -68,11 +68,7 @@ fn cluster_master_switch(
     } else {
         glass(0.18)
     };
-    let track_col = match state {
-        ClusterToggleState::AllOff => lerp_color(off_track, accent, anim_t),
-        ClusterToggleState::Partial => lerp_color(off_track, with_alpha(accent, 0.58), 0.72),
-        ClusterToggleState::AllOn => lerp_color(off_track, accent, anim_t),
-    };
+    let track_col = lerp_color(off_track, accent, anim_t);
     ui.painter()
         .rect_filled(rect, CornerRadius::same(11), track_col);
 
@@ -144,7 +140,7 @@ pub fn disclosure_cluster_header(
                         ui.painter(),
                         chev_path,
                         chev_r.center(),
-                        13.0,
+                        12.0,
                         if expanded { accent } else { ui_text_muted() },
                     );
                     ui.add_space(4.0);

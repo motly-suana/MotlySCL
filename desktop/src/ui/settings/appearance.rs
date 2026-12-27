@@ -15,7 +15,7 @@ use crate::ui::settings::primitives::{
 };
 use crate::ui::settings::SettingsAction;
 use crate::ui::theme::{
-    anim_bool, ease_out_cubic, glass, is_light_theme, lerp_color, regular, semibold,
+    anim_bool, bold, ease_out_cubic, glass, is_light_theme, lerp_color, regular, semibold,
     ui_text_primary, ui_text_secondary, with_alpha, ACCENT,
 };
 use crate::ui::widgets::{card_divider, text_elided};
@@ -67,11 +67,12 @@ pub fn render_appearance_tab(
             1
         };
         let card_w = ((avail - gap * (cols.saturating_sub(1)) as f32) / cols as f32).max(120.0);
-        let chunks: Vec<&[ThemePreset]> = ThemePreset::ALL.chunks(cols).collect();
-        for (row_idx, chunk) in chunks.iter().enumerate() {
+        let chunks = ThemePreset::ALL.chunks(cols);
+        let num_rows = chunks.len();
+        for (row_idx, chunk) in chunks.enumerate() {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
-                for &preset in *chunk {
+                for &preset in chunk {
                     if theme_swatch_card(
                         ui,
                         preset,
@@ -92,7 +93,7 @@ pub fn render_appearance_tab(
                     }
                 }
             });
-            if row_idx + 1 < chunks.len() {
+            if row_idx + 1 < num_rows {
                 ui.add_space(10.0);
             }
         }
@@ -494,7 +495,7 @@ fn theme_swatch_card(
     };
     let tg = ui
         .painter()
-        .layout_no_wrap(tag_lbl.to_string(), semibold(9.0), badge_fg);
+        .layout_no_wrap(tag_lbl.to_string(), bold(9.0), Color32::PLACEHOLDER);
     let tag_r = Rect::from_min_size(
         pos2(thumb.right() - tg.size().x - 13.0, thumb.top() + 6.0),
         vec2(tg.size().x + 8.0, 13.0),
@@ -530,21 +531,25 @@ fn theme_swatch_card(
         regular(12.0)
     };
     let max_lbl_w = (rect.width() - 6.0).max(40.0);
-    let measured_w = ui
-        .painter()
-        .layout_no_wrap(preset.label(lang).to_string(), name_font.clone(), label_fg)
-        .size()
-        .x
-        .min(max_lbl_w);
-    let lx = (rect.center().x - measured_w * 0.5).max(rect.left() + 3.0);
-    text_elided(
-        ui,
-        pos2(lx, thumb.bottom() + 6.0),
-        preset.label(lang),
-        name_font,
-        label_fg,
-        max_lbl_w,
+    let label_galley = ui.painter().layout_no_wrap(
+        preset.label(lang).to_string(),
+        name_font.clone(),
+        Color32::PLACEHOLDER,
     );
+    if label_galley.size().x <= max_lbl_w {
+        let lx = (rect.center().x - label_galley.size().x * 0.5).max(rect.left() + 3.0);
+        ui.painter()
+            .galley(pos2(lx, thumb.bottom() + 6.0), label_galley, label_fg);
+    } else {
+        text_elided(
+            ui,
+            pos2(rect.left() + 3.0, thumb.bottom() + 6.0),
+            preset.label(lang),
+            name_font,
+            label_fg,
+            max_lbl_w,
+        );
+    }
 
     resp.clicked()
 }

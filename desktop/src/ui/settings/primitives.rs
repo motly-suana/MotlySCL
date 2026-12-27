@@ -405,6 +405,15 @@ pub fn settings_choice_btn(ui: &mut Ui, label: &str, selected: bool, accent: Col
     resp
 }
 
+/// Equal-width inline segments must wrap whenever the WIDEST localized label + padding
+/// would overflow a single equal-width slot `avail / count`.
+fn segmented_control_needs_wrap(max_label_w: f32, count: usize, avail: f32) -> bool {
+    if count == 0 {
+        return false;
+    }
+    (max_label_w + 18.0) * count as f32 + 6.0 > avail
+}
+
 /// Clean macOS / Linear flat segmented control (`RADIUS_CTRL = 7`) fitting 2–4 mutually
 /// exclusive choices in one cohesive track; gracefully wraps into `settings_choice_btn` rows
 /// on ultra-narrow viewports so labels never crush or clip.
@@ -419,20 +428,20 @@ pub fn segmented_control(
         return None;
     }
     let avail = ui.available_width().max(160.0);
-    let min_needed: f32 = items
-        .iter()
-        .map(|lbl| {
+    let mut max_label_w = 0.0_f32;
+    let mut selected_galley: Option<std::sync::Arc<egui::Galley>> = None;
+    for (idx, lbl) in items.iter().enumerate() {
+        let g =
             ui.painter()
-                .layout_no_wrap((*lbl).to_string(), semibold(12.0), ui_text_primary())
-                .size()
-                .x
-                + 22.0
-        })
-        .sum::<f32>()
-        + 6.0;
+                .layout_no_wrap((*lbl).to_string(), semibold(12.0), Color32::PLACEHOLDER);
+        max_label_w = max_label_w.max(g.size().x);
+        if idx == selected {
+            selected_galley = Some(g);
+        }
+    }
 
     let mut picked = None;
-    if min_needed > avail {
+    if segmented_control_needs_wrap(max_label_w, items.len(), avail) {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
             for (idx, lbl) in items.iter().enumerate() {
@@ -523,14 +532,22 @@ pub fn segmented_control(
         } else {
             lerp_color(ui_text_secondary(), ui_text_primary(), h)
         };
-        let font = if active {
-            semibold(12.0)
+        let g = if active {
+            selected_galley.take().unwrap_or_else(|| {
+                ui.painter().layout_no_wrap(
+                    (*lbl).to_string(),
+                    semibold(12.0),
+                    Color32::PLACEHOLDER,
+                )
+            })
         } else {
-            regular(12.0)
+            ui.painter()
+                .layout_no_wrap((*lbl).to_string(), regular(12.0), Color32::PLACEHOLDER)
         };
-        let g = ui.painter().layout_no_wrap((*lbl).to_string(), font, fg);
-        ui.painter()
-            .galley(seg_rect.center() - g.size() * 0.5, g, fg);
+        let seg_painter = ui
+            .painter()
+            .with_clip_rect(seg_rect.intersect(ui.clip_rect()));
+        seg_painter.galley(seg_rect.center() - g.size() * 0.5, g, fg);
 
         if resp.clicked() && !active {
             picked = Some(idx);
@@ -778,41 +795,73 @@ pub fn about_kv_row(ui: &mut Ui, label: &str, value: &str, copyable: bool) -> bo
                 }
                 ui.add_space(4.0);
             }
-            let val_galley_w = ui
-                .painter()
-                .layout_no_wrap(value.to_string(), regular(12.0), ui_text_muted())
-                .size()
-                .x;
-            ui.allocate_ui_with_layout(
-                vec2(text_w.min(val_galley_w + 4.0), 0.0),
-                egui::Layout::right_to_left(egui::Align::Center),
-                |ui| {
-                    let mut resp = ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(value)
-                                .font(regular(12.0))
-                                .color(ui_text_muted()),
+            let val_galley =
+                ui.painter()
+                    .layout_no_wrap(value.to_string(), regular(12.0), Color32::PLACEHOLDER);
+            let val_galley_w = val_galley.size().x;
+            let sense = if copyable {
+                Sense::click()
+            } else {
+                Sense::hover()
+            };
+            let truncated = val_galley_w > text_w;
+            let mut resp = if !truncated {
+                let (vr, resp) = ui.allocate_exact_size(
+                    vec2(val_galley_w.max(1.0), val_galley.size().y.max(16.0)),
+                    sense,
+                );
+                ui.painter().galley(
+                    pos2(vr.left(), vr.center().y - val_galley.size().y * 0.5),
+                    val_galley,
+                    ui_text_muted(),
+                );
+                resp
+            } else {
+                ui.allocate_ui_with_layout(
+                    vec2(text_w, 0.0),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(value)
+                                    .font(regular(12.0))
+                                    .color(ui_text_muted()),
+                            )
+                            .truncate()
+                            .sense(sense),
                         )
-                        .truncate()
-                        .sense(if copyable {
-                            Sense::click()
-                        } else {
-                            Sense::hover()
-                        }),
-                    );
-                    if copyable {
-                        resp = resp
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text(value);
-                        if resp.clicked() {
-                            clicked = true;
-                        }
-                    } else if val_galley_w > text_w - 2.0 {
-                        resp.on_hover_text(value);
-                    }
-                },
-            );
+                    },
+                )
+                .inner
+            };
+            if copyable {
+                resp = resp
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(value);
+                if resp.clicked() {
+                    clicked = true;
+                }
+            } else if truncated {
+                resp.on_hover_text(value);
+            }
         });
     });
     clicked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::segmented_control_needs_wrap;
+
+    #[test]
+    fn segmented_control_wraps_asymmetric_localized_labels() {
+        // Vietnamese Changelog tabs ("Có gì mới" ~58, "So sánh phiên bản" ~108, "Lịch sử" ~45)
+        // previously passed a sum check at 300px even though 108px overflowed 98.7px equal slots.
+        assert!(segmented_control_needs_wrap(108.0, 3, 300.0));
+        // Russian Performance modes ("Сбалансированный" ~115px across 3 equal slots)
+        assert!(segmented_control_needs_wrap(115.0, 3, 360.0));
+        // Fits comfortably with >= 9px padding per side once avail >= (108 + 18) * 3 + 6 = 384px
+        assert!(!segmented_control_needs_wrap(108.0, 3, 384.0));
+        assert!(!segmented_control_needs_wrap(0.0, 0, 160.0));
+    }
 }

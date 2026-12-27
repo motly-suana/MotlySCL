@@ -122,7 +122,7 @@ pub fn render_changelog_modal(
                                         ui.painter(),
                                         LUCIDE_ARROW_RIGHT,
                                         ar.center(),
-                                        11.0,
+                                        12.0,
                                         props.accent,
                                     );
                                     ui.label(
@@ -264,8 +264,7 @@ pub fn render_changelog_modal(
             ui.add_space(10.0);
 
             // ── Dynamic Scrollable Editorial Body (guarantees sticky footer never clips) ──
-            let stacked_footer = inner_w < 510.0;
-            let footer_reserve = if stacked_footer { 82.0 } else { 48.0 };
+            let (stacked_footer, footer_reserve) = changelog_footer_metrics(inner_w);
             let scroll_h = (ui.available_height() - footer_reserve).max(60.0);
 
             ScrollArea::vertical()
@@ -329,7 +328,7 @@ pub fn render_changelog_modal(
                     render_footer_buttons(ui, &mut act);
                 });
             } else {
-                let chk_max_w = (inner_w - 240.0).max(160.0);
+                let chk_max_w = (inner_w - 270.0).max(160.0);
                 ui.horizontal(|ui| {
                     if render_apple_checkbox(ui, &mut dont_show, chk_lbl, chk_max_w, props.accent) {
                         *props.show_on_update = !dont_show;
@@ -457,7 +456,7 @@ fn render_compare_tab(
             ui.painter(),
             LUCIDE_ARROW_RIGHT,
             ar.center(),
-            12.5,
+            12.0,
             ui_text_muted(),
         );
 
@@ -630,11 +629,21 @@ fn render_editorial_release(
                 Language::ChineseSimplified => "与最新版对比",
                 Language::English => "Compare with Latest",
             };
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if inline_link_action(ui, cmp_lbl, accent) {
-                    *clicked_flag = true;
-                }
-            });
+            let link_galley = ui.painter().layout_no_wrap(
+                cmp_lbl.to_string(),
+                semibold(11.5),
+                Color32::PLACEHOLDER,
+            );
+            let link_w = link_galley.size().x + 16.0;
+            if ui.available_size_before_wrap().x >= link_w + 4.0 {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if inline_link_action_galley(ui, link_galley, accent) {
+                        *clicked_flag = true;
+                    }
+                });
+            } else if inline_link_action_galley(ui, link_galley, accent) {
+                *clicked_flag = true;
+            }
         }
     });
 
@@ -684,7 +693,7 @@ fn render_editorial_release(
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(item.text(lang))
-                            .font(regular(12.2))
+                            .font(regular(12.0))
                             .color(ui_text_primary()),
                     )
                     .wrap(),
@@ -731,15 +740,29 @@ fn render_dot_metric(ui: &mut Ui, col: Color32, text: &str) {
     });
 }
 
+fn changelog_footer_metrics(inner_w: f32) -> (bool, f32) {
+    let stacked = inner_w < 560.0;
+    let reserve = if stacked { 102.0 } else { 58.0 };
+    (stacked, reserve)
+}
+
 fn inline_link_action(ui: &mut Ui, label: &str, accent: Color32) -> bool {
+    let galley =
+        ui.painter()
+            .layout_no_wrap(label.to_string(), semibold(11.5), Color32::PLACEHOLDER);
+    inline_link_action_galley(ui, galley, accent)
+}
+
+fn inline_link_action_galley(
+    ui: &mut Ui,
+    galley: std::sync::Arc<egui::Galley>,
+    accent: Color32,
+) -> bool {
     let link_col = if is_light_theme() {
         lerp_color(accent, Color32::BLACK, 0.22)
     } else {
         accent
     };
-    let galley =
-        ui.painter()
-            .layout_no_wrap(label.to_string(), semibold(11.5), Color32::PLACEHOLDER);
     let sz = vec2(galley.size().x + 16.0, 20.0);
     let (r, resp) = ui.allocate_exact_size(sz, Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
@@ -758,7 +781,7 @@ fn inline_link_action(ui: &mut Ui, label: &str, accent: Color32) -> bool {
         ui.painter(),
         LUCIDE_ARROW_RIGHT,
         pos2(r.right() - 6.0, r.center().y),
-        11.0,
+        12.0,
         col,
     );
     resp.clicked()
@@ -819,7 +842,7 @@ fn version_picker_trigger(
         ui.painter(),
         chev,
         pos2(r.right() - 11.0, r.center().y),
-        11.0,
+        12.0,
         if open { accent } else { ui_text_muted() },
     );
     resp.clicked()
@@ -859,7 +882,7 @@ fn version_picker_option(
             ui.painter(),
             LUCIDE_CHECK,
             pos2(r.left() + 12.0, r.center().y),
-            11.5,
+            12.0,
             accent,
         );
     }
@@ -934,7 +957,7 @@ fn render_apple_checkbox(
                 ui.painter(),
                 LUCIDE_CHECK,
                 box_r.center(),
-                11.5,
+                12.0,
                 contrasting_fg(accent),
             );
         }
@@ -963,4 +986,20 @@ fn render_apple_checkbox(
         }
     });
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::changelog_footer_metrics;
+
+    #[test]
+    fn changelog_footer_stacks_and_reserves_enough_vertical_room() {
+        // Narrow modal (mw=300 => inner_w=260) and 510px VI button-wrap edge must stack
+        assert_eq!(changelog_footer_metrics(260.0), (true, 102.0));
+        assert_eq!(changelog_footer_metrics(510.0), (true, 102.0));
+        assert_eq!(changelog_footer_metrics(559.0), (true, 102.0));
+        // Wide modal (>= 560px) fits checkbox + both localized buttons on one clean row
+        assert_eq!(changelog_footer_metrics(560.0), (false, 58.0));
+        assert_eq!(changelog_footer_metrics(660.0), (false, 58.0));
+    }
 }

@@ -114,7 +114,7 @@ fn render_signed_in_profile(
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(display_text(&u.username))
-                            .font(semibold(15.0))
+                            .font(bold(15.0))
                             .color(ui_text_primary()),
                     )
                     .wrap(),
