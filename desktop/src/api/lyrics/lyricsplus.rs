@@ -280,11 +280,13 @@ fn build_lyricsplus_segment(
         (fallback_start_ms / 1000.0).max(0.0)
     };
     let end_secs = if max_end > time_secs + 0.04 {
-        Some(max_end.min(time_secs + MAX_LINE_DURATION_SECS))
+        // Real timed syllables already clamp each individual syllable to `MAX_WORD_DURATION_SECS`,
+        // so preserve legitimate long multi-syllable lines without truncating before the last syllable.
+        Some(max_end)
     } else {
         fallback_dur_ms
             .filter(|d| d.is_finite() && *d > 0.0)
-            .map(|d| time_secs + (d / 1000.0).clamp(0.20, MAX_LINE_DURATION_SECS))
+            .map(|d| time_secs + (d / 1000.0).min(MAX_LINE_DURATION_SECS))
     };
 
     Some(LyricLine {
@@ -430,7 +432,7 @@ pub fn parse_lyricsplus_json(bytes: &[u8]) -> Result<ParsedLyricsPlus, String> {
             let end_secs = item
                 .duration
                 .filter(|d| d.is_finite() && *d > 0.0)
-                .map(|d| time_secs + (d / 1000.0).clamp(0.20, MAX_LINE_DURATION_SECS));
+                .map(|d| time_secs + (d / 1000.0).min(MAX_LINE_DURATION_SECS));
             emitted.push(EmittedEntry {
                 anchor_time: time_secs,
                 item_idx,
@@ -926,7 +928,7 @@ mod tests {
         assert_eq!(over.lines.len(), 1);
         assert!(over.lines[0].text.ends_with("FINAL"));
         assert!(over.lines[0].words.is_empty());
-        assert!(over.lines[0].end_secs.unwrap() > 25.0);
+        assert!(over.lines[0].end_secs.unwrap() > 26.0);
 
         // Excessively long malformed LyricsPlus duration (90s) is bounded to MAX_LINE_DURATION_SECS
         let absurd_dur = br#"{

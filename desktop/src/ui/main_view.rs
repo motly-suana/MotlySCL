@@ -45,8 +45,8 @@ use crate::ui::profile_view::{
 };
 use crate::ui::settings_view::{render_settings_view, SettingsAction, SettingsViewProps};
 use crate::ui::theme::{
-    anim_bool, bold, ease_out_cubic, glass, is_light_theme, lerp_color, regular, with_alpha,
-    ui_text_muted, ui_text_primary, ui_text_secondary, ERROR_RED,
+    anim_bool, bold, ease_out_cubic, glass, is_light_theme, lerp_color, regular, ui_text_muted,
+    ui_text_primary, ui_text_secondary, with_alpha, ERROR_RED,
 };
 use crate::ui::titlebar::{drag_area, right_controls_width, TITLEBAR_HEIGHT};
 use crate::ui::widgets::{
@@ -352,6 +352,8 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                     queue_index: props.queue_index,
                     show_lyrics: props.show_lyrics,
                     karaoke_lyrics: &mut props.config.karaoke_lyrics,
+                    lyrics_style: props.config.lyrics_style,
+                    lyrics_blur: props.config.lyrics_blur,
                     lyrics_sync_offset,
                     playback_speed: props.config.playback_speed,
                     enable_lyrics: props.config.enable_lyrics,
@@ -452,11 +454,12 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
         } else {
             18.0
         };
-        let rail_left = props
-            .rail_clear_x
-            .clamp(stage.left() + 18.0, (stage.right() - 280.0).max(stage.left() + 18.0));
-        let discover_left_inset = (rail_left - stage.left())
-            .clamp(22.0, (stage.width() - 320.0).max(22.0));
+        let rail_left = props.rail_clear_x.clamp(
+            stage.left() + 18.0,
+            (stage.right() - 280.0).max(stage.left() + 18.0),
+        );
+        let discover_left_inset =
+            (rail_left - stage.left()).clamp(22.0, (stage.width() - 320.0).max(22.0));
         let body_rect = if is_discover_home {
             Rect::from_min_max(
                 pos2(stage.left(), stage.top() + top_inset + slide_y),
@@ -844,8 +847,7 @@ fn render_search_tab(
             .on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text(s.search_clear);
         if xresp.hovered() {
-            ui.painter()
-                .circle_filled(right_icon_c, 11.0, glass(0.12));
+            ui.painter().circle_filled(right_icon_c, 11.0, glass(0.12));
         }
         paint_lucide(
             ui.ctx(),
@@ -922,41 +924,40 @@ fn render_search_tab(
                 .auto_shrink([false, false]),
         );
         users_sa.show(ui, |ui| {
-                let gap = 14.0;
-                let avail = ui.available_width().max(220.0);
-                let cols = ((avail + gap) / 186.0).floor().max(1.0) as usize;
-                let card_w =
-                    ((avail - gap * (cols.saturating_sub(1)) as f32) / cols as f32).max(150.0);
-                for chunk in user_results.chunks(cols) {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = gap;
-                        for u in chunk {
-                            if user_card(ui, u, card_w, artwork, accent, lang) {
-                                action.open_artist =
-                                    Some(crate::ui::artist_links::ArtistTarget::ById(u.id));
-                            }
+            let gap = 14.0;
+            let avail = ui.available_width().max(220.0);
+            let cols = ((avail + gap) / 186.0).floor().max(1.0) as usize;
+            let card_w = ((avail - gap * (cols.saturating_sub(1)) as f32) / cols as f32).max(150.0);
+            for chunk in user_results.chunks(cols) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for u in chunk {
+                        if user_card(ui, u, card_w, artwork, accent, lang) {
+                            action.open_artist =
+                                Some(crate::ui::artist_links::ArtistTarget::ById(u.id));
                         }
-                    });
-                    ui.add_space(10.0);
-                }
-                if user_has_more {
-                    ui.add_space(12.0);
-                    ui.vertical_centered(|ui| {
-                        if pill_button(
-                            ui,
-                            if busy { s.loading } else { s.load_more },
-                            false,
-                            accent,
-                        )
-                        .clicked()
-                            && !busy
-                        {
-                            action.load_more_search = true;
-                        }
-                    });
-                }
-                ui.add_space(FLOATING_BAR_CLEARANCE);
-            });
+                    }
+                });
+                ui.add_space(10.0);
+            }
+            if user_has_more {
+                ui.add_space(12.0);
+                ui.vertical_centered(|ui| {
+                    if pill_button(
+                        ui,
+                        if busy { s.loading } else { s.load_more },
+                        false,
+                        accent,
+                    )
+                    .clicked()
+                        && !busy
+                    {
+                        action.load_more_search = true;
+                    }
+                });
+            }
+            ui.add_space(FLOATING_BAR_CLEARANCE);
+        });
         return;
     }
 
@@ -1061,46 +1062,46 @@ fn render_search_tab(
             .auto_shrink([false, false]),
     );
     tracks_sa.show(ui, |ui| {
-            if let Some((i, r)) = render_tracks_in_layout(
-                ui,
-                "sr",
-                *track_layout,
-                results,
-                current_id,
-                is_playing,
-                active_pos_secs,
-                compact,
-                artwork,
-                waveform,
-                accent,
-                time,
-                lang,
-            ) {
-                if let Some(t) = results.get(i) {
-                    if r.remove {
-                        action.remove_list_track = Some(RemoveTrackTarget::Search(i));
-                    }
-                    action.apply_track_action(t, current_id, r, || (i, results.to_vec()));
+        if let Some((i, r)) = render_tracks_in_layout(
+            ui,
+            "sr",
+            *track_layout,
+            results,
+            current_id,
+            is_playing,
+            active_pos_secs,
+            compact,
+            artwork,
+            waveform,
+            accent,
+            time,
+            lang,
+        ) {
+            if let Some(t) = results.get(i) {
+                if r.remove {
+                    action.remove_list_track = Some(RemoveTrackTarget::Search(i));
                 }
+                action.apply_track_action(t, current_id, r, || (i, results.to_vec()));
             }
-            if has_more {
-                ui.add_space(12.0);
-                ui.vertical_centered(|ui| {
-                    if pill_button(
-                        ui,
-                        if busy { s.loading } else { s.load_more },
-                        false,
-                        accent,
-                    )
-                    .clicked()
-                        && !busy
-                    {
-                        action.load_more_search = true;
-                    }
-                });
-            }
-            ui.add_space(FLOATING_BAR_CLEARANCE);
-        });
+        }
+        if has_more {
+            ui.add_space(12.0);
+            ui.vertical_centered(|ui| {
+                if pill_button(
+                    ui,
+                    if busy { s.loading } else { s.load_more },
+                    false,
+                    accent,
+                )
+                .clicked()
+                    && !busy
+                {
+                    action.load_more_search = true;
+                }
+            });
+        }
+        ui.add_space(FLOATING_BAR_CLEARANCE);
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1834,8 +1835,7 @@ fn render_discover_tab(
                     if tracks.is_empty() && busy {
                         ui.add_space(16.0);
                         ui.vertical_centered(|ui| {
-                            let (r, _) =
-                                ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+                            let (r, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
                             paint_spinner(ui.painter(), r.center(), 10.0, time, accent);
                         });
                     }

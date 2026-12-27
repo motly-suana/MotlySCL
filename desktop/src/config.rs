@@ -146,6 +146,163 @@ pub enum TrackLayout {
     Wave,
 }
 
+/// Lyrics display & animation style preset (inspired by Mochy Music & Apple Music).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LyricsStyle {
+    /// Mochy/Apple Depth: progressive distance blur, staggered cascade scroll, and upright word float.
+    #[default]
+    MochyDepth,
+    /// Smooth Apple Wave: unified smooth scroll and luminous karaoke sweep with zero vertical bounce.
+    SmoothWave,
+    /// Crisp Focus: clean opacity & calm scale hierarchy with 0 B VRAM (no blur FBO).
+    CleanFocus,
+    /// Minimal: uniform 1:1 scale, zero stagger/float, 0 B VRAM for minimal-motion reading.
+    Minimal,
+}
+
+impl LyricsStyle {
+    pub const ALL: [Self; 4] = [
+        Self::MochyDepth,
+        Self::SmoothWave,
+        Self::CleanFocus,
+        Self::Minimal,
+    ];
+
+    pub const fn supports_blur(self) -> bool {
+        matches!(self, Self::MochyDepth | Self::SmoothWave)
+    }
+
+    pub const fn uses_cascade(self) -> bool {
+        matches!(self, Self::MochyDepth)
+    }
+
+    pub const fn uses_word_float(self) -> bool {
+        matches!(self, Self::MochyDepth)
+    }
+
+    pub const fn inactive_lead_scale(self) -> f32 {
+        match self {
+            Self::MochyDepth => 0.94,
+            Self::SmoothWave | Self::CleanFocus => 0.97,
+            Self::Minimal => 1.00,
+        }
+    }
+
+    pub const fn inactive_bg_scale(self) -> f32 {
+        match self {
+            Self::Minimal => 0.94,
+            _ => 0.86,
+        }
+    }
+
+    pub fn label(self, lang: Language) -> &'static str {
+        match (lang, self) {
+            (Language::Vietnamese, Self::MochyDepth) => "Mochy Depth (Mặc định)",
+            (Language::Vietnamese, Self::SmoothWave) => "Sóng mượt (Smooth Wave)",
+            (Language::Vietnamese, Self::CleanFocus) => "Sắc nét (Không blur)",
+            (Language::Vietnamese, Self::Minimal) => "Tối giản (Ít chuyển động)",
+            (Language::German, Self::MochyDepth) => "Mochy Depth (Standard)",
+            (Language::German, Self::SmoothWave) => "Sanfte Welle",
+            (Language::German, Self::CleanFocus) => "Klarer Fokus",
+            (Language::German, Self::Minimal) => "Minimal",
+            (Language::Russian, Self::MochyDepth) => "Mochy Depth (По умолч.)",
+            (Language::Russian, Self::SmoothWave) => "Плавная волна",
+            (Language::Russian, Self::CleanFocus) => "Чёткий фокус",
+            (Language::Russian, Self::Minimal) => "Минимализм",
+            (Language::Spanish, Self::MochyDepth) => "Mochy Depth (Predet.)",
+            (Language::Spanish, Self::SmoothWave) => "Onda suave",
+            (Language::Spanish, Self::CleanFocus) => "Enfoque nítido",
+            (Language::Spanish, Self::Minimal) => "Minimalista",
+            (Language::ChineseSimplified, Self::MochyDepth) => "Mochy 景深（默认）",
+            (Language::ChineseSimplified, Self::SmoothWave) => "柔光扫词",
+            (Language::ChineseSimplified, Self::CleanFocus) => "清晰聚焦（无模糊）",
+            (Language::ChineseSimplified, Self::Minimal) => "极简静谧",
+            (_, Self::MochyDepth) => "Mochy Depth (Default)",
+            (_, Self::SmoothWave) => "Smooth Wave",
+            (_, Self::CleanFocus) => "Clean Focus",
+            (_, Self::Minimal) => "Minimal",
+        }
+    }
+
+    pub fn description(self, lang: Language) -> &'static str {
+        match (lang, self) {
+            (Language::Vietnamese, Self::MochyDepth) => {
+                "Mờ chiều sâu theo khoảng cách, cuộn thác nước lệch nhịp và nâng nhẹ từng chữ khi hát."
+            }
+            (Language::Vietnamese, Self::SmoothWave) => {
+                "Cuộn liền khối êm mượt và sóng ánh sáng lướt chữ không nhấp nhô, hỗ trợ mờ chiều sâu."
+            }
+            (Language::Vietnamese, Self::CleanFocus) => {
+                "Phân tầng độ sáng rõ nét, tắt hoàn toàn shader blur (0 B VRAM) — tối ưu GPU yếu & tiết kiệm pin."
+            }
+            (Language::Vietnamese, Self::Minimal) => {
+                "Tỉ lệ chữ 1:1 tĩnh lặng, tắt cuộn lệch nhịp, tắt nâng chữ và 0 B VRAM."
+            }
+            (Language::German, Self::MochyDepth) => {
+                "Tiefenunschärfe nach Abstand, kaskadierendes Scrollen und sanftes Wort-Anheben."
+            }
+            (Language::German, Self::SmoothWave) => {
+                "Gleichmäßiges Scrollen mit glatter Lichtwelle ohne vertikales Hüpfen."
+            }
+            (Language::German, Self::CleanFocus) => {
+                "Klare Kontrasthierarchie ohne Blur-Shader (0 B VRAM) für maximale Effizienz."
+            }
+            (Language::German, Self::Minimal) => {
+                "Ruhige 1:1-Skalierung mit minimaler Bewegung und 0 B VRAM."
+            }
+            (Language::Russian, Self::MochyDepth) => {
+                "Глубина резкости по дистанции, каскадная прокрутка и мягкий подъём слов."
+            }
+            (Language::Russian, Self::SmoothWave) => {
+                "Единая плавная прокрутка и световая волна без вертикального подъёма слов."
+            }
+            (Language::Russian, Self::CleanFocus) => {
+                "Чёткая иерархия яркости без шейдера размытия (0 Б VRAM)."
+            }
+            (Language::Russian, Self::Minimal) => {
+                "Спокойный масштаб 1:1 с минимумом анимаций и 0 Б VRAM."
+            }
+            (Language::Spanish, Self::MochyDepth) => {
+                "Desenfoque progresivo por distancia, desplazamiento en cascada y elevación sutil de palabras."
+            }
+            (Language::Spanish, Self::SmoothWave) => {
+                "Desplazamiento unificado y onda luminosa suave sin elevación vertical."
+            }
+            (Language::Spanish, Self::CleanFocus) => {
+                "Jerarquía de contraste nítida sin shader de desenfoque (0 B VRAM)."
+            }
+            (Language::Spanish, Self::Minimal) => {
+                "Escala fija 1:1, movimiento mínimo y 0 B VRAM."
+            }
+            (Language::ChineseSimplified, Self::MochyDepth) => {
+                "远距光学景深模糊、逐行瀑布错峰滚动与平滑微浮唱词效果。"
+            }
+            (Language::ChineseSimplified, Self::SmoothWave) => {
+                "整体平滑滚动与柔光扫词，无上下浮动，支持景深模糊。"
+            }
+            (Language::ChineseSimplified, Self::CleanFocus) => {
+                "纯透明度与缩放层次，完全关闭模糊着色器（0 B 显存），省电省 GPU。"
+            }
+            (Language::ChineseSimplified, Self::Minimal) => {
+                "固定 1:1 字号，关闭错峰与浮动动画，0 B 显存占用。"
+            }
+            (_, Self::MochyDepth) => {
+                "Progressive distant-line blur, staggered cascade scroll, and smooth upright word float."
+            }
+            (_, Self::SmoothWave) => {
+                "Unified smooth scroll and luminous karaoke sweep with zero vertical bounce."
+            }
+            (_, Self::CleanFocus) => {
+                "Crisp opacity & scale hierarchy with zero blur shader (0 B VRAM) for low-power GPUs."
+            }
+            (_, Self::Minimal) => {
+                "Calm uniform 1:1 scale, minimal motion, and 0 B VRAM."
+            }
+        }
+    }
+}
+
 /// Visual theme preset controlling panel surface colors, contrast, and layout feel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -409,7 +566,9 @@ pub(crate) fn read_file_to_string_bounded(path: &Path, max_bytes: u64) -> std::i
     }
     let file = fs::File::open(path)?;
     let mut buf = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
-    let n = file.take(max_bytes.saturating_add(1)).read_to_end(&mut buf)?;
+    let n = file
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
     if (n as u64) > max_bytes {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -564,6 +723,12 @@ pub struct AppConfig {
     pub show_remaining_time: bool,
     #[serde(default = "default_true")]
     pub karaoke_lyrics: bool,
+    /// Visual style & motion preset for the Lyrics stage (default `MochyDepth`).
+    #[serde(default)]
+    pub lyrics_style: LyricsStyle,
+    /// Real 2-tier OpenGL depth-of-field blur for distant lyric rows (<= 1.25 MiB VRAM; 0 B when off/Tray).
+    #[serde(default = "default_true")]
+    pub lyrics_blur: bool,
     /// Optional opt-in LyricsPlus (KPOE) karaoke source (OFF by default).
     #[serde(default)]
     pub enable_lyricsplus: bool,
@@ -823,6 +988,8 @@ impl Default for AppConfig {
             space_reverb: SpaceReverbConfig::default(),
             show_remaining_time: false,
             karaoke_lyrics: true,
+            lyrics_style: LyricsStyle::MochyDepth,
+            lyrics_blur: true,
             enable_lyricsplus: false,
             lyricsplus_mirror: None,
             language: Language::default(),
@@ -1446,9 +1613,8 @@ impl AppConfig {
                 0.0
             };
         }
-        cfg.custom_eq_presets.retain(|preset| {
-            !preset.name.trim().is_empty() && preset.name.len() <= 64
-        });
+        cfg.custom_eq_presets
+            .retain(|preset| !preset.name.trim().is_empty() && preset.name.len() <= 64);
         for preset in &mut cfg.custom_eq_presets {
             preset.name = preset.name.trim().to_string();
             for g in &mut preset.gains {
@@ -1803,7 +1969,10 @@ mod tests {
             .unwrap();
         }
         migrate_legacy_config(&legacy_cfg, &collide_dir.join("config.json"));
-        assert_eq!(fs::read(collide_dir.join("secrets.key")).unwrap(), vec![7u8; 32]);
+        assert_eq!(
+            fs::read(collide_dir.join("secrets.key")).unwrap(),
+            vec![7u8; 32]
+        );
         assert!(collide_dir.join("config.json").is_file());
 
         let _ = fs::remove_dir_all(&base);
@@ -1950,11 +2119,8 @@ mod tests {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "motly_cfg_outage_{}_{}",
-            std::process::id(),
-            seq
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("motly_cfg_outage_{}_{}", std::process::id(), seq));
         let path = dir.join("config.json");
 
         let cfg = AppConfig {
@@ -1972,7 +2138,14 @@ mod tests {
 
         let persisted = fs::read_to_string(&path).unwrap();
         assert!(persisted.contains("\"oauth_token\": null"));
-        assert!((serde_json::from_str::<AppConfig>(&persisted).unwrap().volume - 0.31).abs() < 1e-5);
+        assert!(
+            (serde_json::from_str::<AppConfig>(&persisted)
+                .unwrap()
+                .volume
+                - 0.31)
+                .abs()
+                < 1e-5
+        );
 
         let reloaded = AppConfig::load_from(&path);
         assert_eq!(reloaded.oauth_token, None);
@@ -1985,8 +2158,7 @@ mod tests {
     #[test]
     fn custom_eq_presets_roundtrip_and_clamp() {
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("motly_cfg_eq_{}_{}", std::process::id(), seq));
+        let dir = std::env::temp_dir().join(format!("motly_cfg_eq_{}_{}", std::process::id(), seq));
         let path = dir.join("config.json");
 
         let cfg = AppConfig {
@@ -2206,7 +2378,10 @@ mod tests {
         };
         rpc_cfg.save_to(&path).expect("save discord id");
         let loaded_rpc = AppConfig::load_from(&path);
-        assert_eq!(loaded_rpc.discord_client_id.as_deref(), Some("1579086432742678710"));
+        assert_eq!(
+            loaded_rpc.discord_client_id.as_deref(),
+            Some("1579086432742678710")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2224,7 +2399,10 @@ mod tests {
         assert!(!cfg.enable_bass_boost);
         assert!(!cfg.enable_space_reverb);
         assert!(!cfg.enable_speed_pitch);
-        assert!(cfg.enable_transitions, "explicit granular flag overrides legacy enable_dsp");
+        assert!(
+            cfg.enable_transitions,
+            "explicit granular flag overrides legacy enable_dsp"
+        );
         assert!(!cfg.enable_normalization);
         assert!(!cfg.enable_discover);
         assert!(!cfg.enable_radio);
@@ -2315,7 +2493,10 @@ mod tests {
         assert!(parsed.bass_boost.enabled);
         assert!((parsed.bass_boost.intensity - expected_club.intensity).abs() < 1e-4);
         assert!(parsed.space_reverb.enabled);
-        assert!(!parsed.space_reverb.freeze, "freeze must never persist enabled on disk");
+        assert!(
+            !parsed.space_reverb.freeze,
+            "freeze must never persist enabled on disk"
+        );
         assert!(parsed.enable_eq);
         assert!(parsed.enable_bass_boost);
         assert!(!parsed.enable_space_reverb);
@@ -2395,7 +2576,8 @@ mod tests {
         );
         let cookie = format!("other_jwt={decoy}; oauth_token={jwt}; theme=dark");
         assert_eq!(extract_smart_token(&cookie).as_deref(), Some(jwt.as_str()));
-        let curl = format!("curl 'https://api-v2.soundcloud.com/me' -H 'authorization: OAuth {jwt}'");
+        let curl =
+            format!("curl 'https://api-v2.soundcloud.com/me' -H 'authorization: OAuth {jwt}'");
         assert_eq!(extract_smart_token(&curl).as_deref(), Some(jwt.as_str()));
 
         let legacy = "2-299999-536756905-AbCdEf123456";
@@ -2443,11 +2625,8 @@ mod tests {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "motly_cfg_mig_bak_{}_{}",
-            std::process::id(),
-            seq
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("motly_cfg_mig_bak_{}_{}", std::process::id(), seq));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.json");
         let bak_path = path.with_extension("json.bak");
@@ -2485,16 +2664,25 @@ mod tests {
         assert_eq!(AppConfig::load_from(&path).audio_cache_limit_mb, 1024);
 
         fs::write(&path, r#"{"audio_cache_limit_mb":10}"#).unwrap();
-        assert_eq!(AppConfig::load_from(&path).audio_cache_limit_mb, MIN_CACHE_LIMIT_MB);
+        assert_eq!(
+            AppConfig::load_from(&path).audio_cache_limit_mb,
+            MIN_CACHE_LIMIT_MB
+        );
 
         fs::write(&path, r#"{"audio_cache_limit_mb":99999}"#).unwrap();
-        assert_eq!(AppConfig::load_from(&path).audio_cache_limit_mb, MAX_CACHE_LIMIT_MB);
+        assert_eq!(
+            AppConfig::load_from(&path).audio_cache_limit_mb,
+            MAX_CACHE_LIMIT_MB
+        );
 
         fs::write(&path, r#"{"audio_cache_limit_mb":5120}"#).unwrap();
         assert_eq!(AppConfig::load_from(&path).audio_cache_limit_mb, 5120);
 
         fs::write(&path, r#"{"audio_cache_limit_mb":0}"#).unwrap();
-        assert_eq!(AppConfig::load_from(&path).audio_cache_limit_mb, DEFAULT_CACHE_LIMIT_MB);
+        assert_eq!(
+            AppConfig::load_from(&path).audio_cache_limit_mb,
+            DEFAULT_CACHE_LIMIT_MB
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2505,11 +2693,8 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "motly_priv_copy_{}_{}",
-            std::process::id(),
-            seq
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("motly_priv_copy_{}_{}", std::process::id(), seq));
         fs::create_dir_all(&dir).unwrap();
         let cfg_path = dir.join("config.json");
         fs::write(&cfg_path, "{broken json").unwrap();
@@ -2541,11 +2726,8 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "motly_web_boost_{}_{}",
-            std::process::id(),
-            seq
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("motly_web_boost_{}_{}", std::process::id(), seq));
         fs::create_dir_all(&dir).unwrap();
         let cfg_path = dir.join("config.json");
         let synthetic_tok = ["2-295100-", "111222333-", "WebBoostSecretTok99"].concat();
@@ -2570,10 +2752,7 @@ mod tests {
         let loaded = AppConfig::load_from(&cfg_path);
         assert_eq!(loaded.oauth_token, None);
         if cfg!(any(target_os = "windows", target_os = "macos")) {
-            assert_eq!(
-                loaded.oauth_session_id.as_deref(),
-                Some("sess-primary-123")
-            );
+            assert_eq!(loaded.oauth_session_id.as_deref(), Some("sess-primary-123"));
             assert_eq!(
                 loaded.web_discover_token.as_deref(),
                 Some(synthetic_tok.as_str())
@@ -2684,16 +2863,16 @@ mod tests {
     #[test]
     fn read_file_to_string_bounded_enforces_size_limit() {
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "motly_bounded_read_{}_{}",
-            std::process::id(),
-            seq
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("motly_bounded_read_{}_{}", std::process::id(), seq));
         fs::create_dir_all(&dir).unwrap();
         let file = dir.join("sample.json");
         fs::write(&file, "0123456789").unwrap();
 
-        assert_eq!(read_file_to_string_bounded(&file, 10).unwrap(), "0123456789");
+        assert_eq!(
+            read_file_to_string_bounded(&file, 10).unwrap(),
+            "0123456789"
+        );
         let err = read_file_to_string_bounded(&file, 9).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
 
@@ -2743,11 +2922,8 @@ mod tests {
         use crate::paths::StorageMode;
 
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "motly_portable_cfg_{}_{}",
-            std::process::id(),
-            seq
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("motly_portable_cfg_{}_{}", std::process::id(), seq));
         fs::create_dir_all(&dir).unwrap();
         let cfg_path = dir.join("config.json");
 
@@ -2882,11 +3058,8 @@ mod tests {
     #[test]
     fn rejected_backup_skips_files_exceeding_4mib_cap_and_locks_read_only() {
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "motly_huge_cfg_cap_{}_{}",
-            std::process::id(),
-            seq
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("motly_huge_cfg_cap_{}_{}", std::process::id(), seq));
         fs::create_dir_all(&dir).unwrap();
         let cfg_path = dir.join("config.json");
         let bad_path = cfg_path.with_extension("json.bad");
@@ -3040,5 +3213,44 @@ mod tests {
             with_preserved.as_deref(),
             Some("dpapi:v1:existing-envelope")
         );
+    }
+
+    #[test]
+    fn lyrics_style_and_depth_blur_round_trip_and_respect_ultra_lite() {
+        // Legacy JSON missing both new fields defaults safely to MochyDepth + lyrics_blur = true
+        let legacy: AppConfig = serde_json::from_str("{}").expect("legacy empty config");
+        assert_eq!(legacy.lyrics_style, LyricsStyle::MochyDepth);
+        assert!(legacy.lyrics_blur);
+        assert!(legacy.lyrics_style.supports_blur());
+        assert!(legacy.lyrics_style.uses_cascade());
+        assert!(legacy.lyrics_style.uses_word_float());
+
+        // Every LyricsStyle variant round-trips cleanly through snake_case JSON
+        for style in LyricsStyle::ALL {
+            let mut cfg = AppConfig::default();
+            cfg.lyrics_style = style;
+            cfg.lyrics_blur = style.supports_blur();
+            let raw = serde_json::to_string(&cfg).expect("serialize config");
+            let back: AppConfig = serde_json::from_str(&raw).expect("deserialize config");
+            assert_eq!(back.lyrics_style, style);
+            assert_eq!(back.lyrics_blur, style.supports_blur());
+        }
+
+        // Ultra-Lite disables backdrop effects & lyrics (automatically gating blur to 0 B VRAM)
+        // WITHOUT clobbering the user's explicit `lyrics_blur` preference or `disabled_feature_count`.
+        let mut cfg = AppConfig::default();
+        cfg.lyrics_blur = false;
+        cfg.apply_ultra_lite();
+        assert!(!cfg.enable_backdrop_effects);
+        assert!(!cfg.enable_lyrics);
+        assert!(!cfg.lyrics_blur);
+        assert_eq!(cfg.disabled_feature_count(), PERF_FEATURE_COUNT);
+        cfg.restore_all_features();
+        assert!(cfg.enable_backdrop_effects);
+        assert!(
+            !cfg.lyrics_blur,
+            "restore_all_features must preserve explicit lyrics_blur = false"
+        );
+        assert_eq!(cfg.disabled_feature_count(), 0);
     }
 }

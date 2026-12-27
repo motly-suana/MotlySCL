@@ -761,17 +761,20 @@ fn finalize_lf_line(raw: RawLfLine) -> Option<LyricLine> {
         .start_ms
         .or_else(|| raw_starts.first().map(|&(_, ws, _)| ws))?;
     let time_secs = start_ms as f64 / 1000.0;
-    let max_line_ms = (MAX_LINE_DURATION_SECS * 1000.0) as u64;
+    let last_word_end = words
+        .last()
+        .map(|w| w.time_secs + w.duration_secs)
+        .filter(|&e| e > time_secs + 0.05);
     let end_secs = raw
         .end_ms
         .filter(|&e| e > start_ms)
-        .map(|e| start_ms.saturating_add((e - start_ms).min(max_line_ms)) as f64 / 1000.0)
-        .or_else(|| {
-            words
-                .last()
-                .map(|w| (w.time_secs + w.duration_secs).min(time_secs + MAX_LINE_DURATION_SECS))
-                .filter(|&e| e > time_secs + 0.05)
-        });
+        .map(|e| {
+            let cap = last_word_end.map_or(time_secs + MAX_LINE_DURATION_SECS, |lw| {
+                lw.max(time_secs + MAX_LINE_DURATION_SECS)
+            });
+            (e as f64 / 1000.0).min(cap)
+        })
+        .or(last_word_end);
 
     Some(LyricLine {
         time_secs,

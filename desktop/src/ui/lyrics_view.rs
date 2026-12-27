@@ -32,15 +32,18 @@ use egui::{
 };
 
 use crate::api::lyrics::{LyricLine, SyncPrecision, TrackLyrics};
+use crate::config::LyricsStyle;
 use crate::i18n::{tr, Language};
 use crate::ui::display_text::{display_text, needs_arabic_layout};
 use crate::ui::lyrics_stage::{
-    active_interlude_progress, compute_depth_focus, explicit_line_end_secs, interlude_dots_anchor,
-    is_line_active_at, is_line_past_at, karaoke_unsung_ratio, natural_line_duration_secs,
-    next_lead_time_after, next_lyric_wake_secs, resolve_focal_index, resolve_row_align,
-    resolve_row_spacing, resolve_row_wrap_width, row_text_origin_and_pivot, smoothstep,
-    snap_to_pixel, vertical_edge_dissolve, DepthFocusStyle, LyricAlign, BASE_FONT_SIZE,
-    BG_FONT_SIZE, BG_WORD_FLOAT_PX, FOCAL_ANCHOR_RATIO, LEAD_WORD_FLOAT_PX, MAX_DEPTH_SCALE,
+    active_interlude_progress, compute_cascade_y_offset, compute_depth_focus,
+    compute_depth_focus_with_scales, compute_row_blur_mix, explicit_line_end_secs,
+    interlude_dots_anchor, is_line_active_at, is_line_past_at, karaoke_unsung_ratio,
+    natural_line_duration_secs, next_lead_time_after, next_lyric_wake_secs, resolve_blur_tier,
+    resolve_focal_index, resolve_row_align, resolve_row_spacing, resolve_row_wrap_width,
+    row_text_origin_and_pivot, smoothstep, snap_to_pixel, split_blur_sharp_alphas,
+    vertical_edge_dissolve, BlurTier, DepthFocusStyle, LyricAlign, BASE_FONT_SIZE, BG_FONT_SIZE,
+    BG_WORD_FLOAT_PX, FOCAL_ANCHOR_RATIO, LEAD_WORD_FLOAT_PX, MAX_DEPTH_SCALE,
     MAX_OVERLAP_LOOKBACK, ROW_PAD_X,
 };
 use crate::ui::theme::{
@@ -57,6 +60,8 @@ const PLL_CLOCK_ID: &str = "motly_lyrics_pll_clock_v2";
 const LAYOUT_CACHE_ID: &str = "motly_lyrics_layout_cache_v3";
 const PLAIN_LAYOUT_CACHE_ID: &str = "motly_lyrics_plain_layout_cache_v1";
 const SCROLL_META_ID: &str = "motly_lyrics_scroll_meta_v2";
+const CASCADE_STATE_ID: &str = "motly_lyrics_cascade_state_v2";
+const MAX_SLOT_COUNT_ID: &str = "motly_lyrics_max_slot_count_v1";
 const PLAIN_TRACK_ID: &str = "motly_lyrics_plain_track_v2";
 
 pub struct LyricsColumnProps<'a> {
@@ -67,6 +72,8 @@ pub struct LyricsColumnProps<'a> {
     pub is_playing: bool,
     pub playback_speed: f32,
     pub karaoke_enabled: bool,
+    pub lyrics_style: LyricsStyle,
+    pub lyrics_blur: bool,
     pub sync_offset_secs: f32,
     pub accent: Color32,
     pub time: f64,
@@ -190,6 +197,58 @@ struct LyricsScrollMeta {
     needs_reset: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct CascadePulse {
+    anchor_idx: usize,
+    trigger_time: f64,
+    scroll_delta_y: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct LyricsCascadeState {
+    track_id: u64,
+    last_focal_idx: Option<usize>,
+    pulses: [CascadePulse; 2],
+    next_slot: usize,
+}
+
+impl LyricsCascadeState {
+    fn push_pulse(&mut self, anchor_idx: usize, trigger_time: f64, scroll_delta_y: f32) {
+        self.pulses[self.next_slot] = CascadePulse {
+            anchor_idx,
+            trigger_time,
+            scroll_delta_y,
+        };
+        self.next_slot ^= 1;
+    }
+
+    fn is_active(&self, now: f64) -> bool {
+        self.pulses.iter().any(|p| {
+            let elapsed = (now - p.trigger_time).max(0.0) as f32;
+            p.scroll_delta_y.abs() >= 0.5 && elapsed < 1.25
+        })
+    }
+
+    fn row_offset(&self, row_idx: usize, now: f64, damp: f32) -> f32 {
+        if damp <= 0.005 {
+            return 0.0;
+        }
+        let mut sum = 0.0_f32;
+        for p in &self.pulses {
+            if p.scroll_delta_y.abs() < 0.5 {
+                continue;
+            }
+            let elapsed = (now - p.trigger_time).max(0.0) as f32;
+            sum += compute_cascade_y_offset(
+                row_idx.saturating_sub(p.anchor_idx),
+                p.scroll_delta_y,
+                elapsed,
+            );
+        }
+        (sum * damp).clamp(-64.0, 64.0)
+    }
+}
+
 /// Computes exact wall-clock scroll step `dt` (clamped cleanly to 1..=33 ms, using 16 ms
 /// on the first frame waking from sparse sleep) instead of relying on `egui`'s lagged
 /// rolling-average `stable_dt`, preventing abrupt first-frame jumps when lines advance.
@@ -245,19 +304,25 @@ pub fn clear_lyrics_layout_cache(ctx: &egui::Context) {
 /// slot-indexed row activation animations so returning from Cover -> Lyrics never replays
 /// stale fade-out/fade-in motion from previously visited slots.
 pub fn clear_lyrics_cache(ctx: &egui::Context) {
-    let prev_lines = ctx.data(|d| {
+    let layout_lines = ctx.data(|d| {
         d.get_temp::<Arc<LyricsLayoutCache>>(Id::new(LAYOUT_CACHE_ID))
             .map_or(0, |c| c.line_count)
     });
+    let tracked_lines = ctx.data(|d| d.get_temp::<usize>(Id::new(MAX_SLOT_COUNT_ID)).unwrap_or(0));
+    let prev_lines = layout_lines.max(tracked_lines);
     for i in 0..prev_lines {
         let row_id = Id::new(("motly_lyr_row_slot", i));
         ctx.animate_bool_with_time(row_id.with("act"), false, 0.0);
         ctx.animate_bool_with_time(row_id.with("hov"), false, 0.0);
     }
     clear_lyrics_layout_cache(ctx);
+    ctx.animate_bool_with_time(Id::new("motly_lyr_blur_strength"), false, 0.0);
+    ctx.animate_bool_with_time(Id::new("motly_lyr_cascade_damp"), false, 0.0);
     ctx.data_mut(|d| {
         d.remove_temp::<SmoothLyricsClock>(Id::new(PLL_CLOCK_ID));
         d.remove_temp::<LyricsScrollMeta>(Id::new(SCROLL_META_ID));
+        d.remove_temp::<LyricsCascadeState>(Id::new(CASCADE_STATE_ID));
+        d.remove_temp::<usize>(Id::new(MAX_SLOT_COUNT_ID));
         d.remove_temp::<u64>(Id::new(PLAIN_TRACK_ID));
     });
 }
@@ -612,8 +677,11 @@ fn get_or_build_layout_cache(
         row_tops,
         total_rows_h: cursor_y,
     });
-    ui.ctx()
-        .data_mut(|d| d.insert_temp(cache_id, Arc::clone(&cache)));
+    ui.ctx().data_mut(|d| {
+        let prev = d.get_temp::<usize>(Id::new(MAX_SLOT_COUNT_ID)).unwrap_or(0);
+        d.insert_temp(Id::new(MAX_SLOT_COUNT_ID), prev.max(cache.line_count));
+        d.insert_temp(cache_id, Arc::clone(&cache));
+    });
     crate::ui::theme::record_font_atlas_high_water(ui.ctx());
     cache
 }
@@ -1215,15 +1283,57 @@ fn render_synced_depth_lyrics(
         });
 
     let pointer_inside = lyr_ui.rect_contains_pointer(rect);
+    // Use `is_decidedly_dragging()` instead of `primary_down()` so clicking a lyric line
+    // to seek never flashes distant lines sharp or freezes auto-scroll for 3.5s.
     let user_scrolled = pointer_inside
         && lyr_ui
             .ctx()
-            .input(|i| i.raw_scroll_delta.y.abs() > 0.1 || i.pointer.primary_down());
+            .input(|i| i.raw_scroll_delta.y.abs() > 0.1 || i.pointer.is_decidedly_dragging());
     if user_scrolled && !meta.needs_reset {
-        meta.manual_until = props.time + 4.5;
+        // Hold blur sharp immediately while reading manually; auto-recenter & re-blur after 3.5s
+        // (matching Mochy Music `IdleRecenterDelayMs = 3_500L`).
+        meta.manual_until = props.time + 3.5;
     }
-    let auto_scroll_allowed = props.time >= meta.manual_until && desired_tgt.is_some();
+    let user_holding_sharp = !meta.needs_reset && props.time < meta.manual_until;
+    let auto_scroll_allowed = !user_holding_sharp && desired_tgt.is_some();
     let prev_off = meta.cur_off;
+
+    // O(1) 2-pulse Mochy staggered cascade ring (`MochyDepth` preset only, 0 B when closed):
+    // overlapping pulses keep decaying smoothly on fast verses/rap without 1-frame teleports.
+    let cascade_id = Id::new(CASCADE_STATE_ID);
+    let mut cascade = lyr_ui
+        .ctx()
+        .data(|d| d.get_temp::<LyricsCascadeState>(cascade_id))
+        .filter(|c| c.track_id == lyr.track_id)
+        .unwrap_or(LyricsCascadeState {
+            track_id: lyr.track_id,
+            last_focal_idx: focal_idx,
+            pulses: [CascadePulse::default(); 2],
+            next_slot: 0,
+        });
+    let cascade_enabled = props.lyrics_style.uses_cascade() && backdrop_effects_enabled();
+    if meta.needs_reset || !cascade_enabled {
+        cascade.last_focal_idx = focal_idx;
+        cascade.pulses = [CascadePulse::default(); 2];
+    } else if !user_holding_sharp && focal_idx != cascade.last_focal_idx {
+        if let (Some(new_f), Some(tgt)) = (focal_idx, desired_tgt) {
+            let delta = tgt - prev_off;
+            if delta.abs() > 1.0 && delta.abs() < 260.0 {
+                cascade.push_pulse(new_f, props.time, delta);
+            }
+        }
+        cascade.last_focal_idx = focal_idx;
+    } else if user_holding_sharp {
+        cascade.last_focal_idx = focal_idx;
+    }
+    let cascade_damp_dur = if meta.needs_reset { 0.0 } else { 0.10 };
+    let cascade_damp = anim_bool(
+        lyr_ui.ctx(),
+        Id::new("motly_lyr_cascade_damp"),
+        cascade_enabled && !user_holding_sharp,
+        cascade_damp_dur,
+    );
+    let cascade_active = cascade_enabled && cascade_damp > 0.005 && cascade.is_active(props.time);
 
     let mut sa = ScrollArea::vertical()
         .id_salt(scroll_id)
@@ -1251,7 +1361,33 @@ fn render_synced_depth_lyrics(
 
     let karaoke_on = props.karaoke_enabled;
     let bright_rgb = lerp_color(Color32::WHITE, props.accent, 0.10);
-    let mut row_animating = false;
+    let mut row_animating = cascade_active;
+    let effects_on = backdrop_effects_enabled();
+    let want_blur = props.lyrics_blur
+        && props.lyrics_style.supports_blur()
+        && effects_on
+        && crate::ui::lyrics_blur_gl::should_use_blur();
+    let blur_target = want_blur && !user_holding_sharp;
+    let blur_dur = if meta.needs_reset {
+        0.0
+    } else if blur_target {
+        0.35
+    } else {
+        0.10
+    };
+    let blur_raw = anim_bool(
+        lyr_ui.ctx(),
+        Id::new("motly_lyr_blur_strength"),
+        blur_target,
+        blur_dur,
+    );
+    if blur_raw > 0.005 && blur_raw < 0.995 {
+        row_animating = true;
+    }
+    let blur_strength = smoothstep(0.0, 1.0, blur_raw);
+    let inactive_lead_scale = props.lyrics_style.inactive_lead_scale();
+    let inactive_bg_scale = props.lyrics_style.inactive_bg_scale();
+    let style_uses_float = props.lyrics_style.uses_word_float();
 
     let out = sa.show(lyr_ui, |ui| {
         ui.add_space(top_pad);
@@ -1288,17 +1424,23 @@ fn render_synced_depth_lyrics(
             is_past: bool,
             is_rtl: bool,
             hover_t: f32,
+            blur_tier: BlurTier,
         }
 
         let mut visible_draws = Vec::with_capacity(last_vis.saturating_sub(first_vis));
-        let word_float_enabled = backdrop_effects_enabled();
+        let word_float_enabled = effects_on && style_uses_float;
 
         for i in first_vis..last_vis {
             let cached_row = &cache.rows[i];
             let line = &lyr.synced[i];
             let top_y = rows_origin_y + cache.row_tops[i];
+            let cascade_y = if cascade_active {
+                cascade.row_offset(i, props.time, cascade_damp)
+            } else {
+                0.0
+            };
             let row_rect = Rect::from_min_size(
-                pos2(rows_rect.left(), top_y),
+                pos2(rows_rect.left(), top_y + cascade_y),
                 vec2(avail_w, cached_row.slot_height),
             );
             if row_rect.bottom() < viewport.top() - 48.0
@@ -1383,20 +1525,23 @@ fn render_synced_depth_lyrics(
                 cached_row.text_height,
                 cached_row.align,
             );
-            let style = compute_depth_focus(
+            let style = compute_depth_focus_with_scales(
                 pivot.y,
                 viewport,
                 act_t,
                 hover_t,
                 cached_row.is_background,
                 is_past,
+                inactive_lead_scale,
+                inactive_bg_scale,
             );
             // Snap resting 1:1 lines onto exact physical pixel boundaries so glyphs stay razor-sharp
             // on 100% / 125% Windows displays without fractional Y shimmer.
-            if (style.scale - 1.0).abs() < 1e-4 {
+            if (style.scale - 1.0).abs() < 1e-4 && cascade_y.abs() <= 0.01 {
                 text_origin.x = snap_to_pixel(text_origin.x, ppp);
                 text_origin.y = snap_to_pixel(text_origin.y, ppp);
             }
+            let blur_tier = resolve_blur_tier(i, focal_idx);
             let galley = Arc::clone(&cached_row.galley);
 
             visible_draws.push(VisibleDraw {
@@ -1413,6 +1558,7 @@ fn render_synced_depth_lyrics(
                 is_past,
                 is_rtl: cached_row.is_rtl,
                 hover_t,
+                blur_tier,
             });
         }
 
@@ -1452,6 +1598,92 @@ fn render_synced_depth_lyrics(
         });
 
         let painter = ui.painter();
+        let panel_opacity = ui.opacity();
+        let use_gpu_blur = want_blur && blur_strength > 0.02;
+
+        // Per-row continuous blur weight (`0.0..=1.0`) shared across Pass 1 and Pass 2 so
+        // hover sharpen, karaoke deactivation, and scroll-to-idle all dissolve smoothly with
+        // exact inverse-SRC_OVER luminance and zero 1-frame pops.
+        let row_blur_mixes: Vec<f32> = if use_gpu_blur {
+            visible_draws
+                .iter()
+                .map(|item| {
+                    let render_karaoke_pass = karaoke_on
+                        && !item.is_rtl
+                        && (item.is_active || (item.is_past && item.act_t > 0.005));
+                    if render_karaoke_pass {
+                        if !item.is_active && item.is_past && item.blur_tier != BlurTier::Sharp {
+                            smoothstep(0.45, 0.0, item.act_t) * blur_strength
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        compute_row_blur_mix(
+                            item.blur_tier,
+                            item.is_active,
+                            item.act_t,
+                            item.hover_t,
+                            blur_strength,
+                        )
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        // Pass 1 (Optional GPU Depth-of-Field Blur): collect all Near (`dist == 1`) and Far
+        // (`dist >= 2`) glyph geometry into 2 compact meshes and blur them in ONE shared
+        // 2-FBO Dual Kawase callback. If `paint_lyrics_blur` declines, `blur_scheduled` stays
+        // `false` so Pass 2 paints every row cleanly once at full alpha (zero double-draw).
+        let blur_scheduled = if use_gpu_blur {
+            let mut near_mesh = Mesh::with_texture(TextureId::default());
+            let mut far_mesh = Mesh::with_texture(TextureId::default());
+            for (item, &blur_mix) in visible_draws.iter().zip(row_blur_mixes.iter()) {
+                if blur_mix <= 0.005 || item.blur_tier == BlurTier::Sharp {
+                    continue;
+                }
+                let (blur_alpha, _) = split_blur_sharp_alphas(item.style.alpha, blur_mix);
+                if blur_alpha <= 0.003 {
+                    continue;
+                }
+                let tint = lerp_color(Color32::WHITE, bright_rgb, item.act_t);
+                let dst = match item.blur_tier {
+                    BlurTier::Near => &mut near_mesh,
+                    BlurTier::Far => &mut far_mesh,
+                    BlurTier::Sharp => continue,
+                };
+                for placed in &item.galley.rows {
+                    build_scaled_placed_row_mesh(
+                        placed,
+                        item.text_origin,
+                        item.pivot,
+                        item.style.scale,
+                        0.0,
+                        tint,
+                        blur_alpha,
+                        viewport,
+                        uv_norm,
+                        dst,
+                    );
+                }
+            }
+            if !near_mesh.is_empty() || !far_mesh.is_empty() {
+                crate::ui::lyrics_blur_gl::paint_lyrics_blur(
+                    painter,
+                    viewport,
+                    (!near_mesh.is_empty()).then_some(&near_mesh),
+                    (!far_mesh.is_empty()).then_some(&far_mesh),
+                    blur_strength,
+                    panel_opacity,
+                )
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
         if let Some((upcoming_idx, frac)) = interlude {
             if let Some(&up_top) = cache.row_tops.get(upcoming_idx) {
                 let up_top_y = rows_origin_y + up_top;
@@ -1480,7 +1712,7 @@ fn render_synced_depth_lyrics(
                 }
             }
         }
-        for item in &visible_draws {
+        for (draw_idx, item) in visible_draws.iter().enumerate() {
             if item.hover_t > 0.01 && !item.is_active {
                 let edge_fade = vertical_edge_dissolve(item.row_rect.center().y, viewport);
                 let pill_a = (20.0 * item.hover_t * edge_fade).round() as u8;
@@ -1491,6 +1723,20 @@ fn render_synced_depth_lyrics(
                         Color32::from_rgba_unmultiplied(255, 255, 255, pill_a),
                     );
                 }
+            }
+
+            let blur_mix = if blur_scheduled {
+                row_blur_mixes.get(draw_idx).copied().unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            let sharp_alpha = if blur_mix > 0.005 {
+                split_blur_sharp_alphas(item.style.alpha, blur_mix).1
+            } else {
+                item.style.alpha
+            };
+            if sharp_alpha <= 0.003 {
+                continue;
             }
 
             // Quantize peak Word Float amplitude to an exact integer physical-pixel multiple
@@ -1531,7 +1777,7 @@ fn render_synced_depth_lyrics(
                     float_amp * item.act_t,
                     unsung_ratio,
                     bright_rgb,
-                    item.style.alpha,
+                    sharp_alpha,
                     viewport,
                     uv_norm,
                 );
@@ -1545,7 +1791,7 @@ fn render_synced_depth_lyrics(
                     item.style.scale,
                     0.0,
                     tint,
-                    item.style.alpha,
+                    sharp_alpha,
                     viewport,
                     uv_norm,
                 );
@@ -1568,7 +1814,10 @@ fn render_synced_depth_lyrics(
     }
     meta.cur_off = out.state.offset.y;
     meta.last_anim_time = props.time;
-    lyr_ui.ctx().data_mut(|d| d.insert_temp(meta_id, meta));
+    lyr_ui.ctx().data_mut(|d| {
+        d.insert_temp(meta_id, meta);
+        d.insert_temp(cascade_id, cascade);
+    });
 
     // Smooth 60 FPS frame pacing for focused Synced Lyrics playback (both Karaoke ON & OFF),
     // dropping to 30 FPS / line-boundary sleep when unfocused and 0 Hz when paused or hidden.
@@ -1625,14 +1874,25 @@ fn render_synced_depth_lyrics(
         lyr_ui
             .ctx()
             .request_repaint_after(std::time::Duration::from_millis(frame_ms));
-    } else if props.is_playing {
-        if let Some(wait_secs) = next_lyric_wake_secs(
-            &lyr.synced,
-            focal_idx,
-            effective_pos,
-            props.playback_speed,
-            karaoke_on,
-        ) {
+    } else {
+        let mut wake = if props.is_playing {
+            next_lyric_wake_secs(
+                &lyr.synced,
+                focal_idx,
+                effective_pos,
+                props.playback_speed,
+                karaoke_on,
+            )
+        } else {
+            None
+        };
+        // Even when paused or unfocused, wake right at the 3.5s manual-scroll deadline so
+        // lyrics auto-recenter and smoothly re-blur before parking cleanly at 0 Hz.
+        if user_holding_sharp {
+            let sharp_rem = (meta.manual_until - props.time).max(0.02);
+            wake = Some(wake.map_or(sharp_rem, |w| w.min(sharp_rem)));
+        }
+        if let Some(wait_secs) = wake {
             action.next_wake_secs = Some(wait_secs);
             lyr_ui
                 .ctx()
@@ -1757,8 +2017,7 @@ fn render_plain_lyrics(
 mod tests {
     use super::*;
     use crate::api::lyrics::LyricWord;
-    use crate::ui::lyrics_stage::finite_line_end_secs;
-    use crate::ui::lyrics_stage::MIN_DEPTH_SCALE;
+    use crate::ui::lyrics_stage::{finite_line_end_secs, MIN_DEPTH_SCALE};
 
     #[test]
     fn smooth_clock_never_steps_backwards_on_audio_jitter_but_snaps_on_seek() {
