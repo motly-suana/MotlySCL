@@ -19,7 +19,6 @@ pub mod glass_gl;
 pub mod icons;
 mod library_actions;
 pub mod login_view;
-pub mod lyrics_blur_gl;
 mod lyrics_stage;
 pub mod lyrics_view;
 pub mod main_view;
@@ -878,7 +877,6 @@ impl MotlyApp {
         let initial_accent = resolve_accent(config.accent_mode, None);
         set_backdrop_effects_enabled(config.enable_backdrop_effects);
         glass_gl::set_shader_enabled(config.enable_liquid_glass_shader);
-        lyrics_blur_gl::set_blur_enabled(false);
         let (imported_playlists, imported_playlists_read_only) = if migration_failed_read_only {
             (Vec::new(), true)
         } else {
@@ -1923,24 +1921,12 @@ impl MotlyApp {
         let _ = store.save_sync(&self.cfg_path);
     }
 
-    fn sync_lyrics_blur_enabled(&self) {
-        lyrics_blur_gl::set_blur_enabled(
-            self.now_playing_open
-                && self.show_lyrics
-                && self.config.enable_lyrics
-                && self.config.enable_backdrop_effects
-                && self.config.lyrics_blur
-                && self.config.lyrics_style.supports_blur(),
-        );
-    }
-
     fn apply_feature_flags(&mut self, ctx: &egui::Context, window: &Window, trim_os_memory: bool) {
         crate::set_crash_log_enabled(self.config.enable_crash_log);
         self.audio
             .set_play_history_reporting(self.config.sync_play_history);
         set_backdrop_effects_enabled(self.config.enable_backdrop_effects);
         glass_gl::set_shader_enabled(self.config.enable_liquid_glass_shader);
-        self.sync_lyrics_blur_enabled();
         if !self.config.enable_backdrop_effects {
             self.backdrop.release_texture();
         }
@@ -2905,7 +2891,6 @@ impl NativeApp for MotlyApp {
         );
         set_backdrop_effects_enabled(self.config.enable_backdrop_effects);
         glass_gl::set_shader_enabled(self.config.enable_liquid_glass_shader);
-        self.sync_lyrics_blur_enabled();
         // `⌘M` belongs to the standard Window ▸ Minimize item on macOS, so the
         // floating miniplayer uses `⇧⌘M` there to avoid an AppKit key-equivalent clash.
         let miniplayer_chord = |m: &egui::Modifiers| {
@@ -4344,7 +4329,6 @@ impl NativeApp for MotlyApp {
             }
             lyrics_view::clear_lyrics_cache(ctx);
         }
-        self.sync_lyrics_blur_enabled();
 
         // ── 4.5 Floating Zero-Texture Liquid Glass Overlays ──────────────────
         // Ephemeral critically-damped springs (0 B retained when closed) give every popover,

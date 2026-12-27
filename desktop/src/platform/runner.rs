@@ -1023,7 +1023,6 @@ struct ActiveRunner {
     gpu_idle_release_at: Option<Instant>,
     last_glass_frame_id: u64,
     last_ambient_frame_id: u64,
-    last_lyrics_blur_frame_id: u64,
     hidden_trim: HiddenTrimSchedule,
     redraw_queued_at: Option<Instant>,
     last_paint_at: Option<Instant>,
@@ -1168,10 +1167,6 @@ impl MotlyRunner {
         if sess.gl_state.ensure_current() {
             let _ = crate::ui::glass_gl::release_gpu_resources(&sess.gl_state.gl);
             let _ = crate::ui::ambient_gl::release_gpu_resources(&sess.gl_state.gl);
-            let _ = crate::ui::lyrics_blur_gl::release_gpu_resources(&sess.gl_state.gl);
-            // Reset context-scoped failure latches so a replacement GL context (e.g. Wayland tray
-            // reopen) can retry blur cleanly after a transient failure on the destroyed context.
-            crate::ui::lyrics_blur_gl::forget_gpu_resources();
             sess.painter.destroy();
             unsafe {
                 sess.gl_state.gl.finish();
@@ -1179,7 +1174,6 @@ impl MotlyRunner {
         } else {
             crate::ui::glass_gl::forget_gpu_resources();
             crate::ui::ambient_gl::forget_gpu_resources();
-            crate::ui::lyrics_blur_gl::forget_gpu_resources();
         }
         sess.gl_state.release_context();
         drop(sess);
@@ -1312,7 +1306,6 @@ impl MotlyRunner {
                 }
                 let _ = crate::ui::glass_gl::release_gpu_resources(&sess.gl_state.gl);
                 let _ = crate::ui::ambient_gl::release_gpu_resources(&sess.gl_state.gl);
-                let _ = crate::ui::lyrics_blur_gl::release_gpu_resources(&sess.gl_state.gl);
                 sess.gl_state.suspend_for_sleep();
             } else if has_tex_work {
                 merge_textures_delta(&mut st.pending_textures_delta, flush_delta);
@@ -2113,13 +2106,6 @@ impl MotlyRunner {
                     released_disabled_gl |=
                         crate::ui::ambient_gl::release_gpu_resources(&sess.gl_state.gl);
                 }
-                let lyrics_blur_frame_id = if crate::ui::lyrics_blur_gl::should_use_blur() {
-                    Some(crate::ui::lyrics_blur_gl::begin_frame())
-                } else {
-                    released_disabled_gl |=
-                        crate::ui::lyrics_blur_gl::release_gpu_resources(&sess.gl_state.gl);
-                    None
-                };
                 if released_disabled_gl {
                     unsafe {
                         sess.gl_state.gl.finish();
@@ -2134,9 +2120,6 @@ impl MotlyRunner {
                     &clipped,
                     &textures_delta,
                 );
-                if crate::ui::lyrics_blur_gl::take_fallback_repaint_needed() {
-                    st.egui_ctx.request_repaint();
-                }
                 let now_post = Instant::now();
                 let (fbos_released, glass_idle_due) = match glass_frame_id {
                     Some(fid) => {
@@ -2160,29 +2143,14 @@ impl MotlyRunner {
                     now_post,
                     GPU_IDLE_RELEASE_DELAY,
                 );
-                let (lyrics_blur_released, lyrics_blur_idle_due) = match lyrics_blur_frame_id {
-                    Some(fid) => {
-                        st.last_lyrics_blur_frame_id = fid;
-                        crate::ui::lyrics_blur_gl::poll_unused_gpu(
-                            &sess.gl_state.gl,
-                            fid,
-                            now_post,
-                            GPU_IDLE_RELEASE_DELAY,
-                        )
-                    }
-                    None => {
-                        st.last_lyrics_blur_frame_id = 0;
-                        (false, None)
-                    }
-                };
-                st.gpu_idle_release_at = [glass_idle_due, ambient_idle_due, lyrics_blur_idle_due]
+                st.gpu_idle_release_at = [glass_idle_due, ambient_idle_due]
                     .into_iter()
                     .flatten()
                     .min();
                 st.occluded_since = None;
                 st.occluded_gpu_released = false;
                 sess.gl_state.swap_buffers();
-                let gpu_released = fbos_released || ambient_released || lyrics_blur_released;
+                let gpu_released = fbos_released || ambient_released;
                 let app_trim = st.app.take_post_paint_trim_request();
                 if (gpu_released || app_trim)
                     && !st.app.wants_smooth_lyrics_pacing()
@@ -2380,7 +2348,6 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             gpu_idle_release_at: None,
             last_glass_frame_id: 0,
             last_ambient_frame_id: 0,
-            last_lyrics_blur_frame_id: 0,
             hidden_trim: HiddenTrimSchedule::default(),
             redraw_queued_at: Some(Instant::now()),
             last_paint_at: None,
@@ -2807,7 +2774,6 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
                 st.gpu_idle_release_at = None;
                 if !crate::ui::glass_gl::has_fbos()
                     && !crate::ui::ambient_gl::has_gpu_resources()
-                    && !crate::ui::lyrics_blur_gl::has_gpu_resources()
                 {
                     st.occluded_gpu_released = true;
                 } else {
@@ -2817,9 +2783,7 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
                                 crate::ui::glass_gl::release_fbos_only(&sess.gl_state.gl);
                             let released_ambient =
                                 crate::ui::ambient_gl::release_gpu_resources(&sess.gl_state.gl);
-                            let released_lyrics_blur =
-                                crate::ui::lyrics_blur_gl::release_gpu_resources(&sess.gl_state.gl);
-                            if released_glass || released_ambient || released_lyrics_blur {
+                            if released_glass || released_ambient {
                                 unsafe {
                                     sess.gl_state.gl.finish();
                                 }
@@ -2848,7 +2812,6 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
                 if now >= due {
                     if !crate::ui::glass_gl::has_fbos()
                         && !crate::ui::ambient_gl::has_gpu_resources()
-                        && !crate::ui::lyrics_blur_gl::has_gpu_resources()
                     {
                         st.gpu_idle_release_at = None;
                     } else if active_ui_anim || smooth_lyrics_visible {
@@ -2872,23 +2835,12 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
                                     now,
                                     GPU_IDLE_RELEASE_DELAY,
                                 );
-                            let (released_lyrics_blur, lyrics_blur_next) =
-                                if st.last_lyrics_blur_frame_id != 0 {
-                                    crate::ui::lyrics_blur_gl::poll_unused_gpu(
-                                        &sess.gl_state.gl,
-                                        st.last_lyrics_blur_frame_id,
-                                        now,
-                                        GPU_IDLE_RELEASE_DELAY,
-                                    )
-                                } else {
-                                    (false, None)
-                                };
                             // Re-arm any remaining renderer whose idle deadline has not arrived.
-                            st.gpu_idle_release_at = [glass_next, ambient_next, lyrics_blur_next]
+                            st.gpu_idle_release_at = [glass_next, ambient_next]
                                 .into_iter()
                                 .flatten()
                                 .min();
-                            if released_glass || released_ambient || released_lyrics_blur {
+                            if released_glass || released_ambient {
                                 unsafe {
                                     sess.gl_state.gl.finish();
                                 }

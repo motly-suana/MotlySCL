@@ -13,11 +13,8 @@ use crate::api::lyrics::{LyricLine, SINGER_BOTH, SINGER_OPPOSITE};
 
 pub(crate) const BASE_FONT_SIZE: f32 = 26.0;
 pub(crate) const BG_FONT_SIZE: f32 = 18.0;
-/// Apple Music-faithful subtle lead presence (`0.97× -> 1.00×`): eliminates rubbery
-/// Left/Right duet pumping while rendering the active line at crisp 1:1 atlas scale.
-pub(crate) const MIN_DEPTH_SCALE: f32 = 0.97;
+/// Active lead renders at exact 1:1 native atlas scale for razor-sharp typography.
 pub(crate) const MAX_DEPTH_SCALE: f32 = 1.00;
-pub(crate) const BG_INACTIVE_SCALE: f32 = 0.86;
 pub(crate) const LEAD_WORD_FLOAT_PX: f32 = 1.5;
 pub(crate) const BG_WORD_FLOAT_PX: f32 = 1.8;
 pub(crate) const DUET_WRAP_RATIO: f32 = 0.80;
@@ -40,28 +37,11 @@ pub(crate) enum LyricAlign {
     LeftFull,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum BlurTier {
-    /// Active line, hovered line, or intro line 0: rendered 100% sharp via `egui`.
-    Sharp,
-    /// Adjacent line (`dist == 1`, or recently finished focal line): soft optical blur (~4 px).
-    Near,
-    /// Distant line (`dist >= 2`): deep optical depth-of-field blur (~10–12 px).
-    Far,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct RowSpacing {
     pub pad_top: f32,
     pub pad_bot: f32,
     pub gap_after: f32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct DepthFocusStyle {
-    pub scale: f32,
-    pub alpha: f32,
-    pub proximity: f32,
 }
 
 /// Resolves horizontal stage alignment for `lines[idx]`.
@@ -308,10 +288,11 @@ pub(crate) fn is_line_past_at(
 
 /// Blends karaoke unsung-glyph opacity multiplier continuously between `1.0` (`act_t = 0`,
 /// matching inactive row alpha with zero dark-dip flicker on activation or alpha flash on exit)
-/// and `0.48` (`act_t = 1`, crisp Apple Music active unsung contrast above upcoming alpha).
+/// and `0.54` (`act_t = 1`, sitting cleanly at/above the `dist == 1` upcoming alpha `0.52`
+/// while preserving crisp contrast against `1.00` sung glyphs).
 #[inline]
 pub(crate) fn karaoke_unsung_ratio(act_t: f32) -> f32 {
-    (1.0 - 0.52 * act_t.clamp(0.0, 1.0)).clamp(0.48, 1.0)
+    (1.0 - 0.46 * act_t.clamp(0.0, 1.0)).clamp(0.54, 1.0)
 }
 
 /// Finds the start timestamp of the next lead vocal strictly after `lines[idx]`.
@@ -487,61 +468,6 @@ pub(crate) fn vertical_edge_dissolve(y: f32, viewport: Rect) -> f32 {
     (top_fade * bot_fade).clamp(0.0, 1.0)
 }
 
-/// Classifies a lyric row's target optical depth-of-field blur tier based purely on
-/// structural distance from the focal row: `dist == 0` stays `Sharp` even during interludes,
-/// `dist == 1` gets gentle `Near` softness, and `dist >= 2` gets readable `Far` bokeh.
-#[inline]
-pub(crate) fn resolve_blur_tier(idx: usize, focal_idx: Option<usize>) -> BlurTier {
-    let Some(f) = focal_idx else {
-        return match idx {
-            0 => BlurTier::Sharp,
-            1 => BlurTier::Near,
-            _ => BlurTier::Far,
-        };
-    };
-    match idx.abs_diff(f) {
-        0 => BlurTier::Sharp,
-        1 => BlurTier::Near,
-        _ => BlurTier::Far,
-    }
-}
-
-/// Computes continuous per-row blur blend weight `0.0..=1.0` so hover sharpen (`140ms`),
-/// line activation (`200ms`), line deactivation (`260ms`), and scroll-to-idle (`350ms`)
-/// all dissolve smoothly without 1-frame sharp/blur pops.
-#[inline]
-pub(crate) fn compute_row_blur_mix(
-    tier: BlurTier,
-    is_active: bool,
-    act_t: f32,
-    hover_t: f32,
-    global_blur_strength: f32,
-) -> f32 {
-    if tier == BlurTier::Sharp || is_active || global_blur_strength <= 0.02 {
-        return 0.0;
-    }
-    let sharp_focus = act_t.clamp(0.0, 1.0).max(hover_t.clamp(0.0, 1.0));
-    ((1.0 - sharp_focus) * global_blur_strength).clamp(0.0, 1.0)
-}
-
-/// Computes exact `(blur_alpha, sharp_alpha)` for premultiplied `SRC_OVER` compositing
-/// (`blur_a + sharp_a * (1 - blur_a) == target_alpha`) so crossfading sharp <-> blurred
-/// lines preserves exact target luminance with zero mid-ramp alpha dip.
-#[inline]
-pub(crate) fn split_blur_sharp_alphas(target_alpha: f32, blur_mix: f32) -> (f32, f32) {
-    let a = target_alpha.clamp(0.0, 1.0);
-    let m = blur_mix.clamp(0.0, 1.0);
-    if m <= 0.005 {
-        return (0.0, a);
-    }
-    if m >= 0.995 {
-        return (a, 0.0);
-    }
-    let blur_a = (a * m).clamp(0.0, a);
-    let sharp_a = ((a - blur_a) / (1.0 - blur_a).max(0.05)).clamp(0.0, 1.0);
-    (blur_a, sharp_a)
-}
-
 /// Computes C1-smooth Mochy-style elastic micro-cascade scroll offset for row `rel_row` below
 /// the focal anchor (`0` at `elapsed = 0`, subtle `18 ms/row` elastic trail up to 5 rows with
 /// smooth ease-in so lower rows never freeze dead still or snap into motion).
@@ -566,19 +492,9 @@ pub(crate) fn compute_cascade_y_offset(
     raw.clamp(-120.0, 120.0)
 }
 
-/// Computes calm, Apple Music / Mochy-faithful typography scale and luminance hierarchy
-/// using configurable inactive lead/background scales for the active `LyricsStyle` preset.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn compute_depth_focus_with_scales(
-    row_center_y: f32,
-    viewport: Rect,
-    act_t: f32,
-    hover_t: f32,
-    is_background: bool,
-    is_past: bool,
-    inactive_lead_scale: f32,
-    inactive_bg_scale: f32,
-) -> DepthFocusStyle {
+/// Raised-cosine focal proximity `0.0..=1.0` around `FOCAL_ANCHOR_RATIO` for smooth plain-lyrics dimming.
+#[inline]
+pub(crate) fn vertical_focal_proximity(row_center_y: f32, viewport: Rect) -> f32 {
     let h = viewport.height().max(160.0);
     let focal_y = viewport.top() + h * FOCAL_ANCHOR_RATIO;
     let span = if row_center_y < focal_y {
@@ -587,60 +503,140 @@ pub(crate) fn compute_depth_focus_with_scales(
         (h * 0.58).max(140.0)
     };
     let norm_dist = ((row_center_y - focal_y).abs() / span).clamp(0.0, 1.0);
-    // Raised-cosine bell: 1.0 smoothly at focal center, 0.0 smoothly at periphery
-    let proximity = 0.5 * (1.0 + (norm_dist * std::f32::consts::PI).cos());
-    let act = act_t.clamp(0.0, 1.0);
-    let hov = hover_t.clamp(0.0, 1.0);
-
-    let (scale, inactive_alpha, active_alpha, hover_floor) = if is_background {
-        let scale = inactive_bg_scale + (1.00 - inactive_bg_scale) * act;
-        let inactive_alpha = if is_past {
-            0.12 + 0.06 * proximity
-        } else {
-            0.18 + 0.09 * proximity
-        };
-        (scale, inactive_alpha, 0.84_f32, 0.78 * hov)
-    } else {
-        let scale = inactive_lead_scale + (MAX_DEPTH_SCALE - inactive_lead_scale) * act;
-        let inactive_alpha = if is_past {
-            0.18 + 0.08 * proximity
-        } else {
-            0.30 + 0.12 * proximity
-        };
-        (scale, inactive_alpha, 1.00_f32, 0.86 * hov)
-    };
-
-    let mut alpha = inactive_alpha + (active_alpha - inactive_alpha) * act;
-    if hover_floor > alpha {
-        alpha = hover_floor;
-    }
-
-    DepthFocusStyle {
-        scale,
-        alpha: alpha.clamp(0.0, 1.0),
-        proximity,
-    }
+    0.5 * (1.0 + (norm_dist * std::f32::consts::PI).cos())
 }
 
-/// Computes default Apple Music-faithful typography scale and luminance hierarchy.
-pub(crate) fn compute_depth_focus(
-    row_center_y: f32,
-    viewport: Rect,
-    act_t: f32,
-    hover_t: f32,
-    is_background: bool,
+/// Computes stepped queue-depth `(scale, alpha)` targets for synced lyric rows (0 B extra VRAM).
+///
+/// When `use_queue_depth` is true (`MochyDepth` / `SmoothWave`):
+/// - Active line (`is_active`): crisp `1.00×` native atlas scale at `1.00` alpha (`0.86` for backing).
+/// - Immediate upcoming line (`dist == 1`, or intro line 0): medium-large `0.91×` at `0.52` alpha
+///   so the next lyric stays razor-sharp and effortlessly legible.
+/// - Stepped queue behind (`dist = 2, 3, 4+`): `0.85× -> 0.80× -> 0.77×` with smooth distant
+///   opacity fade (`0.32 -> 0.19 -> 0.11`).
+/// - Past lines above focal: relaxed scale (`0.93× -> 0.88× -> 0.83× -> 0.79×`) and dimmer
+///   opacity (`0.34 -> 0.25 -> 0.17 -> 0.11`) so the eye flows forward naturally.
+///
+/// Manual scroll (`manual_scroll_t`) gently lifts distant readability without snapping,
+/// and pointer hover (`hover_t`) brings any row into clear click-to-seek focus.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_queue_depth_targets(
+    row_idx: usize,
+    focal_idx: Option<usize>,
+    is_active: bool,
     is_past: bool,
-) -> DepthFocusStyle {
-    compute_depth_focus_with_scales(
-        row_center_y,
-        viewport,
-        act_t,
-        hover_t,
-        is_background,
-        is_past,
-        MIN_DEPTH_SCALE,
-        BG_INACTIVE_SCALE,
-    )
+    is_background: bool,
+    hover_t: f32,
+    manual_scroll_t: f32,
+    use_queue_depth: bool,
+    inactive_lead_scale: f32,
+    inactive_bg_scale: f32,
+) -> (f32, f32) {
+    let hov = hover_t.clamp(0.0, 1.0);
+    let manual = manual_scroll_t.clamp(0.0, 1.0);
+
+    let (mut scale, mut alpha) = if is_active {
+        if is_background {
+            (MAX_DEPTH_SCALE, 0.86_f32)
+        } else {
+            (MAX_DEPTH_SCALE, 1.00_f32)
+        }
+    } else {
+        // During song intro (`focal_idx == None`), line 0 sits at queue step 1 (`0.91× / 0.52`)
+        // so it pops immediately to `1.00× / 1.00` when singing begins.
+        let dist = match focal_idx {
+            Some(f) => row_idx.abs_diff(f),
+            None => row_idx.saturating_add(1),
+        };
+        if use_queue_depth {
+            if is_background {
+                if is_past {
+                    match dist {
+                        0 | 1 => (0.85_f32, 0.20_f32),
+                        _ => (0.79_f32, 0.11_f32),
+                    }
+                } else {
+                    match dist {
+                        0 | 1 => (0.88_f32, 0.38_f32),
+                        2 => (0.83_f32, 0.22_f32),
+                        _ => (0.78_f32, 0.12_f32),
+                    }
+                }
+            } else if is_past {
+                match dist {
+                    0 => (0.93_f32, 0.34_f32),
+                    1 => (0.88_f32, 0.25_f32),
+                    2 => (0.83_f32, 0.17_f32),
+                    _ => (0.79_f32, 0.11_f32),
+                }
+            } else {
+                match dist {
+                    0 => (0.95_f32, 0.58_f32),
+                    1 => (0.91_f32, 0.52_f32),
+                    2 => (0.85_f32, 0.32_f32),
+                    3 => (0.80_f32, 0.19_f32),
+                    _ => (0.77_f32, 0.11_f32),
+                }
+            }
+        } else if is_background {
+            let bg_alpha = if is_past {
+                match dist {
+                    0 | 1 => 0.18_f32,
+                    _ => 0.10_f32,
+                }
+            } else {
+                match dist {
+                    0 | 1 => 0.32_f32,
+                    2 => 0.20_f32,
+                    _ => 0.12_f32,
+                }
+            };
+            (inactive_bg_scale, bg_alpha)
+        } else {
+            let lead_alpha = if is_past {
+                match dist {
+                    0 => 0.28_f32,
+                    1 => 0.22_f32,
+                    2 => 0.15_f32,
+                    _ => 0.10_f32,
+                }
+            } else {
+                match dist {
+                    0 => 0.52_f32,
+                    1 => 0.46_f32,
+                    2 => 0.30_f32,
+                    3 => 0.18_f32,
+                    _ => 0.12_f32,
+                }
+            };
+            (inactive_lead_scale, lead_alpha)
+        }
+    };
+
+    if !is_active && manual > 0.001 {
+        let min_alpha = if is_background { 0.40_f32 } else { 0.54_f32 };
+        if alpha < min_alpha {
+            alpha += (min_alpha - alpha) * manual;
+        }
+        if use_queue_depth {
+            let min_scale = if is_background { 0.88_f32 } else { 0.91_f32 };
+            if scale < min_scale {
+                scale += (min_scale - scale) * manual;
+            }
+        }
+    }
+
+    if !is_active && hov > 0.001 {
+        let hover_alpha = if is_background { 0.78_f32 } else { 0.86_f32 } * hov;
+        if hover_alpha > alpha {
+            alpha = hover_alpha;
+        }
+        if use_queue_depth {
+            scale = (scale + 0.04 * hov).min(MAX_DEPTH_SCALE);
+        }
+    }
+
+    (scale.clamp(0.70, MAX_DEPTH_SCALE), alpha.clamp(0.0, 1.0))
 }
 
 /// Computes `(text_origin, scale_pivot)` matching `epaint 0.33.3`'s `LayoutJob.halign`
@@ -1016,50 +1012,131 @@ mod tests {
     }
 
     #[test]
-    fn depth_focus_gives_calm_uniform_scale_and_crisp_past_upcoming_active_hierarchy() {
-        let viewport = Rect::from_min_max(pos2(0.0, 100.0), pos2(500.0, 700.0));
-        let focal_y = viewport.top() + viewport.height() * FOCAL_ANCHOR_RATIO;
+    fn stepped_queue_depth_scales_and_fades_monotonically_with_crisp_next_line_and_zero_dark_dip() {
+        // Active line renders at exact 1:1 native scale and full brightness
+        let (s_act, a_act) =
+            compute_queue_depth_targets(3, Some(3), true, false, false, 0.0, 0.0, true, 0.91, 0.86);
+        assert!((s_act - 1.00).abs() < 1e-4);
+        assert!((a_act - 1.00).abs() < 1e-4);
 
-        let lead_active = compute_depth_focus(focal_y, viewport, 1.0, 0.0, false, false);
-        let lead_near_upcoming =
-            compute_depth_focus(focal_y + 40.0, viewport, 0.0, 0.0, false, false);
-        let lead_far_upcoming =
-            compute_depth_focus(focal_y + 260.0, viewport, 0.0, 0.0, false, false);
-        let lead_past = compute_depth_focus(focal_y - 40.0, viewport, 0.0, 0.0, false, true);
-        let bg_active = compute_depth_focus(focal_y, viewport, 1.0, 0.0, true, false);
-        let bg_upcoming = compute_depth_focus(focal_y + 40.0, viewport, 0.0, 0.0, true, false);
-        let bg_past = compute_depth_focus(focal_y - 40.0, viewport, 0.0, 0.0, true, true);
+        // Stepped upcoming queue: dist 1 -> 2 -> 3 -> 4+ steps down cleanly in scale AND opacity
+        let (s1, a1) = compute_queue_depth_targets(
+            4,
+            Some(3),
+            false,
+            false,
+            false,
+            0.0,
+            0.0,
+            true,
+            0.91,
+            0.86,
+        );
+        let (s2, a2) = compute_queue_depth_targets(
+            5,
+            Some(3),
+            false,
+            false,
+            false,
+            0.0,
+            0.0,
+            true,
+            0.91,
+            0.86,
+        );
+        let (s3, a3) = compute_queue_depth_targets(
+            6,
+            Some(3),
+            false,
+            false,
+            false,
+            0.0,
+            0.0,
+            true,
+            0.91,
+            0.86,
+        );
+        let (s4, a4) = compute_queue_depth_targets(
+            7,
+            Some(3),
+            false,
+            false,
+            false,
+            0.0,
+            0.0,
+            true,
+            0.91,
+            0.86,
+        );
+        assert!(s_act > s1 && s1 > s2 && s2 > s3 && s3 > s4);
+        assert!(a_act > a1 && a1 > a2 && a2 > a3 && a3 > a4);
+        // Immediate next line is medium-large & clearly legible (0.91x / 0.52)
+        assert!((s1 - 0.91).abs() < 1e-4);
+        assert!((a1 - 0.52).abs() < 1e-4);
+        assert!((s4 - 0.77).abs() < 1e-4);
+        assert!((a4 - 0.11).abs() < 1e-4);
 
-        // Active lead renders at exact 1.00 (pixel-perfect) and full 1.00 alpha
-        assert!((lead_active.scale - 1.00).abs() < 1e-4);
-        assert!((lead_active.alpha - 1.00).abs() < 1e-4);
-        // Inactive scale is rock-solid 0.97 regardless of vertical proximity (zero cluster pumping!)
-        assert!((lead_near_upcoming.scale - MIN_DEPTH_SCALE).abs() < 1e-4);
-        assert!((lead_far_upcoming.scale - MIN_DEPTH_SCALE).abs() < 1e-4);
-        assert!((lead_past.scale - MIN_DEPTH_SCALE).abs() < 1e-4);
+        // Intro (focal == None): line 0 starts at dist=1 (0.91x / 0.52), line 1 at dist=2
+        let (s_intro0, a_intro0) =
+            compute_queue_depth_targets(0, None, false, false, false, 0.0, 0.0, true, 0.91, 0.86);
+        let (s_intro1, a_intro1) =
+            compute_queue_depth_targets(1, None, false, false, false, 0.0, 0.0, true, 0.91, 0.86);
+        assert!((s_intro0 - 0.91).abs() < 1e-4 && (a_intro0 - 0.52).abs() < 1e-4);
+        assert!((s_intro1 - 0.85).abs() < 1e-4 && (a_intro1 - 0.32).abs() < 1e-4);
 
-        // Opacity ladder: past < upcoming < active unsung (0.48) < active sung (1.00)
-        assert!(lead_past.alpha < lead_near_upcoming.alpha);
-        assert!(lead_near_upcoming.alpha < 0.46);
-        assert!(lead_past.alpha >= 0.18 && lead_past.alpha <= 0.27);
+        // Past lines are calmer/dimmer than equivalent upcoming lines
+        let (sp1, ap1) =
+            compute_queue_depth_targets(2, Some(3), false, true, false, 0.0, 0.0, true, 0.91, 0.86);
+        assert!(sp1 < s1 && ap1 < a1);
 
-        // Backing vocal hierarchy: 0.86 inactive -> 1.00 active, alpha 0.84 active < 1.00 lead
-        assert!((bg_active.scale - 1.00).abs() < 1e-4);
-        assert!((bg_upcoming.scale - BG_INACTIVE_SCALE).abs() < 1e-4);
-        assert!((bg_active.alpha - 0.84).abs() < 1e-4);
-        assert!(bg_past.alpha < bg_upcoming.alpha);
-        assert!(bg_upcoming.alpha < lead_near_upcoming.alpha);
+        // Backing vocal hierarchy: active 1.00/0.86, upcoming dist=1 0.88/0.38 < lead next line
+        let (s_bg_act, a_bg_act) =
+            compute_queue_depth_targets(4, Some(3), true, false, true, 0.0, 0.0, true, 0.91, 0.86);
+        let (s_bg_up, a_bg_up) =
+            compute_queue_depth_targets(4, Some(3), false, false, true, 0.0, 0.0, true, 0.91, 0.86);
+        assert!((s_bg_act - 1.00).abs() < 1e-4 && (a_bg_act - 0.86).abs() < 1e-4);
+        assert!(s_bg_up < s1 && a_bg_up < a1);
 
-        // Continuous unsung ratio keeps exact inactive alpha at act_t=0 and 0.48 at act_t=1,
-        // preventing dark-dip flicker on line entry and alpha pop on line exit.
+        // Minimal mode (`use_queue_depth = false`, inactive scale 1.00) stays rock-steady 1.00x
+        let (s_min, a_min) = compute_queue_depth_targets(
+            7,
+            Some(3),
+            false,
+            false,
+            false,
+            1.0,
+            1.0,
+            false,
+            1.00,
+            1.00,
+        );
+        assert!((s_min - 1.00).abs() < 1e-4);
+        assert!(a_min >= 0.85);
+
+        // Manual scroll lifts distant line readability cleanly
+        let (s_man, a_man) = compute_queue_depth_targets(
+            8,
+            Some(3),
+            false,
+            false,
+            false,
+            0.0,
+            1.0,
+            true,
+            0.91,
+            0.86,
+        );
+        assert!(s_man >= 0.90 && a_man >= 0.52);
+
+        // Karaoke unsung ratio stays >= dist=1 upcoming alpha across full activation ramp
         assert!((karaoke_unsung_ratio(0.0) - 1.0).abs() < 1e-5);
-        assert!((karaoke_unsung_ratio(1.0) - 0.48).abs() < 1e-5);
+        assert!((karaoke_unsung_ratio(1.0) - 0.54).abs() < 1e-5);
         for step in 0..=10 {
             let t = step as f32 / 10.0;
-            let entering = compute_depth_focus(focal_y + 40.0, viewport, t, 0.0, false, false);
+            let blended_alpha = a1 + (a_act - a1) * t;
             assert!(
-                entering.alpha * karaoke_unsung_ratio(t) >= lead_near_upcoming.alpha - 1e-4,
-                "activation must never dip below upcoming alpha at t={t}"
+                blended_alpha * karaoke_unsung_ratio(t) >= a1 - 1e-4,
+                "activation must never dark-dip below upcoming alpha at t={t}"
             );
         }
     }
@@ -1099,35 +1176,14 @@ mod tests {
     }
 
     #[test]
-    fn blur_tier_and_cascade_scroll_behave_smoothly_without_jumps() {
-        // Structural distance tiers: dist=0 stays Sharp even in interludes
-        assert_eq!(resolve_blur_tier(2, Some(3)), BlurTier::Near);
-        assert_eq!(resolve_blur_tier(3, Some(3)), BlurTier::Sharp);
-        assert_eq!(resolve_blur_tier(4, Some(3)), BlurTier::Near);
-        assert_eq!(resolve_blur_tier(5, Some(3)), BlurTier::Far);
-        assert_eq!(resolve_blur_tier(0, Some(3)), BlurTier::Far);
-        // Intro (focal == None): line 0 sharp, line 1 near, line 2+ far
-        assert_eq!(resolve_blur_tier(0, None), BlurTier::Sharp);
-        assert_eq!(resolve_blur_tier(1, None), BlurTier::Near);
-        assert_eq!(resolve_blur_tier(2, None), BlurTier::Far);
-
-        // Continuous per-row blur mix: zero when active or fully hovered, smooth ramp in between
-        assert!(compute_row_blur_mix(BlurTier::Near, true, 1.0, 0.0, 1.0).abs() < 1e-6);
-        assert!(compute_row_blur_mix(BlurTier::Far, false, 0.0, 1.0, 1.0).abs() < 1e-6);
-        assert!((compute_row_blur_mix(BlurTier::Far, false, 0.0, 0.5, 1.0) - 0.5).abs() < 1e-5);
-        assert!((compute_row_blur_mix(BlurTier::Near, false, 0.0, 0.0, 1.0) - 1.0).abs() < 1e-5);
-
-        // Inverse SRC_OVER alpha split preserves exact combined opacity across the entire ramp
-        for step in 0..=10 {
-            let m = step as f32 / 10.0;
-            let target = 0.34_f32;
-            let (ba, sa) = split_blur_sharp_alphas(target, m);
-            let combined = ba + sa * (1.0 - ba);
-            assert!(
-                (combined - target).abs() < 1e-4,
-                "combined SRC_OVER alpha {combined} drifted from {target} at mix={m}"
-            );
-        }
+    fn cascade_scroll_and_focal_proximity_behave_smoothly_without_jumps() {
+        // Raised-cosine focal proximity peaks at 1.0 at focal anchor and decays smoothly
+        let viewport = Rect::from_min_max(pos2(0.0, 100.0), pos2(500.0, 700.0));
+        let focal_y = viewport.top() + viewport.height() * FOCAL_ANCHOR_RATIO;
+        assert!((vertical_focal_proximity(focal_y, viewport) - 1.0).abs() < 1e-5);
+        let p_near = vertical_focal_proximity(focal_y + 80.0, viewport);
+        let p_far = vertical_focal_proximity(focal_y + 280.0, viewport);
+        assert!(p_near > p_far && p_far < 0.25);
 
         // Silky C1 micro-cascade: exact 0.0 at t=0, gentle elastic trail, decays monotonically
         assert!((compute_cascade_y_offset(3, 60.0, 0.0)).abs() < 1e-6);
