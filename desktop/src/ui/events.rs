@@ -200,7 +200,7 @@ impl MotlyApp {
                     });
                     self.trigger_play_history_sync();
                     self.clear_discover_state();
-                    if self.config.enable_discover {
+                    if self.active_tab == NavTab::Discover && self.config.enable_discover {
                         self.trigger_discover();
                     }
                     let msg = tr(self.config.language).web_boost_connected_toast;
@@ -631,7 +631,10 @@ impl MotlyApp {
                         continue;
                     }
                     self.play_history_busy = false;
-                    if history_rev != self.recent_history_rev || tracks.is_empty() {
+                    if !self.config.sync_play_history
+                        || history_rev != self.recent_history_rev
+                        || tracks.is_empty()
+                    {
                         continue;
                     }
                     let mut synced = tracks;

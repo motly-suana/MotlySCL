@@ -155,7 +155,7 @@ Do quy trình OAuth 2.1 + PKCE của SoundCloud yêu cầu `client_secret` phía
 ### Cam kết quyền riêng tư & bảo mật chuỗi cung ứng
 Chi tiết đầy đủ: [Chính sách Quyền riêng tư](PRIVACY.md) · [Điều khoản sử dụng](TERMS.md) · [Chính sách Bảo mật](SECURITY.md) · [Code signing policy](CODE_SIGNING_POLICY.md) · [Quy tắc ứng xử](CODE_OF_CONDUCT.md)
 
-- **Không telemetry, không quảng cáo:** Không SDK theo dõi, không tự gửi crash dump, không tự tải bản cập nhật ngầm.
+- **Không telemetry, không quảng cáo:** Không SDK theo dõi, không tự gửi crash dump, không tự tải bản cập nhật ngầm. Cả nhật ký lỗi cục bộ (`crash.log`) lẫn đồng bộ/báo lượt nghe với SoundCloud đều có công tắc tắt riêng trong **Cài đặt → Giới thiệu → Quyền riêng tư & Chẩn đoán**.
 - **Bảo vệ thông tin đăng nhập trên máy:** Token không bao giờ được lưu dạng văn bản thuần trong `config.json`.
 - **Tách biệt hoàn toàn các tích hợp tùy chọn:** Lời bài hát & Karaoke (mặc định: `lrclib.net`, `music.163.com`, `lyrist.vercel.app`, `api.lyrics.ovh`; tùy chọn tắt sẵn trong **Cài đặt → Lời bài hát**: LyricsPlus KPOE `lyricsplus.binimum.org` hoặc mirror `https://` công khai do người dùng cấu hình), nhập playlist (chỉ các tên miền nhạc công khai trong allowlist), Discord Rich Presence (IPC cục bộ) và Cast/DLNA mạng LAN không bao giờ nhận thông tin xác thực SoundCloud của bạn.
 - **Bản dựng kiểm chứng được & quét bảo mật tự động:** Toàn bộ bản phát hành build với `--locked` trên GitHub Actions khóa cứng SHA, có **GitHub Build Provenance Attestations** (`gh attestation verify <file> --owner motly-suana`), tự động quét **VirusTotal**, cùng **CodeQL** (`rust` + `actions`), **RustSec**, **Gitleaks** và **Dependabot** hàng tuần.

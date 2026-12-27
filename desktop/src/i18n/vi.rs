@@ -525,4 +525,11 @@ pub(super) static STRINGS: Strings = Strings {
     settings_queue_title: "Hàng đợi thông minh",
     settings_keep_manual_queue: "Giữ bài đã thêm thủ công khi đổi bài / danh sách phát",
     settings_keep_manual_queue_sub: "Thêm vào hàng đợi luôn chèn trước các bài còn lại của playlist & Radio. Bật mục này để giữ lại các bài đã thêm khi bạn bấm phát bài hoặc playlist khác.",
+
+    privacy_card_title: "Quyền riêng tư & Chẩn đoán",
+    privacy_card_sub: "Kiểm soát đồng bộ lịch sử nghe SoundCloud và tệp nhật ký lỗi cục bộ.",
+    privacy_play_history_title: "Đồng bộ lịch sử nghe với SoundCloud",
+    privacy_play_history_sub: "Kéo lịch sử nghe từ SoundCloud và báo lượt phát cho nhạc đệm hoặc token trực tiếp. Lưu ý: phát trực tiếp chưa đệm qua OAuth vẫn được máy chủ stream của SoundCloud ghi nhận.",
+    privacy_crash_log_title: "Ghi nhật ký lỗi cục bộ (crash.log)",
+    privacy_crash_log_sub: "Ghi thông tin chẩn đoán cục bộ vào tệp crash.log khi ứng dụng gặp sự cố bất ngờ. Không bao giờ tự động gửi lên mạng.",
 };

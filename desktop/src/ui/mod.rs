@@ -738,6 +738,8 @@ impl MotlyApp {
             audio.set_transition_config(TransitionMode::Off, config.transition_secs);
         }
         audio.set_normalize_volume(config.enable_normalization && config.normalize_volume);
+        audio.set_play_history_reporting(config.sync_play_history);
+        crate::set_crash_log_enabled(config.enable_crash_log);
         if config.enable_bass_boost {
             audio.set_bass_boost(&config.bass_boost);
         } else {
@@ -1931,6 +1933,9 @@ impl MotlyApp {
     }
 
     fn apply_feature_flags(&mut self, ctx: &egui::Context, window: &Window, trim_os_memory: bool) {
+        crate::set_crash_log_enabled(self.config.enable_crash_log);
+        self.audio
+            .set_play_history_reporting(self.config.sync_play_history);
         set_backdrop_effects_enabled(self.config.enable_backdrop_effects);
         glass_gl::set_shader_enabled(self.config.enable_liquid_glass_shader);
         self.sync_lyrics_blur_enabled();
@@ -1981,25 +1986,37 @@ impl MotlyApp {
             self.scan_loaded_scripts();
         }
 
+        let fallback_tab = if self.user.is_some() {
+            NavTab::Likes
+        } else {
+            NavTab::Search
+        };
+
         if !self.config.enable_discover {
             self.clear_discover_state();
             if self.active_tab == NavTab::Discover {
-                self.active_tab = if self.user.is_some() {
-                    NavTab::Likes
-                } else {
-                    NavTab::Search
-                };
+                self.active_tab = fallback_tab;
+            }
+            if let Some(rp) = self
+                .return_page
+                .as_mut()
+                .filter(|rp| rp.tab == NavTab::Discover)
+            {
+                rp.tab = fallback_tab;
             }
         }
 
         if !self.config.enable_following_feed {
             self.clear_feed_state();
             if self.active_tab == NavTab::Following {
-                self.active_tab = if self.user.is_some() {
-                    NavTab::Likes
-                } else {
-                    NavTab::Search
-                };
+                self.active_tab = fallback_tab;
+            }
+            if let Some(rp) = self
+                .return_page
+                .as_mut()
+                .filter(|rp| rp.tab == NavTab::Following)
+            {
+                rp.tab = fallback_tab;
             }
         }
 
@@ -2384,8 +2401,10 @@ impl MotlyApp {
                     SettingsTab::About => {
                         mask |= detect_script_mask(&self.cfg_path_str)
                             | detect_script_mask(&self.data_dir_str)
-                            | detect_script_mask(&self.cache_dir_str)
-                            | detect_script_mask(&self.crash_log_path_str);
+                            | detect_script_mask(&self.cache_dir_str);
+                        if self.config.enable_crash_log {
+                            mask |= detect_script_mask(&self.crash_log_path_str);
+                        }
                     }
                     SettingsTab::Appearance
                     | SettingsTab::Lyrics
@@ -4288,6 +4307,9 @@ impl NativeApp for MotlyApp {
             self.trigger_lyrics_cache_stats_refresh();
         }
         if st.config_changed {
+            crate::set_crash_log_enabled(self.config.enable_crash_log);
+            self.audio
+                .set_play_history_reporting(self.config.sync_play_history);
             self.save_config();
             self.presence.sync_config(&self.config);
             self.sync_headless();

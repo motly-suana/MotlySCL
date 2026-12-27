@@ -525,4 +525,11 @@ pub(super) static STRINGS: Strings = Strings {
     settings_queue_title: "Cola inteligente",
     settings_keep_manual_queue: "Mantener canciones añadidas manualmente al cambiar",
     settings_keep_manual_queue_sub: "Añadir a la cola siempre inserta antes de las canciones restantes de la lista y radio. Actívalo para conservar tus canciones en cola al reproducir otra pista o lista.",
+
+    privacy_card_title: "Privacidad y diagnóstico",
+    privacy_card_sub: "Controla la sincronización del historial de SoundCloud y el registro local de fallos.",
+    privacy_play_history_title: "Sincronizar historial con SoundCloud",
+    privacy_play_history_sub: "Importa tu historial de SoundCloud y reporta reproducciones en caché o por token directo. Las transmisiones OAuth sin caché siguen registrándose en el servidor de SoundCloud.",
+    privacy_crash_log_title: "Guardar registros locales de fallos (crash.log)",
+    privacy_crash_log_sub: "Guarda diagnósticos locales de pánico en crash.log ante cierres inesperados. Nunca se envía automáticamente.",
 };

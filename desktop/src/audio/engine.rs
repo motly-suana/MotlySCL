@@ -466,6 +466,22 @@ pub fn is_player_mixer_stale(
         && player_mixer_gen != live_mixer_gen
 }
 
+/// Returns `true` only when a valid track should schedule a deferred play-history report.
+fn should_schedule_play_report(reporting_enabled: bool, track_id: u64) -> bool {
+    reporting_enabled && track_id != 0
+}
+
+/// Re-checks privacy toggle, track generation, and output health after the reporting delay
+/// so toggling play-history sync OFF mid-track aborts pending reports before any HTTP request.
+fn should_dispatch_play_report(
+    reporting_enabled: bool,
+    current_load_gen: u64,
+    expected_load_gen: u64,
+    device_error: bool,
+) -> bool {
+    reporting_enabled && current_load_gen == expected_load_gen && !device_error
+}
+
 /// Returns `true` only when a loaded track is actively playing (not paused/empty),
 /// ensuring idle or paused sessions still suspend audio output after inactivity even if
 /// the output device previously errored (preventing endless 4s CPAL/ALSA reconnect polls).
@@ -536,6 +552,7 @@ pub struct AudioEngine {
     bg_tx: Arc<Mutex<Option<CbSender<BgAction>>>>,
     hidden_trim_notify: Arc<Mutex<Option<HiddenTrimFn>>>,
     window_hidden: Arc<AtomicBool>,
+    play_history_reporting: Arc<AtomicBool>,
     event_tx: CbSender<AppEvent>,
     repaint_notify: Arc<dyn Fn() + Send + Sync>,
     cast: Arc<CastManager>,
@@ -887,6 +904,7 @@ impl AudioEngine {
             bg_tx,
             hidden_trim_notify: Arc::new(Mutex::new(None)),
             window_hidden,
+            play_history_reporting: Arc::new(AtomicBool::new(true)),
             event_tx,
             repaint_notify,
             cast,
@@ -4135,6 +4153,18 @@ impl AudioEngine {
         });
     }
 
+    /// Enables or disables background SoundCloud play-history reporting (direct-token and
+    /// cached-track play pings). Disabling immediately prevents new timers and cancels any
+    /// in-flight pending play reports before sending any HTTP request.
+    pub fn set_play_history_reporting(&self, enabled: bool) {
+        self.play_history_reporting
+            .store(enabled, Ordering::Release);
+    }
+
+    pub fn is_play_history_reporting_enabled(&self) -> bool {
+        self.play_history_reporting.load(Ordering::Acquire)
+    }
+
     /// Schedules one lightweight (~300 byte, 0 audio bytes) SoundCloud play report after
     /// `cached_play_report_delay(duration_secs)`.
     ///
@@ -4151,7 +4181,7 @@ impl AudioEngine {
         expected_gen: u64,
         direct_token_only: bool,
     ) {
-        if track_id == 0 {
+        if !should_schedule_play_report(self.is_play_history_reporting_enabled(), track_id) {
             return;
         }
         let engine = self.clone();
@@ -4161,9 +4191,12 @@ impl AudioEngine {
                 return;
             }
             tokio::time::sleep(delay).await;
-            if engine.load_gen.load(Ordering::Acquire) != expected_gen
-                || engine.device_error.load(Ordering::Acquire)
-            {
+            if !should_dispatch_play_report(
+                engine.is_play_history_reporting_enabled(),
+                engine.load_gen.load(Ordering::Acquire),
+                expected_gen,
+                engine.device_error.load(Ordering::Acquire),
+            ) {
                 return;
             }
             let actively_playing = {
@@ -5773,5 +5806,20 @@ mod tests {
         assert!(
             (compute_fallback_seek_target(false, true, false, 90.0, 0.0, 70.0) - 14.0).abs() < 1e-6
         );
+    }
+
+    #[test]
+    fn play_report_gating_respects_privacy_toggle_track_id_gen_and_errors() {
+        // Scheduling requires both toggle ON and non-zero track_id.
+        assert!(should_schedule_play_report(true, 42));
+        assert!(!should_schedule_play_report(false, 42));
+        assert!(!should_schedule_play_report(true, 0));
+        assert!(!should_schedule_play_report(false, 0));
+
+        // Dispatch after the 30s sleep requires toggle still ON, matching load_gen, and no error.
+        assert!(should_dispatch_play_report(true, 7, 7, false));
+        assert!(!should_dispatch_play_report(false, 7, 7, false));
+        assert!(!should_dispatch_play_report(true, 8, 7, false));
+        assert!(!should_dispatch_play_report(true, 7, 7, true));
     }
 }

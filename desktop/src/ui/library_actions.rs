@@ -421,6 +421,13 @@ impl MotlyApp {
                     self.output_devices.clear();
                     self.output_devices.shrink_to_fit();
                 }
+                if self.active_tab == NavTab::Discover
+                    && self.config.enable_discover
+                    && self.discover_tracks.is_empty()
+                    && !self.discover_busy
+                {
+                    self.trigger_discover();
+                }
                 if self.now_playing_open {
                     self.ensure_visible_lyrics_loaded();
                 }
@@ -521,7 +528,7 @@ impl MotlyApp {
     }
 
     pub(super) fn trigger_play_history_sync(&mut self) {
-        if self.user.is_none() || self.play_history_busy {
+        if !self.config.sync_play_history || self.user.is_none() || self.play_history_busy {
             return;
         }
         self.play_history_busy = true;

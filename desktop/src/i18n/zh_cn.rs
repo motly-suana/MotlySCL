@@ -525,4 +525,11 @@ pub(super) static STRINGS: Strings = Strings {
     settings_queue_title: "智能队列",
     settings_keep_manual_queue: "切换歌曲或歌单时保留手动添加的队列",
     settings_keep_manual_queue_sub: "“添加到队列”始终插在剩余歌单和电台歌曲之前。开启此项可在播放其他歌曲或歌单时继续保留手动添加的队列。",
+
+    privacy_card_title: "隐私与诊断",
+    privacy_card_sub: "控制 SoundCloud 播放历史同步与本地崩溃诊断日志。",
+    privacy_play_history_title: "与 SoundCloud 同步播放历史",
+    privacy_play_history_sub: "从 SoundCloud 拉取播放历史，并上报本地缓存或直连令牌的播放记录。未缓存的 OAuth 串流仍会由 SoundCloud 服务端记录。",
+    privacy_crash_log_title: "保存本地崩溃日志 (crash.log)",
+    privacy_crash_log_sub: "在发生意外崩溃时将本地诊断信息写入 crash.log，绝不自动上传。",
 };

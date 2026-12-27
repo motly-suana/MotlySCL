@@ -761,6 +761,12 @@ pub struct AppConfig {
     pub window_maximized: bool,
     #[serde(default = "default_true")]
     pub check_updates_on_startup: bool,
+    /// Persist local unhandled panic diagnostics to `crash.log` (never uploaded; ON by default).
+    #[serde(default = "default_true")]
+    pub enable_crash_log: bool,
+    /// Sync listening history with SoundCloud (pull remote play history + report cached/direct-token plays; ON by default).
+    #[serde(default = "default_true")]
+    pub sync_play_history: bool,
     #[serde(default)]
     pub dismissed_update_tag: Option<String>,
     /// Show the zero-RAM What's New / Changelog comparison modal once after updating.
@@ -1005,6 +1011,8 @@ impl Default for AppConfig {
             window_size: None,
             window_maximized: false,
             check_updates_on_startup: true,
+            enable_crash_log: true,
+            sync_play_history: true,
             dismissed_update_tag: None,
             show_changelog_on_update: true,
             last_seen_version: None,
@@ -3264,5 +3272,37 @@ mod tests {
             );
             assert_eq!(cfg.disabled_feature_count(), 0);
         }
+    }
+
+    #[test]
+    fn privacy_toggles_default_on_round_trip_and_survive_ultra_lite() {
+        // Legacy configs missing the new fields default to enabled (preserving existing behavior).
+        let legacy: AppConfig = serde_json::from_str("{}").expect("legacy empty config");
+        assert!(legacy.enable_crash_log);
+        assert!(legacy.sync_play_history);
+
+        // Explicit opt-out values round-trip cleanly through JSON.
+        let opted_out = AppConfig {
+            enable_crash_log: false,
+            sync_play_history: false,
+            ..AppConfig::default()
+        };
+        let raw = serde_json::to_string(&opted_out).expect("serialize opted-out config");
+        let back: AppConfig = serde_json::from_str(&raw).expect("deserialize opted-out config");
+        assert!(!back.enable_crash_log);
+        assert!(!back.sync_play_history);
+
+        // Ultra-Lite / Restore All Features are RAM/GPU performance presets and must never
+        // overwrite explicit privacy opt-outs or inflate `PERF_FEATURE_COUNT`.
+        let mut cfg = opted_out;
+        cfg.apply_ultra_lite();
+        assert!(!cfg.enable_crash_log);
+        assert!(!cfg.sync_play_history);
+        assert_eq!(cfg.disabled_feature_count(), PERF_FEATURE_COUNT);
+
+        cfg.restore_all_features();
+        assert!(!cfg.enable_crash_log);
+        assert!(!cfg.sync_play_history);
+        assert_eq!(cfg.disabled_feature_count(), 0);
     }
 }

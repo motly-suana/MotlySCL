@@ -525,4 +525,11 @@ pub(super) static STRINGS: Strings = Strings {
     settings_queue_title: "Smarte Warteschlange",
     settings_keep_manual_queue: "Manuell eingereihte Titel beim Wechseln behalten",
     settings_keep_manual_queue_sub: "„Zur Warteschlange“ fügt immer vor verbleibenden Playlist- & Radio-Titeln ein. Aktivieren, um manuell eingereihte Titel beim Starten eines anderen Titels oder einer Playlist zu behalten.",
+
+    privacy_card_title: "Datenschutz & Diagnose",
+    privacy_card_sub: "Steuere die SoundCloud-Hörverlauf-Synchronisierung und lokale Absturzprotokolle.",
+    privacy_play_history_title: "Hörverlauf mit SoundCloud synchronisieren",
+    privacy_play_history_sub: "Ruft deinen SoundCloud-Hörverlauf ab und meldet zwischengespeicherte oder Direct-Token-Wiedergaben zurück. Nicht zwischengespeicherte OAuth-Streams werden weiterhin serverseitig von SoundCloud protokolliert.",
+    privacy_crash_log_title: "Lokale Absturzprotokolle speichern (crash.log)",
+    privacy_crash_log_sub: "Schreibt lokale Panic-Diagnosen bei unerwarteten Abstürzen in crash.log. Wird niemals automatisch hochgeladen.",
 };
