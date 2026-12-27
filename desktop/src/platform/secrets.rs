@@ -710,7 +710,7 @@ mod local_keystore {
         Ok(stored.to_string())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub fn unprotect_secret(stored: &str) -> Result<String, String> {
         unprotect_secret_at(stored, None)
     }

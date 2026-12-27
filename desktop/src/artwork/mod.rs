@@ -1382,7 +1382,8 @@ mod tests {
             .build()
             .unwrap();
         let hidden = Arc::new(AtomicBool::new(false));
-        let mut cache = ArtworkCache::new(rt.handle().clone(), crate::api::test_http_client(), hidden);
+        let mut cache =
+            ArtworkCache::new(rt.handle().clone(), crate::api::test_http_client(), hidden);
         let ctx = Context::default();
         let raw = "https://i1.sndcdn.com/artworks-abc123-large.jpg";
         let hero = hero_artwork_url(raw);
@@ -1438,7 +1439,8 @@ mod tests {
             .build()
             .unwrap();
         let hidden = Arc::new(AtomicBool::new(false));
-        let mut cache = ArtworkCache::new(rt.handle().clone(), crate::api::test_http_client(), hidden);
+        let mut cache =
+            ArtworkCache::new(rt.handle().clone(), crate::api::test_http_client(), hidden);
         let ctx = Context::default();
 
         let active_raw = "https://i1.sndcdn.com/artworks-active-large.jpg";
@@ -1496,7 +1498,8 @@ mod tests {
             .build()
             .unwrap();
         let hidden = Arc::new(AtomicBool::new(false));
-        let mut cache = ArtworkCache::new(rt.handle().clone(), crate::api::test_http_client(), hidden);
+        let mut cache =
+            ArtworkCache::new(rt.handle().clone(), crate::api::test_http_client(), hidden);
 
         let raw_a = "https://i1.sndcdn.com/artworks-meta-a-large.jpg";
         let raw_b = "https://i1.sndcdn.com/artworks-meta-b-large.jpg";
