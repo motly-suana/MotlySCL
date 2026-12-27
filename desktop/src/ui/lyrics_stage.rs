@@ -236,6 +236,39 @@ pub(crate) fn is_line_active_at(
     }
 }
 
+/// Returns `true` when `line` has already passed and should render with past-line dimming.
+///
+/// - Active rows are never past.
+/// - Background rows become past only after their finite end timestamp so upcoming
+///   non-monotonic child rows at `idx < focal_idx` stay at upcoming opacity.
+/// - Lead rows require both `idx < focal_idx` AND having reached their start boundary
+///   (`time_secs <= effective_pos + LEAD_IN_SECS`) so a future parent lead isn't dimmed
+///   as past when an earlier-starting backing child temporarily holds `focal_idx`.
+pub(crate) fn is_line_past_at(
+    line: &LyricLine,
+    idx: usize,
+    focal_idx: Option<usize>,
+    effective_pos: f64,
+    is_active: bool,
+) -> bool {
+    if is_active {
+        return false;
+    }
+    if line.is_background {
+        effective_pos > finite_line_end_secs(line)
+    } else {
+        focal_idx.is_some_and(|f| idx < f) && line.time_secs <= effective_pos + LEAD_IN_SECS
+    }
+}
+
+/// Blends karaoke unsung-glyph opacity multiplier continuously between `1.0` (`act_t = 0`,
+/// matching inactive row alpha with zero dark-dip flicker on activation or alpha flash on exit)
+/// and `0.42` (`act_t = 1`, crisp Apple Music active unsung contrast).
+#[inline]
+pub(crate) fn karaoke_unsung_ratio(act_t: f32) -> f32 {
+    (1.0 - 0.58 * act_t.clamp(0.0, 1.0)).clamp(0.42, 1.0)
+}
+
 /// Finds the start timestamp of the next lead vocal strictly after `lines[idx]`.
 pub(crate) fn next_lead_time_after(lines: &[LyricLine], idx: usize) -> Option<f64> {
     let cur_t = lines.get(idx)?.time_secs;
@@ -691,6 +724,17 @@ mod tests {
             make_line(9.0, Some(10.0), "(bg at 9.0)", true, Some(2)),
         ];
         assert_eq!(resolve_focal_index(&non_mono_intro, 9.6), Some(1));
+        // Future parent lead at index 0 (starts 10.0s) must NOT be marked past while its
+        // earlier-starting backing child (9.5s) holds `focal_idx = Some(1)` at 9.6s.
+        let lead0_active = is_line_active_at(&non_mono_intro, 0, Some(1), 9.6);
+        assert!(!lead0_active);
+        assert!(
+            !is_line_past_at(&non_mono_intro[0], 0, Some(1), 9.6, lead0_active),
+            "future lead before its start boundary must stay upcoming even when focal_idx > idx"
+        );
+        // Once past Lead 1 (focal moves to Lead 2 at 12.0s), Lead 1 IS past while Lead 2 is active
+        assert!(is_line_past_at(&non_mono_intro[0], 0, Some(2), 12.5, false));
+        assert!(is_line_past_at(&non_mono_intro[1], 1, Some(2), 12.5, false));
     }
 
     #[test]
@@ -797,6 +841,19 @@ mod tests {
         assert!((bg_active.alpha - 0.84).abs() < 1e-4);
         assert!(bg_past.alpha < bg_upcoming.alpha);
         assert!(bg_upcoming.alpha < lead_near_upcoming.alpha);
+
+        // Continuous unsung ratio keeps exact inactive alpha at act_t=0 and 0.42 at act_t=1,
+        // preventing dark-dip flicker on line entry and alpha pop on line exit.
+        assert!((karaoke_unsung_ratio(0.0) - 1.0).abs() < 1e-5);
+        assert!((karaoke_unsung_ratio(1.0) - 0.42).abs() < 1e-5);
+        for step in 0..=10 {
+            let t = step as f32 / 10.0;
+            let entering = compute_depth_focus(focal_y + 40.0, viewport, t, 0.0, false, false);
+            assert!(
+                entering.alpha * karaoke_unsung_ratio(t) >= lead_near_upcoming.alpha - 1e-4,
+                "activation must never dip below upcoming alpha at t={t}"
+            );
+        }
     }
 
     #[test]

@@ -347,11 +347,11 @@ pub fn parse_lyricsplus_json(bytes: &[u8]) -> Result<ParsedLyricsPlus, String> {
             let mut lead: Vec<(&LyricsPlusSyllable, bool)> = Vec::new();
             let mut bg_runs: Vec<Vec<(&LyricsPlusSyllable, bool)>> = Vec::new();
             let mut current_bg: Vec<(&LyricsPlusSyllable, bool)> = Vec::new();
+            let mut pending_bg_space = false;
             for s in &item.syllabus {
                 if s.is_background {
                     current_bg.push((s, false));
                 } else {
-                    let mut bg_carried_space = false;
                     if !current_bg.is_empty() {
                         let first_ws = current_bg
                             .iter()
@@ -364,10 +364,15 @@ pub fn parse_lyricsplus_json(bytes: &[u8]) -> Result<ParsedLyricsPlus, String> {
                             .filter_map(|(b, _)| b.text.as_deref())
                             .find(|t| !t.is_empty())
                             .is_some_and(|t| t.ends_with(char::is_whitespace));
-                        bg_carried_space = first_ws || last_ws;
+                        pending_bg_space |= first_ws || last_ws;
                         bg_runs.push(std::mem::take(&mut current_bg));
                     }
-                    lead.push((s, bg_carried_space && !lead.is_empty()));
+                    let has_text = s.text.as_deref().is_some_and(|t| !t.is_empty());
+                    let carry_space = has_text && pending_bg_space && !lead.is_empty();
+                    if has_text {
+                        pending_bg_space = false;
+                    }
+                    lead.push((s, carry_space));
                 }
             }
             if !current_bg.is_empty() {
@@ -870,6 +875,26 @@ mod tests {
         }"#;
         let bte = parse_lyricsplus_json(bg_trailing_empty).expect("bg trailing empty");
         assert_eq!(bte.lines[0].text, "a b");
+
+        // Empty lead token right after a bg run must NOT swallow carried boundary whitespace
+        let lead_empty_after_bg = br#"{
+            "lyrics": [
+                {
+                    "time": 10000,
+                    "duration": 2500,
+                    "text": "a (x) b",
+                    "syllabus": [
+                        {"time": 10000, "duration": 500, "text": "a"},
+                        {"time": 10200, "duration": 300, "text": "(x) ", "isBackground": true},
+                        {"time": 10600, "duration": 100, "text": ""},
+                        {"time": 11000, "duration": 500, "text": "b"}
+                    ]
+                }
+            ]
+        }"#;
+        let leab = parse_lyricsplus_json(lead_empty_after_bg).expect("lead empty after bg");
+        assert_eq!(leab.lines[0].text, "a b");
+        assert_eq!(leab.lines[1].text, "(x)");
 
         // Segment > 8 KiB inside response limit keeps full_text and words 100% consistent
         let big_word = "x".repeat(8_200);

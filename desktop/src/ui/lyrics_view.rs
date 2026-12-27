@@ -35,12 +35,13 @@ use crate::api::lyrics::{LyricLine, SyncPrecision, TrackLyrics};
 use crate::i18n::{tr, Language};
 use crate::ui::display_text::{display_text, needs_arabic_layout};
 use crate::ui::lyrics_stage::{
-    active_interlude_progress, compute_depth_focus, explicit_line_end_secs, finite_line_end_secs,
-    interlude_dots_anchor, is_line_active_at, natural_line_duration_secs, next_lead_time_after,
-    next_lyric_wake_secs, resolve_focal_index, resolve_row_align, resolve_row_spacing,
-    resolve_row_wrap_width, row_text_origin_and_pivot, smoothstep, vertical_edge_dissolve,
-    DepthFocusStyle, LyricAlign, BASE_FONT_SIZE, BG_FONT_SIZE, BG_WORD_FLOAT_PX,
-    FOCAL_ANCHOR_RATIO, LEAD_WORD_FLOAT_PX, MAX_DEPTH_SCALE, MAX_OVERLAP_LOOKBACK, ROW_PAD_X,
+    active_interlude_progress, compute_depth_focus, explicit_line_end_secs, interlude_dots_anchor,
+    is_line_active_at, is_line_past_at, karaoke_unsung_ratio, natural_line_duration_secs,
+    next_lead_time_after, next_lyric_wake_secs, resolve_focal_index, resolve_row_align,
+    resolve_row_spacing, resolve_row_wrap_width, row_text_origin_and_pivot, smoothstep,
+    vertical_edge_dissolve, DepthFocusStyle, LyricAlign, BASE_FONT_SIZE, BG_FONT_SIZE,
+    BG_WORD_FLOAT_PX, FOCAL_ANCHOR_RATIO, LEAD_WORD_FLOAT_PX, MAX_DEPTH_SCALE,
+    MAX_OVERLAP_LOOKBACK, ROW_PAD_X,
 };
 use crate::ui::theme::{
     anim_bool, backdrop_effects_enabled, bold, ease_out_cubic, lerp_color, regular, semibold,
@@ -1280,12 +1281,7 @@ fn render_synced_depth_lyrics(
             }
 
             let is_active = is_line_active_at(&lyr.synced, i, focal_idx, effective_pos);
-            let is_past = !is_active
-                && if line.is_background {
-                    effective_pos > finite_line_end_secs(line)
-                } else {
-                    focal_idx.is_some_and(|f| i < f)
-                };
+            let is_past = is_line_past_at(line, i, focal_idx, effective_pos, is_active);
             // Slot-indexed ID (independent of track_id) caps AnimationManager entries to O(lines)
             // instead of growing unboundedly across tracks over long sessions.
             let row_id = Id::new(("motly_lyr_row_slot", i));
@@ -1454,14 +1450,10 @@ fn render_synced_depth_lyrics(
                 } else {
                     next_lead_time_after(&lyr.synced, item.idx)
                 };
-                // Keep decaying past lines on the karaoke pass while blending `unsung_ratio`
-                // smoothly from 0.42 -> 1.0 as `act_t -> 0`, eliminating mid-sweep alpha
-                // flashes and upward snaps on trailing unsung glyphs when lines hand off.
-                let unsung_ratio = if item.is_active {
-                    0.42
-                } else {
-                    0.42 + (1.0 - 0.42) * (1.0 - item.act_t)
-                };
+                // Derive `unsung_ratio` continuously from `act_t` (`1.0 -> 0.42`) for both entry
+                // and exit so lines hand off seamlessly with zero dark-dip flicker on activation
+                // and zero mid-sweep alpha flash or upward snap on deactivation.
+                let unsung_ratio = karaoke_unsung_ratio(item.act_t);
                 paint_scaled_karaoke_galley(
                     painter,
                     &item.galley,
@@ -1715,6 +1707,7 @@ fn render_plain_lyrics(
 mod tests {
     use super::*;
     use crate::api::lyrics::LyricWord;
+    use crate::ui::lyrics_stage::finite_line_end_secs;
     use crate::ui::lyrics_stage::MIN_DEPTH_SCALE;
 
     #[test]
