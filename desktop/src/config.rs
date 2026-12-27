@@ -146,18 +146,18 @@ pub enum TrackLayout {
     Wave,
 }
 
-/// Lyrics display & animation style preset (inspired by Mochy Music & Apple Music).
+/// Lyrics display & animation style preset (0 B extra VRAM across all modes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum LyricsStyle {
-    /// Mochy/Apple Depth: progressive distance blur, staggered cascade scroll, and upright word float.
+    /// Stepped queue depth zoom, distant opacity fade, staggered cascade scroll, and upright word float.
     #[default]
     MochyDepth,
-    /// Smooth Apple Wave: unified smooth scroll and luminous karaoke sweep with zero vertical bounce.
+    /// Stepped queue depth zoom with unified smooth scroll and luminous karaoke sweep (no bounce).
     SmoothWave,
-    /// Crisp Focus: clean opacity & calm scale hierarchy with 0 B VRAM (no blur FBO).
+    /// Calm uniform scale with smooth distant opacity fade for distraction-free reading.
     CleanFocus,
-    /// Minimal: uniform 1:1 scale, zero stagger/float, 0 B VRAM for minimal-motion reading.
+    /// Uniform 1:1 scale, zero stagger/float, and minimal-motion distant opacity fade.
     Minimal,
 }
 
@@ -169,7 +169,7 @@ impl LyricsStyle {
         Self::Minimal,
     ];
 
-    pub const fn supports_blur(self) -> bool {
+    pub const fn uses_queue_depth(self) -> bool {
         matches!(self, Self::MochyDepth | Self::SmoothWave)
     }
 
@@ -183,8 +183,8 @@ impl LyricsStyle {
 
     pub const fn inactive_lead_scale(self) -> f32 {
         match self {
-            Self::MochyDepth => 0.94,
-            Self::SmoothWave | Self::CleanFocus => 0.97,
+            Self::MochyDepth | Self::SmoothWave => 0.91,
+            Self::CleanFocus => 0.97,
             Self::Minimal => 1.00,
         }
     }
@@ -198,27 +198,27 @@ impl LyricsStyle {
 
     pub fn label(self, lang: Language) -> &'static str {
         match (lang, self) {
-            (Language::Vietnamese, Self::MochyDepth) => "Mochy Depth (Mặc định)",
+            (Language::Vietnamese, Self::MochyDepth) => "Xếp hàng chiều sâu (Mặc định)",
             (Language::Vietnamese, Self::SmoothWave) => "Sóng mượt (Smooth Wave)",
-            (Language::Vietnamese, Self::CleanFocus) => "Sắc nét (Không blur)",
+            (Language::Vietnamese, Self::CleanFocus) => "Tập trung sắc nét",
             (Language::Vietnamese, Self::Minimal) => "Tối giản (Ít chuyển động)",
-            (Language::German, Self::MochyDepth) => "Mochy Depth (Standard)",
+            (Language::German, Self::MochyDepth) => "Tiefen-Warteschlange (Standard)",
             (Language::German, Self::SmoothWave) => "Sanfte Welle",
             (Language::German, Self::CleanFocus) => "Klarer Fokus",
             (Language::German, Self::Minimal) => "Minimal",
-            (Language::Russian, Self::MochyDepth) => "Mochy Depth (По умолч.)",
+            (Language::Russian, Self::MochyDepth) => "Очередь глубины (По умолч.)",
             (Language::Russian, Self::SmoothWave) => "Плавная волна",
             (Language::Russian, Self::CleanFocus) => "Чёткий фокус",
             (Language::Russian, Self::Minimal) => "Минимализм",
-            (Language::Spanish, Self::MochyDepth) => "Mochy Depth (Predet.)",
+            (Language::Spanish, Self::MochyDepth) => "Cola en profundidad (Predet.)",
             (Language::Spanish, Self::SmoothWave) => "Onda suave",
             (Language::Spanish, Self::CleanFocus) => "Enfoque nítido",
             (Language::Spanish, Self::Minimal) => "Minimalista",
-            (Language::ChineseSimplified, Self::MochyDepth) => "Mochy 景深（默认）",
+            (Language::ChineseSimplified, Self::MochyDepth) => "队列景深缩放（默认）",
             (Language::ChineseSimplified, Self::SmoothWave) => "柔光扫词",
-            (Language::ChineseSimplified, Self::CleanFocus) => "清晰聚焦（无模糊）",
+            (Language::ChineseSimplified, Self::CleanFocus) => "清晰聚焦",
             (Language::ChineseSimplified, Self::Minimal) => "极简静谧",
-            (_, Self::MochyDepth) => "Mochy Depth (Default)",
+            (_, Self::MochyDepth) => "Queue Depth (Default)",
             (_, Self::SmoothWave) => "Smooth Wave",
             (_, Self::CleanFocus) => "Clean Focus",
             (_, Self::Minimal) => "Minimal",
@@ -228,76 +228,76 @@ impl LyricsStyle {
     pub fn description(self, lang: Language) -> &'static str {
         match (lang, self) {
             (Language::Vietnamese, Self::MochyDepth) => {
-                "Mờ chiều sâu theo khoảng cách, cuộn thác nước lệch nhịp và nâng nhẹ từng chữ khi hát."
+                "Câu đang hát phóng to nổi bật, dòng kế tiếp rõ vừa và các dòng xa nhỏ, mờ dần kiểu xếp hàng — kèm cuộn thác nước & nâng nhẹ từng chữ (0 B VRAM)."
             }
             (Language::Vietnamese, Self::SmoothWave) => {
-                "Cuộn liền khối êm mượt và sóng ánh sáng lướt chữ không nhấp nhô, hỗ trợ mờ chiều sâu."
+                "Phóng to xếp hàng theo khoảng cách, cuộn liền khối êm mượt và quét sáng karaoke không nhấp nhô (0 B VRAM)."
             }
             (Language::Vietnamese, Self::CleanFocus) => {
-                "Phân tầng độ sáng rõ nét, tắt hoàn toàn shader blur (0 B VRAM) — tối ưu GPU yếu & tiết kiệm pin."
+                "Giữ cỡ chữ đồng đều êm mắt, chỉ làm mờ dần độ sáng các dòng ở xa (0 B VRAM)."
             }
             (Language::Vietnamese, Self::Minimal) => {
-                "Tỉ lệ chữ 1:1 tĩnh lặng, tắt cuộn lệch nhịp, tắt nâng chữ và 0 B VRAM."
+                "Tỉ lệ chữ 1:1 tĩnh lặng, tắt cuộn lệch nhịp và tắt nâng chữ (0 B VRAM)."
             }
             (Language::German, Self::MochyDepth) => {
-                "Tiefenunschärfe nach Abstand, kaskadierendes Scrollen und sanftes Wort-Anheben."
+                "Aktive Zeile zoomt sofort scharf heran, nächste Zeile bleibt klar lesbar, ferne Zeilen verkleinern und verblassen stufenweise mit Kaskaden-Scroll (0 B VRAM)."
             }
             (Language::German, Self::SmoothWave) => {
-                "Gleichmäßiges Scrollen mit glatter Lichtwelle ohne vertikales Hüpfen."
+                "Stufenweise Tiefenskalierung mit gleichmäßigem Scrollen und glatter Lichtwelle ohne vertikales Hüpfen (0 B VRAM)."
             }
             (Language::German, Self::CleanFocus) => {
-                "Klare Kontrasthierarchie ohne Blur-Shader (0 B VRAM) für maximale Effizienz."
+                "Ruhige einheitliche Schriftgröße mit sanftem Ausblenden entfernter Zeilen (0 B VRAM)."
             }
             (Language::German, Self::Minimal) => {
-                "Ruhige 1:1-Skalierung mit minimaler Bewegung und 0 B VRAM."
+                "Ruhige 1:1-Skalierung mit minimaler Bewegung (0 B VRAM)."
             }
             (Language::Russian, Self::MochyDepth) => {
-                "Глубина резкости по дистанции, каскадная прокрутка и мягкий подъём слов."
+                "Активная строка сразу увеличивается, следующая остаётся чёткой, а дальние плавно уменьшаются и тускнеют очередью с каскадной прокруткой (0 Б VRAM)."
             }
             (Language::Russian, Self::SmoothWave) => {
-                "Единая плавная прокрутка и световая волна без вертикального подъёма слов."
+                "Ступенчатый масштаб по дистанции, единая плавная прокрутка и световая волна без подъёма слов (0 Б VRAM)."
             }
             (Language::Russian, Self::CleanFocus) => {
-                "Чёткая иерархия яркости без шейдера размытия (0 Б VRAM)."
+                "Спокойный единый масштаб и плавное затухание дальних строк (0 Б VRAM)."
             }
             (Language::Russian, Self::Minimal) => {
-                "Спокойный масштаб 1:1 с минимумом анимаций и 0 Б VRAM."
+                "Спокойный масштаб 1:1 с минимумом анимаций (0 Б VRAM)."
             }
             (Language::Spanish, Self::MochyDepth) => {
-                "Desenfoque progresivo por distancia, desplazamiento en cascada y elevación sutil de palabras."
+                "La línea activa crece al instante, la siguiente se mantiene nítida y las lejanas se reducen y atenúan en cola con desplazamiento en cascada (0 B VRAM)."
             }
             (Language::Spanish, Self::SmoothWave) => {
-                "Desplazamiento unificado y onda luminosa suave sin elevación vertical."
+                "Escala escalonada por distancia, desplazamiento unificado y onda luminosa suave sin elevación vertical (0 B VRAM)."
             }
             (Language::Spanish, Self::CleanFocus) => {
-                "Jerarquía de contraste nítida sin shader de desenfoque (0 B VRAM)."
+                "Escala uniforme y atenuación limpia de líneas lejanas para lectura sin distracciones (0 B VRAM)."
             }
             (Language::Spanish, Self::Minimal) => {
-                "Escala fija 1:1, movimiento mínimo y 0 B VRAM."
+                "Escala fija 1:1 con movimiento mínimo (0 B VRAM)."
             }
             (Language::ChineseSimplified, Self::MochyDepth) => {
-                "远距光学景深模糊、逐行瀑布错峰滚动与平滑微浮唱词效果。"
+                "当前句即时放大清晰聚焦，下一句保持清晰易读，远处歌词按队列逐级缩小淡出，搭配瀑布错峰滚动与微浮唱词（0 B 显存）。"
             }
             (Language::ChineseSimplified, Self::SmoothWave) => {
-                "整体平滑滚动与柔光扫词，无上下浮动，支持景深模糊。"
+                "按距离逐级队列缩放，整体平滑滚动与柔光扫词，无上下浮动（0 B 显存）。"
             }
             (Language::ChineseSimplified, Self::CleanFocus) => {
-                "纯透明度与缩放层次，完全关闭模糊着色器（0 B 显存），省电省 GPU。"
+                "统一平稳字号，仅按距离柔和淡出远处歌词（0 B 显存）。"
             }
             (Language::ChineseSimplified, Self::Minimal) => {
-                "固定 1:1 字号，关闭错峰与浮动动画，0 B 显存占用。"
+                "固定 1:1 字号，关闭错峰与浮动动画（0 B 显存）。"
             }
             (_, Self::MochyDepth) => {
-                "Progressive distant-line blur, staggered cascade scroll, and smooth upright word float."
+                "Active line zooms immediately to 1:1, next line stays crisp and medium-large, and distant lines step smaller and softer in a smooth queue with cascade scroll (0 B VRAM)."
             }
             (_, Self::SmoothWave) => {
-                "Unified smooth scroll and luminous karaoke sweep with zero vertical bounce."
+                "Stepped queue depth zoom with unified smooth scroll and luminous karaoke sweep (0 B VRAM)."
             }
             (_, Self::CleanFocus) => {
-                "Crisp opacity & scale hierarchy with zero blur shader (0 B VRAM) for low-power GPUs."
+                "Calm uniform scale with clean distant opacity fade (0 B VRAM)."
             }
             (_, Self::Minimal) => {
-                "Calm uniform 1:1 scale, minimal motion, and 0 B VRAM."
+                "Calm uniform 1:1 scale with minimal motion (0 B VRAM)."
             }
         }
     }
@@ -723,12 +723,9 @@ pub struct AppConfig {
     pub show_remaining_time: bool,
     #[serde(default = "default_true")]
     pub karaoke_lyrics: bool,
-    /// Visual style & motion preset for the Lyrics stage (default `MochyDepth`).
+    /// Visual style & motion preset for the Lyrics stage (default `MochyDepth`, 0 B extra VRAM).
     #[serde(default)]
     pub lyrics_style: LyricsStyle,
-    /// Real 2-tier OpenGL depth-of-field blur for distant lyric rows (<= 1.25 MiB VRAM; 0 B when off/Tray).
-    #[serde(default = "default_true")]
-    pub lyrics_blur: bool,
     /// Optional opt-in LyricsPlus (KPOE) karaoke source (OFF by default).
     #[serde(default)]
     pub enable_lyricsplus: bool,
@@ -995,7 +992,6 @@ impl Default for AppConfig {
             show_remaining_time: false,
             karaoke_lyrics: true,
             lyrics_style: LyricsStyle::MochyDepth,
-            lyrics_blur: true,
             enable_lyricsplus: false,
             lyricsplus_mirror: None,
             language: Language::default(),
@@ -3224,54 +3220,50 @@ mod tests {
     }
 
     #[test]
-    fn lyrics_style_and_depth_blur_round_trip_and_respect_ultra_lite() {
-        // Legacy JSON missing both new fields defaults safely to MochyDepth + lyrics_blur = true
-        let legacy: AppConfig = serde_json::from_str("{}").expect("legacy empty config");
-        assert_eq!(legacy.lyrics_style, LyricsStyle::MochyDepth);
-        assert!(legacy.lyrics_blur);
-        assert!(legacy.lyrics_style.supports_blur());
-        assert!(legacy.lyrics_style.uses_cascade());
-        assert!(legacy.lyrics_style.uses_word_float());
+    fn lyrics_style_round_trip_ignores_legacy_blur_key_and_respects_ultra_lite() {
+        // Legacy JSON missing lyrics_style OR containing the removed `lyrics_blur` key must
+        // deserialize cleanly with zero errors and default safely to MochyDepth.
+        let empty: AppConfig = serde_json::from_str("{}").expect("legacy empty config");
+        assert_eq!(empty.lyrics_style, LyricsStyle::MochyDepth);
+        let legacy_blur: AppConfig =
+            serde_json::from_str(r#"{"lyrics_blur": true, "lyrics_style": "smooth_wave"}"#)
+                .expect("legacy config with removed lyrics_blur field");
+        assert_eq!(legacy_blur.lyrics_style, LyricsStyle::SmoothWave);
+        assert!(LyricsStyle::MochyDepth.uses_queue_depth());
+        assert!(LyricsStyle::SmoothWave.uses_queue_depth());
+        assert!(!LyricsStyle::CleanFocus.uses_queue_depth());
+        assert!(!LyricsStyle::Minimal.uses_queue_depth());
+        assert!(LyricsStyle::MochyDepth.uses_cascade());
+        assert!(LyricsStyle::MochyDepth.uses_word_float());
 
         // Every LyricsStyle variant round-trips cleanly through snake_case JSON
         for style in LyricsStyle::ALL {
             let cfg = AppConfig {
                 lyrics_style: style,
-                lyrics_blur: style.supports_blur(),
                 ..AppConfig::default()
             };
             let raw = serde_json::to_string(&cfg).expect("serialize config");
             let back: AppConfig = serde_json::from_str(&raw).expect("deserialize config");
             assert_eq!(back.lyrics_style, style);
-            assert_eq!(back.lyrics_blur, style.supports_blur());
         }
         assert!((LyricsStyle::Minimal.inactive_lead_scale() - 1.0).abs() < 1e-6);
         assert!((LyricsStyle::Minimal.inactive_bg_scale() - 1.0).abs() < 1e-6);
 
-        // Ultra-Lite disables backdrop effects & lyrics (automatically gating blur to 0 B VRAM)
-        // WITHOUT clobbering the user's explicit `lyrics_blur` preference (true OR false) or
-        // `disabled_feature_count`.
-        for explicit_blur in [true, false] {
-            let mut cfg = AppConfig {
-                lyrics_blur: explicit_blur,
-                ..AppConfig::default()
-            };
-            cfg.apply_ultra_lite();
-            assert!(!cfg.enable_backdrop_effects);
-            assert!(!cfg.enable_lyrics);
-            assert_eq!(
-                cfg.lyrics_blur, explicit_blur,
-                "apply_ultra_lite must preserve explicit lyrics_blur={explicit_blur}"
-            );
-            assert_eq!(cfg.disabled_feature_count(), PERF_FEATURE_COUNT);
-            cfg.restore_all_features();
-            assert!(cfg.enable_backdrop_effects);
-            assert_eq!(
-                cfg.lyrics_blur, explicit_blur,
-                "restore_all_features must preserve explicit lyrics_blur={explicit_blur}"
-            );
-            assert_eq!(cfg.disabled_feature_count(), 0);
-        }
+        // Ultra-Lite disables backdrop effects & lyrics WITHOUT clobbering `lyrics_style`
+        // or drifting `disabled_feature_count`.
+        let mut cfg = AppConfig {
+            lyrics_style: LyricsStyle::SmoothWave,
+            ..AppConfig::default()
+        };
+        cfg.apply_ultra_lite();
+        assert!(!cfg.enable_backdrop_effects);
+        assert!(!cfg.enable_lyrics);
+        assert_eq!(cfg.lyrics_style, LyricsStyle::SmoothWave);
+        assert_eq!(cfg.disabled_feature_count(), PERF_FEATURE_COUNT);
+        cfg.restore_all_features();
+        assert!(cfg.enable_backdrop_effects);
+        assert_eq!(cfg.lyrics_style, LyricsStyle::SmoothWave);
+        assert_eq!(cfg.disabled_feature_count(), 0);
     }
 
     #[test]

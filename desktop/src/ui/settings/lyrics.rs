@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Settings -> Lyrics tab: Karaoke mode, Mochy/Apple animation style, Depth Blur toggle,
+//! Settings -> Lyrics tab: Karaoke mode, stepped queue depth / motion style,
 //! optional LyricsPlus (KPOE) mirror, and local lyrics disk cache management.
 
 use egui::{vec2, Color32, Ui};
@@ -70,7 +70,6 @@ pub fn render_lyrics_tab(
                 {
                     config.lyrics_style = style;
                     action.config_changed = true;
-                    action.features_changed = true;
                 }
             }
         });
@@ -83,33 +82,6 @@ pub fn render_lyrics_tab(
             )
             .wrap(),
         );
-
-        card_divider(ui);
-
-        if setting_toggle_row(
-            ui,
-            "settings_lyrics_blur",
-            s.lyrics_blur_toggle_title,
-            s.lyrics_blur_toggle_sub,
-            &mut config.lyrics_blur,
-            accent,
-        ) {
-            action.config_changed = true;
-            action.features_changed = true;
-        }
-        if config.lyrics_blur
-            && (!config.lyrics_style.supports_blur() || !config.enable_backdrop_effects)
-        {
-            ui.add_space(4.0);
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(s.lyrics_blur_disabled_hint)
-                        .font(regular(11.0))
-                        .color(ui_text_muted()),
-                )
-                .wrap(),
-            );
-        }
 
         card_divider(ui);
 

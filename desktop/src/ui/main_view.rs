@@ -353,7 +353,6 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                     show_lyrics: props.show_lyrics,
                     karaoke_lyrics: &mut props.config.karaoke_lyrics,
                     lyrics_style: props.config.lyrics_style,
-                    lyrics_blur: props.config.lyrics_blur,
                     lyrics_sync_offset,
                     playback_speed: props.config.playback_speed,
                     enable_lyrics: props.config.enable_lyrics,
