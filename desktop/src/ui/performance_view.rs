@@ -11,7 +11,7 @@
 
 use egui::{Color32, Ui};
 
-use crate::config::{AppConfig, ArtworkMode, PERF_FEATURE_COUNT};
+use crate::config::{AppConfig, ArtworkMode};
 use crate::i18n::{perf_custom_status_label, tr, Language};
 use crate::ui::icons::{LUCIDE_AUDIO_LINES, LUCIDE_COMPASS, LUCIDE_LAYOUT_GRID, LUCIDE_SLIDERS};
 use crate::ui::settings_view::{
@@ -184,7 +184,6 @@ pub fn render_performance_tab(
     let s = tr(lang);
 
     let disabled_cnt = config.disabled_feature_count();
-    let enabled_cnt = PERF_FEATURE_COUNT.saturating_sub(disabled_cnt);
     let is_lite = is_exact_ultra_lite_profile(config);
     let is_bal = is_balanced_profile(config);
     let is_full = disabled_cnt == 0;
@@ -302,10 +301,7 @@ pub fn render_performance_tab(
         }
         .to_string()
     } else {
-        format!(
-            "{} ({enabled_cnt}/{PERF_FEATURE_COUNT})",
-            perf_custom_status_label(lang, disabled_cnt)
-        )
+        perf_custom_status_label(lang, disabled_cnt)
     };
 
     let tray_note = match lang {
@@ -779,6 +775,7 @@ pub fn render_performance_tab(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::PERF_FEATURE_COUNT;
 
     #[test]
     fn feature_clusters_cover_all_perf_features_and_master_toggles_work() {

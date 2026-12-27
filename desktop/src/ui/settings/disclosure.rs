@@ -11,7 +11,7 @@
 use egui::{pos2, vec2, Color32, CornerRadius, CursorIcon, Id, Rect, Sense, Shape, Stroke, Ui};
 
 use crate::ui::icons::{paint_lucide, LUCIDE_CHEVRON_DOWN, LUCIDE_CHEVRON_RIGHT};
-use crate::ui::settings::primitives::{RADIUS_CTRL, RADIUS_MICRO};
+use crate::ui::settings::primitives::{accent_ink, RADIUS_CTRL, RADIUS_MICRO};
 use crate::ui::theme::{
     anim_bool, ease_out_cubic, glass, is_light_theme, lerp_color, regular, semibold, ui_text_muted,
     ui_text_primary, ui_text_secondary,
@@ -76,8 +76,15 @@ fn cluster_master_switch(
     let x_min = rect.left() + 3.0 + knob_r;
     let x_max = rect.right() - 3.0 - knob_r;
     let cx = egui::lerp(x_min..=x_max, anim_t);
-    ui.painter()
-        .circle_filled(pos2(cx, rect.center().y), knob_r, Color32::WHITE);
+    let knob_c = pos2(cx, rect.center().y);
+    ui.painter().circle_filled(knob_c, knob_r, Color32::WHITE);
+    if light {
+        ui.painter().circle_stroke(
+            knob_c,
+            knob_r,
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0, 0, 0, 28)),
+        );
+    }
 
     if resp.clicked() {
         Some(state.next_target())
@@ -141,7 +148,11 @@ pub fn disclosure_cluster_header(
                         chev_path,
                         chev_r.center(),
                         12.0,
-                        if expanded { accent } else { ui_text_muted() },
+                        if expanded {
+                            accent_ink(accent)
+                        } else {
+                            ui_text_muted()
+                        },
                     );
                     ui.add_space(4.0);
                     let (icon_r, _) = ui.allocate_exact_size(vec2(18.0, 26.0), Sense::hover());
@@ -297,7 +308,11 @@ pub fn disclosure_inline_toggle(
         chev_path,
         pos2(rect.left() + 9.0, rect.center().y),
         12.0,
-        if open { accent } else { ui_text_muted() },
+        if open {
+            accent_ink(accent)
+        } else {
+            ui_text_muted()
+        },
     );
     let fg = if open {
         ui_text_primary()

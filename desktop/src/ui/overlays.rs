@@ -931,6 +931,7 @@ pub(crate) fn render_centered_glass_modal(
             if t < 0.995 {
                 ui.multiply_opacity(t);
             }
+            ui.set_clip_rect(ui.clip_rect().intersect(mrect.shrink(4.0)));
             ui.set_width(mw - 40.0);
             ui.set_max_height((clamped_h - 36.0).max(160.0));
             add_contents(ui);

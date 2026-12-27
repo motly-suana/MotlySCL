@@ -11,7 +11,7 @@ use crate::i18n::{tr, update_channel_hint, wrapped_export_btn_label, Language};
 use crate::ui::icons::paint_brand_mark;
 use crate::ui::settings::primitives::{
     about_kv_row, section_card, section_card_with_footer, setting_toggle_row, settings_button,
-    RADIUS_GROUP,
+    settings_button_enabled, RADIUS_GROUP,
 };
 use crate::ui::settings::SettingsAction;
 use crate::ui::theme::{bold, regular, ui_text_primary, ui_text_secondary, with_alpha};
@@ -224,7 +224,8 @@ pub fn render_about_tab(
                 } else {
                     s.update_check_btn
                 };
-                if settings_button(ui, btn_lbl, false, accent).clicked() && !update_check_busy {
+                if settings_button_enabled(ui, btn_lbl, false, accent, !update_check_busy).clicked()
+                {
                     action.check_for_updates = true;
                 }
                 if let Some(upd) = available_update {

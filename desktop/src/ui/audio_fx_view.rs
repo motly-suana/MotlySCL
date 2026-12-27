@@ -16,7 +16,7 @@ use crate::audio::space_reverb::SpaceReverbPreset;
 use crate::config::AppConfig;
 use crate::i18n::{bass_preset_label, reverb_preset_label, tr};
 use crate::ui::settings_view::{
-    disclosure_inline_toggle, section_card, setting_toggle_row, settings_choice_btn,
+    accent_ink, disclosure_inline_toggle, section_card, setting_toggle_row, settings_choice_btn,
     with_slider_width, SettingsAction,
 };
 use crate::ui::theme::{regular, semibold, ui_text_muted, ui_text_primary, ui_text_secondary};
@@ -103,7 +103,7 @@ fn render_fx_sliders<'a>(
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(egui::RichText::new(value_text).font(semibold(12.0)).color(
                     if highlighted {
-                        accent
+                        accent_ink(accent)
                     } else {
                         ui_text_secondary()
                     },
@@ -218,7 +218,7 @@ pub fn render_bass_boost_card(
 
         ui.add_space(4.0);
         if disclosure_inline_toggle(ui, "motly_fx_bass_adv", s.fx_advanced_closed, accent) {
-            ui.add_space(6.0);
+            card_divider(ui);
             render_fx_sliders(
                 ui,
                 [

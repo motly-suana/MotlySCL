@@ -1249,10 +1249,10 @@ impl MotlyApp {
                 .unwrap_or_else(crate::artwork::ArtworkPalette::idle);
             app.backdrop.snap_to(pal);
             app.dominant_tint = pal.dominant;
-            app.accent_color =
-                resolve_accent(app.config.accent_mode, app.artwork.accent_for(cur_art_url));
             set_active_theme(app.config.theme_preset);
             sync_egui_theme(egui_ctx, app.config.theme_preset);
+            app.accent_color =
+                resolve_accent(app.config.accent_mode, app.artwork.accent_for(cur_art_url));
         }
 
         if app.config.check_updates_on_startup && !is_demo {

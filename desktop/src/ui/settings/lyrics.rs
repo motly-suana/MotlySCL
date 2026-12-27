@@ -181,12 +181,11 @@ pub fn render_lyrics_tab(
         s.lyrics_cache_card_sub,
         |ui| {
             let kb = lyrics_cache_bytes as f64 / 1024.0;
-            let size_str = if kb >= 1024.0 {
-                format!("{:.2} MB", kb / 1024.0)
+            let usage = if kb >= 1024.0 {
+                format!("{:.2} MB · {lyrics_cache_tracks} / 128", kb / 1024.0)
             } else {
-                format!("{:.1} KB", kb)
+                format!("{kb:.1} KB · {lyrics_cache_tracks} / 128")
             };
-            let usage = format!("{size_str} · {lyrics_cache_tracks} / 128");
             about_kv_row(ui, s.lyrics_cache_usage_label, &usage, false);
             ui.add_space(10.0);
             if settings_button(ui, s.lyrics_cache_clear_btn, false, accent).clicked() {

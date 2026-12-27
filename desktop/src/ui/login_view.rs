@@ -15,12 +15,12 @@ use crate::i18n::{tr, Language};
 use crate::models::{LoginBrowserTab, User};
 use crate::ui::display_text::display_text;
 use crate::ui::settings_view::{
-    framed_text_input_opts, section_card, segmented_control, settings_button,
-    settings_button_enabled, SettingsAction, RADIUS_MICRO,
+    contrasting_fg, framed_text_input_opts, section_card, segmented_control, semantic_error,
+    semantic_green, settings_button, settings_button_enabled, SettingsAction, RADIUS_MICRO,
 };
 use crate::ui::theme::{
     bold, glass, lerp_color, regular, semibold, ui_text_muted, ui_text_primary, ui_text_secondary,
-    with_alpha, ERROR_RED, GREEN_GO,
+    with_alpha,
 };
 use crate::ui::widgets::{card_divider, paint_spinner};
 
@@ -87,11 +87,8 @@ fn render_signed_in_profile(
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(12.0, 6.0);
         let (av, _) = ui.allocate_exact_size(vec2(42.0, 42.0), Sense::hover());
-        ui.painter().circle_filled(
-            av.center(),
-            21.0,
-            lerp_color(props.accent, Color32::BLACK, 0.30),
-        );
+        let av_bg = lerp_color(props.accent, Color32::BLACK, 0.30);
+        ui.painter().circle_filled(av.center(), 21.0, av_bg);
         let init = u
             .username
             .chars()
@@ -104,7 +101,7 @@ fn render_signed_in_profile(
             Align2::CENTER_CENTER,
             init,
             bold(17.0),
-            Color32::WHITE,
+            contrasting_fg(av_bg),
         );
         ui.allocate_ui_with_layout(
             vec2(info_w, 0.0),
@@ -147,7 +144,7 @@ fn render_signed_in_profile(
                 ui.add(
                     egui::Label::new(egui::RichText::new(mode_line).font(regular(12.0)).color(
                         if u.is_go_plus || has_web_boost {
-                            GREEN_GO
+                            semantic_green()
                         } else {
                             ui_text_secondary()
                         },
@@ -195,11 +192,12 @@ fn render_web_discover_boost_section(
             .wrap(),
         );
         if connected {
+            let green = semantic_green();
             quiet_tag(
                 ui,
                 &format!("● {}", s.web_boost_active_badge),
-                GREEN_GO,
-                with_alpha(GREEN_GO, 0.13),
+                green,
+                with_alpha(green, 0.13),
             );
         }
     });
@@ -252,7 +250,7 @@ fn render_web_discover_boost_section(
                 egui::Label::new(
                     egui::RichText::new(err)
                         .font(regular(12.0))
-                        .color(ERROR_RED),
+                        .color(semantic_error()),
                 )
                 .wrap(),
             );
@@ -303,7 +301,7 @@ fn render_signed_out_browser_tabs(
             egui::Label::new(
                 egui::RichText::new(err)
                     .font(regular(12.0))
-                    .color(ERROR_RED),
+                    .color(semantic_error()),
             )
             .wrap(),
         );
@@ -323,12 +321,8 @@ fn render_chromium_tab(ui: &mut Ui, action: &mut SettingsAction, props: &LoginVi
             )
             .wrap(),
         );
-        quiet_tag(
-            ui,
-            s.recommended_badge,
-            GREEN_GO,
-            with_alpha(GREEN_GO, 0.13),
-        );
+        let green = semantic_green();
+        quiet_tag(ui, s.recommended_badge, green, with_alpha(green, 0.13));
     });
 
     ui.add_space(4.0);
@@ -362,16 +356,17 @@ fn render_chromium_tab(ui: &mut Ui, action: &mut SettingsAction, props: &LoginVi
                 )
                 .wrap(),
             );
+            let green = semantic_green();
             quiet_tag(
                 ui,
                 server_badge,
                 if is_primary_host {
-                    GREEN_GO
+                    green
                 } else {
                     ui_text_secondary()
                 },
                 if is_primary_host {
-                    with_alpha(GREEN_GO, 0.13)
+                    with_alpha(green, 0.13)
                 } else {
                     glass(0.08)
                 },

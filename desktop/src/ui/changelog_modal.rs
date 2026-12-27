@@ -21,11 +21,12 @@ use crate::ui::icons::{
 };
 use crate::ui::overlays::{popover_circle_icon_btn, render_centered_glass_modal};
 use crate::ui::settings_view::{
-    contrasting_fg, pick_lang, segmented_control, settings_button, RADIUS_CTRL, RADIUS_MICRO,
+    accent_ink, contrasting_fg, pick_lang, segmented_control, settings_button, RADIUS_CTRL,
+    RADIUS_MICRO,
 };
 use crate::ui::theme::{
-    anim_bool, bold, ease_out_cubic, glass, is_light_theme, lerp_color, regular, semibold,
-    ui_text_muted, ui_text_primary, ui_text_secondary, with_alpha,
+    anim_bool, bold, ease_out_cubic, glass, is_light_theme, regular, semibold, ui_text_muted,
+    ui_text_primary, ui_text_secondary, with_alpha,
 };
 use crate::ui::widgets::{card_divider, text_elided};
 
@@ -69,14 +70,14 @@ pub fn render_changelog_modal(
 
             // ── Header ────────────────────────────────────────────────────────
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
                 let (mr, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
                 ui.painter().rect_filled(
                     mr,
                     CornerRadius::same(RADIUS_CTRL),
                     with_alpha(props.accent, 0.14),
                 );
-                paint_brand_mark(ui.painter(), mr.center(), 11.0, props.accent);
-                ui.add_space(10.0);
+                paint_brand_mark(ui.painter(), mr.center(), 11.0, accent_ink(props.accent));
 
                 let head_text_w = (inner_w - 86.0).max(120.0);
                 ui.allocate_ui_with_layout(
@@ -123,7 +124,7 @@ pub fn render_changelog_modal(
                                         LUCIDE_ARROW_RIGHT,
                                         ar.center(),
                                         12.0,
-                                        props.accent,
+                                        accent_ink(props.accent),
                                     );
                                     ui.label(
                                         egui::RichText::new(format!(
@@ -309,10 +310,10 @@ pub fn render_changelog_modal(
                 Language::English => "Got it",
             };
             let render_footer_buttons = |ui: &mut Ui, act: &mut ChangelogModalAction| {
+                ui.spacing_mut().item_spacing.x = 8.0;
                 if settings_button(ui, done_lbl, true, props.accent).clicked() {
                     act.close = true;
                 }
-                ui.add_space(6.0);
                 if settings_button(ui, "GitHub Releases", false, props.accent).clicked() {
                     act.open_external_url = Some(GITHUB_RELEASES_URL.to_string());
                 }
@@ -363,12 +364,20 @@ fn render_whats_new_tab(
     // Quiet single-line editorial delta strip (zero nested accent-stroked banner box)
     if diff.releases > 0 {
         let old_lbl = RELEASES[old_idx].short_label(lang);
-        let msg = match lang {
-            Language::Vietnamese => format!(
+        let msg = match (lang, diff.security_count > 0) {
+            (Language::Vietnamese, true) => format!(
+                "So với {old_lbl}: +{} mới · {} nâng cấp · {} sửa lỗi · {} bảo mật",
+                diff.new_count, diff.improved_count, diff.fixed_count, diff.security_count
+            ),
+            (Language::Vietnamese, false) => format!(
                 "So với {old_lbl}: +{} mới · {} nâng cấp · {} sửa lỗi",
                 diff.new_count, diff.improved_count, diff.fixed_count
             ),
-            _ => format!(
+            (_, true) => format!(
+                "Since {old_lbl}: +{} new · {} improved · {} fixed · {} security",
+                diff.new_count, diff.improved_count, diff.fixed_count, diff.security_count
+            ),
+            (_, false) => format!(
                 "Since {old_lbl}: +{} new · {} improved · {} fixed",
                 diff.new_count, diff.improved_count, diff.fixed_count
             ),
@@ -741,9 +750,13 @@ fn render_dot_metric(ui: &mut Ui, col: Color32, text: &str) {
 }
 
 fn changelog_footer_metrics(inner_w: f32) -> (bool, f32) {
-    let stacked = inner_w < 560.0;
-    let reserve = if stacked { 102.0 } else { 58.0 };
-    (stacked, reserve)
+    if inner_w < 340.0 {
+        (true, 118.0)
+    } else if inner_w < 560.0 {
+        (true, 102.0)
+    } else {
+        (false, 58.0)
+    }
 }
 
 fn inline_link_action(ui: &mut Ui, label: &str, accent: Color32) -> bool {
@@ -758,11 +771,7 @@ fn inline_link_action_galley(
     galley: std::sync::Arc<egui::Galley>,
     accent: Color32,
 ) -> bool {
-    let link_col = if is_light_theme() {
-        lerp_color(accent, Color32::BLACK, 0.22)
-    } else {
-        accent
-    };
+    let link_col = accent_ink(accent);
     let sz = vec2(galley.size().x + 16.0, 20.0);
     let (r, resp) = ui.allocate_exact_size(sz, Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
@@ -843,7 +852,11 @@ fn version_picker_trigger(
         chev,
         pos2(r.right() - 11.0, r.center().y),
         12.0,
-        if open { accent } else { ui_text_muted() },
+        if open {
+            accent_ink(accent)
+        } else {
+            ui_text_muted()
+        },
     );
     resp.clicked()
 }
@@ -883,7 +896,7 @@ fn version_picker_option(
             LUCIDE_CHECK,
             pos2(r.left() + 12.0, r.center().y),
             12.0,
-            accent,
+            accent_ink(accent),
         );
     }
     let g_date = ui
@@ -994,8 +1007,10 @@ mod tests {
 
     #[test]
     fn changelog_footer_stacks_and_reserves_enough_vertical_room() {
-        // Narrow modal (mw=300 => inner_w=260) and 510px VI button-wrap edge must stack
-        assert_eq!(changelog_footer_metrics(260.0), (true, 102.0));
+        // Ultra-narrow modal (mw=300 => inner_w=260) needs 118px for 3-line DE/RU checkbox + buttons
+        assert_eq!(changelog_footer_metrics(260.0), (true, 118.0));
+        assert_eq!(changelog_footer_metrics(339.0), (true, 118.0));
+        // Mid-narrow (340..560) stacks cleanly within 102px
         assert_eq!(changelog_footer_metrics(510.0), (true, 102.0));
         assert_eq!(changelog_footer_metrics(559.0), (true, 102.0));
         // Wide modal (>= 560px) fits checkbox + both localized buttons on one clean row

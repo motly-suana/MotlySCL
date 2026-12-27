@@ -10,13 +10,13 @@ use egui::{pos2, vec2, Color32, CornerRadius, CursorIcon, Rect, Sense, Stroke, S
 use crate::config::{AccentMode, AppConfig, BackdropStyle, ThemePreset};
 use crate::i18n::{brightness_label, tr, Language};
 use crate::ui::settings::primitives::{
-    render_gpu_fallback_hint, section_card, setting_toggle_row, settings_choice_btn,
-    with_slider_width, RADIUS_GROUP, RADIUS_MICRO,
+    accent_ink, contrasting_fg, render_gpu_fallback_hint, section_card, setting_toggle_row,
+    settings_choice_btn, with_slider_width, RADIUS_GROUP, RADIUS_MICRO,
 };
 use crate::ui::settings::SettingsAction;
 use crate::ui::theme::{
-    anim_bool, bold, ease_out_cubic, glass, is_light_theme, lerp_color, regular, semibold,
-    ui_text_primary, ui_text_secondary, with_alpha, ACCENT,
+    anim_bool, bold, ease_out_cubic, glass, is_light_theme, lerp_color, regular, resolve_accent,
+    semibold, ui_text_primary, ui_text_secondary, with_alpha, ACCENT,
 };
 use crate::ui::widgets::{card_divider, text_elided};
 
@@ -121,8 +121,8 @@ pub fn render_appearance_tab(
             ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
             for mode in AccentMode::ALL {
                 let selected = config.accent_mode == mode;
-                if let Some([r, g, b]) = mode.fixed_rgb() {
-                    let dot_col = Color32::from_rgb(r, g, b);
+                if mode.fixed_rgb().is_some() {
+                    let dot_col = resolve_accent(mode, None);
                     let (rect, resp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
                     let resp = resp
                         .on_hover_cursor(CursorIcon::PointingHand)
@@ -140,7 +140,7 @@ pub fn render_appearance_tab(
                     }
                     ui.painter().circle_filled(c, 8.5 + 0.8 * h, dot_col);
                     if selected {
-                        ui.painter().circle_filled(c, 2.8, Color32::WHITE);
+                        ui.painter().circle_filled(c, 2.8, contrasting_fg(dot_col));
                     }
                     if resp.clicked() {
                         config.accent_mode = mode;
@@ -215,7 +215,7 @@ pub fn render_appearance_tab(
                 egui::Label::new(
                     egui::RichText::new(hint)
                         .font(regular(11.5))
-                        .color(with_alpha(accent, 0.92)),
+                        .color(with_alpha(accent_ink(accent), 0.92)),
                 )
                 .wrap(),
             );

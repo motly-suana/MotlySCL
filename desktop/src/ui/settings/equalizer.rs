@@ -13,7 +13,7 @@ use egui::{
     StrokeKind, Ui,
 };
 
-use crate::audio::eq::{preset_name, response_db, BANDS, BAND_LABELS, MAX_DB, PRESETS};
+use crate::audio::eq::{preset_name, sample_response_curve, BANDS, BAND_LABELS, MAX_DB, PRESETS};
 use crate::config::{AppConfig, CustomEqPreset};
 use crate::i18n::{eq_preset_label, tr, Language};
 use crate::ui::audio_fx_view::{render_bass_boost_card, render_space_reverb_card};
@@ -221,13 +221,13 @@ pub fn render_equalizer_tab(
                 ui_text_muted()
             };
             let steps = 72;
-            let mut pts = Vec::with_capacity(steps + 1);
             let f_min = 24.0f32;
             let f_max = 18_500.0f32;
-            for k in 0..=steps {
+            let curve_db = sample_response_curve::<73>(&active_gains, f_min, f_max);
+            let mut pts = Vec::with_capacity(curve_db.len());
+            for (k, &raw_db) in curve_db.iter().enumerate() {
                 let frac = k as f32 / steps as f32;
-                let freq = f_min * (f_max / f_min).powf(frac);
-                let db = response_db(&active_gains, freq).clamp(-MAX_DB, MAX_DB);
+                let db = raw_db.clamp(-MAX_DB, MAX_DB);
                 let x = egui::lerp(
                     (graph_rect.left() + 10.0)..=(graph_rect.right() - 10.0),
                     frac,

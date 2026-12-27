@@ -32,10 +32,10 @@ pub use self::disclosure::{
     ClusterToggleState,
 };
 pub use self::primitives::{
-    contrasting_fg, framed_text_input_opts, pick_lang, render_gpu_fallback_hint, section_card,
-    section_card_with_footer, segmented_control, setting_toggle_row, setting_toggle_row_badged,
-    settings_button, settings_button_enabled, settings_choice_btn, with_slider_width, RADIUS_CTRL,
-    RADIUS_MICRO,
+    accent_ink, contrasting_fg, framed_text_input_opts, pick_lang, render_gpu_fallback_hint,
+    section_card, section_card_with_footer, segmented_control, semantic_error, semantic_green,
+    setting_toggle_row, setting_toggle_row_badged, settings_button, settings_button_enabled,
+    settings_choice_btn, with_slider_width, RADIUS_CTRL, RADIUS_MICRO,
 };
 
 use self::about::render_about_tab;
@@ -230,7 +230,7 @@ pub fn render_settings_view(ui: &mut Ui, mut props: SettingsViewProps<'_>) -> Se
                 nav_w,
                 pane_h,
                 s.settings_title,
-                s.signin_btn,
+                s.account_signin_tip,
                 props.user,
                 categories,
                 *props.active_tab,

@@ -17,7 +17,7 @@ use crate::ui::icons::{paint_lucide, LUCIDE_COPY};
 use crate::ui::theme::{
     active_theme, anim_bool, backdrop_effects_enabled, ease_out_cubic, glass, is_light_theme,
     lerp_color, regular, semibold, ui_text_muted, ui_text_primary, ui_text_secondary, with_alpha,
-    AMBER_PREVIEW, ERROR_RED,
+    AMBER_PREVIEW, ERROR_RED, GREEN_GO,
 };
 use crate::ui::widgets::toggle_switch;
 
@@ -131,7 +131,7 @@ pub fn choice_chip_colors(
             with_alpha(accent, if light { 0.14 } else { 0.22 }),
             with_alpha(accent, if light { 0.52 } else { 0.58 }),
             if light {
-                lerp_color(accent, Color32::BLACK, 0.28)
+                accent_ink(accent)
             } else {
                 ui_text_primary()
             },
@@ -162,6 +162,52 @@ pub fn contrasting_fg(bg: Color32) -> Color32 {
         Color32::from_rgb(16, 18, 24)
     } else {
         Color32::WHITE
+    }
+}
+
+fn accent_ink_for(accent: Color32, light: bool) -> Color32 {
+    if !light {
+        return accent;
+    }
+    let lum = 0.2126 * (accent.r() as f32 / 255.0)
+        + 0.7152 * (accent.g() as f32 / 255.0)
+        + 0.0722 * (accent.b() as f32 / 255.0);
+    if lum > 0.34 {
+        let darken = ((lum - 0.16) / lum).clamp(0.32, 0.76);
+        lerp_color(accent, Color32::from_rgb(16, 18, 24), darken)
+    } else {
+        accent
+    }
+}
+
+/// Returns a legible foreground accent for text/icons on card surfaces.
+/// Leaves dark themes unchanged and darkens bright/pastel accents on `ApplePearlLight`.
+pub fn accent_ink(accent: Color32) -> Color32 {
+    accent_ink_for(accent, is_light_theme())
+}
+
+/// Theme-adaptive WCAG AA semantic inks for Settings, Login, and Changelog card surfaces.
+pub fn semantic_green() -> Color32 {
+    if is_light_theme() {
+        Color32::from_rgb(16, 128, 84)
+    } else {
+        GREEN_GO
+    }
+}
+
+fn semantic_amber() -> Color32 {
+    if is_light_theme() {
+        Color32::from_rgb(166, 98, 0)
+    } else {
+        AMBER_PREVIEW
+    }
+}
+
+pub fn semantic_error() -> Color32 {
+    if is_light_theme() {
+        Color32::from_rgb(188, 36, 48)
+    } else {
+        ERROR_RED
     }
 }
 
@@ -259,7 +305,7 @@ pub fn render_gpu_fallback_hint(ui: &mut Ui, text: &str) {
             egui::Label::new(
                 egui::RichText::new(text)
                     .font(regular(11.5))
-                    .color(AMBER_PREVIEW),
+                    .color(semantic_amber()),
             )
             .wrap(),
         );
@@ -330,17 +376,22 @@ fn settings_button_colored(
     };
     let light = is_light_theme();
     let (bg, border, fg) = if primary {
+        let fg_c = contrasting_fg(accent);
         let base = if enabled {
-            lerp_color(accent, Color32::WHITE, 0.10 * h)
+            if fg_c == Color32::WHITE {
+                lerp_color(accent, Color32::WHITE, 0.10 * h)
+            } else {
+                lerp_color(accent, Color32::BLACK, 0.08 * h)
+            }
         } else {
             with_alpha(accent, 0.42)
         };
-        let fg_c = if enabled {
-            contrasting_fg(accent)
+        let fg_final = if enabled {
+            fg_c
         } else {
-            with_alpha(contrasting_fg(accent), 0.72)
+            with_alpha(fg_c, 0.72)
         };
-        (base, Color32::TRANSPARENT, fg_c)
+        (base, Color32::TRANSPARENT, fg_final)
     } else {
         let bg_c = if light {
             Color32::from_rgba_unmultiplied(18, 22, 34, (12.0 + 12.0 * h) as u8)
@@ -851,7 +902,10 @@ pub fn about_kv_row(ui: &mut Ui, label: &str, value: &str, copyable: bool) -> bo
 
 #[cfg(test)]
 mod tests {
-    use super::segmented_control_needs_wrap;
+    use super::{accent_ink_for, contrasting_fg, segmented_control_needs_wrap};
+    use crate::config::{AccentMode, ThemePreset};
+    use crate::ui::theme::resolve_accent_for;
+    use egui::Color32;
 
     #[test]
     fn segmented_control_wraps_asymmetric_localized_labels() {
@@ -863,5 +917,43 @@ mod tests {
         // Fits comfortably with >= 9px padding per side once avail >= (108 + 18) * 3 + 6 = 384px
         assert!(!segmented_control_needs_wrap(108.0, 3, 384.0));
         assert!(!segmented_control_needs_wrap(0.0, 0, 160.0));
+    }
+
+    #[test]
+    fn light_theme_monochrome_and_bright_accents_preserve_contrast() {
+        let mono_light = resolve_accent_for(
+            AccentMode::Monochrome,
+            None,
+            ThemePreset::ApplePearlLight,
+            true,
+        );
+        // Must resolve to dark charcoal on Pearl Light (never near-white #EEF0F6)
+        assert!(mono_light.r() < 80 && mono_light.g() < 80 && mono_light.b() < 80);
+        // Dark themes must keep original crisp off-white Monochrome
+        let mono_dark = resolve_accent_for(
+            AccentMode::Monochrome,
+            None,
+            ThemePreset::AppleMusicDark,
+            false,
+        );
+        assert_eq!(mono_dark, Color32::from_rgb(238, 240, 246));
+        assert_ne!(contrasting_fg(mono_dark), Color32::WHITE);
+        // Bright Gold/Cyan/Emerald inks must be darkened cleanly for light cards
+        for bright in [
+            Color32::from_rgb(245, 190, 56),
+            Color32::from_rgb(34, 211, 238),
+            Color32::from_rgb(52, 211, 153),
+        ] {
+            let ink = accent_ink_for(bright, true);
+            let lum = 0.2126 * (ink.r() as f32 / 255.0)
+                + 0.7152 * (ink.g() as f32 / 255.0)
+                + 0.0722 * (ink.b() as f32 / 255.0);
+            assert!(
+                lum < 0.30,
+                "expected darkened ink for {bright:?}, got {ink:?} (lum={lum})"
+            );
+            assert_eq!(accent_ink_for(bright, false), bright);
+            assert_ne!(contrasting_fg(bright), Color32::WHITE);
+        }
     }
 }

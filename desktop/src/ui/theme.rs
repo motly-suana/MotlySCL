@@ -178,10 +178,18 @@ pub fn with_alpha(c: Color32, alpha: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
 }
 
-pub fn resolve_accent(mode: AccentMode, extracted: Option<Color32>) -> Color32 {
+pub fn resolve_accent_for(
+    mode: AccentMode,
+    extracted: Option<Color32>,
+    theme: ThemePreset,
+    light: bool,
+) -> Color32 {
+    if mode == AccentMode::Monochrome && light {
+        return Color32::from_rgb(38, 42, 54);
+    }
     match mode.fixed_rgb() {
         Some([r, g, b]) => Color32::from_rgb(r, g, b),
-        None => extracted.unwrap_or_else(|| match active_theme() {
+        None => extracted.unwrap_or_else(|| match theme {
             ThemePreset::ApplePearlLight | ThemePreset::AppleMusicDark => {
                 Color32::from_rgb(250, 45, 72)
             }
@@ -189,6 +197,10 @@ pub fn resolve_accent(mode: AccentMode, extracted: Option<Color32>) -> Color32 {
             _ => ACCENT,
         }),
     }
+}
+
+pub fn resolve_accent(mode: AccentMode, extracted: Option<Color32>) -> Color32 {
+    resolve_accent_for(mode, extracted, active_theme(), is_light_theme())
 }
 
 /// Smoothly interpolates colors and guarantees exact convergence (prevents u8 fixed-point stalls).

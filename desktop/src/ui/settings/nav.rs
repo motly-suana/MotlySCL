@@ -14,10 +14,13 @@ use egui::{
 
 use crate::models::{SettingsTab, User};
 use crate::ui::icons::{paint_lucide, LUCIDE_USER};
-use crate::ui::settings::primitives::{paint_top_specular_hairline, settings_surface, RADIUS_CTRL};
+use crate::ui::settings::primitives::{
+    accent_ink, contrasting_fg, paint_top_specular_hairline, semantic_green, settings_surface,
+    RADIUS_CTRL,
+};
 use crate::ui::theme::{
     anim_bool, bold, ease_out_cubic, glass, is_light_theme, lerp_color, regular, semibold,
-    ui_text_muted, ui_text_primary, ui_text_secondary, with_alpha, GREEN_GO,
+    ui_text_muted, ui_text_primary, ui_text_secondary, with_alpha,
 };
 use crate::ui::widgets::{card_divider, text_elided};
 
@@ -256,7 +259,7 @@ fn settings_account_header_row(
             Align2::CENTER_CENTER,
             initial,
             bold(12.5),
-            Color32::WHITE,
+            contrasting_fg(accent),
         );
     } else {
         paint_lucide(
@@ -265,14 +268,18 @@ fn settings_account_header_row(
             LUCIDE_USER,
             av_c,
             14.0,
-            if active { accent } else { ui_text_secondary() },
+            if active {
+                accent_ink(accent)
+            } else {
+                ui_text_secondary()
+            },
         );
     }
 
     let tx = av_c.x + 21.0;
     let tw = (rect.right() - tx - 8.0).max(40.0);
     let (name, sub, sub_col) = match user {
-        Some(u) if u.is_go_plus => (u.username.as_str(), "SoundCloud Go+", GREEN_GO),
+        Some(u) if u.is_go_plus => (u.username.as_str(), "SoundCloud Go+", semantic_green()),
         Some(u) => (u.username.as_str(), "SoundCloud", ui_text_muted()),
         None => (signin_label, "SoundCloud", ui_text_muted()),
     };
@@ -325,11 +332,7 @@ fn settings_sidebar_row(
     // Monochrome Lucide glyph (accent only on active row — clean macOS Sequoia / Linear craft)
     let icon_c = pos2(rect.left() + 17.0, rect.center().y);
     let icon_col = if active {
-        if light {
-            lerp_color(accent, Color32::BLACK, 0.18)
-        } else {
-            accent
-        }
+        accent_ink(accent)
     } else {
         lerp_color(ui_text_muted(), ui_text_primary(), h)
     };
@@ -385,11 +388,7 @@ fn settings_compact_tab(
         .rect_filled(rect, CornerRadius::same(RADIUS_CTRL), bg);
 
     let icon_col = if active {
-        if light {
-            lerp_color(accent, Color32::BLACK, 0.18)
-        } else {
-            accent
-        }
+        accent_ink(accent)
     } else {
         ui_text_muted()
     };
