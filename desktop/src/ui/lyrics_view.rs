@@ -39,8 +39,8 @@ use crate::ui::lyrics_stage::{
     is_line_active_at, is_line_past_at, karaoke_unsung_ratio, natural_line_duration_secs,
     next_lead_time_after, next_lyric_wake_secs, resolve_focal_index, resolve_row_align,
     resolve_row_spacing, resolve_row_wrap_width, row_text_origin_and_pivot, smoothstep,
-    vertical_edge_dissolve, DepthFocusStyle, LyricAlign, BASE_FONT_SIZE, BG_FONT_SIZE,
-    BG_WORD_FLOAT_PX, FOCAL_ANCHOR_RATIO, LEAD_WORD_FLOAT_PX, MAX_DEPTH_SCALE,
+    snap_to_pixel, vertical_edge_dissolve, DepthFocusStyle, LyricAlign, BASE_FONT_SIZE,
+    BG_FONT_SIZE, BG_WORD_FLOAT_PX, FOCAL_ANCHOR_RATIO, LEAD_WORD_FLOAT_PX, MAX_DEPTH_SCALE,
     MAX_OVERLAP_LOOKBACK, ROW_PAD_X,
 };
 use crate::ui::theme::{
@@ -241,9 +241,19 @@ pub fn clear_lyrics_layout_cache(ctx: &egui::Context) {
     });
 }
 
-/// Drops cached lyric layout jobs, scroll metadata, and smooth clock state (called when
-/// hiding to Tray or closing Lyrics so zero lyric memory lingers while inactive).
+/// Drops cached lyric layout jobs, scroll metadata, smooth clock state, and resets
+/// slot-indexed row activation animations so returning from Cover -> Lyrics never replays
+/// stale fade-out/fade-in motion from previously visited slots.
 pub fn clear_lyrics_cache(ctx: &egui::Context) {
+    let prev_lines = ctx.data(|d| {
+        d.get_temp::<Arc<LyricsLayoutCache>>(Id::new(LAYOUT_CACHE_ID))
+            .map_or(0, |c| c.line_count)
+    });
+    for i in 0..prev_lines {
+        let row_id = Id::new(("motly_lyr_row_slot", i));
+        ctx.animate_bool_with_time(row_id.with("act"), false, 0.0);
+        ctx.animate_bool_with_time(row_id.with("hov"), false, 0.0);
+    }
     clear_lyrics_layout_cache(ctx);
     ctx.data_mut(|d| {
         d.remove_temp::<SmoothLyricsClock>(Id::new(PLL_CLOCK_ID));
@@ -888,16 +898,31 @@ fn build_scaled_karaoke_row_mesh(
         return;
     }
 
-    // Fallback for any unexpected non-quad layout geometry: direct per-vertex color sweep.
+    // Fallback for any unexpected non-quad layout geometry: evaluate vertical lift at the
+    // row's horizontal midpoint so vertices lift uniformly without shearing.
     let idx_offset = out.vertices.len() as u32;
     out.indices
         .extend(src_mesh.indices.iter().map(|&idx| idx + idx_offset));
     out.vertices.reserve(src_mesh.vertices.len());
+    let row_lift = if float_lift_px > 0.0 {
+        let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
+        for v in &src_mesh.vertices {
+            let sx = pivot.x + (raw_row_origin.x + v.pos.x - pivot.x) * scale;
+            min_x = min_x.min(sx);
+            max_x = max_x.max(sx);
+        }
+        let cx = if min_x.is_finite() && max_x.is_finite() {
+            0.5 * (min_x + max_x)
+        } else {
+            pivot.x
+        };
+        karaoke_glow_t(cx, sweep_x, feather_px) * float_lift_px
+    } else {
+        0.0
+    };
     for v in &src_mesh.vertices {
         let mut scaled_pos = pivot + (raw_row_origin + v.pos.to_vec2() - pivot) * scale;
-        if float_lift_px > 0.0 {
-            scaled_pos.y -= karaoke_glow_t(scaled_pos.x, sweep_x, feather_px) * float_lift_px;
-        }
+        scaled_pos.y -= row_lift;
         out.vertices.push(Vertex {
             pos: scaled_pos,
             uv: pos2(v.uv.x * uv_norm.x, v.uv.y * uv_norm.y),
@@ -1163,11 +1188,13 @@ fn render_synced_depth_lyrics(
     // During a song's intro (`focal_idx == None`), pre-center on line 0 (top of track)
     // so switching to a new track ALWAYS snaps cleanly to the start instead of carrying
     // over the previous track's mid-song ScrollArea offset.
+    let ppp = lyr_ui.ctx().pixels_per_point().max(1.0);
     let target_idx = focal_idx.unwrap_or(0);
     let desired_tgt = cache.row_tops.get(target_idx).and_then(|&top| {
         let slot_h = cache.rows.get(target_idx)?.slot_height;
         let center_rel = top_pad + top + slot_h * 0.5;
-        Some((center_rel - viewport_h * FOCAL_ANCHOR_RATIO).clamp(0.0, max_off))
+        let raw = (center_rel - viewport_h * FOCAL_ANCHOR_RATIO).clamp(0.0, max_off);
+        Some(snap_to_pixel(raw, ppp))
     });
     let initial_target = desired_tgt.unwrap_or(0.0);
 
@@ -1290,11 +1317,18 @@ fn render_synced_depth_lyrics(
                 .on_hover_cursor(CursorIcon::PointingHand);
             let hovered = row_resp.hovered();
 
-            // Crisp, decisive C1-continuous activation (200ms in / 260ms out) — no sluggish tail
-            // or abrupt end-of-curve drop when transitioning between alternating duet lines.
-            let act_dur = if is_active { 0.20 } else { 0.26 };
+            // Snap row animations immediately on the first frame after opening Lyrics or
+            // switching tracks so Cover -> Lyrics never fights stale slot fade transitions.
+            let act_dur = if meta.needs_reset {
+                0.0
+            } else if is_active {
+                0.20
+            } else {
+                0.26
+            };
+            let hov_dur = if meta.needs_reset { 0.0 } else { 0.14 };
             let act_raw = anim_bool(ui.ctx(), row_id.with("act"), is_active, act_dur);
-            let hover_raw = anim_bool(ui.ctx(), row_id.with("hov"), hovered, 0.14);
+            let hover_raw = anim_bool(ui.ctx(), row_id.with("hov"), hovered, hov_dur);
             if (act_raw > 0.005 && act_raw < 0.995) || (hover_raw > 0.005 && hover_raw < 0.995) {
                 row_animating = true;
             }
@@ -1343,7 +1377,7 @@ fn render_synced_depth_lyrics(
                 }
             });
 
-            let (text_origin, pivot) = row_text_origin_and_pivot(
+            let (mut text_origin, pivot) = row_text_origin_and_pivot(
                 row_rect,
                 cached_row.pad_top,
                 cached_row.text_height,
@@ -1357,6 +1391,12 @@ fn render_synced_depth_lyrics(
                 cached_row.is_background,
                 is_past,
             );
+            // Snap resting 1:1 lines onto exact physical pixel boundaries so glyphs stay razor-sharp
+            // on 100% / 125% Windows displays without fractional Y shimmer.
+            if (style.scale - 1.0).abs() < 1e-4 {
+                text_origin.x = snap_to_pixel(text_origin.x, ppp);
+                text_origin.y = snap_to_pixel(text_origin.y, ppp);
+            }
             let galley = Arc::clone(&cached_row.galley);
 
             visible_draws.push(VisibleDraw {
@@ -1376,7 +1416,27 @@ fn render_synced_depth_lyrics(
             });
         }
 
-        // Step B: read authoritative font atlas size AFTER all layout_job calls
+        // Pre-layout the optional source footer BEFORE reading `font_image_size()` so a freshly
+        // reclaimed font atlas (after leaving Lyrics -> Cover) cannot grow mid-frame AFTER
+        // `uv_norm` has already been baked into our lyric `Shape::mesh` vertices.
+        let source_galley = lyr.source.as_ref().map(|src| {
+            let mode_tag = if !karaoke_on {
+                "Synced"
+            } else {
+                match lyr.precision {
+                    SyncPrecision::Syllable => "Syllable Karaoke",
+                    SyncPrecision::Word => "Word Karaoke",
+                    SyncPrecision::Line | SyncPrecision::Plain => "Karaoke",
+                }
+            };
+            ui.painter().layout_no_wrap(
+                format!("{mode_tag} · {src}"),
+                regular(11.5),
+                with_alpha(Color32::WHITE, 0.55),
+            )
+        });
+
+        // Step B: read authoritative font atlas size AFTER all layout calls in this panel
         let font_tex_size = ui.ctx().fonts(|f| f.font_image_size());
         let uv_norm = vec2(
             1.0 / font_tex_size[0].max(1) as f32,
@@ -1433,12 +1493,15 @@ fn render_synced_depth_lyrics(
                 }
             }
 
+            // Quantize peak Word Float amplitude to an exact integer physical-pixel multiple
+            // (`snap_to_pixel`) so glyphs start pixel-aligned at 0 px AND land pixel-aligned at
+            // full lift on Windows 100%/125%/150%/200% displays (zero resting half-pixel blur).
             let float_amp = if !word_float_enabled || !karaoke_on || item.is_rtl {
                 0.0
             } else if item.cached_row.is_background {
-                BG_WORD_FLOAT_PX
+                snap_to_pixel(BG_WORD_FLOAT_PX, ppp)
             } else {
-                LEAD_WORD_FLOAT_PX
+                snap_to_pixel(LEAD_WORD_FLOAT_PX, ppp)
             };
 
             let render_karaoke_pass = karaoke_on
@@ -1489,24 +1552,11 @@ fn render_synced_depth_lyrics(
             }
         }
 
-        if let Some(ref src) = lyr.source {
+        if let Some(galley) = source_galley {
             ui.add_space(18.0);
             ui.horizontal(|ui| {
                 ui.add_space(ROW_PAD_X);
-                let mode_tag = if !karaoke_on {
-                    "Synced"
-                } else {
-                    match lyr.precision {
-                        SyncPrecision::Syllable => "Syllable Karaoke",
-                        SyncPrecision::Word => "Word Karaoke",
-                        SyncPrecision::Line | SyncPrecision::Plain => "Karaoke",
-                    }
-                };
-                ui.label(
-                    egui::RichText::new(format!("{mode_tag} · {src}"))
-                        .font(regular(11.5))
-                        .color(with_alpha(Color32::WHITE, 0.55)),
-                );
+                ui.label(galley);
             });
         }
 
@@ -2054,8 +2104,30 @@ mod tests {
             );
         });
 
-        // Full `clear_lyrics_cache` (on Tray hide / close) still clears everything.
+        // Full `clear_lyrics_cache` (on Tray hide / Cover switch) clears state AND resets
+        // slot-indexed row animations so returning to Lyrics never replays stale slot fades.
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                Id::new(LAYOUT_CACHE_ID),
+                Arc::new(LyricsLayoutCache {
+                    track_id: 42,
+                    line_count: 3,
+                    ..Default::default()
+                }),
+            );
+        });
+        let slot1 = Id::new(("motly_lyr_row_slot", 1usize));
+        assert!(
+            (ctx.animate_bool_with_time(slot1.with("act"), true, 0.0) - 1.0).abs() < 1e-4,
+            "seed slot 1 active before leaving Lyrics"
+        );
         clear_lyrics_cache(&ctx);
+        assert!(
+            ctx.animate_bool_with_time(slot1.with("act"), false, 0.26)
+                .abs()
+                < 1e-4,
+            "clear_lyrics_cache must reset stale row animation slots to 0.0 immediately"
+        );
         ctx.data(|d| {
             assert!(d
                 .get_temp::<LyricsScrollMeta>(Id::new(SCROLL_META_ID))
@@ -2065,6 +2137,15 @@ mod tests {
                 .get_temp::<SmoothLyricsClock>(Id::new(PLL_CLOCK_ID))
                 .is_none());
         });
+
+        // Pixel-aligned peak float amplitude is always an integer physical-pixel multiple.
+        for ppp in [1.0_f32, 1.25, 1.5, 2.0] {
+            let snapped = snap_to_pixel(LEAD_WORD_FLOAT_PX, ppp);
+            assert!(
+                ((snapped * ppp) - (snapped * ppp).round()).abs() < 1e-5,
+                "snapped float amplitude must land on exact physical pixel boundary at ppp={ppp}"
+            );
+        }
     }
 
     #[test]

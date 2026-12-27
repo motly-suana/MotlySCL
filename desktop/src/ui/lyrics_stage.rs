@@ -24,6 +24,7 @@ pub(crate) const DUET_WRAP_RATIO: f32 = 0.80;
 pub(crate) const ROW_PAD_X: f32 = 12.0;
 pub(crate) const FOCAL_ANCHOR_RATIO: f32 = 0.36;
 pub(crate) const LEAD_IN_SECS: f64 = 0.14;
+pub(crate) const LEAD_LINGER_SECS: f64 = 0.35;
 pub(crate) const OVERLAP_LINGER_SECS: f64 = 0.16;
 pub(crate) const BG_LINGER_SECS: f64 = 0.18;
 pub(crate) const INTERLUDE_MIN_GAP_SECS: f64 = 5.0;
@@ -184,6 +185,37 @@ pub(crate) fn finite_line_end_secs(line: &LyricLine) -> f64 {
     line.time_secs + natural_line_duration_secs(line)
 }
 
+/// Returns the authoritative end timestamp for a lead vocal row:
+/// - Explicit word/line end timestamp when provided (`LyricsPlus` / `YRC` / `lyricsfile` / Enhanced LRC).
+/// - For plain line-timed LRC without explicit ends: stays seamlessly active up to the next
+///   lead's lead-in during consecutive singing, and falls back to `natural_line_duration_secs`
+///   before long instrumental interludes or on the final outro line so finished lines never
+///   remain stuck bright indefinitely.
+pub(crate) fn lead_line_end_secs(lines: &[LyricLine], idx: usize) -> f64 {
+    let Some(line) = lines.get(idx) else {
+        return 0.0;
+    };
+    if let Some(end) = explicit_line_end_secs(line) {
+        return end;
+    }
+    let natural_dur = natural_line_duration_secs(line);
+    let natural_end = line.time_secs + natural_dur;
+    if let Some(next_t) = next_lead_time_after(lines, idx) {
+        if next_t - line.time_secs < natural_dur + 2.5 {
+            return (next_t - LEAD_IN_SECS).max(line.time_secs + 0.1);
+        }
+    }
+    natural_end
+}
+
+/// Snaps a logical coordinate or amplitude to the nearest exact physical pixel boundary,
+/// keeping 1:1 glyphs crisp on 100%, 125%, 150%, and 200% Windows/Linux/macOS displays.
+#[inline]
+pub(crate) fn snap_to_pixel(val: f32, pixels_per_point: f32) -> f32 {
+    let ppp = pixels_per_point.max(1.0);
+    (val * ppp).round() / ppp
+}
+
 /// Resolves the primary focal line index for auto-scroll targeting (prefers lead vocals,
 /// falling back to the eligible background line with the greatest timestamp if only
 /// background vocals have begun).
@@ -225,7 +257,8 @@ pub(crate) fn is_line_active_at(
         effective_pos + LEAD_IN_SECS >= line.time_secs
             && effective_pos <= finite_line_end_secs(line) + BG_LINGER_SECS
     } else if focal_idx == Some(idx) {
-        true
+        effective_pos + LEAD_IN_SECS >= line.time_secs
+            && effective_pos <= lead_line_end_secs(lines, idx) + LEAD_LINGER_SECS
     } else if focal_idx.is_some_and(|f| idx < f && f - idx <= MAX_OVERLAP_LOOKBACK) {
         explicit_line_end_secs(line).is_some_and(|end| {
             effective_pos + LEAD_IN_SECS >= line.time_secs
@@ -257,7 +290,7 @@ pub(crate) fn is_line_past_at(
     if line.is_background {
         effective_pos > finite_line_end_secs(line)
     } else {
-        focal_idx.is_some_and(|f| idx < f) && line.time_secs <= effective_pos + LEAD_IN_SECS
+        focal_idx.is_some_and(|f| idx <= f) && line.time_secs <= effective_pos + LEAD_IN_SECS
     }
 }
 
@@ -370,6 +403,11 @@ pub(crate) fn next_lyric_wake_secs(
         }
         if line.is_background {
             let exit_at = finite_line_end_secs(line) + BG_LINGER_SECS;
+            if effective_pos + LEAD_IN_SECS >= line.time_secs && effective_pos <= exit_at {
+                soonest = soonest.min((exit_at - effective_pos) + WAKE_PAST_EPS);
+            }
+        } else if focal_idx == Some(idx) {
+            let exit_at = lead_line_end_secs(lines, idx) + LEAD_LINGER_SECS;
             if effective_pos + LEAD_IN_SECS >= line.time_secs && effective_pos <= exit_at {
                 soonest = soonest.min((exit_at - effective_pos) + WAKE_PAST_EPS);
             }
@@ -735,6 +773,65 @@ mod tests {
         // Once past Lead 1 (focal moves to Lead 2 at 12.0s), Lead 1 IS past while Lead 2 is active
         assert!(is_line_past_at(&non_mono_intro[0], 0, Some(2), 12.5, false));
         assert!(is_line_past_at(&non_mono_intro[1], 1, Some(2), 12.5, false));
+    }
+
+    #[test]
+    fn focal_lead_deactivates_during_interlude_and_outro_and_marks_past_while_lrc_stays_seamless() {
+        // 1. Word-timed track with interlude gap (10..12s, then next lead at 22s) and final outro line (22..25s)
+        let timed = vec![
+            make_line(10.0, Some(12.0), "Before interlude", false, Some(1)),
+            make_line(22.0, Some(25.0), "Final outro line", false, Some(1)),
+        ];
+        // Still singing at 11.8s -> active
+        assert!(is_line_active_at(&timed, 0, Some(0), 11.8));
+        // Inside interlude at 15.0s (well past 12.0 + linger) -> must deactivate and become past!
+        let active_mid_interlude = is_line_active_at(&timed, 0, Some(0), 15.0);
+        assert!(
+            !active_mid_interlude,
+            "focal lead must turn off once its explicit end passes into an interlude"
+        );
+        assert!(
+            is_line_past_at(&timed[0], 0, Some(0), 15.0, active_mid_interlude),
+            "deactivated focal lead must transition to past opacity, not upcoming"
+        );
+        // Unfocused wake scheduler must wake right at the focal line's deactivation boundary
+        let wake = next_lyric_wake_secs(&timed, Some(0), 11.5, 1.0, false)
+            .expect("must schedule wake for focal line exit");
+        assert!(
+            wake < 1.2,
+            "expected wake near focal lead exit (~0.85s), got {wake}s"
+        );
+
+        // Final outro line at 35.0s (10s past 25.0s end) -> must be off & past
+        let active_outro = is_line_active_at(&timed, 1, Some(1), 35.0);
+        assert!(
+            !active_outro,
+            "final lyric line must not stay lit through outro"
+        );
+        assert!(is_line_past_at(&timed[1], 1, Some(1), 35.0, active_outro));
+
+        // 2. Plain line-timed LRC (end_secs = None): consecutive lines stay seamlessly lit (no blink),
+        //    while long interlude gap and final outro line still deactivate cleanly.
+        let plain_lrc = vec![
+            make_line(10.0, None, "First short line", false, None),
+            make_line(14.0, None, "Second line right after", false, None),
+            make_line(28.0, None, "Last plain line", false, None),
+        ];
+        // Between consecutive LRC lines (10.0s -> 14.0s): stays lit right up to 13.8s (no dark blink)
+        assert!(
+            is_line_active_at(&plain_lrc, 0, Some(0), 13.8),
+            "consecutive plain LRC lines must stay seamlessly lit until next line enters"
+        );
+        // Long interlude after line 1 (14.0s -> 28.0s): dims cleanly by 22.5s
+        assert!(
+            !is_line_active_at(&plain_lrc, 1, Some(1), 22.5),
+            "plain LRC line before a long interlude must dim after natural vocal duration"
+        );
+        // Final plain LRC line (28.0s, no next line): dims cleanly during outro at 38.0s
+        assert!(
+            !is_line_active_at(&plain_lrc, 2, Some(2), 38.0),
+            "final plain LRC line must dim during instrumental outro"
+        );
     }
 
     #[test]

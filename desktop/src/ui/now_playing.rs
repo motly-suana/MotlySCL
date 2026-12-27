@@ -297,9 +297,16 @@ fn render_now_playing_inner(ui: &mut Ui, mut props: NowPlayingProps<'_>) -> NowP
         return action;
     };
 
-    let pad_x = if resting_area.width() < 700.0 { 16.0 } else { 40.0 };
+    let pad_x = if resting_area.width() < 700.0 {
+        16.0
+    } else {
+        40.0
+    };
     let content = Rect::from_min_max(
-        pos2(resting_area.left() + pad_x, resting_area.top() + top_pad + 42.0),
+        pos2(
+            resting_area.left() + pad_x,
+            resting_area.top() + top_pad + 42.0,
+        ),
         pos2(resting_area.right() - pad_x, resting_area.bottom() - 18.0),
     );
 
@@ -382,9 +389,8 @@ fn render_unified_wide_stage(
         .min(center_col_w - 24.0)
         .clamp(124.0, 344.0)
         * breathe;
-    let center_top =
-        (content.top() + ((content.height() - (center_art + 225.0)) * 0.44).max(4.0))
-            .max(content.top());
+    let center_top = (content.top() + ((content.height() - (center_art + 225.0)) * 0.44).max(4.0))
+        .max(content.top());
     let center_cx = content.center().x;
     let center_cy = center_top + center_art * 0.5;
 
@@ -403,7 +409,10 @@ fn render_unified_wide_stage(
     let stage_cx = egui::lerp(center_cx..=left_cx, split_t);
     let stage_cy = egui::lerp(center_cy..=left_cy, split_t);
     let stage_side = egui::lerp(center_art..=left_art, split_t);
-    let stage_col_w = egui::lerp(center_col_w..=left_art.max(240.0).min(left_w - 16.0), split_t);
+    let stage_col_w = egui::lerp(
+        center_col_w..=left_art.max(240.0).min(left_w - 16.0),
+        split_t,
+    );
 
     // Shared-element zoom directly between the exact 44×44 Player Bar avatar and Now Playing hero
     let origin_c = props.dock_art_rect.center();
@@ -433,7 +442,16 @@ fn render_unified_wide_stage(
         art_resp.is_pointer_button_down_on(),
     );
     let art_rect = Rect::from_center_size(art_c, Vec2::splat(art_side * press_sc));
-    paint_np_hero_cover(ui, props.artwork, track, art_rect, art_radius, open_t, 36.0, 0.60);
+    paint_np_hero_cover(
+        ui,
+        props.artwork,
+        track,
+        art_rect,
+        art_radius,
+        open_t,
+        36.0,
+        0.60,
+    );
 
     // Clicking the hero album cover smoothly toggles Cover Focus <-> Lyrics (Apple Music gesture)
     if art_resp.clicked() && open_t > 0.85 && props.enable_lyrics {
@@ -462,7 +480,10 @@ fn render_unified_wide_stage(
         let ui = &mut ctrl_ui;
         let mut y = stage_cy + stage_side * 0.5 + (20.0 - 4.0 * split_t) + (1.0 - open_t) * 20.0;
         let title_sz = 19.0 - 1.5 * split_t;
-        let meta_rect = Rect::from_min_size(pos2(stage_cx - stage_col_w * 0.5, y), vec2(stage_col_w, 52.0));
+        let meta_rect = Rect::from_min_size(
+            pos2(stage_cx - stage_col_w * 0.5, y),
+            vec2(stage_col_w, 52.0),
+        );
         let mut meta_ui = ui.new_child(egui::UiBuilder::new().max_rect(meta_rect));
         meta_ui.vertical_centered(|ui| {
             ui.add(
@@ -479,19 +500,25 @@ fn render_unified_wide_stage(
         });
         y += 54.0;
 
-        let scrub_rect =
-            Rect::from_min_size(pos2(stage_cx - stage_col_w * 0.5, y), vec2(stage_col_w, 34.0));
+        let scrub_rect = Rect::from_min_size(
+            pos2(stage_cx - stage_col_w * 0.5, y),
+            vec2(stage_col_w, 34.0),
+        );
         paint_np_scrubber(ui, scrub_rect, track, props, action, split_t < 0.5);
         y += 44.0 - 4.0 * split_t;
 
-        let trans_rect =
-            Rect::from_min_size(pos2(stage_cx - stage_col_w * 0.5, y), vec2(stage_col_w, 44.0));
+        let trans_rect = Rect::from_min_size(
+            pos2(stage_cx - stage_col_w * 0.5, y),
+            vec2(stage_col_w, 44.0),
+        );
         paint_np_transport(ui, trans_rect, track, props, action, split_t >= 0.5);
         y += 50.0;
 
         if split_t < 0.35 && y + 26.0 <= content.bottom() {
-            let vol_rect =
-                Rect::from_min_size(pos2(stage_cx - stage_col_w * 0.5, y), vec2(stage_col_w, 26.0));
+            let vol_rect = Rect::from_min_size(
+                pos2(stage_cx - stage_col_w * 0.5, y),
+                vec2(stage_col_w, 26.0),
+            );
             paint_np_volume(ui, vol_rect, props, action);
             y += 30.0;
         }
@@ -511,9 +538,11 @@ fn render_unified_wide_stage(
     }
 
     // Right column (Lyrics or Queue) glides smoothly in from the right as `split_t` -> 1.0
+    // (pixel-snapped on X so bitmap glyphs never shimmer horizontally on 100%/125% displays).
     let right_alpha = (split_t * chrome_alpha).clamp(0.0, 1.0);
     if right_alpha > 0.02 {
-        let slide_in_x = (1.0 - split_t) * 28.0;
+        let ppp = ui.ctx().pixels_per_point().max(1.0);
+        let slide_in_x = (((1.0 - split_t) * 28.0) * ppp).round() / ppp;
         let right_rect = Rect::from_min_max(
             pos2(left_rect.right() + 32.0 + slide_in_x, content.top()),
             pos2(content.right() + slide_in_x, content.bottom()),
@@ -523,7 +552,9 @@ fn render_unified_wide_stage(
             right_ui.multiply_opacity(right_alpha);
         }
         match mode {
-            StageMode::Lyrics => render_giant_lyrics_column(&mut right_ui, right_rect, props, action),
+            StageMode::Lyrics => {
+                render_giant_lyrics_column(&mut right_ui, right_rect, props, action)
+            }
             StageMode::Queue => render_queue_right_panel(&mut right_ui, right_rect, props, action),
             StageMode::Cover => {}
         }
@@ -550,7 +581,11 @@ fn np_sync_stepper_pill(
     let val_g = ui.painter().layout_no_wrap(
         val_lbl,
         semibold(11.5),
-        if active { Color32::WHITE } else { NP_TEXT_SECONDARY },
+        if active {
+            Color32::WHITE
+        } else {
+            NP_TEXT_SECONDARY
+        },
     );
     let btn_w = 22.0_f32;
     let mid_w = (val_g.size().x + 10.0).max(40.0);
@@ -577,11 +612,16 @@ fn np_sync_stepper_pill(
     );
 
     let minus_rect = Rect::from_min_size(pill_rect.min, vec2(btn_w, 28.0));
-    let mid_rect = Rect::from_min_size(pos2(minus_rect.right(), pill_rect.top()), vec2(mid_w, 28.0));
+    let mid_rect =
+        Rect::from_min_size(pos2(minus_rect.right(), pill_rect.top()), vec2(mid_w, 28.0));
     let plus_rect = Rect::from_min_size(pos2(mid_rect.right(), pill_rect.top()), vec2(btn_w, 28.0));
 
     let minus_resp = ui
-        .interact(minus_rect, Id::new("motly_np_lyr_off_minus"), Sense::click())
+        .interact(
+            minus_rect,
+            Id::new("motly_np_lyr_off_minus"),
+            Sense::click(),
+        )
         .on_hover_cursor(CursorIcon::PointingHand)
         .on_hover_text(tooltip);
     let mid_resp = ui
@@ -707,7 +747,10 @@ fn np_segmented_mode_capsule(
         let stretch = (pill_vel.abs() * 0.004).min(5.0);
         let inner_bounds = capsule_rect.shrink(pad);
         let active_pill = Rect::from_min_size(
-            pos2(capsule_rect.left() + pill_x - stretch * 0.5, capsule_rect.top() + pad),
+            pos2(
+                capsule_rect.left() + pill_x - stretch * 0.5,
+                capsule_rect.top() + pad,
+            ),
             vec2((pill_w + stretch).max(20.0), pill_h),
         )
         .intersect(inner_bounds);
@@ -770,7 +813,9 @@ fn np_mode_pill(
     } else {
         NP_TEXT_SECONDARY
     };
-    let g = ui.painter().layout_no_wrap(label.to_string(), semibold(11.5), fg);
+    let g = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), semibold(11.5), fg);
     let size = vec2(g.size().x + 20.0, 28.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let mut resp = resp.on_hover_cursor(CursorIcon::PointingHand);
@@ -869,8 +914,8 @@ fn render_cover_focus_stage(
     let play_scale_t = play_scale_raw.clamp(0.0, 1.0);
     let art_side = base_art * (0.955 + 0.045 * play_scale_t);
     let total_block_h = art_side + 225.0;
-    let top_y = (content.top() + ((content.height() - total_block_h) * 0.44).max(4.0))
-        .max(content.top());
+    let top_y =
+        (content.top() + ((content.height() - total_block_h) * 0.44).max(4.0)).max(content.top());
     let cx = content.center().x;
 
     // 1. Centered Giant Rounded Square Album Cover zooming to/from exact Player Bar avatar
@@ -888,7 +933,16 @@ fn render_cover_focus_stage(
     let draw_side = egui::lerp(origin_side..=art_side, open_t);
     let draw_r = egui::lerp(crate::ui::player_bar::CAPSULE_ART_RADIUS..=18.0_f32, open_t);
     let art_rect = Rect::from_center_size(draw_c, Vec2::splat(draw_side));
-    paint_np_hero_cover(ui, props.artwork, track, art_rect, draw_r, open_t, 38.0, 0.62);
+    paint_np_hero_cover(
+        ui,
+        props.artwork,
+        track,
+        art_rect,
+        draw_r,
+        open_t,
+        38.0,
+        0.62,
+    );
 
     let chrome_alpha = ((open_t - 0.18) / 0.54).clamp(0.0, 1.0);
     if chrome_alpha <= 0.01 {
@@ -906,8 +960,13 @@ fn render_cover_focus_stage(
     let mut meta_ui = ui.new_child(egui::UiBuilder::new().max_rect(meta_rect));
     meta_ui.vertical_centered(|ui| {
         ui.add(
-            egui::Label::new(display_rich_text(ui, &track.title, bold(19.0), TEXT_PRIMARY))
-                .truncate(),
+            egui::Label::new(display_rich_text(
+                ui,
+                &track.title,
+                bold(19.0),
+                TEXT_PRIMARY,
+            ))
+            .truncate(),
         );
         ui.add_space(3.0);
         paint_clickable_artist(ui, track, 13.5, props.accent, props.lang, action);
@@ -959,7 +1018,10 @@ fn render_split_lyrics_stage(
             (content.bottom() - ctrl_h).max(content.top() + 80.0),
         ),
     );
-    let ctrl_r = Rect::from_min_max(pos2(content.left(), lyrics_rect.bottom() + 6.0), content.max);
+    let ctrl_r = Rect::from_min_max(
+        pos2(content.left(), lyrics_rect.bottom() + 6.0),
+        content.max,
+    );
     let sc_r = Rect::from_min_size(ctrl_r.min, vec2(ctrl_r.width(), 32.0));
     paint_np_scrubber(ui, sc_r, track, props, action, false);
     let tr_r = Rect::from_min_size(
@@ -1217,8 +1279,11 @@ fn paint_np_scrubber(
     let bar_r = Rect::from_center_size(pos2(rect.center().x, bar_y), vec2(rect.width(), bar_h));
     let cr = CornerRadius::same(3);
 
-    ui.painter()
-        .rect_filled(bar_r, cr, Color32::from_rgba_unmultiplied(255, 255, 255, 42));
+    ui.painter().rect_filled(
+        bar_r,
+        cr,
+        Color32::from_rgba_unmultiplied(255, 255, 255, 42),
+    );
     let fill_w = rect.width() * frac;
     if fill_w > 1.0 {
         ui.painter().rect_filled(
@@ -1324,7 +1389,10 @@ fn paint_np_scrubber(
 
     let right_str = if duration > 0.0 {
         if *props.show_remaining_time {
-            format!("-{}", format_duration_secs((duration - display_pos).max(0.0)))
+            format!(
+                "-{}",
+                format_duration_secs((duration - display_pos).max(0.0))
+            )
         } else {
             format_duration_secs(duration)
         }
@@ -1490,7 +1558,12 @@ fn paint_np_transport(
             s.like_track_tip
         },
     );
-    let hh = ease_out_cubic(anim_bool(ui.ctx(), hresp.id.with("h"), hresp.hovered(), 0.14));
+    let hh = ease_out_cubic(anim_bool(
+        ui.ctx(),
+        hresp.id.with("h"),
+        hresp.hovered(),
+        0.14,
+    ));
     let pop = spring_scale(
         ui.ctx(),
         hresp.id.with("sp"),
@@ -1498,8 +1571,7 @@ fn paint_np_transport(
         hresp.is_pointer_button_down_on(),
     );
     if hh > 0.01 {
-        ui.painter()
-            .circle_filled(heart_c, 15.0, glass(0.12 * hh));
+        ui.painter().circle_filled(heart_c, 15.0, glass(0.12 * hh));
     }
     let hcol = if liked {
         props.accent
@@ -1599,8 +1671,11 @@ fn paint_np_volume(
         );
     }
     if vh > 0.02 {
-        ui.painter()
-            .circle_filled(pos2(bar_r.left() + bar_w * frac, cy), 5.0 * vh, Color32::WHITE);
+        ui.painter().circle_filled(
+            pos2(bar_r.left() + bar_w * frac, cy),
+            5.0 * vh,
+            Color32::WHITE,
+        );
     }
     if let Some(p) = resp.interact_pointer_pos() {
         if resp.dragged() || resp.clicked() {
