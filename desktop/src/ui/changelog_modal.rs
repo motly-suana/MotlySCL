@@ -699,18 +699,48 @@ fn render_editorial_release(
             }
             ui.horizontal_top(|ui| {
                 ui.add_space(14.0);
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(item.text(lang))
-                            .font(regular(12.0))
-                            .color(ui_text_primary()),
-                    )
-                    .wrap(),
-                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(item.text(lang))
+                                .font(regular(12.0))
+                                .color(ui_text_primary()),
+                        )
+                        .wrap(),
+                    );
+                    for pr in item.prs {
+                        pr_link(ui, *pr);
+                    }
+                });
             });
             ui.add_space(4.0);
         }
         ui.add_space(4.0);
+    }
+}
+
+/// GitHub-style blue `#123` pull request link (opens the PR in the default browser).
+fn pr_link(ui: &mut Ui, pr: u16) {
+    let col = if is_light_theme() {
+        Color32::from_rgb(9, 105, 218)
+    } else {
+        Color32::from_rgb(88, 166, 255)
+    };
+    let resp = ui
+        .add(
+            egui::Label::new(
+                egui::RichText::new(format!("#{pr}"))
+                    .font(regular(12.0))
+                    .color(col),
+            )
+            .sense(Sense::click()),
+        )
+        .on_hover_cursor(CursorIcon::PointingHand);
+    if resp.clicked() {
+        let _ = crate::api::open_safe_https_url(&format!(
+            "https://github.com/motly-suana/MotlySCL/pull/{pr}"
+        ));
     }
 }
 

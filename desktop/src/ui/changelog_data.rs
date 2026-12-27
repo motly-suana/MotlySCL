@@ -13,7 +13,7 @@ use crate::i18n::Language;
 use crate::ui::theme::GREEN_GO;
 
 /// Release identifier paired with `CARGO_PKG_VERSION` for the top changelog entry.
-pub const CHANGELOG_HEAD_ID: &str = "1.9.0-rc.3";
+pub const CHANGELOG_HEAD_ID: &str = "1.9.0";
 
 /// Compile-time unique version stamp persisted in `config.json` (`last_seen_version`).
 pub const EFFECTIVE_RELEASE_STAMP: &str = env!("CARGO_PKG_VERSION");
@@ -75,6 +75,8 @@ pub struct ChangeItem {
     pub tag: ChangeTag,
     pub en: &'static str,
     pub vi: &'static str,
+    /// GitHub pull request numbers shown as blue `#123` links after the item text.
+    pub prs: &'static [u16],
 }
 
 impl ChangeItem {
@@ -83,6 +85,7 @@ impl ChangeItem {
             tag: ChangeTag::New,
             en,
             vi,
+            prs: &[],
         }
     }
 
@@ -91,6 +94,7 @@ impl ChangeItem {
             tag: ChangeTag::Improved,
             en,
             vi,
+            prs: &[],
         }
     }
 
@@ -99,6 +103,7 @@ impl ChangeItem {
             tag: ChangeTag::Fixed,
             en,
             vi,
+            prs: &[],
         }
     }
 
@@ -107,7 +112,13 @@ impl ChangeItem {
             tag: ChangeTag::Security,
             en,
             vi,
+            prs: &[],
         }
+    }
+
+    const fn prs(mut self, prs: &'static [u16]) -> Self {
+        self.prs = prs;
+        self
     }
 
     pub fn text(self, lang: Language) -> &'static str {
@@ -154,6 +165,121 @@ impl ReleaseNote {
     }
 }
 
+const V1_9_0_ITEMS: &[ChangeItem] = &[
+    ChangeItem::new(
+        "Smart lyrics engine (LRCLIB v2, NetEase, optional LyricsPlus)",
+        "Công cụ lấy lời thông minh (LRCLIB v2, NetEase, LyricsPlus tùy chọn)",
+    )
+    .prs(&[62, 67, 85]),
+    ChangeItem::new(
+        "Duet lyrics on left and right, with backing vocals",
+        "Lời song ca trái/phải, có giọng bè",
+    )
+    .prs(&[87, 88, 97]),
+    ChangeItem::new(
+        "Lyrics style presets in Settings",
+        "Kiểu hiển thị lời trong Cài đặt",
+    )
+    .prs(&[89, 94, 96]),
+    ChangeItem::new("Bass Boost and Space Reverb", "Bass Boost và Space Reverb").prs(&[55, 56]),
+    ChangeItem::new(
+        "Polyphase resampler and limiter polish",
+        "Bộ lấy mẫu lại polyphase và limiter mượt hơn",
+    )
+    .prs(&[58]),
+    ChangeItem::new(
+        "Same storage for Setup and Portable, one-click reset",
+        "Lưu trữ chung cho Setup và Portable, đặt lại một chạm",
+    )
+    .prs(&[60]),
+    ChangeItem::new(
+        "Opt-out switches for crash log and play history sync",
+        "Công tắc tắt ghi crash log và đồng bộ lịch sử nghe",
+    )
+    .prs(&[91]),
+    ChangeItem::new(
+        "Living Mesh backdrop and on.soundcloud.com links",
+        "Nền Living Mesh và link on.soundcloud.com",
+    )
+    .prs(&[53]),
+    ChangeItem::new(
+        "Seek bar hover time and 256-bar waveform",
+        "Hiện thời gian khi rê thanh tua và waveform 256 cột",
+    )
+    .prs(&[51, 66]),
+    ChangeItem::new(
+        "Shuffle restore, MPRIS Raise and Ctrl+L",
+        "Khôi phục shuffle, MPRIS Raise và Ctrl+L",
+    )
+    .prs(&[70]),
+    ChangeItem::new(
+        "Smart manual queue and Miniplayer lyrics",
+        "Hàng đợi thủ công thông minh và lời trong Miniplayer",
+    )
+    .prs(&[69]),
+    ChangeItem::new("Per-artist clickable links", "Bấm riêng từng nghệ sĩ").prs(&[79]),
+    ChangeItem::improved(
+        "Redesigned Settings and Changelog",
+        "Làm lại Cài đặt và Changelog",
+    )
+    .prs(&[92]),
+    ChangeItem::improved(
+        "Lower RAM in Tray and when idle",
+        "Giảm RAM khi ở Tray và lúc rảnh",
+    )
+    .prs(&[81, 83, 84, 86]),
+    ChangeItem::improved(
+        "Smoother Sidebar and GPU pacing",
+        "Sidebar và nhịp GPU mượt hơn",
+    )
+    .prs(&[63, 64, 71, 73, 74]),
+    ChangeItem::improved(
+        "Lower audio CPU and safer seeking",
+        "Giảm CPU âm thanh và tua an toàn hơn",
+    )
+    .prs(&[72, 76, 77, 78]),
+    ChangeItem::improved(
+        "Smaller build, dead code removed",
+        "Bản build nhỏ hơn, bỏ code thừa",
+    )
+    .prs(&[95]),
+    ChangeItem::fixed(
+        "Wayland tray freeze on KDE Plasma",
+        "Treo tray Wayland trên KDE Plasma",
+    )
+    .prs(&[82]),
+    ChangeItem::fixed(
+        "DSP clipping and Bass Boost overshoot",
+        "Vỡ tiếng DSP và Bass Boost quá đà",
+    )
+    .prs(&[75]),
+    ChangeItem::fixed(
+        "Windows 7.1 output, touchpad scroll and multi-monitor DPI",
+        "Âm thanh 7.1 trên Windows, cuộn touchpad và DPI nhiều màn hình",
+    )
+    .prs(&[68]),
+    ChangeItem::fixed(
+        "Per-user installer on OneDrive paths",
+        "Bộ cài per-user trên đường dẫn OneDrive",
+    )
+    .prs(&[59]),
+    ChangeItem::fixed(
+        "Lyrics sync, duet scale and credit lines",
+        "Lời lệch nhịp, co giãn song ca và dòng credit",
+    )
+    .prs(&[96, 97]),
+    ChangeItem::security(
+        "Fewer dependencies (urlencoding, reqwest json removed)",
+        "Ít thư viện hơn (bỏ urlencoding, reqwest json)",
+    )
+    .prs(&[95]),
+    ChangeItem::security(
+        "Crash log and play history reporting can be turned off",
+        "Có thể tắt ghi crash log và báo lịch sử nghe",
+    )
+    .prs(&[91]),
+];
+
 const RC3_ITEMS: &[ChangeItem] = &[
     ChangeItem::new(
         "Real OpenGL Liquid Glass GLSL shader (Dual Kawase blur, lens refraction, Fresnel rim highlights) exclusively on floating chrome (Player Capsule, Sidebar, Queue Drawer, Popovers, Miniplayer) with automatic 2D fallback.",
@@ -193,8 +319,19 @@ const RC3_ITEMS: &[ChangeItem] = &[
 pub const RELEASES: &[ReleaseNote] = &[
     ReleaseNote {
         version: CHANGELOG_HEAD_ID,
-        short_label_en: "v1.9.0-rc.3 (Latest)",
-        short_label_vi: "v1.9.0-rc.3 (Mới nhất)",
+        short_label_en: "v1.9.0 (Latest)",
+        short_label_vi: "v1.9.0 (Mới nhất)",
+        date: "2026-12-27",
+        title_en: "v1.9.0 Stable",
+        title_vi: "Bản chính thức v1.9.0",
+        summary_en: "Duet lyrics, new audio effects, redesigned Settings, lower idle RAM and new privacy switches.",
+        summary_vi: "Lời song ca, hiệu ứng âm thanh mới, Cài đặt làm lại, ít RAM hơn khi rảnh và thêm công tắc riêng tư.",
+        items: V1_9_0_ITEMS,
+    },
+    ReleaseNote {
+        version: "1.9.0-rc.3",
+        short_label_en: "v1.9.0-rc.3",
+        short_label_vi: "v1.9.0-rc.3",
         date: "2026-12-18",
         title_en: "Liquid Glass, Living Light, Karaoke Lyrics & Lower Background RAM",
         title_vi: "Liquid Glass, Nền Ánh Sáng, Karaoke & Tối ưu RAM nền",
@@ -586,11 +723,11 @@ mod tests {
             find_release_index_from_stamp(EFFECTIVE_RELEASE_STAMP),
             Some(0)
         );
-        assert_eq!(find_release_index_from_stamp("1.9.0-rc.2"), Some(1));
-        assert_eq!(find_release_index_from_stamp("v1.9.0-rc.2"), Some(1));
-        assert_eq!(find_release_index_from_stamp("1.8.3"), Some(3));
-        assert_eq!(find_release_index_from_stamp("1.7.9"), Some(7));
-        assert_eq!(find_release_index_from_stamp("1.4.2"), Some(8));
+        assert_eq!(find_release_index_from_stamp("1.9.0-rc.2"), Some(2));
+        assert_eq!(find_release_index_from_stamp("v1.9.0-rc.2"), Some(2));
+        assert_eq!(find_release_index_from_stamp("1.8.3"), Some(4));
+        assert_eq!(find_release_index_from_stamp("1.7.9"), Some(8));
+        assert_eq!(find_release_index_from_stamp("1.4.2"), Some(9));
         assert_eq!(find_release_index_from_stamp(""), None);
     }
 
@@ -624,7 +761,7 @@ mod tests {
     #[test]
     fn auto_open_respects_dont_show_again_and_demo_mode() {
         assert!(should_auto_open_changelog(true, None, false));
-        assert!(should_auto_open_changelog(true, Some("1.9.0-rc.2"), false));
+        assert!(should_auto_open_changelog(true, Some("1.9.0-rc.3"), false));
         assert!(!should_auto_open_changelog(
             true,
             Some(EFFECTIVE_RELEASE_STAMP),
