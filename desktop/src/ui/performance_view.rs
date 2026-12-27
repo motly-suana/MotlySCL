@@ -1,76 +1,51 @@
 // SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Apple System Settings-style Performance & Resource Manager:
-//! - 3 1-click Profiles (Ultra-Lite, Balanced, Full Liquid Glass) with realistic RAM targets.
-//! - Clear color-coded RAM/CPU impact badges on EVERY single toggle so users know at a glance
-//!   which switches genuinely reduce memory (-10~40 MB) vs. CPU-only DSP vs. minimal (<0.5 MB).
-//! - Every toggle takes effect immediately, releases buffers, and persists cleanly.
+//! Apple System Settings / Linear-style Performance & Resource Manager:
+//! - Compact 1-row 3-mode Segmented Bar (Ultra-Lite · Balanced · Full) with accurate
+//!   20-flag detection and honest artwork/RAM summaries across all 6 locales.
+//! - 4 collapsible Feature-Cluster Disclosure Groups (collapsed by default for calm scan;
+//!   click chevron/header to reveal indented individual sub-toggles, or flip the cluster's
+//!   tri-state Master Toggle to switch the whole group in 1 click).
+//! - 100% `AppConfig` compatible (`PERF_FEATURE_COUNT = 20`, 0 B extra persisted state).
 
-use egui::{vec2, Color32, CornerRadius, CursorIcon, Sense, Stroke, StrokeKind, Ui};
+use egui::{Color32, Ui};
 
-use crate::config::{AppConfig, ArtworkMode};
+use crate::config::{AppConfig, ArtworkMode, PERF_FEATURE_COUNT};
 use crate::i18n::{perf_custom_status_label, tr, Language};
-use crate::ui::icons::{paint_lucide, LUCIDE_CHECK};
+use crate::ui::icons::{LUCIDE_AUDIO_LINES, LUCIDE_COMPASS, LUCIDE_LAYOUT_GRID, LUCIDE_SLIDERS};
 use crate::ui::settings_view::{
-    impact_badge_pill, render_gpu_fallback_hint, section_card, section_card_with_footer,
-    setting_toggle_row_badged, SettingsAction,
+    disclosure_cluster_body, disclosure_cluster_header, render_gpu_fallback_hint, section_card,
+    section_card_with_footer, segmented_control, setting_toggle_row_badged, ClusterToggleState,
+    SettingsAction,
 };
-use crate::ui::theme::{
-    anim_bool, bold, ease_out_cubic, glass, is_light_theme, regular, semibold, ui_text_muted,
-    ui_text_primary, ui_text_secondary, with_alpha, AMBER_PREVIEW, GREEN_GO,
-};
-use crate::ui::widgets::{card_divider, chip_toggle};
-
-const SKY_CPU: Color32 = Color32::from_rgb(56, 189, 248);
-
-#[derive(Clone, Copy)]
-enum ImpactTier {
-    HighRam,
-    MediumGpuRam,
-    CpuOnly,
-    Minimal,
-}
-
-impl ImpactTier {
-    fn color(self) -> Color32 {
-        match self {
-            Self::HighRam => GREEN_GO,
-            Self::MediumGpuRam => AMBER_PREVIEW,
-            Self::CpuOnly => SKY_CPU,
-            Self::Minimal => ui_text_muted(),
-        }
-    }
-}
+use crate::ui::theme::{regular, semibold, ui_text_muted, ui_text_primary, ui_text_secondary};
+use crate::ui::widgets::card_divider;
 
 #[allow(clippy::too_many_arguments)]
-fn badged_feature_switch_row(
+fn feature_switch_row(
     ui: &mut Ui,
     action: &mut SettingsAction,
     id_salt: &str,
     title: &str,
     subtitle: &str,
-    impact_label: &str,
-    tier: ImpactTier,
+    impact_note: &str,
     value: &mut bool,
     accent: Color32,
 ) {
-    if setting_toggle_row_badged(
-        ui,
-        id_salt,
-        title,
-        subtitle,
-        Some((impact_label, tier.color())),
-        value,
-        accent,
-    ) {
+    let note = if impact_note.is_empty() {
+        None
+    } else {
+        Some((impact_note, ui_text_muted()))
+    };
+    if setting_toggle_row_badged(ui, id_salt, title, subtitle, note, value, accent) {
         action.features_changed = true;
         action.trim_ram_now = !*value;
         action.config_changed = true;
     }
 }
 
-fn apply_balanced_profile(config: &mut AppConfig) {
+pub(crate) fn apply_balanced_profile(config: &mut AppConfig) {
     config.restore_all_features();
     config.artwork_mode = ArtworkMode::NowPlayingOnly;
     config.enable_backdrop_effects = false;
@@ -81,7 +56,9 @@ fn apply_balanced_profile(config: &mut AppConfig) {
     config.enable_discord_rpc = false;
 }
 
-fn is_balanced_profile(config: &AppConfig) -> bool {
+/// Checks ALL 20 performance feature flags so `Balanced` highlights strictly when the exact
+/// Balanced profile is active (never falsely when optional audio/interface flags are disabled).
+pub(crate) fn is_balanced_profile(config: &AppConfig) -> bool {
     config.artwork_mode == ArtworkMode::NowPlayingOnly
         && !config.enable_backdrop_effects
         && !config.enable_liquid_glass_shader
@@ -89,12 +66,109 @@ fn is_balanced_profile(config: &AppConfig) -> bool {
         && !config.enable_following_feed
         && !config.enable_wifi_cast
         && !config.enable_discord_rpc
+        && config.enable_transitions
         && config.enable_eq
         && config.enable_bass_boost
         && config.enable_space_reverb
-        && config.enable_transitions
-        && config.enable_lyrics
+        && config.enable_speed_pitch
+        && config.enable_normalization
         && config.enable_discover
+        && config.enable_lyrics
+        && config.enable_radio
+        && config.enable_playlist_import
+        && config.enable_playback_progress
+        && config.enable_bookmarks
+        && config.enable_miniplayer
+}
+
+// ── 4 Feature Clusters (4 + 6 + 4 + 6 = 20 = PERF_FEATURE_COUNT) ─────────────
+
+fn visual_cluster_counts(config: &AppConfig) -> (usize, usize) {
+    let on = usize::from(config.artwork_mode == ArtworkMode::Full)
+        + usize::from(config.enable_cjk_fonts)
+        + usize::from(config.enable_liquid_glass_shader)
+        + usize::from(config.enable_backdrop_effects);
+    (on, 4)
+}
+
+fn set_visual_cluster(config: &mut AppConfig, enabled: bool) {
+    config.artwork_mode = if enabled {
+        ArtworkMode::Full
+    } else {
+        ArtworkMode::NowPlayingOnly
+    };
+    config.enable_cjk_fonts = enabled;
+    config.enable_liquid_glass_shader = enabled;
+    config.enable_backdrop_effects = enabled;
+}
+
+fn audio_cluster_counts(config: &AppConfig) -> (usize, usize) {
+    let on = usize::from(config.enable_transitions)
+        + usize::from(config.enable_eq)
+        + usize::from(config.enable_bass_boost)
+        + usize::from(config.enable_space_reverb)
+        + usize::from(config.enable_speed_pitch)
+        + usize::from(config.enable_normalization);
+    (on, 6)
+}
+
+fn set_audio_cluster(config: &mut AppConfig, enabled: bool) {
+    config.enable_transitions = enabled;
+    config.enable_eq = enabled;
+    config.enable_bass_boost = enabled;
+    config.enable_space_reverb = enabled;
+    config.enable_speed_pitch = enabled;
+    config.enable_normalization = enabled;
+}
+
+fn network_cluster_counts(config: &AppConfig) -> (usize, usize) {
+    let on = usize::from(config.enable_discover)
+        + usize::from(config.enable_following_feed)
+        + usize::from(config.enable_wifi_cast)
+        + usize::from(config.enable_discord_rpc);
+    (on, 4)
+}
+
+fn set_network_cluster(config: &mut AppConfig, enabled: bool) {
+    config.enable_discover = enabled;
+    config.enable_following_feed = enabled;
+    config.enable_wifi_cast = enabled;
+    config.enable_discord_rpc = enabled;
+}
+
+fn interface_cluster_counts(config: &AppConfig) -> (usize, usize) {
+    let on = usize::from(config.enable_lyrics)
+        + usize::from(config.enable_radio)
+        + usize::from(config.enable_playlist_import)
+        + usize::from(config.enable_playback_progress)
+        + usize::from(config.enable_bookmarks)
+        + usize::from(config.enable_miniplayer);
+    (on, 6)
+}
+
+fn set_interface_cluster(config: &mut AppConfig, enabled: bool) {
+    config.enable_lyrics = enabled;
+    config.enable_radio = enabled;
+    config.enable_playlist_import = enabled;
+    config.enable_playback_progress = enabled;
+    config.enable_bookmarks = enabled;
+    config.enable_miniplayer = enabled;
+}
+
+fn cluster_summary(lang: Language, on: usize, total: usize, impact_hint: &str) -> String {
+    let count_str = match lang {
+        Language::Vietnamese => format!("{on}/{total} đang bật"),
+        Language::German => format!("{on}/{total} aktiv"),
+        Language::Russian => format!("Вкл. {on}/{total}"),
+        Language::Spanish => format!("{on}/{total} activos"),
+        Language::ChineseSimplified => format!("已开启 {on}/{total}"),
+        Language::English => format!("{on}/{total} enabled"),
+    };
+    if impact_hint.is_empty() {
+        count_str
+    } else {
+        format!("{count_str}  ·  {impact_hint}")
+    }
 }
 
 pub fn render_performance_tab(
@@ -106,25 +180,122 @@ pub fn render_performance_tab(
     let lang = config.language;
     let s = tr(lang);
 
-    // ── Card 1: 3 Quick Profiles + Quiet Honest Tray Footer ──────────────────
     let disabled_cnt = config.disabled_feature_count();
-    let status_summary = if config.is_ultra_lite() {
-        s.perf_status_lite.to_string()
-    } else if is_balanced_profile(config) {
+    let enabled_cnt = PERF_FEATURE_COUNT.saturating_sub(disabled_cnt);
+    let is_lite = config.is_ultra_lite();
+    let is_bal = is_balanced_profile(config);
+    let is_full = disabled_cnt == 0;
+
+    let active_mode_idx = if is_lite {
+        0
+    } else if is_bal {
+        1
+    } else if is_full {
+        2
+    } else {
+        usize::MAX
+    };
+
+    let mode_labels = [
         match lang {
-            Language::Vietnamese => "Đang dùng: Cân bằng (~25–38 MB RAM)",
-            Language::German => "Aktiv: Ausgewogen (~25–38 MB RAM)",
-            Language::Russian => "Активно: Сбалансированный (~25–38 МБ ОЗУ)",
-            Language::Spanish => "Activo: Equilibrado (~25–38 MB RAM)",
-            Language::ChineseSimplified => "当前：均衡模式（约 25–38 MB 内存）",
-            Language::English => "Active: Balanced (~25–38 MB RAM)",
+            Language::Vietnamese => "Siêu nhẹ",
+            Language::German => "Ultra-Lite",
+            Language::Russian => "Ультра-лайт",
+            Language::Spanish => "Ultra-Lite",
+            Language::ChineseSimplified => "超轻量",
+            Language::English => "Ultra-Lite",
+        },
+        match lang {
+            Language::Vietnamese => "Cân bằng",
+            Language::German => "Ausgewogen",
+            Language::Russian => "Сбалансированный",
+            Language::Spanish => "Equilibrado",
+            Language::ChineseSimplified => "均衡模式",
+            Language::English => "Balanced",
+        },
+        match lang {
+            Language::Vietnamese => "Đầy đủ",
+            Language::German => "Vollständig",
+            Language::Russian => "Полный",
+            Language::Spanish => "Completo",
+            Language::ChineseSimplified => "完整功能",
+            Language::English => "Full",
+        },
+    ];
+
+    let active_desc = if is_lite {
+        match lang {
+            Language::Vietnamese => {
+                "~15–25 MB RAM · Chỉ giữ ảnh bài đang phát, tắt shader kính lỏng, DSP và các module phụ."
+            }
+            Language::German => {
+                "~15–25 MB RAM · Behält nur das aktuelle Cover; deaktiviert Glas-Shader, DSP und Zusatzmodule."
+            }
+            Language::Russian => {
+                "~15–25 МБ ОЗУ · Оставляет только обложку текущего трека; отключает шейдеры, DSP и доп. модули."
+            }
+            Language::Spanish => {
+                "~15–25 MB RAM · Solo conserva la portada actual; desactiva el shader cristal, DSP y extras."
+            }
+            Language::ChineseSimplified => {
+                "约 15–25 MB 内存 · 仅保留当前播放封面，关闭液态玻璃着色器、音频 DSP 与附加模块。"
+            }
+            Language::English => {
+                "~15–25 MB RAM · Keeps Now Playing cover only; disables Liquid Glass shader, DSP, and add-ons."
+            }
         }
         .to_string()
-    } else if disabled_cnt == 0 {
-        s.perf_status_full.to_string()
+    } else if is_bal {
+        match lang {
+            Language::Vietnamese => {
+                "~25–38 MB RAM · Giữ ảnh bài đang phát, EQ/DSP, Khám phá & Lời bài hát; tắt hiệu ứng nền nặng."
+            }
+            Language::German => {
+                "~25–38 MB RAM · Behält aktuelles Cover, EQ/DSP, Entdecken & Songtexte; spart GPU/RAM-Effekte."
+            }
+            Language::Russian => {
+                "~25–38 МБ ОЗУ · Сохраняет текущую обложку, EQ/DSP, Обзор и тексты; отключает тяжёлые эффекты."
+            }
+            Language::Spanish => {
+                "~25–38 MB RAM · Conserva portada actual, EQ/DSP, Explorar y letras; desactiva efectos pesados."
+            }
+            Language::ChineseSimplified => {
+                "约 25–38 MB 内存 · 保留当前封面、EQ/DSP、发现与歌词；关闭高开销图形特效。"
+            }
+            Language::English => {
+                "~25–38 MB RAM · Keeps Now Playing cover, EQ/DSP, Discover & Lyrics; trims heavy visual effects."
+            }
+        }
+        .to_string()
+    } else if is_full {
+        match lang {
+            Language::Vietnamese => {
+                "~45–65 MB RAM · Bật toàn bộ 20/20 tính năng gồm Liquid Glass GLSL, ảnh bìa đầy đủ & DSP."
+            }
+            Language::German => {
+                "~45–65 MB RAM · Alle 20/20 Funktionen aktiv inkl. Liquid Glass GLSL, Cover-Galerie & DSP."
+            }
+            Language::Russian => {
+                "~45–65 МБ ОЗУ · Включены все 20/20 функций, включая Liquid Glass GLSL, обложки и DSP."
+            }
+            Language::Spanish => {
+                "~45–65 MB RAM · Todas las 20/20 funciones activas: Liquid Glass GLSL, portadas y DSP."
+            }
+            Language::ChineseSimplified => {
+                "约 45–65 MB 内存 · 启用全部 20/20 功能，包括 Liquid Glass GLSL、完整封面与音频 DSP。"
+            }
+            Language::English => {
+                "~45–65 MB RAM · All 20/20 features active including Liquid Glass GLSL, full artwork & DSP."
+            }
+        }
+        .to_string()
     } else {
-        perf_custom_status_label(lang, disabled_cnt)
+        format!(
+            "{} ({enabled_cnt}/{PERF_FEATURE_COUNT})",
+            perf_custom_status_label(lang, disabled_cnt)
+        )
     };
+
     let tray_note = match lang {
         Language::Vietnamese => {
             "Thu nhỏ xuống khay hệ thống (Tray) luôn tự xả tài nguyên đồ họa về ~2–8 MB RAM ở mọi chế độ."
@@ -145,118 +316,17 @@ pub fn render_performance_tab(
             "Minimizing to System Tray automatically frees graphics resources down to ~2–8 MB RAM in every mode."
         }
     };
-    let profile_footer = format!("{status_summary} · {tray_note}");
 
-    section_card_with_footer(ui, s.perf_mode_title, s.perf_mode_sub, &profile_footer, |ui| {
-        let gap = 10.0;
-        let avail = ui.available_width().max(260.0);
-        let cols: usize = if avail >= 520.0 { 3 } else { 1 };
-        let card_w = ((avail - gap * (cols.saturating_sub(1)) as f32) / cols as f32).max(160.0);
-
-        let profiles = [
-            (
-                "prof_lite",
-                match lang {
-                    Language::Vietnamese => "Siêu nhẹ",
-                    Language::ChineseSimplified => "超轻量模式",
-                    _ => "Ultra-Lite",
-                },
-                "~15–25 MB",
-                match lang {
-                    Language::Vietnamese => "Tắt ảnh bìa, kính lỏng & module phụ.",
-                    Language::ChineseSimplified => "关闭封面、液态玻璃与附加模块。",
-                    _ => "Disables artwork, glass & add-ons.",
-                },
-                s.perf_enable_ultra_lite,
-                GREEN_GO,
-                config.is_ultra_lite(),
-                0u8,
-            ),
-            (
-                "prof_balanced",
-                match lang {
-                    Language::Vietnamese => "Cân bằng",
-                    Language::German => "Ausgewogen",
-                    Language::Russian => "Сбалансированный",
-                    Language::Spanish => "Equilibrado",
-                    Language::ChineseSimplified => "均衡模式",
-                    Language::English => "Balanced",
-                },
-                "~25–38 MB",
-                match lang {
-                    Language::Vietnamese => "Giữ ảnh bài đang phát, EQ & Lyrics.",
-                    Language::ChineseSimplified => "保留当前封面、EQ 与歌词。",
-                    _ => "Now Playing cover, EQ & Lyrics.",
-                },
-                "",
-                SKY_CPU,
-                is_balanced_profile(config),
-                1u8,
-            ),
-            (
-                "prof_full",
-                match lang {
-                    Language::Vietnamese => "Liquid Glass",
-                    Language::ChineseSimplified => "完整液态玻璃",
-                    _ => "Full Liquid Glass",
-                },
-                "~45–65 MB",
-                match lang {
-                    Language::Vietnamese => "Kính lỏng GLSL, nền động & đủ tính năng.",
-                    Language::ChineseSimplified => "启用完整 GLSL 液态玻璃与全部功能。",
-                    _ => "Real Liquid Glass GLSL & all features.",
-                },
-                s.perf_restore_defaults,
-                accent,
-                disabled_cnt == 0,
-                2u8,
-            ),
-        ];
-
-        // Compute uniform card height from measured wrapped descriptions so text NEVER overflows
-        // the bottom border on any language or narrow split-view width.
-        let desc_wrap_w = (card_w - 24.0).max(100.0);
-        let max_desc_h = profiles
-            .iter()
-            .map(|(_, _, _, desc, _, _, _, _)| {
-                ui.painter()
-                    .layout(
-                        (*desc).to_string(),
-                        regular(11.0),
-                        ui_text_secondary(),
-                        desc_wrap_w,
-                    )
-                    .size()
-                    .y
-            })
-            .fold(0.0_f32, f32::max);
-        let card_h = (66.0 + max_desc_h).max(104.0);
-
-        let mut picked = None;
-        if cols == 3 {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                for (id_s, title, ram_lbl, desc, tip, col, active, idx) in profiles {
-                    if profile_preset_card(
-                        ui, id_s, title, ram_lbl, desc, tip, col, active, card_w, card_h,
-                    ) {
-                        picked = Some(idx);
-                    }
-                }
-            });
-        } else {
-            for (id_s, title, ram_lbl, desc, tip, col, active, idx) in profiles {
-                if profile_preset_card(
-                    ui, id_s, title, ram_lbl, desc, tip, col, active, card_w, card_h,
-                ) {
-                    picked = Some(idx);
-                }
-                ui.add_space(8.0);
-            }
-        }
-
-        if let Some(idx) = picked {
-            match idx {
+    // ── Card 1: Clean 1-Row Segmented Mode Bar ───────────────────────────────
+    section_card_with_footer(ui, s.perf_mode_title, s.perf_mode_sub, tray_note, |ui| {
+        if let Some(picked) = segmented_control(
+            ui,
+            "motly_perf_mode_seg",
+            &mode_labels,
+            active_mode_idx,
+            accent,
+        ) {
+            match picked {
                 0 => {
                     config.apply_ultra_lite();
                     action.features_changed = true;
@@ -278,454 +348,486 @@ pub fn render_performance_tab(
                 }
             }
         }
-    });
-
-    // ── Card 2: Graphics, Artwork & Fonts (Highest Real RAM/VRAM Impact) ─────
-    section_card(ui, s.perf_visual_card_title, s.perf_visual_card_sub, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(7.0, 4.0);
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(s.perf_artwork_title)
-                        .font(semibold(13.0))
-                        .color(ui_text_primary()),
-                )
-                .wrap(),
-            );
-            impact_badge_pill(ui, "-8~35 MB RAM", GREEN_GO);
-        });
-        ui.add_space(3.0);
-        let art_extra = match lang {
-            Language::Vietnamese => "Chỉ bài đang phát: -8~25 MB · Tắt ảnh: -15~35 MB.",
-            Language::ChineseSimplified => "仅当前封面：-8~25 MB · 关闭：-15~35 MB。",
-            _ => "Now Playing Only: -8~25 MB · Off: -15~35 MB.",
-        };
+        ui.add_space(7.0);
         ui.add(
             egui::Label::new(
-                egui::RichText::new(format!("{} {art_extra}", s.perf_artwork_sub))
+                egui::RichText::new(active_desc)
                     .font(regular(11.5))
                     .color(ui_text_secondary()),
             )
             .wrap(),
         );
-        ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-            for mode in ArtworkMode::ALL {
-                if chip_toggle(ui, mode.label(lang), config.artwork_mode == mode, accent).clicked()
-                    && config.artwork_mode != mode
+    });
+
+    // ── Card 2: Collapsible Feature-Cluster Tree (4 Parent Groups -> 20 Options) ─
+    let (tree_title, tree_sub) = match lang {
+        Language::Vietnamese => (
+            "Cụm tính năng tùy chỉnh",
+            "Bấm mũi tên để mở từng tùy chọn nhỏ, hoặc gạt công tắc phải để bật/tắt nhanh cả cụm.",
+        ),
+        Language::German => (
+            "Funktionsgruppen anpassen",
+            "Pfeil klicken für einzelne Optionen, oder Schalter rechts für die gesamte Gruppe nutzen.",
+        ),
+        Language::Russian => (
+            "Группы модулей",
+            "Нажмите стрелку, чтобы раскрыть отдельные опции, или переключатель справа для всей группы.",
+        ),
+        Language::Spanish => (
+            "Grupos de funciones",
+            "Pulsa la flecha para desplegar opciones individuales, o usa el interruptor para todo el grupo.",
+        ),
+        Language::ChineseSimplified => (
+            "按功能模块精细控制",
+            "点击左侧箭头展开单项开关，或点击右侧总开关一键启停整组功能。",
+        ),
+        Language::English => (
+            "Feature Modules",
+            "Click any arrow to expand individual switches, or use the master toggle to control the whole group.",
+        ),
+    };
+
+    section_card(ui, tree_title, tree_sub, |ui| {
+        // ── Cluster 1: Graphics, Artwork & Fonts (4 items) ───────────────────
+        let (vis_on, vis_tot) = visual_cluster_counts(config);
+        let vis_state = ClusterToggleState::from_counts(vis_on, vis_tot);
+        let vis_res = disclosure_cluster_header(
+            ui,
+            "perf_cluster_visual",
+            LUCIDE_LAYOUT_GRID,
+            s.perf_visual_card_title,
+            &cluster_summary(lang, vis_on, vis_tot, "-25~80 MB RAM/VRAM"),
+            vis_state,
+            false,
+            accent,
+        );
+        if let Some(target) = vis_res.master_toggled {
+            set_visual_cluster(config, target);
+            action.features_changed = true;
+            action.trim_ram_now = !target;
+            action.config_changed = true;
+        }
+        if vis_res.expanded {
+            disclosure_cluster_body(ui, |ui| {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!("{}  ·  -8~35 MB RAM", s.perf_artwork_title))
+                            .font(semibold(12.5))
+                            .color(ui_text_primary()),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(2.0);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(s.perf_artwork_sub)
+                            .font(regular(11.5))
+                            .color(ui_text_secondary()),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(6.0);
+                let art_labels = [
+                    ArtworkMode::Full.label(lang),
+                    ArtworkMode::NowPlayingOnly.label(lang),
+                    ArtworkMode::Off.label(lang),
+                ];
+                let art_idx = ArtworkMode::ALL
+                    .iter()
+                    .position(|&m| m == config.artwork_mode)
+                    .unwrap_or(0);
+                if let Some(next) =
+                    segmented_control(ui, "motly_perf_artwork_seg", &art_labels, art_idx, accent)
                 {
+                    let mode = ArtworkMode::ALL[next];
                     config.artwork_mode = mode;
                     action.features_changed = true;
                     action.trim_ram_now = mode != ArtworkMode::Full;
                     action.config_changed = true;
                 }
-            }
-        });
 
-        card_divider(ui);
+                card_divider(ui);
+                feature_switch_row(
+                    ui,
+                    action,
+                    "perf_cjk_fonts",
+                    s.perf_cjk_title,
+                    s.perf_cjk_sub,
+                    "-15~40 MB RAM",
+                    &mut config.enable_cjk_fonts,
+                    accent,
+                );
 
-        badged_feature_switch_row(
-            ui,
-            action,
-            "perf_cjk_fonts",
-            s.perf_cjk_title,
-            s.perf_cjk_sub,
-            "-15~40 MB RAM",
-            ImpactTier::HighRam,
-            &mut config.enable_cjk_fonts,
-            accent,
-        );
+                card_divider(ui);
+                feature_switch_row(
+                    ui,
+                    action,
+                    "perf_liquid_glass_shader",
+                    s.perf_liquid_glass_title,
+                    s.perf_liquid_glass_sub,
+                    "-2.6 MB VRAM",
+                    &mut config.enable_liquid_glass_shader,
+                    accent,
+                );
+                render_gpu_fallback_hint(ui, s.perf_liquid_glass_unsupported);
 
-        card_divider(ui);
-
-        badged_feature_switch_row(
-            ui,
-            action,
-            "perf_liquid_glass_shader",
-            s.perf_liquid_glass_title,
-            s.perf_liquid_glass_sub,
-            "-2.6 MB VRAM",
-            ImpactTier::MediumGpuRam,
-            &mut config.enable_liquid_glass_shader,
-            accent,
-        );
-        render_gpu_fallback_hint(ui, s.perf_liquid_glass_unsupported);
-
-        card_divider(ui);
-
-        badged_feature_switch_row(
-            ui,
-            action,
-            "perf_backdrop_effects",
-            s.perf_backdrop_title,
-            s.perf_backdrop_sub,
-            "-1~3 MB + GPU",
-            ImpactTier::MediumGpuRam,
-            &mut config.enable_backdrop_effects,
-            accent,
-        );
-    });
-
-    // ── Card 3: Audio Processing Modules (Primarily Audio CPU, ~0 MB RAM) ────
-    let audio_footer = match lang {
-        Language::Vietnamese => {
-            "EQ, Tốc độ/Cao độ và Chuẩn hóa âm lượng chủ yếu giảm CPU xử lý âm thanh (~0 MB RAM)."
+                card_divider(ui);
+                feature_switch_row(
+                    ui,
+                    action,
+                    "perf_backdrop_effects",
+                    s.perf_backdrop_title,
+                    s.perf_backdrop_sub,
+                    "-1~3 MB + GPU",
+                    &mut config.enable_backdrop_effects,
+                    accent,
+                );
+            });
         }
-        Language::ChineseSimplified => "EQ、变速/变调和音量标准化主要降低音频 CPU 占用（约 0 MB 内存）。",
-        _ => "EQ, Speed/Pitch, and Normalization primarily reduce audio DSP CPU load (~0 MB RAM).",
-    };
-    section_card_with_footer(
-        ui,
-        s.perf_audio_card_title,
-        s.perf_audio_card_sub,
-        audio_footer,
-        |ui| {
-            badged_feature_switch_row(
-                ui,
-                action,
-                "perf_transitions",
-                s.perf_transitions_title,
-                s.perf_transitions_sub,
-                "-2~6 MB",
-                ImpactTier::MediumGpuRam,
-                &mut config.enable_transitions,
-                accent,
-            );
-
-            card_divider(ui);
-
-            badged_feature_switch_row(
-                ui,
-                action,
-                "perf_eq",
-                s.perf_eq_title,
-                s.perf_eq_sub,
-                "CPU · ~0 MB",
-                ImpactTier::CpuOnly,
-                &mut config.enable_eq,
-                accent,
-            );
-
-            card_divider(ui);
-
-            badged_feature_switch_row(
-                ui,
-                action,
-                "perf_bass_boost",
-                s.perf_bass_boost_title,
-                s.perf_bass_boost_sub,
-                "CPU · 0 B",
-                ImpactTier::CpuOnly,
-                &mut config.enable_bass_boost,
-                accent,
-            );
-
-            card_divider(ui);
-
-            badged_feature_switch_row(
-                ui,
-                action,
-                "perf_space_reverb",
-                s.perf_space_reverb_title,
-                s.perf_space_reverb_sub,
-                "~0.4 MB / 0 B",
-                ImpactTier::Minimal,
-                &mut config.enable_space_reverb,
-                accent,
-            );
-
-            card_divider(ui);
-
-            badged_feature_switch_row(
-                ui,
-                action,
-                "perf_speed_pitch",
-                s.perf_speed_pitch_title,
-                s.perf_speed_pitch_sub,
-                "CPU · ~0 MB",
-                ImpactTier::CpuOnly,
-                &mut config.enable_speed_pitch,
-                accent,
-            );
-
-            card_divider(ui);
-
-            badged_feature_switch_row(
-                ui,
-                action,
-                "perf_normalization",
-                s.perf_norm_title,
-                s.perf_norm_sub,
-                "~0 MB RAM",
-                ImpactTier::Minimal,
-                &mut config.enable_normalization,
-                accent,
-            );
-        },
-    );
-
-    // ── Card 4: Network & Background Modules (Light RAM Savings) ─────────────
-    section_card(ui, s.perf_modules_card_title, s.perf_modules_card_sub, |ui| {
-        badged_feature_switch_row(
-            ui,
-            action,
-            "perf_discover",
-            s.perf_discover_title,
-            s.perf_discover_sub,
-            "-3~10 MB",
-            ImpactTier::MediumGpuRam,
-            &mut config.enable_discover,
-            accent,
-        );
 
         card_divider(ui);
 
-        badged_feature_switch_row(
+        // ── Cluster 2: Audio Processing & DSP (6 items) ──────────────────────
+        let (aud_on, aud_tot) = audio_cluster_counts(config);
+        let aud_state = ClusterToggleState::from_counts(aud_on, aud_tot);
+        let aud_hint = match lang {
+            Language::Vietnamese => "DSP CPU · -2~6 MB",
+            Language::German => "DSP-CPU · -2~6 MB",
+            Language::Russian => "CPU DSP · -2~6 МБ",
+            Language::Spanish => "CPU DSP · -2~6 MB",
+            Language::ChineseSimplified => "音频 DSP · -2~6 MB",
+            Language::English => "Audio DSP · -2~6 MB",
+        };
+        let aud_res = disclosure_cluster_header(
             ui,
-            action,
-            "perf_following_feed",
-            s.perf_following_title,
-            s.perf_following_sub,
-            "-3~8 MB",
-            ImpactTier::MediumGpuRam,
-            &mut config.enable_following_feed,
+            "perf_cluster_audio",
+            LUCIDE_AUDIO_LINES,
+            s.perf_audio_card_title,
+            &cluster_summary(lang, aud_on, aud_tot, aud_hint),
+            aud_state,
+            false,
             accent,
         );
-
-        card_divider(ui);
-
-        badged_feature_switch_row(
-            ui,
-            action,
-            "perf_wifi_cast",
-            s.perf_wifi_cast_title,
-            s.perf_wifi_cast_sub,
-            "-1~2 MB · LAN",
-            ImpactTier::MediumGpuRam,
-            &mut config.enable_wifi_cast,
-            accent,
-        );
-
-        card_divider(ui);
-
-        badged_feature_switch_row(
-            ui,
-            action,
-            "perf_discord_rpc",
-            s.perf_discord_title,
-            s.perf_discord_sub,
-            "-1~2 MB · IPC",
-            ImpactTier::MediumGpuRam,
-            &mut config.enable_discord_rpc,
-            accent,
-        );
-    });
-
-    // ── Card 5: UI Cleanup Toggles (Negligible RAM Impact) ───────────────────
-    let ui_only_title = match lang {
-        Language::Vietnamese => "Tối giản giao diện (Ít tác dụng giảm RAM)",
-        Language::ChineseSimplified => "界面精简选项（几乎不省内存）",
-        _ => "Interface Cleanup (Minimal RAM Impact)",
-    };
-    let ui_only_footer = match lang {
-        Language::Vietnamese => {
-            "Các mục trong nhóm này gần như không tốn thêm RAM (< 0.5 MB) — tắt chủ yếu để giao diện gọn hơn, không có nhiều tác dụng giảm RAM."
+        if let Some(target) = aud_res.master_toggled {
+            set_audio_cluster(config, target);
+            action.features_changed = true;
+            action.trim_ram_now = !target;
+            action.config_changed = true;
         }
-        Language::ChineseSimplified => {
-            "本组选项几乎不额外占用内存（< 0.5 MB），关闭主要用于精简界面按钮。"
+        if aud_res.expanded {
+            disclosure_cluster_body(ui, |ui| {
+                feature_switch_row(
+                    ui,
+                    action,
+                    "perf_transitions",
+                    s.perf_transitions_title,
+                    s.perf_transitions_sub,
+                    "-2~6 MB",
+                    &mut config.enable_transitions,
+                    accent,
+                );
+                card_divider(ui);
+                feature_switch_row(
+                    ui,
+                    action,
+                    "perf_eq",
+                    s.perf_eq_title,
+                    s.perf_eq_sub,
+                    "CPU",
+                    &mut config.enable_eq,
+                    accent,
+                );
+                card_divider(ui);
+                feature_switch_row(
+                    ui,
+                    action,
+                    "perf_bass_boost",
+                    s.perf_bass_boost_title,
+                    s.perf_bass_boost_sub,
+                    "CPU · 0 B",
+                    &mut config.enable_bass_boost,
+                    accent,
+                );
+                card_divider(ui);
+                feature_switch_row(
+                    ui,
+                    action,
+                    "perf_space_reverb",
+                    s.perf_space_reverb_title,
+                    s.perf_space_reverb_sub,
+                    "~0.4 MB",
+                    &mut config.enable_space_reverb,
+                    accent,
+                );
+                card_divider(ui);
+                feature_switch_row(
+                    ui,
+                    action,
+                    "perf_speed_pitch",
+                    s.perf_speed_pitch_title,
+                    s.perf_speed_pitch_sub,
+                    "CPU",
+                    &mut config.enable_speed_pitch,
+                    accent,
+                );
+                card_divider(ui);
+                feature_switch_row(
+                    ui,
+                    action,
+                    "perf_normalization",
+                    s.perf_norm_title,
+                    s.perf_norm_sub,
+                    "~0 MB",
+                    &mut config.enable_normalization,
+                    accent,
+                );
+            });
         }
-        _ => {
-            "Items in this group use negligible RAM (< 0.5 MB) — turning them off mainly declutters the interface."
+
+        card_divider(ui);
+
+        // ── Cluster 3: Discovery, Network & Devices (4 items) ────────────────
+        let (net_on, net_tot) = network_cluster_counts(config);
+        let net_state = ClusterToggleState::from_counts(net_on, net_tot);
+        let net_res = disclosure_cluster_header(
+            ui,
+            "perf_cluster_network",
+            LUCIDE_COMPASS,
+            s.perf_modules_card_title,
+            &cluster_summary(lang, net_on, net_tot, "-8~22 MB RAM"),
+            net_state,
+            false,
+            accent,
+        );
+        if let Some(target) = net_res.master_toggled {
+            set_network_cluster(config, target);
+            action.features_changed = true;
+            action.trim_ram_now = !target;
+            action.config_changed = true;
         }
-    };
-    let ui_cleanup_tag = match lang {
-        Language::Vietnamese => "< 0.1 MB · gọn UI",
-        Language::ChineseSimplified => "< 0.1 MB · 精简界面",
-        _ => "< 0.1 MB · UI only",
-    };
-    section_card_with_footer(ui, ui_only_title, "", ui_only_footer, |ui| {
-        badged_feature_switch_row(
-            ui,
-            action,
-            "perf_lyrics",
-            s.perf_lyrics_title,
-            s.perf_lyrics_sub,
-            "< 0.5 MB",
-            ImpactTier::Minimal,
-            &mut config.enable_lyrics,
-            accent,
-        );
+        if net_res.expanded {
+            disclosure_cluster_body(ui, |ui| {
+                feature_switch_row(
+                    ui,
+                    action,
+                    "perf_discover",
+                    s.perf_discover_title,
+                    s.perf_discover_sub,
+                    "-3~10 MB",
+                    &mut config.enable_discover,
+                    accent,
+                );
+                card_divider(ui);
+                feature_switch_row(
+                    ui,
+                    action,
+                    "perf_following_feed",
+                    s.perf_following_title,
+                    s.perf_following_sub,
+                    "-3~8 MB",
+                    &mut config.enable_following_feed,
+                    accent,
+                );
+                card_divider(ui);
+                feature_switch_row(
+                    ui,
+                    action,
+                    "perf_wifi_cast",
+                    s.perf_wifi_cast_title,
+                    s.perf_wifi_cast_sub,
+                    "-1~2 MB · LAN",
+                    &mut config.enable_wifi_cast,
+                    accent,
+                );
+                card_divider(ui);
+                feature_switch_row(
+                    ui,
+                    action,
+                    "perf_discord_rpc",
+                    s.perf_discord_title,
+                    s.perf_discord_sub,
+                    "-1~2 MB · IPC",
+                    &mut config.enable_discord_rpc,
+                    accent,
+                );
+            });
+        }
 
         card_divider(ui);
 
-        badged_feature_switch_row(
+        // ── Cluster 4: Interface & Utility Modules (6 items) ─────────────────
+        let (ui_on, ui_tot) = interface_cluster_counts(config);
+        let ui_state = ClusterToggleState::from_counts(ui_on, ui_tot);
+        let ui_cluster_title = match lang {
+            Language::Vietnamese => "Tiện ích & Giao diện phụ",
+            Language::German => "Oberfläche & Hilfsmodule",
+            Language::Russian => "Интерфейс и доп. функции",
+            Language::Spanish => "Interfaz y utilidades",
+            Language::ChineseSimplified => "界面与辅助功能",
+            Language::English => "Interface & Utilities",
+        };
+        let ui_cluster_hint = match lang {
+            Language::Vietnamese => "< 1 MB · gọn UI",
+            Language::German => "< 1 MB · Oberfläche",
+            Language::Russian => "< 1 МБ · интерфейс",
+            Language::Spanish => "< 1 MB · interfaz",
+            Language::ChineseSimplified => "< 1 MB · 精简界面",
+            Language::English => "< 1 MB · UI declutter",
+        };
+        let ui_res = disclosure_cluster_header(
             ui,
-            action,
-            "perf_radio",
-            s.perf_radio_title,
-            s.perf_radio_sub,
-            "< 0.5 MB",
-            ImpactTier::Minimal,
-            &mut config.enable_radio,
+            "perf_cluster_interface",
+            LUCIDE_SLIDERS,
+            ui_cluster_title,
+            &cluster_summary(lang, ui_on, ui_tot, ui_cluster_hint),
+            ui_state,
+            false,
             accent,
         );
-
-        card_divider(ui);
-
-        badged_feature_switch_row(
-            ui,
-            action,
-            "perf_playlist_import",
-            s.perf_import_title,
-            s.perf_import_sub,
-            ui_cleanup_tag,
-            ImpactTier::Minimal,
-            &mut config.enable_playlist_import,
-            accent,
-        );
-
-        card_divider(ui);
-
-        badged_feature_switch_row(
-            ui,
-            action,
-            "perf_playback_progress",
-            s.perf_progress_title,
-            s.perf_progress_sub,
-            "< 0.2 MB",
-            ImpactTier::Minimal,
-            &mut config.enable_playback_progress,
-            accent,
-        );
-
-        card_divider(ui);
-
-        badged_feature_switch_row(
-            ui,
-            action,
-            "perf_bookmarks",
-            s.perf_bookmarks_title,
-            s.perf_bookmarks_sub,
-            ui_cleanup_tag,
-            ImpactTier::Minimal,
-            &mut config.enable_bookmarks,
-            accent,
-        );
-
-        card_divider(ui);
-
-        let perf_mini_title = crate::i18n::keys(s.perf_miniplayer_title);
-        let perf_mini_sub = crate::i18n::keys(s.perf_miniplayer_sub);
-        badged_feature_switch_row(
-            ui,
-            action,
-            "perf_miniplayer",
-            &perf_mini_title,
-            &perf_mini_sub,
-            ui_cleanup_tag,
-            ImpactTier::Minimal,
-            &mut config.enable_miniplayer,
-            accent,
-        );
-    });
-}
-
-#[allow(clippy::too_many_arguments)]
-fn profile_preset_card(
-    ui: &mut Ui,
-    id_salt: &str,
-    title: &str,
-    ram_badge: &str,
-    desc: &str,
-    tooltip: &str,
-    tint: Color32,
-    active: bool,
-    width: f32,
-    card_h: f32,
-) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, card_h), Sense::click());
-    let mut resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-    if !tooltip.is_empty() {
-        resp = resp.on_hover_text(tooltip);
-    }
-    let h = ease_out_cubic(anim_bool(
-        ui.ctx(),
-        egui::Id::new(("motly_perf_prof", id_salt)),
-        resp.hovered(),
-        0.14,
-    ));
-    let a = ease_out_cubic(anim_bool(
-        ui.ctx(),
-        egui::Id::new(("motly_perf_prof_act", id_salt)),
-        active,
-        0.18,
-    ));
-
-    let light_ui = is_light_theme();
-    let base_fill = if light_ui {
-        Color32::from_rgba_unmultiplied(255, 255, 255, (150.0 + 55.0 * h) as u8)
-    } else {
-        glass(0.05 + 0.05 * h)
-    };
-    let active_fill = with_alpha(tint, if light_ui { 0.13 } else { 0.18 });
-    let fill = crate::ui::theme::lerp_color(base_fill, active_fill, a);
-
-    let base_border = if light_ui {
-        Color32::from_rgba_unmultiplied(18, 22, 34, (22.0 + 20.0 * h) as u8)
-    } else {
-        glass(0.11 + 0.08 * h)
-    };
-    let border = crate::ui::theme::lerp_color(base_border, with_alpha(tint, 0.78), a);
-    ui.painter().rect_filled(rect, CornerRadius::same(14), fill);
-    ui.painter().rect_stroke(
-        rect,
-        CornerRadius::same(14),
-        Stroke::new(1.0_f32 + 0.5_f32 * a, border),
-        StrokeKind::Inside,
-    );
-
-    let inner = rect.shrink2(vec2(12.0, 10.0));
-    let mut inner_ui = ui.new_child(egui::UiBuilder::new().max_rect(inner));
-    inner_ui.set_clip_rect(inner);
-    inner_ui.horizontal(|ui| {
-        let g = ui
-            .painter()
-            .layout_no_wrap(ram_badge.to_string(), bold(10.5), tint);
-        let (br, _) = ui.allocate_exact_size(vec2(g.size().x + 12.0, 18.0), Sense::hover());
-        ui.painter()
-            .rect_filled(br, CornerRadius::same(9), with_alpha(tint, 0.15));
-        ui.painter().galley(br.center() - g.size() * 0.5, g, tint);
-        if active {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let (cr, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
-                ui.painter().circle_filled(cr.center(), 8.5, tint);
-                paint_lucide(
-                    ui.ctx(),
-                    ui.painter(),
-                    LUCIDE_CHECK,
-                    cr.center(),
-                    10.0,
-                    Color32::WHITE,
+        if let Some(target) = ui_res.master_toggled {
+            set_interface_cluster(config, target);
+            action.features_changed = true;
+            action.trim_ram_now = !target;
+            action.config_changed = true;
+        }
+        if ui_res.expanded {
+            disclosure_cluster_body(ui, |ui| {
+                feature_switch_row(
+                    ui,
+                    action,
+                    "perf_lyrics",
+                    s.perf_lyrics_title,
+                    s.perf_lyrics_sub,
+                    "< 0.5 MB",
+                    &mut config.enable_lyrics,
+                    accent,
+                );
+                card_divider(ui);
+                feature_switch_row(
+                    ui,
+                    action,
+                    "perf_radio",
+                    s.perf_radio_title,
+                    s.perf_radio_sub,
+                    "< 0.5 MB",
+                    &mut config.enable_radio,
+                    accent,
+                );
+                card_divider(ui);
+                feature_switch_row(
+                    ui,
+                    action,
+                    "perf_playlist_import",
+                    s.perf_import_title,
+                    s.perf_import_sub,
+                    "< 0.1 MB",
+                    &mut config.enable_playlist_import,
+                    accent,
+                );
+                card_divider(ui);
+                feature_switch_row(
+                    ui,
+                    action,
+                    "perf_playback_progress",
+                    s.perf_progress_title,
+                    s.perf_progress_sub,
+                    "< 0.2 MB",
+                    &mut config.enable_playback_progress,
+                    accent,
+                );
+                card_divider(ui);
+                feature_switch_row(
+                    ui,
+                    action,
+                    "perf_bookmarks",
+                    s.perf_bookmarks_title,
+                    s.perf_bookmarks_sub,
+                    "< 0.1 MB",
+                    &mut config.enable_bookmarks,
+                    accent,
+                );
+                card_divider(ui);
+                let perf_mini_title = crate::i18n::keys(s.perf_miniplayer_title);
+                let perf_mini_sub = crate::i18n::keys(s.perf_miniplayer_sub);
+                feature_switch_row(
+                    ui,
+                    action,
+                    "perf_miniplayer",
+                    &perf_mini_title,
+                    &perf_mini_sub,
+                    "< 0.1 MB",
+                    &mut config.enable_miniplayer,
+                    accent,
                 );
             });
         }
     });
-    inner_ui.add_space(5.0);
-    inner_ui.label(
-        egui::RichText::new(title)
-            .font(semibold(13.5))
-            .color(ui_text_primary()),
-    );
-    inner_ui.add_space(2.0);
-    inner_ui.add(
-        egui::Label::new(
-            egui::RichText::new(desc)
-                .font(regular(11.0))
-                .color(ui_text_secondary()),
-        )
-        .wrap(),
-    );
+}
 
-    resp.clicked()
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn feature_clusters_cover_all_perf_features_and_master_toggles_work() {
+        let mut cfg = AppConfig::default();
+        let sum_totals = visual_cluster_counts(&cfg).1
+            + audio_cluster_counts(&cfg).1
+            + network_cluster_counts(&cfg).1
+            + interface_cluster_counts(&cfg).1;
+        assert_eq!(sum_totals, PERF_FEATURE_COUNT);
+
+        let sum_on_default = visual_cluster_counts(&cfg).0
+            + audio_cluster_counts(&cfg).0
+            + network_cluster_counts(&cfg).0
+            + interface_cluster_counts(&cfg).0;
+        assert_eq!(sum_on_default, PERF_FEATURE_COUNT);
+        assert_eq!(
+            ClusterToggleState::from_counts(visual_cluster_counts(&cfg).0, 4),
+            ClusterToggleState::AllOn
+        );
+
+        // Turning off every cluster reproduces Ultra-Lite cleanly
+        set_visual_cluster(&mut cfg, false);
+        set_audio_cluster(&mut cfg, false);
+        set_network_cluster(&mut cfg, false);
+        set_interface_cluster(&mut cfg, false);
+        assert!(cfg.is_ultra_lite());
+        assert_eq!(visual_cluster_counts(&cfg).0, 0);
+        assert_eq!(audio_cluster_counts(&cfg).0, 0);
+        assert_eq!(network_cluster_counts(&cfg).0, 0);
+        assert_eq!(interface_cluster_counts(&cfg).0, 0);
+
+        // Partial cluster state toggles ON next, AllOn toggles OFF next
+        cfg.enable_eq = true;
+        let st = ClusterToggleState::from_counts(audio_cluster_counts(&cfg).0, 6);
+        assert_eq!(st, ClusterToggleState::Partial);
+        assert!(st.next_target());
+        assert!(!ClusterToggleState::AllOn.next_target());
+        assert!(ClusterToggleState::AllOff.next_target());
+    }
+
+    #[test]
+    fn balanced_profile_checks_all_20_flags() {
+        let mut cfg = AppConfig::default();
+        assert!(!is_balanced_profile(&cfg));
+
+        apply_balanced_profile(&mut cfg);
+        assert!(is_balanced_profile(&cfg));
+
+        // Flipping any previously-ignored flag must invalidate Balanced detection
+        cfg.enable_bookmarks = false;
+        assert!(!is_balanced_profile(&cfg));
+        cfg.enable_bookmarks = true;
+        cfg.enable_speed_pitch = false;
+        assert!(!is_balanced_profile(&cfg));
+        cfg.enable_speed_pitch = true;
+        cfg.enable_normalization = false;
+        assert!(!is_balanced_profile(&cfg));
+        cfg.enable_normalization = true;
+        cfg.enable_miniplayer = false;
+        assert!(!is_balanced_profile(&cfg));
+        cfg.enable_miniplayer = true;
+        assert!(is_balanced_profile(&cfg));
+    }
 }

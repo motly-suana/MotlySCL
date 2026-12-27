@@ -29,6 +29,7 @@ pub mod performance_view;
 mod playback_actions;
 pub mod player_bar;
 pub mod profile_view;
+pub mod settings;
 pub mod settings_view;
 pub mod sidebar;
 pub mod spring;

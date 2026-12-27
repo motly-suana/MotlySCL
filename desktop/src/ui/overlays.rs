@@ -867,9 +867,9 @@ pub fn render_queue_drawer(ctx: &egui::Context, props: QueueDrawerProps<'_>) -> 
 }
 
 /// Shared centered Liquid Glass modal shell (dimmed scrim + animated glass panel)
-/// reused by both the Shortcuts modal and the 2-step Reset All Data confirmation modal.
+/// reused by the Shortcuts, Reset All Data, and Changelog modals.
 #[allow(clippy::too_many_arguments)]
-fn render_centered_glass_modal(
+pub(crate) fn render_centered_glass_modal(
     ctx: &egui::Context,
     scrim_id: &str,
     modal_id: &str,
