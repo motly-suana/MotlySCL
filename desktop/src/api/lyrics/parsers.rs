@@ -502,7 +502,32 @@ pub(crate) fn is_metadata_credit_line(text: &str) -> bool {
     let Some(idx) = trimmed.find([':', '\u{FF1A}']) else {
         return false;
     };
-    is_metadata_credit_label(&trimmed[..idx])
+    let label = trimmed[..idx].trim();
+    if !is_metadata_credit_label(label) {
+        return false;
+    }
+    let sep_len = if trimmed[idx..].starts_with('\u{FF1A}') {
+        '\u{FF1A}'.len_utf8()
+    } else {
+        1
+    };
+    let rhs = trimmed[idx + sep_len..].trim();
+    if rhs.is_empty()
+        || rhs.chars().count() > 96
+        || rhs.ends_with(['!', '?', '\u{FF01}', '\u{FF1F}'])
+    {
+        return false;
+    }
+    let has_cjk_or_spaced_colon =
+        trimmed[idx..].starts_with('\u{FF1A}') || trimmed[..idx].ends_with(char::is_whitespace);
+    let bare_ambiguous = matches!(
+        label.to_ascii_lowercase().as_str(),
+        "lyrics" | "vocals" | "art direction"
+    );
+    if bare_ambiguous && !has_cjk_or_spaced_colon && rhs.split_whitespace().count() > 4 {
+        return false;
+    }
+    true
 }
 
 /// Stricter variant of `is_metadata_credit_label` for `metadata.agents.<id>.name`:
@@ -1352,6 +1377,21 @@ lines:
             clean_netease_lines(credits_only),
             NetEaseCleanOutcome::Empty
         );
+
+        // Sung boundary lines starting with an ambiguous role label stay intact.
+        let sung_role_prefix = parse_lrc(
+            "[00:10.00]Art direction: moving through the neon shadows tonight\n[00:15.00]Next sung line\n",
+        );
+        match clean_netease_lines(sung_role_prefix) {
+            NetEaseCleanOutcome::Lines(lines) => {
+                assert_eq!(lines.len(), 2);
+                assert_eq!(
+                    lines[0].text,
+                    "Art direction: moving through the neon shadows tonight"
+                );
+            }
+            other => panic!("expected sung role-prefixed lines preserved, got {other:?}"),
+        }
     }
 
     #[test]

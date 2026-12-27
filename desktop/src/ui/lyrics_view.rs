@@ -1652,11 +1652,10 @@ fn render_synced_depth_lyrics(
                 cached_row.text_height,
                 cached_row.align,
             );
-            // Unconditionally align horizontal anchor X & pivot X to physical pixels so fractional
-            // column splits or 125%/150% DPI never cause a 0.5-1 px horizontal twitch on settle/exit.
-            let snapped_x = snap_to_pixel(text_origin.x, ppp);
-            text_origin.x = snapped_x;
-            pivot.x = snapped_x;
+            // Unconditionally align horizontal anchor X & pivot X independently to physical pixels
+            // so fractional column splits or 125%/150% DPI never cause a 0.5-1 px horizontal twitch.
+            text_origin.x = snap_to_pixel(text_origin.x, ppp);
+            pivot.x = snap_to_pixel(pivot.x, ppp);
             // Skip Y-snapping during active scroll glide so the focal line never steps 1 px at a time.
             if (scale - 1.0).abs() < 1e-4 && cascade_y.abs() <= 0.01 && !scroll_animating {
                 text_origin.y = snap_to_pixel(text_origin.y, ppp);
