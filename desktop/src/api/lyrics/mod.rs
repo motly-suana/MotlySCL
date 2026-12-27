@@ -135,6 +135,13 @@ pub struct ActiveLyricSnippet<'a> {
     pub next_change_secs: Option<f64>,
 }
 
+impl TrackLyrics {
+    /// Returns `true` when at least one timed line contains non-whitespace text.
+    pub fn has_non_blank_synced(&self) -> bool {
+        self.synced.iter().any(|l| !l.text.trim().is_empty())
+    }
+}
+
 /// Resolves the active lyric line and upcoming line for `playback_pos_secs` + `sync_offset_secs`
 /// without heap allocations.
 ///
@@ -146,13 +153,6 @@ pub struct ActiveLyricSnippet<'a> {
 /// - Skips empty lines and background vocal lines (unless all lines are background).
 /// - Shows `"♪"` with the upcoming first line during intros or long instrumental gaps (> 3s).
 /// - Falls back to the first 1-2 non-empty lines for plain (unsynced) lyrics.
-impl TrackLyrics {
-    /// Returns `true` when at least one timed line contains non-whitespace text.
-    pub fn has_non_blank_synced(&self) -> bool {
-        self.synced.iter().any(|l| !l.text.trim().is_empty())
-    }
-}
-
 pub fn resolve_active_lyric_pair(
     lyrics: &TrackLyrics,
     playback_pos_secs: f64,

@@ -110,8 +110,13 @@ impl PlaybackProgressStore {
         for e in &mut self.entries {
             if e.completed {
                 e.position_ms = 0;
-            } else if e.duration_ms > 0 && e.position_ms > e.duration_ms {
-                e.position_ms = e.duration_ms;
+            } else if e.duration_ms > 0 {
+                let dur = e.duration_ms as f64 / 1000.0;
+                let pos = e.position_ms as f64 / 1000.0;
+                if pos >= completed_threshold_secs(dur) {
+                    e.completed = true;
+                    e.position_ms = 0;
+                }
             }
         }
         // Deduplicate preserving first (most-recent) occurrence, stopping once full.
