@@ -524,10 +524,7 @@ pub(crate) fn is_metadata_credit_line(text: &str) -> bool {
         label.to_ascii_lowercase().as_str(),
         "lyrics" | "vocals" | "art direction"
     );
-    if bare_ambiguous && !has_cjk_or_spaced_colon && rhs.split_whitespace().count() > 4 {
-        return false;
-    }
-    true
+    !(bare_ambiguous && !has_cjk_or_spaced_colon && rhs.split_whitespace().count() > 4)
 }
 
 /// Stricter variant of `is_metadata_credit_label` for `metadata.agents.<id>.name`:
