@@ -232,7 +232,7 @@ pub fn render_settings_view(ui: &mut Ui, mut props: SettingsViewProps<'_>) -> Se
                 s.settings_title,
                 s.signin_btn,
                 props.user,
-                &categories,
+                categories,
                 *props.active_tab,
                 props.accent,
             ) {
@@ -255,7 +255,7 @@ pub fn render_settings_view(ui: &mut Ui, mut props: SettingsViewProps<'_>) -> Se
         if let Some(target) = render_settings_compact_tabs(
             ui,
             s.tab_account,
-            &categories,
+            categories,
             *props.active_tab,
             props.accent,
         ) {
