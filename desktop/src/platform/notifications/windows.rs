@@ -78,6 +78,7 @@ pub(crate) struct WinTrayNotifyTarget {
     hwnd: isize,
     guid: Option<u128>,
     state: Mutex<WinBalloonState>,
+    pending_tooltip: Mutex<Option<String>>,
 }
 
 impl WinTrayNotifyTarget {
@@ -89,6 +90,7 @@ impl WinTrayNotifyTarget {
                 alive: true,
                 balloon_icon: None,
             }),
+            pending_tooltip: Mutex::new(None),
         }
     }
 
@@ -99,29 +101,47 @@ impl WinTrayNotifyTarget {
 
     /// Updates the Win32 tray tooltip using `NIF_TIP | NIF_GUID` + `guidItem`, working around
     /// `tray-icon 0.28`'s `set_tooltip` omitting `NIF_GUID` on GUID-registered icons.
-    /// Uses `try_lock` so a slow Explorer balloon RPC on the blocking pool never stalls the GUI.
+    /// Uses `try_lock` so a slow Explorer balloon RPC on the blocking pool never stalls the GUI;
+    /// if contended, stores the latest tooltip so `windows::send` flushes it immediately on return.
     pub(crate) fn set_tooltip(&self, tooltip: &str) -> bool {
         let Some(guid) = self.guid else {
             return false;
         };
-        let Ok(st) = self.state.try_lock() else {
-            return false;
+        let st = match self.state.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                *self
+                    .pending_tooltip
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(tooltip.to_string());
+                return true;
+            }
         };
         if !st.alive || self.hwnd == 0 {
             return false;
         }
-        let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
-        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-        nid.hWnd = self.hwnd as HWND;
-        nid.uFlags = NIF_TIP | NIF_GUID;
-        nid.guidItem = u128_to_win_guid(guid);
-        nid.szTip = encode_utf16_fixed::<128>(tooltip);
-        unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) != 0 }
+        *self
+            .pending_tooltip
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        set_tooltip_raw(self.hwnd, guid, tooltip)
+    }
+
+    fn take_pending_tooltip(&self) -> Option<String> {
+        self.pending_tooltip
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 
     /// Synchronously clears any active balloon and destroys the retained `HICON` before
     /// `TrayIcon` drops its underlying `HWND`, preventing any use-after-free HWND race.
     pub(crate) fn deactivate_and_clear(&self) {
+        *self
+            .pending_tooltip
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.alive {
             st.alive = false;
@@ -238,6 +258,10 @@ pub(super) fn send(
     };
 
     let sent = unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) != 0 };
+    // Flush any tooltip update deferred while `target.state` was busy sending the balloon.
+    if let Some(tip) = target.take_pending_tooltip() {
+        set_tooltip_raw(target.hwnd, guid, &tip);
+    }
     if !sent {
         return WinSendOutcome::Failed;
     }
@@ -250,6 +274,19 @@ pub(super) fn send(
     } else {
         WinSendOutcome::SentNoIcon
     }
+}
+
+fn set_tooltip_raw(hwnd: isize, guid: u128, tooltip: &str) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd as HWND;
+    nid.uFlags = NIF_TIP | NIF_GUID;
+    nid.guidItem = u128_to_win_guid(guid);
+    nid.szTip = encode_utf16_fixed::<128>(tooltip);
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) != 0 }
 }
 
 pub(super) fn clear(platform: &PlatformState) {
