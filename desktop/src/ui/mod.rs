@@ -3067,7 +3067,7 @@ impl NativeApp for MotlyApp {
                     GlobalPasteAction::ImportBookmarks => {
                         if let Some((track_id, dur_opt)) = bm_target {
                             if !self.import_bookmarks_text(ctx, track_id, dur_opt, &pasted) {
-                                self.bookmarks_ui.active_track_id = Some(track_id);
+                                self.bookmarks_ui.sync_track(track_id, snap.position_secs);
                                 self.bookmarks_ui.paste_input = pasted;
                                 self.bookmarks_ui.paste_mode = true;
                             }
@@ -4610,7 +4610,7 @@ impl NativeApp for MotlyApp {
             .as_ref()
             .filter(|_| bm_visible || bookmarks_t > 0.01)
         {
-            self.bookmarks_ui.sync_track(track.id);
+            self.bookmarks_ui.sync_track(track.id, snap.position_secs);
             let dur = (track.duration_ms as f64 / 1000.0).max(snap.duration_secs);
             let dur_opt = (dur > 0.0).then_some(dur);
             let bm_act = render_bookmarks_popover(
