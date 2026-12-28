@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use crossbeam_channel::Sender;
 use ksni::menu::StandardItem;
-use ksni::{Category, Handle, Icon, MenuItem, OfflineReason, ToolTip, Tray, TrayMethods};
+use ksni::{Category, Error, Handle, Icon, MenuItem, ToolTip, Tray, TrayMethods};
 
 use crate::audio::headless::BgAction;
 use crate::i18n::{tr, Language};
@@ -71,16 +71,16 @@ fn spawn_reconnect_confirm(
     handle: Handle<MotlyKsniTray>,
     expected_epoch: u64,
 ) {
-    // `ksni::service::run` holds `state.lock().await` across `watcher_online()`,
-    // `register_status_notifier_item().await`, and any failure `watcher_offline()`.
+    // `ksni::service::run` holds `state.lock().await` across `tray_available()`,
+    // `register_item().await`, and any failure `tray_unavailable()`.
     // Performing the epoch check and `available.store(true)` INSIDE `handle.update(...)`
-    // serializes readiness publication under the exact same tray mutex as `watcher_offline`,
+    // serializes readiness publication under the exact same tray mutex as `tray_unavailable`,
     // making it impossible for a stale confirm to overwrite a newer offline transition.
     rt.spawn(async move {
-        let closed_check = handle.clone();
+        let stopped_check = handle.clone();
         let _ = handle
             .update(move |tray| {
-                if !closed_check.is_closed()
+                if !stopped_check.is_stopped()
                     && tray.offline_epoch.load(Ordering::Acquire) == expected_epoch
                 {
                     tray.available.store(true, Ordering::Release);
@@ -135,14 +135,13 @@ impl Tray for MotlyKsniTray {
         }
     }
 
-    fn activate(&mut self, _x: i32, _y: i32) {
+    fn activate(&mut self, _x: i32, _y: i32, xdg_token: Option<String>) {
         let is_hidden_or_min =
             self.hidden.load(Ordering::Acquire) || self.minimized.load(Ordering::Acquire);
         if is_hidden_or_min {
-            let token = ksni::current_xdg_activation_token();
             self.debounce.mark_restored();
             let _ = self.action_tx.send(TrayAction::ShowRequested);
-            (self.wake)(TrayWakeIntent::show_with_token(token));
+            (self.wake)(TrayWakeIntent::show_with_token(xdg_token));
         } else if self.debounce.can_hide_on_click() {
             (self.wake)(TrayWakeIntent::Hide);
         } else {
@@ -150,7 +149,7 @@ impl Tray for MotlyKsniTray {
         }
     }
 
-    fn secondary_activate(&mut self, _x: i32, _y: i32) {
+    fn secondary_activate(&mut self, _x: i32, _y: i32, _xdg_token: Option<String>) {
         if !self.hidden.load(Ordering::Acquire) && !self.minimized.load(Ordering::Acquire) {
             (self.wake)(TrayWakeIntent::Action);
         }
@@ -172,15 +171,14 @@ impl Tray for MotlyKsniTray {
         vec![
             StandardItem {
                 label: escape_dbusmenu_label(toggle_label),
-                activate: Box::new(|this: &mut Self| {
-                    let token = ksni::current_xdg_activation_token();
+                activate: Box::new(|this: &mut Self, xdg_token: Option<String>| {
                     handle_toggle_action(
                         &this.hidden,
                         &this.minimized,
                         &this.debounce,
                         &this.action_tx,
                         &this.wake,
-                        token,
+                        xdg_token,
                     );
                 }),
                 ..Default::default()
@@ -189,7 +187,7 @@ impl Tray for MotlyKsniTray {
             MenuItem::Separator,
             StandardItem {
                 label: escape_dbusmenu_label(play_label),
-                activate: Box::new(|this: &mut Self| {
+                activate: Box::new(|this: &mut Self, _| {
                     this.dispatch_menu_action(TrayAction::PlayPause);
                 }),
                 ..Default::default()
@@ -197,7 +195,7 @@ impl Tray for MotlyKsniTray {
             .into(),
             StandardItem {
                 label: escape_dbusmenu_label(labels.tray_next),
-                activate: Box::new(|this: &mut Self| {
+                activate: Box::new(|this: &mut Self, _| {
                     this.dispatch_menu_action(TrayAction::Next);
                 }),
                 ..Default::default()
@@ -205,7 +203,7 @@ impl Tray for MotlyKsniTray {
             .into(),
             StandardItem {
                 label: escape_dbusmenu_label(labels.tray_prev),
-                activate: Box::new(|this: &mut Self| {
+                activate: Box::new(|this: &mut Self, _| {
                     this.dispatch_menu_action(TrayAction::Previous);
                 }),
                 ..Default::default()
@@ -214,7 +212,7 @@ impl Tray for MotlyKsniTray {
             MenuItem::Separator,
             StandardItem {
                 label: escape_dbusmenu_label(labels.tray_quit),
-                activate: Box::new(|this: &mut Self| {
+                activate: Box::new(|this: &mut Self, _| {
                     this.dispatch_menu_action(TrayAction::Quit);
                 }),
                 ..Default::default()
@@ -223,7 +221,7 @@ impl Tray for MotlyKsniTray {
         ]
     }
 
-    fn watcher_online(&self) {
+    fn tray_available(&self) {
         let epoch = self.offline_epoch.load(Ordering::SeqCst);
         if let Some(handle) = self.handle_slot.get() {
             spawn_reconnect_confirm(&self.rt, handle.clone(), epoch);
@@ -240,7 +238,7 @@ impl Tray for MotlyKsniTray {
         }
     }
 
-    fn watcher_offline(&self, _reason: OfflineReason) -> bool {
+    fn tray_unavailable(&self, _reason: Error) -> bool {
         self.offline_epoch.fetch_add(1, Ordering::SeqCst);
         self.pending_reconnect_epoch
             .store(NO_PENDING_RECONNECT_EPOCH, Ordering::SeqCst);
@@ -280,7 +278,7 @@ impl TrayController {
         let minimized = Arc::new(AtomicBool::new(false));
         let quit_flag = Arc::new(AtomicBool::new(false));
         // Pre-initialize `available = true` BEFORE `spawn()` starts the service task so an
-        // early `watcher_offline` callback racing with `spawn()` return is never overwritten.
+        // early `tray_unavailable` callback racing with `spawn()` return is never overwritten.
         let available = Arc::new(AtomicBool::new(true));
         let pending_reconnect_epoch = Arc::new(AtomicU64::new(NO_PENDING_RECONNECT_EPOCH));
         let handle_slot = Arc::new(OnceLock::new());
@@ -347,7 +345,7 @@ impl TrayController {
     }
 
     pub fn is_available(&self) -> bool {
-        self.available.load(Ordering::Acquire) && !self.handle.is_closed()
+        self.available.load(Ordering::Acquire) && !self.handle.is_stopped()
     }
 
     pub fn attach_headless_tx(&self, tx: Sender<BgAction>) {
