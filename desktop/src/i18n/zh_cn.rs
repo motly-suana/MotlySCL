@@ -439,6 +439,7 @@ pub(super) static STRINGS: Strings = Strings {
     bookmarks_loop_tip: "循环播放该区间 (A–B)",
     bookmarks_unloop_tip: "停止区间循环",
     bookmarks_toast_saved: "书签已保存",
+    bookmarks_toast_save_failed: "无法保存时间书签",
     bookmarks_toast_copied: "已复制时间书签列表",
     bookmarks_toast_cleared: "已清空本曲目书签",
     bookmarks_toast_loop_on: "已开启书签区间循环 (A–B)",

@@ -439,6 +439,7 @@ pub(super) static STRINGS: Strings = Strings {
     bookmarks_loop_tip: "Loop this section (A–B)",
     bookmarks_unloop_tip: "Stop looping this section",
     bookmarks_toast_saved: "Bookmark saved",
+    bookmarks_toast_save_failed: "Failed to save bookmarks",
     bookmarks_toast_copied: "Copied tracklist to clipboard",
     bookmarks_toast_cleared: "Cleared track bookmarks",
     bookmarks_toast_loop_on: "Looping bookmarked section",

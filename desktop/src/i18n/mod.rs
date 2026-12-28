@@ -609,6 +609,7 @@ pub struct Strings {
     pub bookmarks_loop_tip: &'static str,
     pub bookmarks_unloop_tip: &'static str,
     pub bookmarks_toast_saved: &'static str,
+    pub bookmarks_toast_save_failed: &'static str,
     pub bookmarks_toast_copied: &'static str,
     pub bookmarks_toast_cleared: &'static str,
     pub bookmarks_toast_loop_on: &'static str,

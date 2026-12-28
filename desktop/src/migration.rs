@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::api::importer::MAX_IMPORTED_PLAYLISTS_BYTES;
+use crate::bookmarks::MAX_BOOKMARKS_FILE_BYTES;
 use crate::config::{MAX_LARGE_JSON_BYTES, MAX_SMALL_JSON_BYTES};
 use crate::paths::{AppPaths, StorageMode};
 
@@ -27,10 +28,10 @@ use crate::paths::{AppPaths, StorageMode};
     allow(dead_code)
 )]
 fn sidecar_max_bytes(name: &str) -> u64 {
-    if name == "imported_playlists.json" {
-        MAX_IMPORTED_PLAYLISTS_BYTES
-    } else {
-        MAX_SMALL_JSON_BYTES
+    match name {
+        "imported_playlists.json" => MAX_IMPORTED_PLAYLISTS_BYTES,
+        "bookmarks.json" => MAX_BOOKMARKS_FILE_BYTES,
+        _ => MAX_SMALL_JSON_BYTES,
     }
 }
 
@@ -879,8 +880,9 @@ mod tests {
             oversized_len as u64
         );
 
-        // A valid `imported_playlists.json` above 2 MiB (within MAX_IMPORTED_PLAYLISTS_BYTES = 8 MiB)
-        // MUST migrate cleanly instead of failing on the 2 MiB small-JSON cap.
+        // Valid `imported_playlists.json` (<= 8 MiB) and `bookmarks.json` (<= 6 MiB) above 2 MiB
+        // MUST both migrate cleanly instead of failing on the 2 MiB small-JSON cap.
+        assert_eq!(sidecar_max_bytes("bookmarks.json"), MAX_BOOKMARKS_FILE_BYTES);
         let big_pl_base = temp_root("large_imported_playlists");
         let pl_legacy_cfg = big_pl_base.join("legacy_cfg");
         let pl_legacy_cache = big_pl_base.join("legacy_cache");
@@ -892,17 +894,27 @@ mod tests {
         pl_bytes[0] = b'[';
         pl_bytes[valid_large_len - 1] = b']';
         fs::write(pl_legacy_cfg.join("imported_playlists.json"), &pl_bytes).expect("large pl");
+        let mut bm_bytes = vec![b' '; valid_large_len];
+        bm_bytes[0] = b'{';
+        bm_bytes[valid_large_len - 1] = b'}';
+        fs::write(pl_legacy_cfg.join("bookmarks.json"), &bm_bytes).expect("large bm");
         let pl_target = AppPaths::unified_root(StorageMode::Installed, false, pl_target_root, true);
         let pl_out = migrate_windows_legacy_dirs(&pl_legacy_cfg, &pl_legacy_cache, &pl_target);
         assert!(matches!(
             pl_out,
             MigrationOutcome::Migrated {
-                copied_files: 2,
+                copied_files: 3,
                 moved_audio_cache: false
             }
         ));
         assert_eq!(
             fs::metadata(pl_target.data_dir.join("imported_playlists.json"))
+                .unwrap()
+                .len(),
+            valid_large_len as u64
+        );
+        assert_eq!(
+            fs::metadata(pl_target.data_dir.join("bookmarks.json"))
                 .unwrap()
                 .len(),
             valid_large_len as u64

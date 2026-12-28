@@ -1595,6 +1595,7 @@ pub fn render_cast_popover(
 
 #[derive(Default)]
 pub struct BookmarksPopoverState {
+    pub active_track_id: Option<u64>,
     pub time_input: String,
     pub label_input: String,
     pub anchor_x: Option<f32>,
@@ -1607,24 +1608,23 @@ pub struct BookmarksPopoverState {
     pub focus_edit_once: bool,
 }
 
+fn secs_to_timestamp_str(secs: f64) -> String {
+    let clamped = if secs.is_finite() { secs.max(0.0) } else { 0.0 };
+    let ms = (clamped * 1000.0).round().min(f64::from(u32::MAX)) as u32;
+    format_timestamp_ms(ms)
+}
+
 impl BookmarksPopoverState {
     pub fn open_at(&mut self, secs: f64, end_secs: Option<f64>, anchor_x: Option<f32>) {
         self.time_input = match end_secs.filter(|e| e.is_finite()) {
             Some(e) if (e - secs).abs() >= 1.0 => {
-                let lo_ms = (secs.min(e).max(0.0) * 1000.0)
-                    .round()
-                    .min(f64::from(u32::MAX)) as u32;
-                let hi_ms = (secs.max(e).max(0.0) * 1000.0)
-                    .round()
-                    .min(f64::from(u32::MAX)) as u32;
-                format!("{} - {}", format_timestamp_ms(lo_ms), format_timestamp_ms(hi_ms))
+                format!(
+                    "{} - {}",
+                    secs_to_timestamp_str(secs.min(e)),
+                    secs_to_timestamp_str(secs.max(e))
+                )
             }
-            _ => {
-                let ms = (secs.max(0.0) * 1000.0)
-                    .round()
-                    .min(f64::from(u32::MAX)) as u32;
-                format_timestamp_ms(ms)
-            }
+            _ => secs_to_timestamp_str(secs),
         };
         self.label_input.clear();
         self.anchor_x = anchor_x;
@@ -1636,6 +1636,8 @@ impl BookmarksPopoverState {
     }
 
     pub fn clear_transient(&mut self) {
+        self.active_track_id = None;
+        self.time_input.clear();
         self.label_input.clear();
         self.paste_input.clear();
         self.edit_buf.clear();
@@ -1644,6 +1646,16 @@ impl BookmarksPopoverState {
         self.focus_label_once = false;
         self.focus_paste_once = false;
         self.focus_edit_once = false;
+    }
+
+    /// Clears track-scoped drafts when playback advances to a different track while the popover
+    /// stays open so pending edits or failed retry drafts cannot apply to the wrong track.
+    pub fn sync_track(&mut self, track_id: u64, current_pos_secs: f64) {
+        if self.active_track_id.is_some_and(|prev| prev != track_id) {
+            self.clear_transient();
+            self.time_input = secs_to_timestamp_str(current_pos_secs);
+        }
+        self.active_track_id = Some(track_id);
     }
 }
 
@@ -2221,4 +2233,37 @@ pub fn render_bookmarks_popover(
     }
 
     act
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bookmarks_popover_sync_track_resets_all_drafts_including_time_on_track_change() {
+        let mut st = BookmarksPopoverState::default();
+        st.open_at(83.0, None, None);
+        st.active_track_id = Some(10);
+        st.label_input = "Old label".to_string();
+        st.paste_input = "00:10 Old paste".to_string();
+        st.paste_mode = true;
+        st.editing_time_ms = Some(10_000);
+        st.edit_buf = "Old edit".to_string();
+
+        // Staying on the same track preserves drafts.
+        st.sync_track(10, 90.0);
+        assert_eq!(st.time_input, "01:23");
+        assert_eq!(st.label_input, "Old label");
+        assert!(st.paste_mode);
+
+        // Switching tracks clears stale drafts and resets time_input to the new track's position.
+        st.sync_track(20, 4.0);
+        assert_eq!(st.active_track_id, Some(20));
+        assert_eq!(st.time_input, "00:04");
+        assert!(st.label_input.is_empty());
+        assert!(st.paste_input.is_empty());
+        assert!(!st.paste_mode);
+        assert_eq!(st.editing_time_ms, None);
+        assert!(st.edit_buf.is_empty());
+    }
 }

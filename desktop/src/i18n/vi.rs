@@ -439,6 +439,7 @@ pub(super) static STRINGS: Strings = Strings {
     bookmarks_loop_tip: "Lặp lại đoạn này (A–B)",
     bookmarks_unloop_tip: "Tắt lặp đoạn này",
     bookmarks_toast_saved: "Đã lưu mốc đánh dấu",
+    bookmarks_toast_save_failed: "Không thể lưu mốc đánh dấu",
     bookmarks_toast_copied: "Đã sao chép danh sách mốc",
     bookmarks_toast_cleared: "Đã xóa hết mốc của bài này",
     bookmarks_toast_loop_on: "Đang lặp đoạn đã đánh dấu",
