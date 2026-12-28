@@ -127,11 +127,15 @@ pub fn format_timestamp_ms(ms: u32) -> String {
 
 /// Formats a point bookmark (`03:15`) or range bookmark (`03:15–05:40`).
 pub fn format_bookmark_span(bm: &TrackBookmark) -> String {
-    match bm.end_time_ms {
-        Some(end_ms) if end_ms >= bm.time_ms.saturating_add(MIN_RANGE_SPAN_MS) => {
-            format!("{}–{}", format_timestamp_ms(bm.time_ms), format_timestamp_ms(end_ms))
+    match valid_range_end_ms(bm.time_ms, bm.end_time_ms) {
+        Some(end_ms) => {
+            format!(
+                "{}–{}",
+                format_timestamp_ms(bm.time_ms),
+                format_timestamp_ms(end_ms)
+            )
         }
-        _ => format_timestamp_ms(bm.time_ms),
+        None => format_timestamp_ms(bm.time_ms),
     }
 }
 
@@ -366,7 +370,7 @@ pub fn parse_tracklist_text(raw: &str, max_duration_secs: Option<f64>) -> Vec<Tr
             });
         }
 
-        let Some((secs, end_secs, mut label)) = parsed_entry else {
+        let Some((secs, end_secs, label)) = parsed_entry else {
             continue;
         };
         let time_ms = secs_to_ms_u32(secs);
@@ -374,24 +378,23 @@ pub fn parse_tracklist_text(raw: &str, max_duration_secs: Option<f64>) -> Vec<Tr
             continue;
         }
         let clamped_ms = max_ms.map_or(time_ms, |cap| time_ms.min(cap));
-        let end_time_ms = end_secs.and_then(|es| {
+        let raw_end_ms = end_secs.map(|es| {
             let raw_end = secs_to_ms_u32(es);
-            let clamped_end = max_ms.map_or(raw_end, |cap| raw_end.min(cap));
-            (clamped_end >= clamped_ms.saturating_add(MIN_RANGE_SPAN_MS)).then_some(clamped_end)
+            max_ms.map_or(raw_end, |cap| raw_end.min(cap))
         });
-        if label.is_empty() {
-            label = format_timestamp_ms(clamped_ms);
-        }
         if let Some(existing_idx) = nearest_dedup_index(&out, clamped_ms) {
             let existing = &mut out[existing_idx];
-            existing.end_time_ms = end_time_ms
-                .filter(|&end_ms| end_ms >= existing.time_ms.saturating_add(MIN_RANGE_SPAN_MS));
-            existing.label = label;
+            let (end_time_ms, final_label) =
+                normalize_bookmark_fields(existing.time_ms, raw_end_ms, label);
+            existing.end_time_ms = end_time_ms;
+            existing.label = final_label;
         } else {
+            let (end_time_ms, final_label) =
+                normalize_bookmark_fields(clamped_ms, raw_end_ms, label);
             out.push(TrackBookmark {
                 time_ms: clamped_ms,
                 end_time_ms,
-                label,
+                label: final_label,
             });
             if out.len() >= MAX_BOOKMARKS_PER_TRACK {
                 break;
@@ -447,13 +450,20 @@ fn nearest_dedup_index(items: &[TrackBookmark], time_ms: u32) -> Option<usize> {
         .map(|(_, _, idx)| idx)
 }
 
+fn valid_range_end_ms(time_ms: u32, raw_end_ms: Option<u32>) -> Option<u32> {
+    raw_end_ms.filter(|&end_ms| {
+        end_ms
+            .checked_sub(time_ms)
+            .is_some_and(|span| span >= MIN_RANGE_SPAN_MS)
+    })
+}
+
 fn normalize_bookmark_fields(
     time_ms: u32,
     raw_end_ms: Option<u32>,
     clean_label: String,
 ) -> (Option<u32>, String) {
-    let end_time_ms =
-        raw_end_ms.filter(|&end_ms| end_ms >= time_ms.saturating_add(MIN_RANGE_SPAN_MS));
+    let end_time_ms = valid_range_end_ms(time_ms, raw_end_ms);
     let label = if clean_label.is_empty() {
         format_timestamp_ms(time_ms)
     } else {
@@ -515,9 +525,9 @@ impl BookmarkStore {
         write_atomic_private_opts(&path, &json, false, true)
     }
 
-    /// Applies `mutate` to `self`, persists to `cfg_path` when `changed(&result)` is `true`
-    /// (unless `read_only` is set), and rolls back `self` on disk error so in-memory state
-    /// stays consistent with disk.
+    /// Applies `mutate` to `self`, persists to `cfg_path` when `changed(&result)` is `true`,
+    /// and rolls back `self` if saving fails or `read_only` blocks disk writes so in-memory
+    /// state stays consistent with disk.
     pub fn mutate_and_save<T>(
         &mut self,
         cfg_path: &Path,
@@ -525,16 +535,18 @@ impl BookmarkStore {
         mutate: impl FnOnce(&mut Self) -> T,
         changed: impl FnOnce(&T) -> bool,
     ) -> Result<T, String> {
-        let snapshot = (!read_only).then(|| self.clone());
+        let snapshot = self.clone();
         let result = mutate(self);
         if !changed(&result) {
             return Ok(result);
         }
-        if let Some(previous) = snapshot {
-            if let Err(err) = self.save(cfg_path) {
-                *self = previous;
-                return Err(err);
-            }
+        if read_only {
+            *self = snapshot;
+            return Err("Storage is in read-only recovery mode".to_string());
+        }
+        if let Err(err) = self.save(cfg_path) {
+            *self = snapshot;
+            return Err(err);
         }
         Ok(result)
     }
@@ -732,9 +744,7 @@ impl BookmarkStore {
                     .iter()
                     .any(|x: &TrackBookmark| x.time_ms.abs_diff(bm.time_ms) < DEDUP_WINDOW_MS)
                 {
-                    let end_time_ms = bm
-                        .end_time_ms
-                        .filter(|&end| end >= bm.time_ms.saturating_add(MIN_RANGE_SPAN_MS));
+                    let end_time_ms = valid_range_end_ms(bm.time_ms, bm.end_time_ms);
                     items.push(TrackBookmark {
                         time_ms: bm.time_ms,
                         end_time_ms,
@@ -920,6 +930,19 @@ mod tests {
             .mutate_and_save(&cfg, false, |s| s.clear_track(999), |&cleared| cleared)
             .unwrap());
 
+        // Read-only recovery mode rejects changing mutations without touching disk and rolls back.
+        let ro_cfg = dir.join("ro_dir").join("config.json");
+        assert!(store
+            .mutate_and_save(
+                &ro_cfg,
+                true,
+                |s| s.add_or_update(42, 20.0, None, "Blocked", Some(60.0)),
+                |&added| added,
+            )
+            .is_err());
+        assert_eq!(store.bookmarks_for(42).len(), 1);
+        assert!(!bookmarks_path(&ro_cfg).exists());
+
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -990,6 +1013,23 @@ mod tests {
         dedup.save(&cfg).unwrap();
         let reloaded = BookmarkStore::load(&cfg);
         assert_eq!(reloaded.bookmarks_for(7), dedup.bookmarks_for(7));
+
+        // 4. Range span checks use checked subtraction so timestamps near u32::MAX never saturate
+        // into zero-length ranges.
+        let mut edge = BookmarkStore::default();
+        assert!(edge.add_or_update(9, 4_294_968.0, None, "Max", None));
+        assert!(edge.add_or_update(9, 4_294_967.0, Some(4_294_968.0), "ZeroSpan", None));
+        assert_eq!(edge.bookmarks_for(9)[0].time_ms, u32::MAX);
+        assert_eq!(edge.bookmarks_for(9)[0].end_time_ms, None);
+        assert_eq!(
+            format_bookmark_span(&TrackBookmark {
+                time_ms: u32::MAX,
+                end_time_ms: Some(u32::MAX),
+                label: "Max".to_string(),
+            }),
+            format_timestamp_ms(u32::MAX)
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 

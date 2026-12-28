@@ -1595,6 +1595,7 @@ pub fn render_cast_popover(
 
 #[derive(Default)]
 pub struct BookmarksPopoverState {
+    pub active_track_id: Option<u64>,
     pub time_input: String,
     pub label_input: String,
     pub anchor_x: Option<f32>,
@@ -1636,6 +1637,7 @@ impl BookmarksPopoverState {
     }
 
     pub fn clear_transient(&mut self) {
+        self.active_track_id = None;
         self.label_input.clear();
         self.paste_input.clear();
         self.edit_buf.clear();
@@ -1644,6 +1646,15 @@ impl BookmarksPopoverState {
         self.focus_label_once = false;
         self.focus_paste_once = false;
         self.focus_edit_once = false;
+    }
+
+    /// Clears track-scoped drafts when playback advances to a different track while the popover
+    /// stays open so pending edits or failed retry drafts cannot apply to the wrong track.
+    pub fn sync_track(&mut self, track_id: u64) {
+        if self.active_track_id.is_some_and(|prev| prev != track_id) {
+            self.clear_transient();
+        }
+        self.active_track_id = Some(track_id);
     }
 }
 
