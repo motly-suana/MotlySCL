@@ -1763,26 +1763,59 @@ impl MotlyApp {
         self.close_cast_popover();
     }
 
+    fn try_mutate_bookmarks<T>(
+        &mut self,
+        ctx: &egui::Context,
+        mutate: impl FnOnce(&mut BookmarkStore) -> T,
+        changed: impl FnOnce(&T) -> bool,
+    ) -> Option<T> {
+        let mut did_change = false;
+        match self.bookmarks.mutate_and_save(
+            &self.cfg_path,
+            self.migration_failed_read_only,
+            mutate,
+            |res| {
+                did_change = changed(res);
+                did_change
+            },
+        ) {
+            Ok(result) => {
+                if did_change && !self.migration_failed_read_only {
+                    self.data_purged_clean = false;
+                }
+                Some(result)
+            }
+            Err(err) => {
+                let prefix = tr(self.config.language).bookmarks_toast_save_failed;
+                self.show_toast(ctx, ToastKind::Error, format!("{prefix}: {err}"));
+                None
+            }
+        }
+    }
+
     fn import_bookmarks_text(
         &mut self,
         ctx: &egui::Context,
         track_id: u64,
         duration_secs: Option<f64>,
         raw: &str,
-    ) {
-        let count = self
-            .bookmarks
-            .import_tracklist(track_id, raw, duration_secs);
-        if count > 0 {
-            if !self.migration_failed_read_only {
-                self.data_purged_clean = false;
-                let _ = self.bookmarks.save(&self.cfg_path);
+    ) -> bool {
+        match self.try_mutate_bookmarks(
+            ctx,
+            |bm| bm.import_tracklist(track_id, raw, duration_secs),
+            |&count| count > 0,
+        ) {
+            Some(count) if count > 0 => {
+                let msg = bookmarks_imported_toast(self.config.language, count);
+                self.show_toast(ctx, ToastKind::Success, msg);
+                true
             }
-            let msg = bookmarks_imported_toast(self.config.language, count);
-            self.show_toast(ctx, ToastKind::Success, msg);
-        } else {
-            let msg = tr(self.config.language).bookmarks_toast_none_parsed;
-            self.show_toast(ctx, ToastKind::Info, msg);
+            Some(_) => {
+                let msg = tr(self.config.language).bookmarks_toast_none_parsed;
+                self.show_toast(ctx, ToastKind::Info, msg);
+                true
+            }
+            None => false,
         }
     }
 
@@ -3032,7 +3065,7 @@ impl NativeApp for MotlyApp {
                 ) {
                     GlobalPasteAction::ImportBookmarks => {
                         if let Some((track_id, dur_opt)) = bm_target {
-                            self.import_bookmarks_text(ctx, track_id, dur_opt, &pasted);
+                            let _ = self.import_bookmarks_text(ctx, track_id, dur_opt, &pasted);
                         }
                     }
                     GlobalPasteAction::OpenSoundCloudUrl(sc_url) => {
@@ -4591,14 +4624,12 @@ impl NativeApp for MotlyApp {
             if let Some((raw_time, raw_label)) = bm_act.add {
                 match parse_timestamp_range_secs(&raw_time) {
                     Some((start_s, end_s)) => {
-                        if self
-                            .bookmarks
-                            .add_or_update(track.id, start_s, end_s, &raw_label, dur_opt)
+                        if self.try_mutate_bookmarks(
+                            ctx,
+                            |bm| bm.add_or_update(track.id, start_s, end_s, &raw_label, dur_opt),
+                            |&added| added,
+                        ) == Some(true)
                         {
-                            if !self.migration_failed_read_only {
-                                self.data_purged_clean = false;
-                                let _ = self.bookmarks.save(&self.cfg_path);
-                            }
                             self.bookmarks_ui.label_input.clear();
                             let msg = tr(self.config.language).bookmarks_toast_saved;
                             self.show_toast(ctx, ToastKind::Success, msg);
@@ -4630,31 +4661,40 @@ impl NativeApp for MotlyApp {
                 }
             }
             if let Some((time_ms, new_label)) = bm_act.rename {
-                if self.bookmarks.rename_by_time(track.id, time_ms, &new_label)
-                    && !self.migration_failed_read_only
+                if self
+                    .try_mutate_bookmarks(
+                        ctx,
+                        |bm| bm.rename_by_time(track.id, time_ms, &new_label),
+                        |&renamed| renamed,
+                    )
+                    .is_none()
                 {
-                    self.data_purged_clean = false;
-                    let _ = self.bookmarks.save(&self.cfg_path);
+                    self.bookmarks_ui.editing_time_ms = Some(time_ms);
+                    self.bookmarks_ui.edit_buf = new_label;
                 }
             }
             if let Some(time_ms) = bm_act.remove_time_ms {
-                if self.bookmarks.remove_by_time(track.id, time_ms)
-                    && !self.migration_failed_read_only
-                {
-                    self.data_purged_clean = false;
-                    let _ = self.bookmarks.save(&self.cfg_path);
-                }
+                let _ = self.try_mutate_bookmarks(
+                    ctx,
+                    |bm| bm.remove_by_time(track.id, time_ms),
+                    |&removed| removed,
+                );
             }
-            if bm_act.clear_all && self.bookmarks.clear_track(track.id) {
-                if !self.migration_failed_read_only {
-                    self.data_purged_clean = false;
-                    let _ = self.bookmarks.save(&self.cfg_path);
-                }
+            if bm_act.clear_all
+                && self.try_mutate_bookmarks(
+                    ctx,
+                    |bm| bm.clear_track(track.id),
+                    |&cleared| cleared,
+                ) == Some(true)
+            {
                 let msg = tr(self.config.language).bookmarks_toast_cleared;
                 self.show_toast(ctx, ToastKind::Info, msg);
             }
             if let Some(raw) = bm_act.import_tracklist {
-                self.import_bookmarks_text(ctx, track.id, dur_opt, &raw);
+                if !self.import_bookmarks_text(ctx, track.id, dur_opt, &raw) {
+                    self.bookmarks_ui.paste_input = raw;
+                    self.bookmarks_ui.paste_mode = true;
+                }
             }
             if bm_act.copy_tracklist {
                 let text = format_tracklist_text(self.bookmarks.bookmarks_for(track.id));

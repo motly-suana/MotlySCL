@@ -439,6 +439,7 @@ pub(super) static STRINGS: Strings = Strings {
     bookmarks_loop_tip: "Зациклить фрагмент (A–B)",
     bookmarks_unloop_tip: "Отключить повтор фрагмента",
     bookmarks_toast_saved: "Метка сохранена",
+    bookmarks_toast_save_failed: "Не удалось сохранить метки",
     bookmarks_toast_copied: "Треклист скопирован",
     bookmarks_toast_cleared: "Метки трека очищены",
     bookmarks_toast_loop_on: "Включён повтор фрагмента (A–B)",

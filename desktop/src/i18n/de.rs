@@ -439,6 +439,7 @@ pub(super) static STRINGS: Strings = Strings {
     bookmarks_loop_tip: "Abschnitt wiederholen (A–B)",
     bookmarks_unloop_tip: "Abschnitt-Schleife stoppen",
     bookmarks_toast_saved: "Zeitmarke gespeichert",
+    bookmarks_toast_save_failed: "Zeitmarken konnten nicht gespeichert werden",
     bookmarks_toast_copied: "Tracklist in Zwischenablage kopiert",
     bookmarks_toast_cleared: "Alle Zeitmarken dieses Titels gelöscht",
     bookmarks_toast_loop_on: "Abschnitt wird wiederholt (A–B)",

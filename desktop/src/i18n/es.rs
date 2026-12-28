@@ -439,6 +439,7 @@ pub(super) static STRINGS: Strings = Strings {
     bookmarks_loop_tip: "Repetir este tramo (A–B)",
     bookmarks_unloop_tip: "Detener repetición del tramo",
     bookmarks_toast_saved: "Marcador guardado",
+    bookmarks_toast_save_failed: "No se pudieron guardar los marcadores",
     bookmarks_toast_copied: "Lista copiada al portapapeles",
     bookmarks_toast_cleared: "Marcadores de la pista borrados",
     bookmarks_toast_loop_on: "Repitiendo tramo guardado (A–B)",
