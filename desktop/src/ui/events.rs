@@ -838,11 +838,10 @@ impl MotlyApp {
                                 quality.is_preview(),
                             );
                             if snap.is_playing {
-                                self.notifications.notify_track_if_eligible(
+                                self.notifications.notify_current_track_if_eligible(
                                     &track.title,
                                     &track.artist,
                                     track.artwork_url.as_deref(),
-                                    generation,
                                 );
                             }
                         }
@@ -1256,11 +1255,11 @@ impl MotlyApp {
                         self.ensure_visible_lyrics_loaded();
                         self.record_history(track.clone());
                         self.sync_presence_explicit(Some(&track), true, 0.0, quality.is_preview());
-                        self.notifications.notify_track_if_eligible(
+                        self.notifications.begin_track_playback();
+                        self.notifications.notify_current_track_if_eligible(
                             &track.title,
                             &track.artist,
                             track.artwork_url.as_deref(),
-                            generation,
                         );
                         self.sync_headless();
                     }
@@ -1439,6 +1438,15 @@ impl MotlyApp {
                     if self.audio.snapshot().has_track {
                         self.audio.play();
                         self.sync_presence();
+                        if !self.is_buffering && self.audio.snapshot().is_playing {
+                            if let Some(tr) = self.current_track().cloned() {
+                                self.notifications.notify_current_track_if_eligible(
+                                    &tr.title,
+                                    &tr.artist,
+                                    tr.artwork_url.as_deref(),
+                                );
+                            }
+                        }
                     } else if !self.queue.is_empty() {
                         let idx = self.queue_index.unwrap_or(0);
                         self.play_queue_at_opts(idx, true);

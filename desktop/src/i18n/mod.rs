@@ -704,6 +704,8 @@ pub struct Strings {
     pub perf_notif_card_footer: &'static str,
     pub perf_notif_enable_title: &'static str,
     pub perf_notif_enable_sub: &'static str,
+    pub perf_notif_ram_idle_badge: &'static str,
+    pub perf_notif_ram_macos_badge: &'static str,
     pub perf_notif_scope_label: &'static str,
     pub perf_notif_artwork_title: &'static str,
     pub perf_notif_artwork_sub: &'static str,

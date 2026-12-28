@@ -389,6 +389,16 @@ fn handle_bg_action(
             sync_tray(current_tray_meta(state), true);
             let (track, is_preview, artwork_off) = current_presence_state(state);
             presence.update_playback(track.as_ref(), true, snap.position_secs, is_preview, artwork_off);
+            let not_buffering = !state.lock().unwrap_or_else(|e| e.into_inner()).is_buffering;
+            if snap.has_track && snap.is_playing && not_buffering {
+                if let Some(ref tr) = track {
+                    notifications.notify_current_track_if_eligible(
+                        &tr.title,
+                        &tr.artist,
+                        tr.artwork_url.as_deref(),
+                    );
+                }
+            }
         }
         BgAction::Pause => {
             audio.pause();
@@ -423,7 +433,19 @@ fn handle_bg_action(
                     is_preview,
                     artwork_off,
                 );
-                if !now_playing {
+                if now_playing {
+                    let not_buffering =
+                        !state.lock().unwrap_or_else(|e| e.into_inner()).is_buffering;
+                    if not_buffering {
+                        if let Some(ref tr) = track {
+                            notifications.notify_current_track_if_eligible(
+                                &tr.title,
+                                &tr.artist,
+                                tr.artwork_url.as_deref(),
+                            );
+                        }
+                    }
+                } else {
                     record_bg_track_position(
                         state,
                         rt,
@@ -437,7 +459,16 @@ fn handle_bg_action(
                     );
                 }
             } else {
-                play_index_locked(state, 0, client, audio, media, presence, sync_tray);
+                play_index_locked(
+                    state,
+                    0,
+                    client,
+                    audio,
+                    media,
+                    presence,
+                    notifications,
+                    sync_tray,
+                );
             }
         }
         BgAction::SeekTo(secs) => {
@@ -504,7 +535,16 @@ fn handle_bg_action(
                 }
             };
             if let Some(idx) = next_idx {
-                play_index_locked(state, idx, client, audio, media, presence, sync_tray);
+                play_index_locked(
+                    state,
+                    idx,
+                    client,
+                    audio,
+                    media,
+                    presence,
+                    notifications,
+                    sync_tray,
+                );
             } else {
                 let snap = audio.snapshot();
                 if !snap.is_playing {
@@ -544,7 +584,16 @@ fn handle_bg_action(
                 }
             };
             if let Some(idx) = next_idx {
-                play_index_locked(state, idx, client, audio, media, presence, sync_tray);
+                play_index_locked(
+                    state,
+                    idx,
+                    client,
+                    audio,
+                    media,
+                    presence,
+                    notifications,
+                    sync_tray,
+                );
             } else {
                 let snap = audio.snapshot();
                 if !snap.is_playing {
@@ -609,11 +658,10 @@ fn handle_bg_action(
                     artwork_off,
                 );
                 if snap.is_playing {
-                    notifications.notify_track_if_eligible(
+                    notifications.notify_current_track_if_eligible(
                         &track.title,
                         &track.artist,
                         track.artwork_url.as_deref(),
-                        generation,
                     );
                 }
             }
@@ -664,7 +712,16 @@ fn handle_bg_action(
             match outcome {
                 FailOutcome::Stale => {}
                 FailOutcome::SkipTo(next_idx) => {
-                    play_index_locked(state, next_idx, client, audio, media, presence, sync_tray);
+                    play_index_locked(
+                        state,
+                        next_idx,
+                        client,
+                        audio,
+                        media,
+                        presence,
+                        notifications,
+                        sync_tray,
+                    );
                 }
                 FailOutcome::Failed => {
                     let snap = audio.snapshot();
@@ -776,11 +833,11 @@ fn handle_bg_action(
             }
             if let Some(tr) = presence_track {
                 presence.update_playback(Some(&tr), true, 0.0, quality.is_preview(), artwork_off);
-                notifications.notify_track_if_eligible(
+                notifications.begin_track_playback();
+                notifications.notify_current_track_if_eligible(
                     &tr.title,
                     &tr.artist,
                     tr.artwork_url.as_deref(),
-                    generation,
                 );
             }
             audio.set_next_track_hint(next_hint);
@@ -836,7 +893,16 @@ fn handle_bg_action(
                 }
             };
             if let Some(idx) = prev_idx {
-                play_index_locked(state, idx, client, audio, media, presence, sync_tray);
+                play_index_locked(
+                    state,
+                    idx,
+                    client,
+                    audio,
+                    media,
+                    presence,
+                    notifications,
+                    sync_tray,
+                );
             }
         }
         BgAction::ReleaseQueue => {
@@ -871,6 +937,7 @@ fn release_queue_when_visible(state: &Arc<Mutex<SharedInner>>, window_hidden: &A
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn play_index_locked(
     state: &Arc<Mutex<SharedInner>>,
     idx: usize,
@@ -878,6 +945,7 @@ fn play_index_locked(
     audio: &AudioEngine,
     media: &MediaController,
     presence: &PresenceController,
+    notifications: &NotificationController,
     sync_tray: &TraySyncFn,
 ) {
     let (track, prefer_hq, cache_limit_mb, next_hint, artwork_off) = {
@@ -923,6 +991,7 @@ fn play_index_locked(
     sync_tray(Some((track.title.clone(), track.artist.clone())), true);
     // While the window is hidden in tray, MotlyApp is not draining TrackLoadReady, so update presence eagerly here.
     presence.update_playback(Some(&track), true, 0.0, false, artwork_off);
+    notifications.begin_track_playback();
 
     let gen = audio.play_track(
         client.clone(),

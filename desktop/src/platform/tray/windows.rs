@@ -234,7 +234,11 @@ impl TrayController {
         let mut guard = self.last_tooltip.lock().unwrap_or_else(|e| e.into_inner());
         if *guard != next_tip {
             *guard = next_tip.clone();
-            let _ = self.tray.set_tooltip(Some(next_tip));
+            if self.notify_target.has_guid() {
+                let _ = self.notify_target.set_tooltip(&next_tip);
+            } else {
+                let _ = self.tray.set_tooltip(Some(next_tip));
+            }
         }
     }
 }
@@ -246,13 +250,16 @@ impl Drop for TrayController {
     }
 }
 
-/// Derives a stable, RFC 4122-shaped GUID per executable path so Installed Setup and Portable
-/// builds never collide in Windows Explorer's `TrayNotify` registry table.
+/// Derives a stable, RFC 4122-shaped GUID per canonical executable path so Installed Setup
+/// and Portable builds never collide (nor drift across 8.3 short paths / drive-letter casing)
+/// in Windows Explorer's `TrayNotify` registry table.
 fn derive_tray_guid_for_current_exe() -> Option<u128> {
     let exe = std::env::current_exe().ok()?;
+    let canonical = std::fs::canonicalize(&exe).unwrap_or(exe);
+    let normalized = canonical.to_string_lossy().to_ascii_lowercase();
     let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
     ctx.update(b"motlyscl-win-tray-guid-v1:");
-    ctx.update(exe.to_string_lossy().as_bytes());
+    ctx.update(normalized.as_bytes());
     let digest = ctx.finish();
     let mut bytes = [0u8; 16];
     bytes.copy_from_slice(&digest.as_ref()[..16]);

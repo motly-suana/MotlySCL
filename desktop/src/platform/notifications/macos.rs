@@ -22,6 +22,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use block2::RcBlock;
 use image::codecs::png::PngEncoder;
@@ -42,7 +43,9 @@ static AUTH_REQUESTED: AtomicBool = AtomicBool::new(false);
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
-pub(super) struct PlatformState;
+pub(super) struct PlatformState {
+    delivery_lock: Mutex<()>,
+}
 
 struct TempFileGuard {
     path: Option<PathBuf>,
@@ -143,7 +146,26 @@ fn build_temp_png_attachment(
     Some(attachment)
 }
 
-pub(super) fn send(title: &str, body: &str, thumb: Option<TransientThumbnail>) {
+#[allow(clippy::too_many_arguments)]
+pub(super) fn send_fenced(
+    state: &PlatformState,
+    title: &str,
+    body: &str,
+    thumb: Option<TransientThumbnail>,
+    item_seq: u64,
+    is_test: bool,
+    cancel_seq: &AtomicU64,
+    enabled: &AtomicBool,
+) {
+    let _guard = state
+        .delivery_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if item_seq < cancel_seq.load(Ordering::Acquire)
+        || (!is_test && !enabled.load(Ordering::Acquire))
+    {
+        return;
+    }
     request_authorization_once();
     with_notification_center(|center| {
         let content = UNMutableNotificationContent::new();
@@ -163,7 +185,11 @@ pub(super) fn send(title: &str, body: &str, thumb: Option<TransientThumbnail>) {
     });
 }
 
-pub(super) fn clear() {
+pub(super) fn clear(state: &PlatformState) {
+    let _guard = state
+        .delivery_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     with_notification_center(|center| {
         let id = NSString::from_str(NOTIF_ID);
         let ids = NSArray::from_slice(&[&*id]);

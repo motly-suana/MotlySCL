@@ -5,16 +5,17 @@
 //!
 //! Architecture & leak-prevention invariants:
 //! - **0 B RAM / 0% CPU when disabled** (strictly opt-in, default OFF; disabled by Ultra-Lite).
-//! - **Single-flight coalesced Tokio worker** (`pending: Mutex<Option<_>>` + `worker_active: AtomicBool`
-//!   + `tokio::sync::Notify`): zero dedicated OS threads, zero task pile-up on rapid skips,
-//!   500 ms debounce on track changes (0 ms on explicit test button), and drops to 0 tasks at rest.
-//! - **Monotonic `last_notified_gen` CAS**: prevents double-firing when progressive audio streams
-//!   emit `TrackLoadReady` twice for the same `generation` or across Tray <-> GUI wakeups.
+//! - **Single-flight coalesced Tokio worker** (`pending` + `worker_active` + `Notify`):
+//!   zero dedicated OS threads, zero task pile-up on rapid skips, 500 ms debounce on track
+//!   changes (0 ms on explicit test button), panic-safe RAII worker guard, and 0 tasks at rest.
+//! - **Playback-start identity deduplication**: tracks are identified per playback start (not raw
+//!   audio `load_gen`), so uncached seeks and duplicate progressive `TrackLoadReady` emissions
+//!   never double-notify while deliberate replays and crossfades always notify cleanly.
 //! - **Transient `64×64` cover art**: fetched lazily through MotlySCL's neutral, no-redirect HTTP
-//!   client under strict SoundCloud CDN allowlist + `512 KiB` cap + `1.5s` timeout + `image::Limits`,
-//!   then released immediately (Linux in-memory D-Bus `image-data` with 0 temp files; Windows
-//!   single-slot `OwnedHicon` auto-destroyed after ~8 s / replacement / shutdown; macOS OS-managed
-//!   `UNNotificationAttachment` purged on disable/exit).
+//!   client under strict SoundCloud CDN allowlist (`512 KiB` cap, `1.5s` timeout, `image::Limits`),
+//!   then released automatically after delivery (Linux in-memory D-Bus `image-data` with 0 temp
+//!   files; Windows single-slot `OwnedHicon` auto-destroyed after ~8 s / replacement / shutdown;
+//!   macOS OS-managed `UNNotificationAttachment` purged on disable/exit).
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -55,6 +56,7 @@ struct PendingNotification {
     artwork_url: Option<String>,
     deadline: Instant,
     seq: u64,
+    playback_id: Option<u64>,
     is_test: bool,
 }
 
@@ -77,7 +79,9 @@ struct NotificationInner {
     scope: AtomicU8,
     include_artwork: AtomicBool,
     artwork_mode_off: AtomicBool,
-    last_notified_gen: AtomicU64,
+    next_playback_id: AtomicU64,
+    current_playback_id: AtomicU64,
+    last_notified_id: AtomicU64,
     next_seq: AtomicU64,
     cancel_seq: AtomicU64,
     worker_active: AtomicBool,
@@ -93,6 +97,48 @@ impl NotificationInner {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .is_some_and(|p| p.seq > seq)
+    }
+
+    fn current_scope_allows(&self) -> bool {
+        let scope = TrackNotificationScope::from_u8(self.scope.load(Ordering::Acquire));
+        let hidden = self.window_hidden.load(Ordering::Acquire);
+        let focused = self.window_focused.load(Ordering::Acquire);
+        scope_allows_notification(scope, hidden, focused)
+    }
+
+    fn artwork_allowed(&self) -> bool {
+        !self.artwork_mode_off.load(Ordering::Acquire)
+            && self.include_artwork.load(Ordering::Acquire)
+    }
+}
+
+/// Panic-safe RAII guard ensuring `worker_active` is always reset (and Windows balloon HICON
+/// released) even if an unexpected unwind occurs inside the notification worker task.
+struct WorkerActiveGuard {
+    inner: Arc<NotificationInner>,
+    disarmed: bool,
+}
+
+impl WorkerActiveGuard {
+    fn new(inner: Arc<NotificationInner>) -> Self {
+        Self {
+            inner,
+            disarmed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for WorkerActiveGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            #[cfg(target_os = "windows")]
+            self.inner.platform.release_balloon_icon();
+            self.inner.worker_active.store(false, Ordering::Release);
+        }
     }
 }
 
@@ -120,7 +166,9 @@ impl NotificationController {
                 scope: AtomicU8::new(cfg.track_notification_scope.as_u8()),
                 include_artwork: AtomicBool::new(cfg.track_notification_artwork),
                 artwork_mode_off: AtomicBool::new(cfg.artwork_mode == ArtworkMode::Off),
-                last_notified_gen: AtomicU64::new(0),
+                next_playback_id: AtomicU64::new(1),
+                current_playback_id: AtomicU64::new(0),
+                last_notified_id: AtomicU64::new(0),
                 next_seq: AtomicU64::new(1),
                 cancel_seq: AtomicU64::new(0),
                 worker_active: AtomicBool::new(false),
@@ -160,34 +208,54 @@ impl NotificationController {
         }
     }
 
-    /// Enqueues a debounced track-change notification if enabled, unseen for `generation`,
-    /// and permitted by the configured window/tray visibility scope.
-    pub fn notify_track_if_eligible(
+    /// Advances the playback-start identity whenever a new track (or deliberate replay /
+    /// crossfade) begins so seeks and duplicate progressive `TrackLoadReady` events share the
+    /// same identity and never emit redundant banners.
+    pub fn begin_track_playback(&self) -> u64 {
+        let id = self.inner.next_playback_id.fetch_add(1, Ordering::AcqRel);
+        self.inner.current_playback_id.store(id, Ordering::Release);
+        id
+    }
+
+    /// Enqueues a debounced track-change notification for the currently active playback start
+    /// if enabled, unseen for this playback start, and permitted by the configured visibility scope.
+    pub fn notify_current_track_if_eligible(
         &self,
         title: &str,
         artist: &str,
         artwork_url: Option<&str>,
-        generation: u64,
+    ) {
+        let playback_id = self.inner.current_playback_id.load(Ordering::Acquire);
+        self.notify_track_if_eligible(title, artist, artwork_url, playback_id);
+    }
+
+    /// Enqueues a debounced track-change notification if enabled, unseen for `playback_id`,
+    /// and permitted by the configured window/tray visibility scope.
+    pub(crate) fn notify_track_if_eligible(
+        &self,
+        title: &str,
+        artist: &str,
+        artwork_url: Option<&str>,
+        playback_id: u64,
     ) {
         if !self.inner.enabled.load(Ordering::Acquire) {
             return;
         }
-        // Claim `generation` monotonically BEFORE checking scope so a second `TrackLoadReady`
-        // emitted when progressive download finishes never fires late after the user switches tabs.
-        if !claim_generation(&self.inner.last_notified_gen, generation) {
-            return;
-        }
-        let scope = TrackNotificationScope::from_u8(self.inner.scope.load(Ordering::Acquire));
-        let hidden = self.inner.window_hidden.load(Ordering::Acquire);
-        let focused = self.inner.window_focused.load(Ordering::Acquire);
-        if !scope_allows_notification(scope, hidden, focused) {
-            return;
-        }
-
+        // Validate non-empty title BEFORE claiming `playback_id` so incomplete metadata never
+        // consumes the track's notification slot before the real title arrives.
         let clean_title = sanitize_notification_text(title, MAX_TITLE_CHARS);
         if clean_title.is_empty() {
             return;
         }
+        // Claim `playback_id` monotonically BEFORE checking scope so a second `TrackLoadReady`
+        // emitted when progressive download finishes never fires late after the user switches tabs.
+        if !claim_generation(&self.inner.last_notified_id, playback_id) {
+            return;
+        }
+        if !self.inner.current_scope_allows() {
+            return;
+        }
+
         let clean_body = sanitize_notification_text(artist, MAX_BODY_CHARS);
         let art = artwork_url
             .map(str::trim)
@@ -200,6 +268,7 @@ impl NotificationController {
             artwork_url: art,
             deadline: Instant::now() + DEBOUNCE_DELAY,
             seq: self.inner.next_seq.fetch_add(1, Ordering::AcqRel),
+            playback_id: Some(playback_id),
             is_test: false,
         });
     }
@@ -218,6 +287,7 @@ impl NotificationController {
             artwork_url: None,
             deadline: Instant::now(),
             seq: self.inner.next_seq.fetch_add(1, Ordering::AcqRel),
+            playback_id: None,
             is_test: true,
         });
     }
@@ -225,6 +295,7 @@ impl NotificationController {
     /// Cancels any pending notification and synchronously releases OS notification resources.
     pub fn shutdown(&self) {
         self.inner.enabled.store(false, Ordering::Release);
+        self.inner.current_playback_id.store(0, Ordering::Release);
         self.cancel_and_clear();
     }
 
@@ -235,14 +306,21 @@ impl NotificationController {
             let mut guard = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
             *guard = None;
         }
-        clear_platform(&self.inner.platform);
+        clear_platform(&self.inner);
         self.inner.wake.notify_one();
     }
 
     fn enqueue(&self, item: PendingNotification) {
         {
             let mut guard = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
-            *guard = Some(item);
+            // Keep a newer queued track if an older playback start raced in late.
+            let keep_existing = !item.is_test
+                && guard
+                    .as_ref()
+                    .is_some_and(|prev| !prev.is_test && prev.playback_id > item.playback_id);
+            if !keep_existing {
+                *guard = Some(item);
+            }
         }
         self.inner.wake.notify_one();
         if self
@@ -260,8 +338,9 @@ impl NotificationController {
 }
 
 async fn run_single_flight_worker(inner: Arc<NotificationInner>) {
+    let mut active_guard = WorkerActiveGuard::new(Arc::clone(&inner));
     #[cfg(target_os = "windows")]
-    let mut win_icon_expiry: Option<Instant> = None;
+    let mut win_icon_expiry: Option<(Instant, u64)> = None;
 
     loop {
         let step = {
@@ -272,23 +351,35 @@ async fn run_single_flight_worker(inner: Arc<NotificationInner>) {
                     // any concurrent `enqueue()` either inserts before we lock (so we see `Some`)
                     // or locks after we store `false` (so its CAS spawns a new worker).
                     #[cfg(target_os = "windows")]
-                    if let Some(exp) = win_icon_expiry {
-                        let now = Instant::now();
-                        if exp > now {
-                            Err(exp - now)
+                    {
+                        if let Some((exp, icon_cancel_seq)) = win_icon_expiry {
+                            if inner.cancel_seq.load(Ordering::Acquire) != icon_cancel_seq {
+                                // `cancel_and_clear` already released the icon; exit to 0 tasks now.
+                                win_icon_expiry = None;
+                                inner.worker_active.store(false, Ordering::Release);
+                                active_guard.disarm();
+                                break;
+                            }
+                            let now = Instant::now();
+                            if exp > now {
+                                Err(exp - now)
+                            } else {
+                                inner.platform.release_balloon_icon();
+                                win_icon_expiry = None;
+                                inner.worker_active.store(false, Ordering::Release);
+                                active_guard.disarm();
+                                break;
+                            }
                         } else {
-                            inner.platform.release_balloon_icon();
-                            win_icon_expiry = None;
                             inner.worker_active.store(false, Ordering::Release);
+                            active_guard.disarm();
                             break;
                         }
-                    } else {
-                        inner.worker_active.store(false, Ordering::Release);
-                        break;
                     }
                     #[cfg(not(target_os = "windows"))]
                     {
                         inner.worker_active.store(false, Ordering::Release);
+                        active_guard.disarm();
                         break;
                     }
                 }
@@ -314,14 +405,14 @@ async fn run_single_flight_worker(inner: Arc<NotificationInner>) {
                 if item.seq < inner.cancel_seq.load(Ordering::Acquire) {
                     continue;
                 }
-                if !item.is_test && !inner.enabled.load(Ordering::Acquire) {
+                if !item.is_test
+                    && (!inner.enabled.load(Ordering::Acquire) || !inner.current_scope_allows())
+                {
                     continue;
                 }
 
-                let thumb = if let Some(ref url) = item.artwork_url {
-                    if !inner.artwork_mode_off.load(Ordering::Acquire)
-                        && inner.include_artwork.load(Ordering::Acquire)
-                    {
+                let mut thumb = if let Some(ref url) = item.artwork_url {
+                    if inner.artwork_allowed() {
                         fetch_transient_thumbnail(&inner.no_redirect_http, url).await
                     } else {
                         None
@@ -331,22 +422,31 @@ async fn run_single_flight_worker(inner: Arc<NotificationInner>) {
                 };
 
                 if item.seq < inner.cancel_seq.load(Ordering::Acquire)
-                    || (!item.is_test && !inner.enabled.load(Ordering::Acquire))
+                    || (!item.is_test
+                        && (!inner.enabled.load(Ordering::Acquire)
+                            || !inner.current_scope_allows()))
                     || inner.has_newer_pending(item.seq)
                 {
                     drop(thumb);
                     continue;
                 }
 
+                // Re-check artwork flags in case the user disabled Cover Art while fetching.
+                if !inner.artwork_allowed() {
+                    thumb = None;
+                }
+
                 #[cfg(target_os = "windows")]
-                let used_custom_icon = deliver_platform(&inner.platform, &item, thumb).await;
+                let cancel_before_send = inner.cancel_seq.load(Ordering::Acquire);
+                #[cfg(target_os = "windows")]
+                let used_custom_icon = deliver_platform(&inner, &item, thumb).await;
                 #[cfg(not(target_os = "windows"))]
-                deliver_platform(&inner.platform, &item, thumb).await;
+                deliver_platform(&inner, &item, thumb).await;
 
                 #[cfg(target_os = "windows")]
                 {
                     win_icon_expiry = if used_custom_icon {
-                        Some(Instant::now() + WIN_BALLOON_ICON_TTL)
+                        Some((Instant::now() + WIN_BALLOON_ICON_TTL, cancel_before_send))
                     } else {
                         None
                     };
@@ -358,57 +458,82 @@ async fn run_single_flight_worker(inner: Arc<NotificationInner>) {
 
 #[cfg(target_os = "linux")]
 async fn deliver_platform(
-    platform: &PlatformState,
+    inner: &Arc<NotificationInner>,
     item: &PendingNotification,
     thumb: Option<TransientThumbnail>,
 ) {
-    linux::send(platform, &item.title, &item.body, thumb).await;
+    linux::send(
+        &inner.platform,
+        &item.title,
+        &item.body,
+        thumb,
+        item.seq,
+        &inner.cancel_seq,
+    )
+    .await;
 }
 
 #[cfg(target_os = "windows")]
 async fn deliver_platform(
-    platform: &PlatformState,
+    inner: &Arc<NotificationInner>,
     item: &PendingNotification,
     thumb: Option<TransientThumbnail>,
 ) -> bool {
-    windows::send(platform, &item.title, &item.body, thumb)
+    windows::send(
+        &inner.platform,
+        &item.title,
+        &item.body,
+        thumb,
+        item.is_test,
+        item.seq,
+        &inner.cancel_seq,
+        &inner.enabled,
+    )
 }
 
 #[cfg(target_os = "macos")]
 async fn deliver_platform(
-    platform: &PlatformState,
+    inner: &Arc<NotificationInner>,
     item: &PendingNotification,
     thumb: Option<TransientThumbnail>,
 ) {
+    let inner_cloned = Arc::clone(inner);
     let title = item.title.clone();
     let body = item.body.clone();
-    let _ = platform;
+    let seq = item.seq;
+    let is_test = item.is_test;
     let _ = tokio::task::spawn_blocking(move || {
-        macos::send(&title, &body, thumb);
+        macos::send_fenced(
+            &inner_cloned.platform,
+            &title,
+            &body,
+            thumb,
+            seq,
+            is_test,
+            &inner_cloned.cancel_seq,
+            &inner_cloned.enabled,
+        );
     })
     .await;
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 async fn deliver_platform(
-    _platform: &PlatformState,
+    _inner: &Arc<NotificationInner>,
     _item: &PendingNotification,
     _thumb: Option<TransientThumbnail>,
 ) {
 }
 
-fn clear_platform(platform: &PlatformState) {
+fn clear_platform(inner: &NotificationInner) {
     #[cfg(target_os = "linux")]
-    linux::clear(platform);
+    linux::clear(&inner.platform, &inner.rt);
     #[cfg(target_os = "windows")]
-    windows::clear(platform);
+    windows::clear(&inner.platform);
     #[cfg(target_os = "macos")]
-    {
-        let _ = platform;
-        macos::clear();
-    }
+    macos::clear(&inner.platform);
     #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
-    let _ = platform;
+    let _ = inner;
 }
 
 fn claim_generation(slot: &AtomicU64, generation: u64) -> bool {
@@ -615,7 +740,7 @@ pub(crate) fn decode_transient_thumbnail(bytes: Vec<u8>) -> Option<TransientThum
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(1024);
     limits.max_image_height = Some(1024);
-    limits.max_alloc = Some(4 * 1024 * 1024);
+    limits.max_alloc = Some(8 * 1024 * 1024);
     reader.limits(limits);
     let dyn_img = reader.decode().ok()?;
     drop(bytes);
@@ -645,7 +770,7 @@ pub(crate) fn decode_transient_thumbnail(bytes: Vec<u8>) -> Option<TransientThum
 #[cfg(any(target_os = "windows", test))]
 pub(crate) fn rgba_to_bgra(rgba: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(rgba.len());
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         out.push(px[2]);
         out.push(px[1]);
         out.push(px[0]);
@@ -837,6 +962,90 @@ mod tests {
         ctrl.notify_track_if_eligible("Song B", "Artist B", None, 10);
         assert!(!ctrl.inner.worker_active.load(Ordering::Acquire));
         assert!(ctrl.inner.pending.lock().unwrap().is_none());
+
+        ctrl.shutdown();
+    }
+
+    #[test]
+    fn empty_title_does_not_consume_playback_id_and_newer_pending_wins() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("tokio runtime");
+        let http_slot = Arc::new(OnceLock::new());
+        let hidden = Arc::new(AtomicBool::new(true));
+        let focused = Arc::new(AtomicBool::new(false));
+        let mut cfg = AppConfig::default();
+        cfg.enable_track_notifications = true;
+        cfg.track_notification_scope = TrackNotificationScope::Always;
+
+        let ctrl =
+            NotificationController::new(rt.handle().clone(), http_slot, hidden, focused, &cfg);
+        let id1 = ctrl.begin_track_playback();
+        // Empty title must NOT claim `id1`.
+        ctrl.notify_current_track_if_eligible("   \n ", "Artist", None);
+        assert_eq!(ctrl.inner.last_notified_id.load(Ordering::Acquire), 0);
+
+        // Once the real title arrives, `id1` claims cleanly.
+        ctrl.notify_current_track_if_eligible("Track 1", "Artist 1", None);
+        assert_eq!(ctrl.inner.last_notified_id.load(Ordering::Acquire), id1);
+
+        // A seek keeps the same playback_id and must NOT enqueue a second notification.
+        let prev_seq = ctrl
+            .inner
+            .pending
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("queued")
+            .seq;
+        ctrl.notify_current_track_if_eligible("Track 1", "Artist 1", None);
+        assert_eq!(
+            ctrl.inner
+                .pending
+                .lock()
+                .unwrap()
+                .as_ref()
+                .expect("queued")
+                .seq,
+            prev_seq
+        );
+
+        // Deliberate new track / replay advances playback_id and replaces pending.
+        let id2 = ctrl.begin_track_playback();
+        assert!(id2 > id1);
+        ctrl.notify_current_track_if_eligible("Track 2", "Artist 2", None);
+        assert_eq!(
+            ctrl.inner
+                .pending
+                .lock()
+                .unwrap()
+                .as_ref()
+                .expect("queued")
+                .playback_id,
+            Some(id2)
+        );
+
+        // A late older enqueue must never overwrite the newer playback_id.
+        ctrl.enqueue(PendingNotification {
+            title: "Stale Track 1".to_string(),
+            body: "Artist 1".to_string(),
+            artwork_url: None,
+            deadline: Instant::now() + DEBOUNCE_DELAY,
+            seq: ctrl.inner.next_seq.fetch_add(1, Ordering::AcqRel),
+            playback_id: Some(id1),
+            is_test: false,
+        });
+        assert_eq!(
+            ctrl.inner
+                .pending
+                .lock()
+                .unwrap()
+                .as_ref()
+                .expect("queued")
+                .title,
+            "Track 2"
+        );
 
         ctrl.shutdown();
     }

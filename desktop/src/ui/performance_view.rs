@@ -786,9 +786,9 @@ fn render_notifications_card(
     let lang = config.language;
     let s = tr(lang);
     let ram_note = if cfg!(target_os = "macos") {
-        "~1–3 MB · OS"
+        s.perf_notif_ram_macos_badge
     } else {
-        "~0 KB idle"
+        s.perf_notif_ram_idle_badge
     };
 
     section_card_with_footer(
@@ -821,11 +821,7 @@ fn render_notifications_card(
                     .wrap(),
                 );
                 ui.add_space(6.0);
-                let scope_labels = [
-                    TrackNotificationScope::InBackground.label(lang),
-                    TrackNotificationScope::TrayOnly.label(lang),
-                    TrackNotificationScope::Always.label(lang),
-                ];
+                let scope_labels = TrackNotificationScope::ALL.map(|sc| sc.label(lang));
                 let scope_idx = TrackNotificationScope::ALL
                     .iter()
                     .position(|&sc| sc == config.track_notification_scope)

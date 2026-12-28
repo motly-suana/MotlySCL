@@ -13,6 +13,7 @@
 //!   toast, then automatically destroyed after `WIN_BALLOON_ICON_TTL` (~8 s), on replacement,
 //!   when disabled, or synchronously in `TrayController::drop()` before `TrayIcon` is removed.
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use windows_sys::core::GUID;
@@ -22,8 +23,8 @@ use windows_sys::Win32::Graphics::Gdi::{
     DIB_RGB_COLORS, HGDIOBJ,
 };
 use windows_sys::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_GUID, NIF_INFO, NIIF_LARGE_ICON, NIIF_NONE, NIIF_NOSOUND,
-    NIIF_RESPECT_QUIET_TIME, NIIF_USER, NIM_MODIFY, NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_GUID, NIF_INFO, NIF_REALTIME, NIF_TIP, NIIF_LARGE_ICON, NIIF_NONE,
+    NIIF_NOSOUND, NIIF_RESPECT_QUIET_TIME, NIIF_USER, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateIconIndirect, DestroyIcon, HICON, ICONINFO,
@@ -91,6 +92,30 @@ impl WinTrayNotifyTarget {
         }
     }
 
+    /// Returns `true` when the tray icon was registered with an explicit Win32 `NIF_GUID`.
+    pub(crate) fn has_guid(&self) -> bool {
+        self.guid.is_some()
+    }
+
+    /// Updates the Win32 tray tooltip using `NIF_TIP | NIF_GUID` + `guidItem`, working around
+    /// `tray-icon 0.28`'s `set_tooltip` omitting `NIF_GUID` on GUID-registered icons.
+    pub(crate) fn set_tooltip(&self, tooltip: &str) -> bool {
+        let Some(guid) = self.guid else {
+            return false;
+        };
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.alive || self.hwnd == 0 {
+            return false;
+        }
+        let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = self.hwnd as HWND;
+        nid.uFlags = NIF_TIP | NIF_GUID;
+        nid.guidItem = u128_to_win_guid(guid);
+        nid.szTip = encode_utf16_fixed::<128>(tooltip);
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) != 0 }
+    }
+
     /// Synchronously clears any active balloon and destroys the retained `HICON` before
     /// `TrayIcon` drops its underlying `HWND`, preventing any use-after-free HWND race.
     pub(crate) fn deactivate_and_clear(&self) {
@@ -140,11 +165,16 @@ impl PlatformState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn send(
     platform: &PlatformState,
     title: &str,
     body: &str,
     thumb: Option<TransientThumbnail>,
+    is_test: bool,
+    item_seq: u64,
+    cancel_seq: &AtomicU64,
+    enabled: &AtomicBool,
 ) -> bool {
     let target = platform
         .target
@@ -161,7 +191,11 @@ pub(super) fn send(
     let new_icon = thumb.and_then(|img| create_hicon_from_rgba(img.width, img.height, &img.rgba));
 
     let mut st = target.state.lock().unwrap_or_else(|e| e.into_inner());
-    if !st.alive || target.hwnd == 0 {
+    if !st.alive
+        || target.hwnd == 0
+        || item_seq < cancel_seq.load(Ordering::Acquire)
+        || (!is_test && !enabled.load(Ordering::Acquire))
+    {
         return false;
     }
 
@@ -170,7 +204,13 @@ pub(super) fn send(
     let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
     nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
     nid.hWnd = target.hwnd as HWND;
-    nid.uFlags = NIF_INFO | NIF_GUID;
+    // Track-change balloons use `NIF_REALTIME` so Windows discards stale queued notifications
+    // instead of popping old songs late; explicit Send Test omits it so tests always appear.
+    nid.uFlags = if is_test {
+        NIF_INFO | NIF_GUID
+    } else {
+        NIF_INFO | NIF_GUID | NIF_REALTIME
+    };
     nid.guidItem = u128_to_win_guid(guid);
     // Win32 `NIF_INFO` dismisses the balloon if `szInfo` is empty, so fall back to app name
     // when a track carries no artist metadata.
@@ -282,7 +322,12 @@ fn create_hicon_from_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<OwnedH
         std::ptr::copy_nonoverlapping(bgra.as_ptr(), bits_ptr as *mut u8, bgra.len());
     }
 
-    let hbm_mask = unsafe { CreateBitmap(width as i32, height as i32, 1, 1, std::ptr::null()) };
+    // Win32 `CreateBitmap` requires WORD (16-bit) aligned scanlines for monochrome bitmaps
+    // and leaves bits uninitialized when `lpBits` is null; supply an explicit all-zero AND mask.
+    let mask_row_bytes = (width as usize).div_ceil(16).checked_mul(2)?;
+    let mask_bits = vec![0u8; mask_row_bytes.checked_mul(height as usize)?];
+    let hbm_mask =
+        unsafe { CreateBitmap(width as i32, height as i32, 1, 1, mask_bits.as_ptr().cast()) };
     if hbm_mask.is_null() {
         return None;
     }
