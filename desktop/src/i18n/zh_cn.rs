@@ -522,4 +522,18 @@ pub(super) static STRINGS: Strings = Strings {
     privacy_play_history_sub: "从 SoundCloud 拉取播放历史，并上报本地缓存或直连令牌的播放记录。未缓存的 OAuth 串流仍会由 SoundCloud 服务端记录。",
     privacy_crash_log_title: "保存本地崩溃日志 (crash.log)",
     privacy_crash_log_sub: "在发生意外崩溃时将本地诊断信息写入 crash.log，绝不自动上传。",
+
+    perf_notif_card_title: "系统通知",
+    perf_notif_card_sub: "切歌时显示轻量原生桌面横幅通知。",
+    perf_notif_card_footer: "静音展示、自动替换旧通知（绝不堆叠），并遵循系统专注 / 勿扰模式。在超轻量模式下会自动关闭。",
+    perf_notif_enable_title: "切歌系统通知",
+    perf_notif_enable_sub: "当新曲目开始播放时显示曲名与艺术家。",
+    perf_notif_scope_label: "显示通知的时机",
+    perf_notif_artwork_title: "附带专辑封面",
+    perf_notif_artwork_sub: "仅在发送通知时临时获取 64×64 缩略图并立即释放内存（封面模式为关闭时自动跳过）。",
+    perf_notif_artwork_badge: "用后即释",
+    perf_notif_test_hint: "预览切歌横幅在桌面上的显示效果。",
+    perf_notif_test_btn: "发送测试",
+    perf_notif_test_title: "MotlySCL 通知已就绪",
+    perf_notif_test_body: "静音切歌横幅通知已启用。",
 };

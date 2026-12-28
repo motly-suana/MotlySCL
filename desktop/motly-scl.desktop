@@ -7,3 +7,4 @@ Icon=motly-scl
 Terminal=false
 Categories=AudioVideo;Audio;Music;Player;
 StartupWMClass=motly-scl
+X-GNOME-UsesNotifications=true

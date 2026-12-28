@@ -522,4 +522,18 @@ pub(super) static STRINGS: Strings = Strings {
     privacy_play_history_sub: "Pulls SoundCloud play history and reports cached or direct-token plays back to SoundCloud. Non-cached OAuth streams are still logged by SoundCloud's stream endpoint.",
     privacy_crash_log_title: "Save local crash logs (crash.log)",
     privacy_crash_log_sub: "Writes local panic diagnostics to crash.log on unexpected crashes. Never uploaded automatically.",
+
+    perf_notif_card_title: "System Notifications",
+    perf_notif_card_sub: "Lightweight native desktop banners when playback switches to a new track.",
+    perf_notif_card_footer: "Silent, auto-replacing banners (never stack), honoring OS Focus / Do Not Disturb. Automatically turned off in Ultra-Lite mode.",
+    perf_notif_enable_title: "Track Change Notifications",
+    perf_notif_enable_sub: "Show the track title and artist when a new song starts playing.",
+    perf_notif_scope_label: "Show notifications when",
+    perf_notif_artwork_title: "Include cover art",
+    perf_notif_artwork_sub: "Temporarily fetches a 64×64 thumbnail per notification and frees it right away (skipped when Cover Art is Off).",
+    perf_notif_artwork_badge: "Freed instantly",
+    perf_notif_test_hint: "Preview how track banners appear on your desktop.",
+    perf_notif_test_btn: "Send Test",
+    perf_notif_test_title: "MotlySCL Notifications Ready",
+    perf_notif_test_body: "Silent track-change banners are active.",
 };

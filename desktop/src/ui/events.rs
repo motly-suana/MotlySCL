@@ -837,6 +837,14 @@ impl MotlyApp {
                                 snap.position_secs,
                                 quality.is_preview(),
                             );
+                            if snap.is_playing {
+                                self.notifications.notify_track_if_eligible(
+                                    &track.title,
+                                    &track.artist,
+                                    track.artwork_url.as_deref(),
+                                    generation,
+                                );
+                            }
                         }
                         if entered_preview {
                             self.sync_headless();
@@ -1248,6 +1256,12 @@ impl MotlyApp {
                         self.ensure_visible_lyrics_loaded();
                         self.record_history(track.clone());
                         self.sync_presence_explicit(Some(&track), true, 0.0, quality.is_preview());
+                        self.notifications.notify_track_if_eligible(
+                            &track.title,
+                            &track.artist,
+                            track.artwork_url.as_deref(),
+                            generation,
+                        );
                         self.sync_headless();
                     }
                 }

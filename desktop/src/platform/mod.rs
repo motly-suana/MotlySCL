@@ -4,6 +4,7 @@
 pub mod font_mmap;
 #[cfg(target_os = "macos")]
 pub mod macos_app;
+pub mod notifications;
 pub mod runner;
 #[cfg(target_os = "linux")]
 pub(crate) mod secret_service_linux;

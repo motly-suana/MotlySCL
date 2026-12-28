@@ -522,4 +522,18 @@ pub(super) static STRINGS: Strings = Strings {
     privacy_play_history_sub: "Kéo lịch sử nghe từ SoundCloud và báo lượt phát cho nhạc đệm hoặc token trực tiếp. Lưu ý: phát trực tiếp chưa đệm qua OAuth vẫn được máy chủ stream của SoundCloud ghi nhận.",
     privacy_crash_log_title: "Ghi nhật ký lỗi cục bộ (crash.log)",
     privacy_crash_log_sub: "Ghi thông tin chẩn đoán cục bộ vào tệp crash.log khi ứng dụng gặp sự cố bất ngờ. Không bao giờ tự động gửi lên mạng.",
+
+    perf_notif_card_title: "Thông báo hệ thống",
+    perf_notif_card_sub: "Thông báo nhẹ gốc của hệ điều hành mỗi khi nhạc chuyển sang bài mới.",
+    perf_notif_card_footer: "Thông báo không tiếng, tự thay thế cái cũ (không xếp chồng) và tôn trọng chế độ Tập trung / Không làm phiền của hệ thống. Tự động tắt ở chế độ Siêu nhẹ.",
+    perf_notif_enable_title: "Thông báo khi đổi bài",
+    perf_notif_enable_sub: "Hiển thị tên bài hát và nghệ sĩ mỗi khi một bài mới bắt đầu phát.",
+    perf_notif_scope_label: "Hiển thị thông báo khi",
+    perf_notif_artwork_title: "Kèm ảnh bìa bài hát",
+    perf_notif_artwork_sub: "Chỉ tải tạm ảnh 64×64 lúc gửi thông báo rồi giải phóng bộ nhớ ngay lập tức (tự bỏ qua nếu Ảnh bìa đang Tắt).",
+    perf_notif_artwork_badge: "Tự giải phóng ngay",
+    perf_notif_test_hint: "Xem thử thông báo đổi bài hiển thị trên màn hình.",
+    perf_notif_test_btn: "Gửi thử",
+    perf_notif_test_title: "Thông báo MotlySCL đã sẵn sàng",
+    perf_notif_test_body: "Thông báo chuyển bài im lặng đang hoạt động.",
 };

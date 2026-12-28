@@ -522,4 +522,18 @@ pub(super) static STRINGS: Strings = Strings {
     privacy_play_history_sub: "Ruft deinen SoundCloud-Hörverlauf ab und meldet zwischengespeicherte oder Direct-Token-Wiedergaben zurück. Nicht zwischengespeicherte OAuth-Streams werden weiterhin serverseitig von SoundCloud protokolliert.",
     privacy_crash_log_title: "Lokale Absturzprotokolle speichern (crash.log)",
     privacy_crash_log_sub: "Schreibt lokale Panic-Diagnosen bei unerwarteten Abstürzen in crash.log. Wird niemals automatisch hochgeladen.",
+
+    perf_notif_card_title: "Systembenachrichtigungen",
+    perf_notif_card_sub: "Ressourcenschonende native Desktop-Banner beim Wechsel auf einen neuen Titel.",
+    perf_notif_card_footer: "Stumme Banner, die sich automatisch ersetzen (kein Stapeln) und Fokus / Nicht stören respektieren. Im Ultra-Lite-Modus automatisch deaktiviert.",
+    perf_notif_enable_title: "Titelwechsel-Benachrichtigungen",
+    perf_notif_enable_sub: "Zeigt Titel und Künstler an, sobald ein neuer Song startet.",
+    perf_notif_scope_label: "Benachrichtigungen anzeigen",
+    perf_notif_artwork_title: "Cover-Bild einblenden",
+    perf_notif_artwork_sub: "Lädt nur kurz ein 64×64-Vorschaubild und gibt den Speicher sofort wieder frei (übersprungen, wenn Cover aus sind).",
+    perf_notif_artwork_badge: "Sofort freigegeben",
+    perf_notif_test_hint: "Teste, wie Titel-Banner auf deinem Desktop erscheinen.",
+    perf_notif_test_btn: "Test senden",
+    perf_notif_test_title: "MotlySCL-Benachrichtigungen bereit",
+    perf_notif_test_body: "Stumme Titelwechsel-Banner sind aktiv.",
 };

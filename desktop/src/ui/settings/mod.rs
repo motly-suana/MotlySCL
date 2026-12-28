@@ -128,6 +128,7 @@ pub struct SettingsAction {
     pub clear_lyrics_cache: bool,
     pub refresh_lyrics_cache_stats: bool,
     pub open_reset_modal: bool,
+    pub test_track_notification: bool,
 }
 
 pub fn render_settings_view(ui: &mut Ui, mut props: SettingsViewProps<'_>) -> SettingsAction {

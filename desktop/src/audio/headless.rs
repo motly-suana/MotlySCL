@@ -23,6 +23,7 @@ use crate::audio::engine::{AudioEngine, PlayTrackRequest, PrefetchTrackHint};
 use crate::audio::media_keys::{MediaAction, MediaController};
 use crate::models::{AppEvent, RepeatMode, StreamQuality, Track};
 use crate::playback_progress::{PlaybackProgressStore, ProgressDiskSaver, MIN_SAVE_POSITION_SECS};
+use crate::platform::notifications::NotificationController;
 use crate::platform::TraySyncFn;
 use crate::presence::PresenceController;
 
@@ -155,6 +156,7 @@ impl HeadlessController {
         audio: AudioEngine,
         media: MediaController,
         presence: PresenceController,
+        notifications: NotificationController,
         event_tx: Sender<AppEvent>,
         window_hidden: Arc<AtomicBool>,
         wake_ui: Arc<dyn Fn() + Send + Sync>,
@@ -179,6 +181,7 @@ impl HeadlessController {
                         &audio,
                         &media,
                         &presence,
+                        &notifications,
                         &event_tx,
                         &window_hidden,
                         &wake_ui,
@@ -369,6 +372,7 @@ fn handle_bg_action(
     audio: &AudioEngine,
     media: &MediaController,
     presence: &PresenceController,
+    notifications: &NotificationController,
     _event_tx: &Sender<AppEvent>,
     window_hidden: &Arc<AtomicBool>,
     _wake_ui: &Arc<dyn Fn() + Send + Sync>,
@@ -604,6 +608,14 @@ fn handle_bg_action(
                     is_preview,
                     artwork_off,
                 );
+                if snap.is_playing {
+                    notifications.notify_track_if_eligible(
+                        &track.title,
+                        &track.artist,
+                        track.artwork_url.as_deref(),
+                        generation,
+                    );
+                }
             }
         }
         BgAction::TrackLoadFailed { generation, error } => {
@@ -764,6 +776,12 @@ fn handle_bg_action(
             }
             if let Some(tr) = presence_track {
                 presence.update_playback(Some(&tr), true, 0.0, quality.is_preview(), artwork_off);
+                notifications.notify_track_if_eligible(
+                    &tr.title,
+                    &tr.artist,
+                    tr.artwork_url.as_deref(),
+                    generation,
+                );
             }
             audio.set_next_track_hint(next_hint);
         }

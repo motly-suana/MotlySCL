@@ -373,16 +373,20 @@ fn main() -> Result<(), String> {
     let rt_handle = rt.handle().clone();
     let window_hidden = Arc::new(AtomicBool::new(false));
     let hidden_flag = window_hidden.clone();
+    let window_focused = Arc::new(AtomicBool::new(true));
+    let focused_flag = window_focused.clone();
 
     platform::run_native_app(
         win_cfg,
         window_hidden,
+        window_focused,
         Some(activate_slot),
         Box::new(move |egui_ctx, window, wake_tray, sync_tray| {
             Box::new(ui::MotlyApp::new(
                 egui_ctx,
                 window,
                 hidden_flag,
+                focused_flag,
                 wake_tray,
                 sync_tray,
                 rt_handle,

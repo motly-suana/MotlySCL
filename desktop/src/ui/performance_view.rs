@@ -9,15 +9,18 @@
 //!   tri-state Master Toggle to switch the whole group in 1 click).
 //! - 100% `AppConfig` compatible (`PERF_FEATURE_COUNT = 20`, 0 B extra persisted state).
 
-use egui::{Color32, Ui};
+use egui::{vec2, Color32, Sense, Ui};
 
-use crate::config::{AppConfig, ArtworkMode};
+use crate::config::{AppConfig, ArtworkMode, TrackNotificationScope};
 use crate::i18n::{perf_custom_status_label, tr, Language};
-use crate::ui::icons::{LUCIDE_AUDIO_LINES, LUCIDE_COMPASS, LUCIDE_LAYOUT_GRID, LUCIDE_SLIDERS};
+use crate::ui::icons::{
+    paint_lucide, LUCIDE_AUDIO_LINES, LUCIDE_BELL, LUCIDE_COMPASS, LUCIDE_LAYOUT_GRID,
+    LUCIDE_SLIDERS,
+};
 use crate::ui::settings_view::{
     disclosure_cluster_body, disclosure_cluster_header, pick_lang, render_gpu_fallback_hint,
     section_card, section_card_with_footer, segmented_control, setting_toggle_row_badged,
-    ClusterToggleState, SettingsAction,
+    settings_button, ClusterToggleState, SettingsAction,
 };
 use crate::ui::theme::{regular, semibold, ui_text_muted, ui_text_primary, ui_text_secondary};
 use crate::ui::widgets::card_divider;
@@ -770,6 +773,127 @@ pub fn render_performance_tab(
             });
         }
     });
+
+    render_notifications_card(ui, action, config, accent);
+}
+
+fn render_notifications_card(
+    ui: &mut Ui,
+    action: &mut SettingsAction,
+    config: &mut AppConfig,
+    accent: Color32,
+) {
+    let lang = config.language;
+    let s = tr(lang);
+    let ram_note = if cfg!(target_os = "macos") {
+        "~1–3 MB · OS"
+    } else {
+        "~0 KB idle"
+    };
+
+    section_card_with_footer(
+        ui,
+        s.perf_notif_card_title,
+        s.perf_notif_card_sub,
+        s.perf_notif_card_footer,
+        |ui| {
+            if setting_toggle_row_badged(
+                ui,
+                "perf_track_notifications",
+                s.perf_notif_enable_title,
+                s.perf_notif_enable_sub,
+                Some((ram_note, ui_text_muted())),
+                &mut config.enable_track_notifications,
+                accent,
+            ) {
+                action.config_changed = true;
+            }
+
+            if config.enable_track_notifications {
+                card_divider(ui);
+
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(s.perf_notif_scope_label)
+                            .font(semibold(12.5))
+                            .color(ui_text_primary()),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(6.0);
+                let scope_labels = [
+                    TrackNotificationScope::InBackground.label(lang),
+                    TrackNotificationScope::TrayOnly.label(lang),
+                    TrackNotificationScope::Always.label(lang),
+                ];
+                let scope_idx = TrackNotificationScope::ALL
+                    .iter()
+                    .position(|&sc| sc == config.track_notification_scope)
+                    .unwrap_or(0);
+                if let Some(next) = segmented_control(
+                    ui,
+                    "motly_perf_notif_scope_seg",
+                    &scope_labels,
+                    scope_idx,
+                    accent,
+                ) {
+                    config.track_notification_scope = TrackNotificationScope::ALL[next];
+                    action.config_changed = true;
+                }
+
+                card_divider(ui);
+
+                if setting_toggle_row_badged(
+                    ui,
+                    "perf_track_notif_artwork",
+                    s.perf_notif_artwork_title,
+                    s.perf_notif_artwork_sub,
+                    Some((s.perf_notif_artwork_badge, ui_text_muted())),
+                    &mut config.track_notification_artwork,
+                    accent,
+                ) {
+                    action.config_changed = true;
+                }
+
+                card_divider(ui);
+
+                ui.horizontal(|ui| {
+                    let (icon_r, _) = ui.allocate_exact_size(vec2(16.0, 26.0), Sense::hover());
+                    paint_lucide(
+                        ui.ctx(),
+                        ui.painter(),
+                        LUCIDE_BELL,
+                        icon_r.center(),
+                        14.0,
+                        ui_text_secondary(),
+                    );
+                    ui.add_space(4.0);
+                    let btn_reserve = 112.0_f32;
+                    let hint_w = (ui.available_width() - btn_reserve).max(90.0);
+                    ui.allocate_ui_with_layout(
+                        vec2(hint_w, 0.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.set_max_width(hint_w);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(s.perf_notif_test_hint)
+                                        .font(regular(11.5))
+                                        .color(ui_text_secondary()),
+                                )
+                                .wrap(),
+                            );
+                        },
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if settings_button(ui, s.perf_notif_test_btn, false, accent).clicked() {
+                            action.test_track_notification = true;
+                        }
+                    });
+                });
+            }
+        },
+    );
 }
 
 #[cfg(test)]
@@ -846,5 +970,23 @@ mod tests {
         assert!(!is_balanced_profile(&cfg));
         cfg.enable_miniplayer = true;
         assert!(is_balanced_profile(&cfg));
+    }
+
+    #[test]
+    fn notifications_opt_in_does_not_skew_profiles_and_ultra_lite_disables_it() {
+        let mut cfg = AppConfig::default();
+        assert!(!cfg.enable_track_notifications);
+        assert_eq!(cfg.disabled_feature_count(), 0);
+
+        cfg.enable_track_notifications = true;
+        assert_eq!(cfg.disabled_feature_count(), 0);
+
+        apply_balanced_profile(&mut cfg);
+        assert!(is_balanced_profile(&cfg));
+        assert!(cfg.enable_track_notifications);
+
+        cfg.apply_ultra_lite();
+        assert!(!cfg.enable_track_notifications);
+        assert!(is_exact_ultra_lite_profile(&cfg));
     }
 }

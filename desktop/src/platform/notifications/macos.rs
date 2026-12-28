@@ -1,0 +1,173 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Lazy macOS `UNUserNotificationCenter` notification backend via `objc2-user-notifications`.
+//!
+//! Safety & leak-prevention invariants:
+//! - Guards EVERY `UNUserNotificationCenter::currentNotificationCenter()` call with both
+//!   `NSBundle::mainBundle().bundleIdentifier().is_some()` and `objc2::exception::catch(...)`
+//!   so unbundled dev binaries (`cargo run`) and unit tests never crash with
+//!   `NSInternalInconsistencyException`.
+//! - Never requests notification permission on app launch — only lazily when the user enables
+//!   the opt-in toggle or clicks Send Test.
+//! - Uses a fixed notification identifier (`org.motlysuana.MotlySCL.now-playing`) and `sound = None`
+//!   so each track atomically replaces the previous banner silently.
+//! - Transient `64×64` PNG attachments are written with `0o600` to `std::env::temp_dir()`;
+//!   macOS moves accepted files into its managed store, an RAII guard deletes any failed file
+//!   immediately, and `clear()` purges delivered/pending notifications on disable or exit.
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::panic::AssertUnwindSafe;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use block2::RcBlock;
+use image::codecs::png::PngEncoder;
+use image::{ExtendedColorType, ImageEncoder};
+use objc2::rc::{autoreleasepool, Retained};
+use objc2::runtime::Bool;
+use objc2_foundation::{ns_string, NSArray, NSBundle, NSError, NSString, NSURL};
+use objc2_user_notifications::{
+    UNAuthorizationOptions, UNMutableNotificationContent, UNNotificationAttachment,
+    UNNotificationRequest, UNUserNotificationCenter,
+};
+
+use super::TransientThumbnail;
+
+const NOTIF_ID: &str = "org.motlysuana.MotlySCL.now-playing";
+
+static AUTH_REQUESTED: AtomicBool = AtomicBool::new(false);
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Default)]
+pub(super) struct PlatformState;
+
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.path {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+fn has_app_bundle() -> bool {
+    let bundle = NSBundle::mainBundle();
+    bundle.bundleIdentifier().is_some()
+}
+
+fn with_notification_center(f: impl FnOnce(&UNUserNotificationCenter)) {
+    if !has_app_bundle() {
+        return;
+    }
+    autoreleasepool(|_| {
+        let _ = objc2::exception::catch(AssertUnwindSafe(|| {
+            let center = UNUserNotificationCenter::currentNotificationCenter();
+            f(&center);
+        }));
+    });
+}
+
+pub(super) fn request_authorization_once() {
+    if !has_app_bundle() {
+        return;
+    }
+    if AUTH_REQUESTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    with_notification_center(|center| {
+        let block = RcBlock::new(|_granted: Bool, _err: *mut NSError| {});
+        center.requestAuthorizationWithOptions_completionHandler(
+            UNAuthorizationOptions::Alert,
+            &block,
+        );
+    });
+}
+
+fn build_temp_png_attachment(
+    thumb: &TransientThumbnail,
+) -> Option<Retained<UNNotificationAttachment>> {
+    let mut png_bytes = Vec::with_capacity(8 * 1024);
+    let encoder = PngEncoder::new(&mut png_bytes);
+    encoder
+        .write_image(
+            &thumb.rgba,
+            thumb.width,
+            thumb.height,
+            ExtendedColorType::Rgba8,
+        )
+        .ok()?;
+
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("motly_notif_{}_{}.png", std::process::id(), seq));
+    let mut guard = TempFileGuard::new(path.clone());
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&path)
+        .ok()?;
+    file.write_all(&png_bytes).ok()?;
+    drop(file);
+    drop(png_bytes);
+
+    let path_str = path.to_str()?;
+    let ns_path = NSString::from_str(path_str);
+    let url = NSURL::fileURLWithPath(&ns_path);
+    // SAFETY: `options` is `None`; `url` is a valid file URL pointing to our newly written PNG.
+    let attachment = unsafe {
+        UNNotificationAttachment::attachmentWithIdentifier_URL_options_error(
+            ns_string!("artwork"),
+            &url,
+            None,
+        )
+    }
+    .ok()?;
+    // `UNNotificationAttachment` takes ownership and moves the temp file into Apple's store.
+    guard.disarm();
+    Some(attachment)
+}
+
+pub(super) fn send(title: &str, body: &str, thumb: Option<TransientThumbnail>) {
+    request_authorization_once();
+    with_notification_center(|center| {
+        let content = UNMutableNotificationContent::new();
+        content.setTitle(&NSString::from_str(title));
+        if !body.is_empty() {
+            content.setBody(&NSString::from_str(body));
+        }
+        content.setSound(None);
+        if let Some(att) = thumb.as_ref().and_then(build_temp_png_attachment) {
+            let arr = NSArray::from_retained_slice(&[att]);
+            content.setAttachments(&arr);
+        }
+        let id = NSString::from_str(NOTIF_ID);
+        let request =
+            UNNotificationRequest::requestWithIdentifier_content_trigger(&id, &content, None);
+        center.addNotificationRequest_withCompletionHandler(&request, None);
+    });
+}
+
+pub(super) fn clear() {
+    with_notification_center(|center| {
+        let id = NSString::from_str(NOTIF_ID);
+        let ids = NSArray::from_slice(&[&*id]);
+        center.removePendingNotificationRequestsWithIdentifiers(&ids);
+        center.removeDeliveredNotificationsWithIdentifiers(&ids);
+    });
+}
