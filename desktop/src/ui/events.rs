@@ -17,6 +17,7 @@ impl MotlyApp {
                 synced.manual_queue_count,
             );
             self.active_load_gen = synced.active_load_gen;
+            self.active_playback_id = synced.active_playback_id;
             self.is_buffering = synced.is_buffering;
             if !synced.is_buffering {
                 headless_settled_gen = Some(synced.active_load_gen);
@@ -837,6 +838,14 @@ impl MotlyApp {
                                 snap.position_secs,
                                 quality.is_preview(),
                             );
+                            if snap.is_playing {
+                                self.notifications.notify_track_if_eligible(
+                                    &track.title,
+                                    &track.artist,
+                                    track.artwork_url.as_deref(),
+                                    self.active_playback_id,
+                                );
+                            }
                         }
                         if entered_preview {
                             self.sync_headless();
@@ -1248,6 +1257,13 @@ impl MotlyApp {
                         self.ensure_visible_lyrics_loaded();
                         self.record_history(track.clone());
                         self.sync_presence_explicit(Some(&track), true, 0.0, quality.is_preview());
+                        self.active_playback_id = self.notifications.begin_track_playback();
+                        self.notifications.notify_track_if_eligible(
+                            &track.title,
+                            &track.artist,
+                            track.artwork_url.as_deref(),
+                            self.active_playback_id,
+                        );
                         self.sync_headless();
                     }
                 }
@@ -1425,6 +1441,16 @@ impl MotlyApp {
                     if self.audio.snapshot().has_track {
                         self.audio.play();
                         self.sync_presence();
+                        if !self.is_buffering && self.audio.snapshot().is_playing {
+                            if let Some(tr) = self.current_track().cloned() {
+                                self.notifications.notify_track_if_eligible(
+                                    &tr.title,
+                                    &tr.artist,
+                                    tr.artwork_url.as_deref(),
+                                    self.active_playback_id,
+                                );
+                            }
+                        }
                     } else if !self.queue.is_empty() {
                         let idx = self.queue_index.unwrap_or(0);
                         self.play_queue_at_opts(idx, true);

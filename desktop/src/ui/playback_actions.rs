@@ -289,6 +289,7 @@ impl MotlyApp {
             track.artwork_url.as_deref(),
         );
         self.media.set_playback(true, start_offset_secs);
+        self.active_playback_id = self.notifications.begin_track_playback();
 
         self.active_load_gen = self.audio.play_track(
             self.client.clone(),
@@ -863,7 +864,18 @@ impl MotlyApp {
                 snap.position_secs,
                 is_preview,
             );
-            if !now_playing {
+            if now_playing {
+                if !self.is_buffering {
+                    if let Some(ref tr) = track {
+                        self.notifications.notify_track_if_eligible(
+                            &tr.title,
+                            &tr.artist,
+                            tr.artwork_url.as_deref(),
+                            self.active_playback_id,
+                        );
+                    }
+                }
+            } else {
                 self.persist_current_progress(
                     snap.position_secs,
                     snap.duration_secs,

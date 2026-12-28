@@ -98,6 +98,7 @@ use crate::models::{
     SearchMode, SettingsTab, StreamQuality, Toast, ToastKind, Track, User, UserProfile,
 };
 use crate::paths::AppPaths;
+use crate::platform::notifications::NotificationController;
 use crate::platform::{NativeApp, TrayAction, TrayController};
 use crate::playback_progress::{
     PlaybackProgressStore, ProgressDiskSaver, MIN_SAVE_POSITION_SECS,
@@ -340,6 +341,7 @@ pub struct MotlyApp {
     audio: AudioEngine,
     headless: HeadlessController,
     presence: PresenceController,
+    notifications: NotificationController,
     artwork: ArtworkCache,
     waveform: WaveformCache,
     media: MediaController,
@@ -575,6 +577,7 @@ pub struct MotlyApp {
     consecutive_unplayable_skips: usize,
     current_quality: Option<StreamQuality>,
     active_load_gen: u64,
+    active_playback_id: u64,
     is_buffering: bool,
     like_toggle_gens: HashMap<u64, PendingLikeToggle>,
     next_like_toggle_gen: u64,
@@ -660,6 +663,7 @@ impl MotlyApp {
         egui_ctx: &egui::Context,
         window: &Window,
         window_hidden: Arc<AtomicBool>,
+        window_focused: Arc<AtomicBool>,
         wake_tray: crate::platform::TrayWakeFn,
         sync_tray: crate::platform::TraySyncFn,
         rt: tokio::runtime::Handle,
@@ -803,6 +807,17 @@ impl MotlyApp {
         }
 
         let presence = PresenceController::new(rt.clone(), &config, window_hidden.clone());
+        let notifications = NotificationController::new(
+            rt.clone(),
+            client.no_redirect_http_slot(),
+            window_hidden.clone(),
+            window_focused,
+            &config,
+        );
+        #[cfg(target_os = "windows")]
+        if let Some(ref t) = tray {
+            notifications.attach_win_tray_target(t.win_notify_target());
+        }
 
         let initial_progress = if config.enable_playback_progress {
             PlaybackProgressStore::load(&cfg_path)
@@ -844,6 +859,7 @@ impl MotlyApp {
             audio.clone(),
             media.clone(),
             presence.clone(),
+            notifications.clone(),
             event_tx.clone(),
             window_hidden.clone(),
             wake_ui.clone(),
@@ -933,6 +949,7 @@ impl MotlyApp {
             audio,
             headless,
             presence,
+            notifications,
             artwork,
             waveform,
             media,
@@ -1135,6 +1152,7 @@ impl MotlyApp {
             consecutive_unplayable_skips: 0,
             current_quality: None,
             active_load_gen: 0,
+            active_playback_id: 0,
             is_buffering: false,
             like_toggle_gens: HashMap::new(),
             next_like_toggle_gen: 0,
@@ -1327,6 +1345,7 @@ impl MotlyApp {
                 self.config.audio_cache_limit_mb,
                 transitions_enabled,
                 self.active_load_gen,
+                self.active_playback_id,
                 self.is_buffering,
                 self.current_quality == Some(StreamQuality::Preview),
                 self.config.artwork_mode == ArtworkMode::Off,
@@ -2162,6 +2181,7 @@ impl MotlyApp {
         }
 
         self.presence.sync_config(&self.config);
+        self.notifications.sync_config(&self.config);
         self.sync_headless();
 
         if trim_os_memory {
@@ -2741,6 +2761,7 @@ impl NativeApp for MotlyApp {
             self.flush_progress_sync_on_exit();
         }
         self.presence.shutdown();
+        self.notifications.shutdown();
         self.audio.stop();
         #[cfg(target_os = "macos")]
         crate::platform::macos_app::set_playback_activity(false);
@@ -4209,6 +4230,9 @@ impl NativeApp for MotlyApp {
         if st.features_changed {
             self.apply_feature_flags(ctx, window, st.trim_ram_now);
         }
+        if st.test_track_notification {
+            self.notifications.send_test(self.config.language);
+        }
         if st.ultra_lite_toast {
             let msg = tr(self.config.language).toast_ultra_lite_on;
             self.show_toast(ctx, ToastKind::Info, msg);
@@ -4350,6 +4374,7 @@ impl NativeApp for MotlyApp {
                 .set_play_history_reporting(self.config.sync_play_history);
             self.save_config();
             self.presence.sync_config(&self.config);
+            self.notifications.sync_config(&self.config);
             self.sync_headless();
         }
 
@@ -5060,6 +5085,7 @@ impl MotlyApp {
         self.audio.stop();
         self.audio.clear_sleep_timer();
         self.audio.clear_ab_loop();
+        self.notifications.shutdown();
 
         // 2. Quiesce and fence ALL asynchronous disk writers BEFORE deleting files:
         //    - FIFO barrier on headless `bg-playback` thread so no pending action schedules writes;
@@ -5083,6 +5109,7 @@ impl MotlyApp {
         self.oauth_flow_gen = self.oauth_flow_gen.wrapping_add(1);
         self.auth_session_gen = self.auth_session_gen.wrapping_add(1);
         self.active_load_gen = self.active_load_gen.wrapping_add(1);
+        self.active_playback_id = 0;
         self.web_boost_gen = self.web_boost_gen.wrapping_add(1);
         self.profile_load_gen = self.profile_load_gen.wrapping_add(1);
         self.search_gen = self.search_gen.wrapping_add(1);

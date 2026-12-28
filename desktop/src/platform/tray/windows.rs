@@ -14,6 +14,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, ShowWindow, SW_H
 
 use crate::audio::headless::BgAction;
 use crate::i18n::{tr, Language};
+use crate::platform::notifications::windows::WinTrayNotifyTarget;
 
 use super::{
     build_tray_icon_menu, decode_tray_icon_rgba, dispatch_playback_or_quit, format_tray_tooltip,
@@ -25,6 +26,7 @@ const ICON_PX: u32 = 32;
 
 pub struct TrayController {
     tray: TrayIcon,
+    notify_target: Arc<WinTrayNotifyTarget>,
     items: TrayIconMenuItems,
     hwnd: isize,
     hidden: Arc<AtomicBool>,
@@ -46,16 +48,38 @@ impl TrayController {
     ) -> Option<Self> {
         let hwnd = hwnd?;
         let icon_rgba = decode_tray_icon_rgba(ICON_PX)?;
-        let icon = Icon::from_rgba(icon_rgba, ICON_PX, ICON_PX).ok()?;
-        let (menu, items, ids) = build_tray_icon_menu();
-
-        let tray = TrayIconBuilder::new()
-            .with_menu(Box::new(menu))
-            .with_tooltip("MotlySCL")
-            .with_icon(icon)
-            .with_menu_on_left_click(false)
-            .build()
-            .ok()?;
+        let tray_guid = derive_tray_guid_for_current_exe();
+        let (tray, items, ids, used_guid) = match tray_guid.and_then(|guid| {
+            let icon_try = Icon::from_rgba(icon_rgba.clone(), ICON_PX, ICON_PX).ok()?;
+            let (menu_try, items_try, ids_try) = build_tray_icon_menu();
+            TrayIconBuilder::new()
+                .with_menu(Box::new(menu_try))
+                .with_tooltip("MotlySCL")
+                .with_icon(icon_try)
+                .with_menu_on_left_click(false)
+                .with_guid(guid)
+                .build()
+                .ok()
+                .map(|t| (t, items_try, ids_try, Some(guid)))
+        }) {
+            Some(built) => built,
+            None => {
+                let icon_fb = Icon::from_rgba(icon_rgba, ICON_PX, ICON_PX).ok()?;
+                let (menu_fb, items_fb, ids_fb) = build_tray_icon_menu();
+                let t = TrayIconBuilder::new()
+                    .with_menu(Box::new(menu_fb))
+                    .with_tooltip("MotlySCL")
+                    .with_icon(icon_fb)
+                    .with_menu_on_left_click(false)
+                    .build()
+                    .ok()?;
+                (t, items_fb, ids_fb, None)
+            }
+        };
+        let notify_target = Arc::new(WinTrayNotifyTarget::new(
+            tray.window_handle() as isize,
+            used_guid,
+        ));
 
         let minimized = Arc::new(AtomicBool::new(false));
         let quit_flag = Arc::new(AtomicBool::new(false));
@@ -130,6 +154,7 @@ impl TrayController {
 
         Some(Self {
             tray,
+            notify_target,
             items,
             hwnd,
             hidden,
@@ -144,6 +169,10 @@ impl TrayController {
 
     pub fn is_available(&self) -> bool {
         true
+    }
+
+    pub(crate) fn win_notify_target(&self) -> Arc<WinTrayNotifyTarget> {
+        Arc::clone(&self.notify_target)
     }
 
     pub fn attach_headless_tx(&self, tx: Sender<BgAction>) {
@@ -204,10 +233,42 @@ impl TrayController {
         let next_tip = truncate_win_tooltip(&raw_tip);
         let mut guard = self.last_tooltip.lock().unwrap_or_else(|e| e.into_inner());
         if *guard != next_tip {
-            *guard = next_tip.clone();
-            let _ = self.tray.set_tooltip(Some(next_tip));
+            let applied = if self.notify_target.has_guid() {
+                self.notify_target.set_tooltip(&next_tip)
+            } else {
+                self.tray.set_tooltip(Some(next_tip.clone())).is_ok()
+            };
+            if applied {
+                *guard = next_tip;
+            }
         }
     }
+}
+
+impl Drop for TrayController {
+    fn drop(&mut self) {
+        // Deactivate & clear balloon/HICON BEFORE `self.tray` drops its Win32 `HWND`.
+        self.notify_target.deactivate_and_clear();
+    }
+}
+
+/// Derives a stable, RFC 4122-shaped GUID per canonical executable path so Installed Setup
+/// and Portable builds never collide (nor drift across 8.3 short paths / drive-letter casing)
+/// in Windows Explorer's `TrayNotify` registry table.
+fn derive_tray_guid_for_current_exe() -> Option<u128> {
+    let exe = std::env::current_exe().ok()?;
+    let canonical = std::fs::canonicalize(&exe).unwrap_or(exe);
+    let normalized = canonical.to_string_lossy().to_ascii_lowercase();
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    ctx.update(b"motlyscl-win-tray-guid-v1:");
+    ctx.update(normalized.as_bytes());
+    let digest = ctx.finish();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest.as_ref()[..16]);
+    // Set UUID version 5 (0x50) and RFC 4122 variant (0x80) bits cleanly.
+    bytes[6] = (bytes[6] & 0x0F) | 0x50;
+    bytes[8] = (bytes[8] & 0x3F) | 0x80;
+    Some(u128::from_be_bytes(bytes))
 }
 
 fn truncate_win_tooltip(s: &str) -> String {

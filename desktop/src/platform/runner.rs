@@ -1042,6 +1042,7 @@ struct ActiveRunner {
     hi_res_timer: ScopedHiResTimer,
     shutdown_done: bool,
     suppress_repaint_cb: Arc<AtomicBool>,
+    window_focused: Arc<AtomicBool>,
     #[cfg(feature = "demo-capture")]
     frame_count: u64,
     #[cfg(feature = "demo-capture")]
@@ -1053,6 +1054,7 @@ pub struct MotlyRunner {
     factory: Option<AppFactory>,
     proxy: EventLoopProxy<RunnerEvent>,
     window_hidden: Arc<AtomicBool>,
+    window_focused: Arc<AtomicBool>,
     state: Option<ActiveRunner>,
     startup_error: Option<String>,
 }
@@ -1338,6 +1340,7 @@ impl MotlyRunner {
         st.occluded_gpu_released = false;
         st.held_mouse_buttons = 0;
         hidden.store(true, Ordering::Release);
+        st.window_focused.store(false, Ordering::Release);
         st.next_repaint = None;
         st.startup_trim_at = None;
         st.gpu_idle_release_at = None;
@@ -1407,6 +1410,7 @@ impl MotlyRunner {
         st.occluded_gpu_released = false;
         st.held_mouse_buttons = 0;
         hidden.store(true, Ordering::Release);
+        st.window_focused.store(false, Ordering::Release);
         st.next_repaint = None;
         st.startup_trim_at = None;
         st.gpu_idle_release_at = None;
@@ -1635,6 +1639,8 @@ impl MotlyRunner {
         st.last_smooth_lyrics_paint = None;
         st.held_mouse_buttons = 0;
         hidden.store(false, Ordering::Release);
+        st.window_focused
+            .store(sess.gl_state.window.has_focus(), Ordering::Release);
         if sess.gl_state.ensure_current() {
             Self::flush_pending_textures_into(&mut st.pending_textures_delta, &mut sess.painter);
         } else {
@@ -2367,6 +2373,7 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             hi_res_timer: ScopedHiResTimer::default(),
             shutdown_done: false,
             suppress_repaint_cb,
+            window_focused: self.window_focused.clone(),
             #[cfg(feature = "demo-capture")]
             frame_count: 0,
             #[cfg(feature = "demo-capture")]
@@ -2618,6 +2625,10 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             }
             Self::resume_visible_rendering(st, event_loop);
             return;
+        }
+
+        if let WindowEvent::Focused(focused) = event {
+            st.window_focused.store(focused, Ordering::Release);
         }
 
         if matches!(event, WindowEvent::Focused(true)) {
@@ -3052,6 +3063,7 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
 pub fn run_native_app(
     cfg: NativeWindowConfig,
     window_hidden: Arc<AtomicBool>,
+    window_focused: Arc<AtomicBool>,
     activate_slot: Option<crate::platform::ActivateSlot>,
     factory: AppFactory,
 ) -> Result<(), String> {
@@ -3073,6 +3085,7 @@ pub fn run_native_app(
         factory: Some(factory),
         proxy,
         window_hidden,
+        window_focused,
         state: None,
         startup_error: None,
     };

@@ -63,6 +63,7 @@ struct CastPlaybackState {
     has_track: bool,
     is_playing: bool,
     has_ever_played: bool,
+    ready_quality: Option<StreamQuality>,
     ended_emitted_for_gen: u64,
     position_secs: f64,
     duration_secs: f64,
@@ -80,6 +81,7 @@ impl CastPlaybackState {
             has_track: false,
             is_playing: false,
             has_ever_played: false,
+            ready_quality: None,
             ended_emitted_for_gen: 0,
             position_secs: 0.0,
             duration_secs: 0.0,
@@ -88,6 +90,28 @@ impl CastPlaybackState {
             active_gen: 0,
             loading_gen: 0,
             pending_seek_until: None,
+        }
+    }
+
+    /// Marks the active cast track as playing; on the first transition to `Playing` after
+    /// `TrackLoadReady` already fired during buffering, returns `(active_gen, quality)` so
+    /// deferred notification / UI ready hooks fire once without duplicating local playback.
+    /// Pass `sync_clock = None` when polling without a fresh position sample so the interpolation
+    /// clock is preserved.
+    fn mark_playing_and_take_deferred_ready(
+        &mut self,
+        sync_clock: Option<Instant>,
+    ) -> Option<(u64, StreamQuality)> {
+        let first_play = !self.has_ever_played;
+        self.is_playing = true;
+        self.has_ever_played = true;
+        if let Some(now) = sync_clock {
+            self.last_sync = now;
+        }
+        if first_play {
+            self.ready_quality.map(|q| (self.active_gen, q))
+        } else {
+            None
         }
     }
 }
@@ -142,6 +166,7 @@ pub struct CastManager {
     load_gen: Arc<AtomicU64>,
     event_tx: CbSender<AppEvent>,
     repaint_notify: Arc<dyn Fn() + Send + Sync>,
+    emit_track_event: Arc<dyn Fn(AppEvent) + Send + Sync>,
     on_ended: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -156,6 +181,7 @@ impl CastManager {
         load_gen: Arc<AtomicU64>,
         event_tx: CbSender<AppEvent>,
         repaint_notify: Arc<dyn Fn() + Send + Sync>,
+        emit_track_event: Arc<dyn Fn(AppEvent) + Send + Sync>,
         on_ended: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
         Self {
@@ -165,6 +191,7 @@ impl CastManager {
             load_gen,
             event_tx,
             repaint_notify,
+            emit_track_event,
             on_ended,
         }
     }
@@ -278,6 +305,7 @@ impl CastManager {
         let active_ref = self.active.clone();
         let event_tx = self.event_tx.clone();
         let repaint = self.repaint_notify.clone();
+        let emit_track = self.emit_track_event.clone();
         let on_ended = self.on_ended.clone();
         let initial_vol = initial_volume.clamp(0.0, 1.0);
 
@@ -295,6 +323,7 @@ impl CastManager {
                         shutdown_rx,
                         event_tx,
                         repaint,
+                        emit_track,
                         on_ended,
                         firewall_hinted,
                     )
@@ -312,6 +341,7 @@ impl CastManager {
                         shutdown_rx,
                         event_tx,
                         repaint,
+                        emit_track,
                         on_ended,
                         firewall_hinted,
                     )
@@ -425,6 +455,7 @@ impl CastManager {
             st.has_track = true;
             st.is_playing = false;
             st.has_ever_played = false;
+            st.ready_quality = None;
             st.ended_emitted_for_gen = 0;
             st.position_secs = start_secs.max(0.0);
             st.duration_secs = dur_secs;
@@ -435,15 +466,13 @@ impl CastManager {
         }
 
         let active_ref = self.active.clone();
-        let event_tx = self.event_tx.clone();
-        let repaint = self.repaint_notify.clone();
+        let emit_track = self.emit_track_event.clone();
 
         self.rt.spawn(async move {
-            let _ = event_tx.send(AppEvent::TrackBuffering {
+            (emit_track)(AppEvent::TrackBuffering {
                 generation: gen,
                 buffering: true,
             });
-            (repaint)();
 
             let still_active = || {
                 !cancel.load(Ordering::Acquire)
@@ -495,11 +524,16 @@ impl CastManager {
                     meta,
                     start_secs: start_secs.max(0.0),
                 });
-                let _ = event_tx.send(AppEvent::TrackLoadReady {
+                {
+                    let mut st = lock_unpoisoned(&snap);
+                    if st.active_gen == gen {
+                        st.ready_quality = Some(quality);
+                    }
+                }
+                (emit_track)(AppEvent::TrackLoadReady {
                     generation: gen,
                     quality,
                 });
-                (repaint)();
                 return;
             }
 
@@ -515,11 +549,10 @@ impl CastManager {
                     remove_part_with_retry(part_path).await;
                     if still_active() {
                         lock_unpoisoned(&snap).loading_gen = 0;
-                        let _ = event_tx.send(AppEvent::TrackLoadFailed {
+                        (emit_track)(AppEvent::TrackLoadFailed {
                             generation: gen,
                             error: e,
                         });
-                        (repaint)();
                     }
                     return;
                 }
@@ -626,11 +659,10 @@ impl CastManager {
                 if let Ok(Err(err)) = dl_handle.await {
                     if still_active() {
                         lock_unpoisoned(&snap).loading_gen = 0;
-                        let _ = event_tx.send(AppEvent::TrackLoadFailed {
+                        (emit_track)(AppEvent::TrackLoadFailed {
                             generation: gen,
                             error: err,
                         });
-                        (repaint)();
                     }
                 }
                 let mut slot = lock_unpoisoned(&active_load);
@@ -692,11 +724,16 @@ impl CastManager {
                             outcome.quality
                         };
                         if still_active() {
-                            let _ = event_tx.send(AppEvent::TrackLoadReady {
+                            {
+                                let mut st = lock_unpoisoned(&snap);
+                                if st.active_gen == gen {
+                                    st.ready_quality = Some(quality);
+                                }
+                            }
+                            (emit_track)(AppEvent::TrackLoadReady {
                                 generation: gen,
                                 quality,
                             });
-                            (repaint)();
                         }
                         if outcome.is_complete_from_zero
                             && !live.is_preview()
@@ -745,11 +782,10 @@ impl CastManager {
                     Err(err) => {
                         if still_active() {
                             lock_unpoisoned(&snap).loading_gen = 0;
-                            let _ = event_tx.send(AppEvent::TrackLoadFailed {
+                            (emit_track)(AppEvent::TrackLoadFailed {
                                 generation: gen,
                                 error: err,
                             });
-                            (repaint)();
                         }
                     }
                 }
@@ -871,6 +907,7 @@ impl CastManager {
                 st.track_id = None;
                 st.is_playing = false;
                 st.has_ever_played = false;
+                st.ready_quality = None;
                 st.loading_gen = 0;
                 st.position_secs = 0.0;
             }
@@ -1001,6 +1038,7 @@ async fn run_google_cast_session(
     mut shutdown_rx: watch::Receiver<bool>,
     event_tx: CbSender<AppEvent>,
     repaint: Arc<dyn Fn() + Send + Sync>,
+    emit_track: Arc<dyn Fn(AppEvent) + Send + Sync>,
     on_ended: Arc<dyn Fn() + Send + Sync>,
     firewall_hinted: Arc<AtomicBool>,
 ) {
@@ -1140,8 +1178,10 @@ async fn run_google_cast_session(
                                 break;
                             }
                             lock_unpoisoned(&snap).loading_gen = 0;
-                            let _ = event_tx.send(AppEvent::TrackBuffering { generation: gen, buffering: false });
-                            (repaint)();
+                            (emit_track)(AppEvent::TrackBuffering {
+                                generation: gen,
+                                buffering: false,
+                            });
                             firewall_deadline = Some(Instant::now() + FIREWALL_HINT_DELAY);
                         } else {
                             pending_load = Some(cmd);
@@ -1228,15 +1268,22 @@ async fn run_google_cast_session(
                             match GoogleCastTransport::send_json(&mut writer, &tid, NS_MEDIA, payload).await {
                                 Ok(()) => {
                                     lock_unpoisoned(&snap).loading_gen = 0;
-                                    let _ = event_tx.send(AppEvent::TrackBuffering { generation: gen, buffering: false });
-                                    (repaint)();
+                                    (emit_track)(AppEvent::TrackBuffering {
+                                        generation: gen,
+                                        buffering: false,
+                                    });
                                     firewall_deadline = Some(Instant::now() + FIREWALL_HINT_DELAY);
                                 }
                                 Err(err) => {
                                     lock_unpoisoned(&snap).loading_gen = 0;
-                                    let _ = event_tx.send(AppEvent::TrackBuffering { generation: gen, buffering: false });
-                                    let _ = event_tx.send(AppEvent::TrackLoadFailed { generation: gen, error: err });
-                                    (repaint)();
+                                    (emit_track)(AppEvent::TrackBuffering {
+                                        generation: gen,
+                                        buffering: false,
+                                    });
+                                    (emit_track)(AppEvent::TrackLoadFailed {
+                                        generation: gen,
+                                        error: err,
+                                    });
                                 }
                             }
                         }
@@ -1254,6 +1301,7 @@ async fn run_google_cast_session(
                         media_session_id = Some(msid);
                     }
                     let mut emit_ended = false;
+                    let mut deferred_ready: Option<(u64, StreamQuality)> = None;
                     {
                         let mut st = lock_unpoisoned(&snap);
                         let now = Instant::now();
@@ -1269,9 +1317,7 @@ async fn run_google_cast_session(
                         }
                         match upd.player_state {
                             Some(CastPlayerState::Playing) => {
-                                st.is_playing = true;
-                                st.has_ever_played = true;
-                                st.last_sync = now;
+                                deferred_ready = st.mark_playing_and_take_deferred_ready(Some(now));
                             }
                             Some(CastPlayerState::Paused) => {
                                 st.is_playing = false;
@@ -1292,6 +1338,12 @@ async fn run_google_cast_session(
                             }
                             None => {}
                         }
+                    }
+                    if let Some((ready_gen, quality)) = deferred_ready {
+                        (emit_track)(AppEvent::TrackLoadReady {
+                            generation: ready_gen,
+                            quality,
+                        });
                     }
                     if emit_ended {
                         (on_ended)();
@@ -1322,6 +1374,7 @@ async fn run_dlna_session(
     mut shutdown_rx: watch::Receiver<bool>,
     event_tx: CbSender<AppEvent>,
     repaint: Arc<dyn Fn() + Send + Sync>,
+    emit_track: Arc<dyn Fn(AppEvent) + Send + Sync>,
     on_ended: Arc<dyn Fn() + Send + Sync>,
     firewall_hinted: Arc<AtomicBool>,
 ) {
@@ -1401,31 +1454,51 @@ async fn run_dlna_session(
                     CastSessionCmd::Load { gen, media_url, format, meta, start_secs } => {
                         if let Err(err) = dlna.set_av_transport_uri(&media_url, &meta, format).await {
                             lock_unpoisoned(&snap).loading_gen = 0;
-                            let _ = event_tx.send(AppEvent::TrackBuffering { generation: gen, buffering: false });
-                            let _ = event_tx.send(AppEvent::TrackLoadFailed { generation: gen, error: err });
-                            (repaint)();
+                            (emit_track)(AppEvent::TrackBuffering {
+                                generation: gen,
+                                buffering: false,
+                            });
+                            (emit_track)(AppEvent::TrackLoadFailed {
+                                generation: gen,
+                                error: err,
+                            });
                             continue;
                         }
                         if let Err(err) = dlna.play().await {
                             lock_unpoisoned(&snap).loading_gen = 0;
-                            let _ = event_tx.send(AppEvent::TrackBuffering { generation: gen, buffering: false });
-                            let _ = event_tx.send(AppEvent::TrackLoadFailed { generation: gen, error: err });
-                            (repaint)();
+                            (emit_track)(AppEvent::TrackBuffering {
+                                generation: gen,
+                                buffering: false,
+                            });
+                            (emit_track)(AppEvent::TrackLoadFailed {
+                                generation: gen,
+                                error: err,
+                            });
                             continue;
                         }
                         if start_secs > 1.0 {
                             tokio::time::sleep(Duration::from_millis(350)).await;
                             let _ = dlna.seek(start_secs).await;
                         }
-                        {
+                        let deferred_ready = {
                             let mut st = lock_unpoisoned(&snap);
-                            st.loading_gen = 0;
-                            st.is_playing = true;
-                            st.has_ever_played = true;
-                            st.last_sync = Instant::now();
+                            if st.active_gen == gen {
+                                st.loading_gen = 0;
+                                st.mark_playing_and_take_deferred_ready(Some(Instant::now()))
+                            } else {
+                                None
+                            }
+                        };
+                        (emit_track)(AppEvent::TrackBuffering {
+                            generation: gen,
+                            buffering: false,
+                        });
+                        if let Some((ready_gen, quality)) = deferred_ready {
+                            (emit_track)(AppEvent::TrackLoadReady {
+                                generation: ready_gen,
+                                quality,
+                            });
                         }
-                        let _ = event_tx.send(AppEvent::TrackBuffering { generation: gen, buffering: false });
-                        (repaint)();
                         paused_poll_skip = 0;
                         firewall_deadline = Some(Instant::now() + FIREWALL_HINT_DELAY);
                     }
@@ -1480,48 +1553,56 @@ async fn run_dlna_session(
                     None
                 };
 
-                let mut emit_ended = false;
-                {
-                    let mut st = lock_unpoisoned(&snap);
-                    let now = Instant::now();
-                    let seek_frozen = st.pending_seek_until.is_some_and(|u| now < u);
-                    if let Some(info) = pos_info {
-                        if !seek_frozen {
-                            st.position_secs = info.rel_time_secs;
-                            st.last_sync = now;
-                        }
-                        if let Some(dur) = info.duration_secs.filter(|&d| d > 1.0) {
-                            st.duration_secs = dur;
-                        }
-                    }
-                    match t_state {
-                        DlnaTransportState::Playing => {
-                            st.is_playing = true;
-                            st.has_ever_played = true;
-                        }
-                        DlnaTransportState::Paused => {
-                            st.is_playing = false;
-                            st.last_sync = now;
-                        }
-                        DlnaTransportState::Stopped | DlnaTransportState::NoMedia => {
-                            st.is_playing = false;
-                            st.last_sync = now;
-                            if st.has_track
-                                && st.has_ever_played
-                                && !seek_frozen
-                                && relay.first_fetch_seen()
-                                && st.ended_emitted_for_gen != st.active_gen
-                            {
-                                st.ended_emitted_for_gen = st.active_gen;
-                                emit_ended = true;
+                    let mut deferred_ready: Option<(u64, StreamQuality)> = None;
+                    let mut emit_ended = false;
+                    {
+                        let mut st = lock_unpoisoned(&snap);
+                        let now = Instant::now();
+                        let seek_frozen = st.pending_seek_until.is_some_and(|u| now < u);
+                        if let Some(info) = pos_info {
+                            if !seek_frozen {
+                                st.position_secs = info.rel_time_secs;
+                                st.last_sync = now;
+                            }
+                            if let Some(dur) = info.duration_secs.filter(|&d| d > 1.0) {
+                                st.duration_secs = dur;
                             }
                         }
-                        DlnaTransportState::Transitioning | DlnaTransportState::Unknown => {}
+                        match t_state {
+                            DlnaTransportState::Playing => {
+                                // `pos_info` already updated `last_sync` when present; pass `None`
+                                // so polls without fresh position data preserve interpolation.
+                                deferred_ready = st.mark_playing_and_take_deferred_ready(None);
+                            }
+                            DlnaTransportState::Paused => {
+                                st.is_playing = false;
+                                st.last_sync = now;
+                            }
+                            DlnaTransportState::Stopped | DlnaTransportState::NoMedia => {
+                                st.is_playing = false;
+                                st.last_sync = now;
+                                if st.has_track
+                                    && st.has_ever_played
+                                    && !seek_frozen
+                                    && relay.first_fetch_seen()
+                                    && st.ended_emitted_for_gen != st.active_gen
+                                {
+                                    st.ended_emitted_for_gen = st.active_gen;
+                                    emit_ended = true;
+                                }
+                            }
+                            DlnaTransportState::Transitioning | DlnaTransportState::Unknown => {}
+                        }
                     }
-                }
-                if emit_ended {
-                    (on_ended)();
-                }
+                    if let Some((ready_gen, quality)) = deferred_ready {
+                        (emit_track)(AppEvent::TrackLoadReady {
+                            generation: ready_gen,
+                            quality,
+                        });
+                    }
+                    if emit_ended {
+                        (on_ended)();
+                    }
             }
         }
     }
@@ -1565,12 +1646,35 @@ mod tests {
             Arc::new(AtomicU64::new(0)),
             tx,
             Arc::new(|| {}),
+            Arc::new(|_| {}),
             Arc::new(|| {}),
         );
         assert!(!mgr.is_active());
         assert_eq!(mgr.connection_state(), CastConnectionState::Disconnected);
         assert!(mgr.snapshot().is_none());
         assert!(mgr.active_playback_for_handoff().is_none());
+    }
+
+    #[test]
+    fn cast_ready_before_playing_defers_ready_signal_once() {
+        let mut st = CastPlaybackState::new(0.8);
+        st.active_gen = 7;
+        st.ready_quality = Some(StreamQuality::Hq256);
+        let t0 = Instant::now();
+        let initial_sync = st.last_sync;
+        // First transition to Playing emits the deferred ready signal once and preserves
+        // `last_sync` when `sync_clock` is `None`.
+        assert_eq!(
+            st.mark_playing_and_take_deferred_ready(None),
+            Some((7, StreamQuality::Hq256))
+        );
+        assert!(st.is_playing);
+        assert!(st.has_ever_played);
+        assert_eq!(st.last_sync, initial_sync);
+        // Subsequent Playing status polls (or resume after pause) must NOT re-emit.
+        assert_eq!(st.mark_playing_and_take_deferred_ready(Some(t0)), None);
+        st.is_playing = false;
+        assert_eq!(st.mark_playing_and_take_deferred_ready(Some(t0)), None);
     }
 
     #[test]

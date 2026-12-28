@@ -67,6 +67,8 @@ pub const LUCIDE_REPEAT_2: &str =
     "M2 9l3-3 3 3M5 6v9a3 3 0 0 0 3 3h3M22 15l-3 3-3-3M19 18V9a3 3 0 0 0-3-3h-3";
 pub const LUCIDE_MESSAGE_SQUARE: &str =
     "M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z";
+pub const LUCIDE_BELL: &str =
+    "M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9M10.3 21a1.94 1.94 0 0 0 3.4 0";
 
 // ── SVG Path Flattening + 4× Supersampled Coverage Rasterizer ─────────────────
 
@@ -702,6 +704,21 @@ mod tests {
         }
         assert!(((min_x + max_x) * 0.5 - 12.0).abs() < 0.05);
         assert!(((min_y + max_y) * 0.5 - 12.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn bell_icon_parses_dome_and_clapper_within_viewbox() {
+        let polys = flatten_paths(LUCIDE_BELL, false);
+        assert_eq!(polys.len(), 2, "expected bell dome + clapper subpaths");
+        for poly in &polys {
+            assert!(poly.len() >= 6);
+            for pt in poly {
+                assert!(
+                    (0.0..=24.0).contains(&pt[0]) && (0.0..=24.0).contains(&pt[1]),
+                    "bell point out of 24x24 viewBox: {pt:?}"
+                );
+            }
+        }
     }
 
     #[test]

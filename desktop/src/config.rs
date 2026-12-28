@@ -80,6 +80,98 @@ impl BackdropStyle {
     }
 }
 
+/// Controls when opt-in native OS track-change notifications are displayed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackNotificationScope {
+    /// Notify only when MotlySCL is unfocused or hidden to System Tray / Menu Bar (default).
+    #[default]
+    InBackground,
+    /// Notify strictly when MotlySCL is hidden to System Tray / Menu Bar or minimized to sleep.
+    TrayOnly,
+    /// Notify on every track change even while the window is focused.
+    Always,
+}
+
+impl TrackNotificationScope {
+    pub const ALL: [Self; 3] = [Self::InBackground, Self::TrayOnly, Self::Always];
+
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::InBackground => 0,
+            Self::TrayOnly => 1,
+            Self::Always => 2,
+        }
+    }
+
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::TrayOnly,
+            2 => Self::Always,
+            _ => Self::InBackground,
+        }
+    }
+
+    pub fn label(self, lang: Language) -> &'static str {
+        match (lang, self) {
+            (Language::English, Self::InBackground) => "In Background",
+            (Language::English, Self::TrayOnly) => {
+                if cfg!(target_os = "macos") {
+                    "Menu Bar Only"
+                } else {
+                    "Tray Only"
+                }
+            }
+            (Language::English, Self::Always) => "Always",
+            (Language::Vietnamese, Self::InBackground) => "Khi ở nền",
+            (Language::Vietnamese, Self::TrayOnly) => {
+                if cfg!(target_os = "macos") {
+                    "Chỉ thanh Menu"
+                } else {
+                    "Chỉ khi ở Tray"
+                }
+            }
+            (Language::Vietnamese, Self::Always) => "Luôn hiện",
+            (Language::German, Self::InBackground) => "Im Hintergrund",
+            (Language::German, Self::TrayOnly) => {
+                if cfg!(target_os = "macos") {
+                    "Nur Menüleiste"
+                } else {
+                    "Nur im Tray"
+                }
+            }
+            (Language::German, Self::Always) => "Immer",
+            (Language::Russian, Self::InBackground) => "В фоне",
+            (Language::Russian, Self::TrayOnly) => {
+                if cfg!(target_os = "macos") {
+                    "Только в строке меню"
+                } else {
+                    "Только в трее"
+                }
+            }
+            (Language::Russian, Self::Always) => "Всегда",
+            (Language::Spanish, Self::InBackground) => "En segundo plano",
+            (Language::Spanish, Self::TrayOnly) => {
+                if cfg!(target_os = "macos") {
+                    "Solo barra de menú"
+                } else {
+                    "Solo en bandeja"
+                }
+            }
+            (Language::Spanish, Self::Always) => "Siempre",
+            (Language::ChineseSimplified, Self::InBackground) => "后台时",
+            (Language::ChineseSimplified, Self::TrayOnly) => {
+                if cfg!(target_os = "macos") {
+                    "仅菜单栏"
+                } else {
+                    "仅托盘时"
+                }
+            }
+            (Language::ChineseSimplified, Self::Always) => "始终显示",
+        }
+    }
+}
+
 /// Controls cover-art download & GPU texture memory footprint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -835,6 +927,17 @@ pub struct AppConfig {
     /// Shows compact 1-2 line synced lyrics on the floating Miniplayer (OFF by default; 0 RAM when off).
     #[serde(default)]
     pub miniplayer_show_lyrics: bool,
+
+    // Native OS Track-Change Notifications (strictly opt-in; 0 B RAM / 0% CPU when disabled)
+    /// Show a silent native OS notification when playback advances to another track (OFF by default).
+    #[serde(default)]
+    pub enable_track_notifications: bool,
+    /// When track-change notifications should trigger (InBackground by default).
+    #[serde(default)]
+    pub track_notification_scope: TrackNotificationScope,
+    /// Include a transient 64×64 cover thumbnail in OS notifications, released immediately after display.
+    #[serde(default = "default_true")]
+    pub track_notification_artwork: bool,
 }
 
 pub const PERF_FEATURE_COUNT: usize = 20;
@@ -878,6 +981,7 @@ impl AppConfig {
         self.enable_discord_rpc = false;
         self.enable_playback_progress = false;
         self.enable_bookmarks = false;
+        self.enable_track_notifications = false;
     }
 
     pub fn restore_all_features(&mut self) {
@@ -1036,6 +1140,9 @@ impl Default for AppConfig {
             lyrics_offsets: Vec::new(),
             keep_manual_queue_on_play: false,
             miniplayer_show_lyrics: false,
+            enable_track_notifications: false,
+            track_notification_scope: TrackNotificationScope::InBackground,
+            track_notification_artwork: true,
         }
     }
 }
@@ -3292,5 +3399,42 @@ mod tests {
         assert!(!cfg.enable_crash_log);
         assert!(!cfg.sync_play_history);
         assert_eq!(cfg.disabled_feature_count(), 0);
+    }
+
+    #[test]
+    fn track_notification_config_defaults_round_trip_and_ultra_lite() {
+        let legacy: AppConfig = serde_json::from_str("{}").expect("legacy empty config");
+        assert!(!legacy.enable_track_notifications);
+        assert_eq!(
+            legacy.track_notification_scope,
+            TrackNotificationScope::InBackground
+        );
+        assert!(legacy.track_notification_artwork);
+        assert_eq!(legacy.disabled_feature_count(), 0);
+
+        let mut cfg = AppConfig {
+            enable_track_notifications: true,
+            track_notification_scope: TrackNotificationScope::TrayOnly,
+            track_notification_artwork: false,
+            ..AppConfig::default()
+        };
+        let raw = serde_json::to_string(&cfg).expect("serialize notification config");
+        let back: AppConfig = serde_json::from_str(&raw).expect("deserialize notification config");
+        assert!(back.enable_track_notifications);
+        assert_eq!(back.track_notification_scope, TrackNotificationScope::TrayOnly);
+        assert!(!back.track_notification_artwork);
+
+        // Ultra-Lite disables opt-in notifications; Restore All preserves opt-in state.
+        cfg.apply_ultra_lite();
+        assert!(!cfg.enable_track_notifications);
+        assert_eq!(cfg.disabled_feature_count(), PERF_FEATURE_COUNT);
+
+        cfg.restore_all_features();
+        assert!(!cfg.enable_track_notifications);
+        assert_eq!(cfg.disabled_feature_count(), 0);
+
+        for scope in TrackNotificationScope::ALL {
+            assert_eq!(TrackNotificationScope::from_u8(scope.as_u8()), scope);
+        }
     }
 }

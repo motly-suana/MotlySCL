@@ -63,18 +63,34 @@ winit = { version = "0.30", default-features = false, features = ["x11", "waylan
 souvlaki = "0.9"
 ksni = { version = "0.4", default-features = false, features = ["tokio"] }
 secret-service = { version = "6", default-features = false, features = ["rt-tokio", "crypto-rust"] }
+zbus = { version = "6", default-features = false, features = ["tokio"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Status bar (menu bar extra) item — NSStatusItem via tray-icon.
 tray-icon = { version = "0.28", default-features = false }
 # Now Playing / Control Center integration + hardware media keys.
 souvlaki = "0.9"
-# Native AppKit glue: app menu, About panel, activation policy, Dock behavior.
+# Native AppKit & UserNotifications glue: app menu, About panel, activation policy, Dock behavior, opt-in notifications.
+block2 = { version = "0.6", default-features = false, features = ["std"] }
 objc2 = { version = "0.6", features = ["exception"] }
 objc2-foundation = { version = "0.3", default-features = false, features = [
   "std",
-  "NSString",
+  "NSArray",
+  "NSBundle",
+  "NSError",
   "NSProcessInfo",
+  "NSString",
+  "NSURL",
+] }
+objc2-user-notifications = { version = "0.3", default-features = false, features = [
+  "std",
+  "block2",
+  "UNNotificationAttachment",
+  "UNNotificationContent",
+  "UNNotificationRequest",
+  "UNNotificationSound",
+  "UNNotificationTrigger",
+  "UNUserNotificationCenter",
 ] }
 objc2-app-kit = { version = "0.3", default-features = false, features = [
   "std",

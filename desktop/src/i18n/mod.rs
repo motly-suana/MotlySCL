@@ -697,6 +697,23 @@ pub struct Strings {
     pub privacy_play_history_sub: &'static str,
     pub privacy_crash_log_title: &'static str,
     pub privacy_crash_log_sub: &'static str,
+
+    // System Track-Change Notifications (Settings -> Performance)
+    pub perf_notif_card_title: &'static str,
+    pub perf_notif_card_sub: &'static str,
+    pub perf_notif_card_footer: &'static str,
+    pub perf_notif_enable_title: &'static str,
+    pub perf_notif_enable_sub: &'static str,
+    pub perf_notif_ram_idle_badge: &'static str,
+    pub perf_notif_ram_macos_badge: &'static str,
+    pub perf_notif_scope_label: &'static str,
+    pub perf_notif_artwork_title: &'static str,
+    pub perf_notif_artwork_sub: &'static str,
+    pub perf_notif_artwork_badge: &'static str,
+    pub perf_notif_test_hint: &'static str,
+    pub perf_notif_test_btn: &'static str,
+    pub perf_notif_test_title: &'static str,
+    pub perf_notif_test_body: &'static str,
 }
 
 pub const fn tr(lang: Language) -> &'static Strings {

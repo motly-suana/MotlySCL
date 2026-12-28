@@ -823,11 +823,24 @@ impl AudioEngine {
         let cast_bg = bg_tx.clone();
         let cast_ev = event_tx.clone();
         let cast_rep = repaint_notify.clone();
+        let cast_track_hidden = window_hidden.clone();
+        let cast_track_bg = bg_tx.clone();
+        let cast_track_ev = event_tx.clone();
+        let cast_track_rep = repaint_notify.clone();
         let cast = Arc::new(CastManager::new(
             rt.clone(),
             load_gen.clone(),
             event_tx.clone(),
             repaint_notify.clone(),
+            Arc::new(move |ev| {
+                dispatch_track_load_event(
+                    ev,
+                    &cast_track_hidden,
+                    &cast_track_bg,
+                    &cast_track_ev,
+                    &cast_track_rep,
+                );
+            }),
             Arc::new(move || {
                 let end_on_sleep = matches!(
                     *lock_unpoisoned(&cast_sleep),
@@ -4645,45 +4658,13 @@ impl AudioEngine {
     }
 
     fn emit_track_load_event(&self, ev: AppEvent) {
-        let ev = if self.window_hidden.load(Ordering::Acquire) {
-            if let Some(ref tx) = *lock_unpoisoned(&self.bg_tx) {
-                match ev {
-                    AppEvent::TrackBuffering {
-                        generation,
-                        buffering,
-                    } => {
-                        let _ = tx.send(BgAction::TrackBuffering {
-                            generation,
-                            buffering,
-                        });
-                        return;
-                    }
-                    AppEvent::TrackLoadReady {
-                        generation,
-                        quality,
-                    } => {
-                        let _ = tx.send(BgAction::TrackLoadReady {
-                            generation,
-                            quality,
-                        });
-                        return;
-                    }
-                    AppEvent::TrackLoadFailed { generation, error } => {
-                        let _ = tx.send(BgAction::TrackLoadFailed { generation, error });
-                        return;
-                    }
-                    other => other,
-                }
-            } else {
-                ev
-            }
-        } else {
-            ev
-        };
-        let _ = self.event_tx.send(ev);
-        if !self.window_hidden.load(Ordering::Acquire) {
-            (self.repaint_notify)();
-        }
+        dispatch_track_load_event(
+            ev,
+            &self.window_hidden,
+            &self.bg_tx,
+            &self.event_tx,
+            &self.repaint_notify,
+        );
     }
 
     /// Returns `true` while audio playback, stream loading, crossfade, or Cast streaming is active.
@@ -4774,6 +4755,54 @@ impl AudioEngine {
             ab_loop,
             automix_badge,
         }
+    }
+}
+
+fn dispatch_track_load_event(
+    ev: AppEvent,
+    window_hidden: &AtomicBool,
+    bg_tx: &Mutex<Option<CbSender<BgAction>>>,
+    event_tx: &CbSender<AppEvent>,
+    repaint_notify: &Arc<dyn Fn() + Send + Sync>,
+) {
+    let ev = if window_hidden.load(Ordering::Acquire) {
+        if let Some(ref tx) = *lock_unpoisoned(bg_tx) {
+            match ev {
+                AppEvent::TrackBuffering {
+                    generation,
+                    buffering,
+                } => {
+                    let _ = tx.send(BgAction::TrackBuffering {
+                        generation,
+                        buffering,
+                    });
+                    return;
+                }
+                AppEvent::TrackLoadReady {
+                    generation,
+                    quality,
+                } => {
+                    let _ = tx.send(BgAction::TrackLoadReady {
+                        generation,
+                        quality,
+                    });
+                    return;
+                }
+                AppEvent::TrackLoadFailed { generation, error } => {
+                    let _ = tx.send(BgAction::TrackLoadFailed { generation, error });
+                    return;
+                }
+                other => other,
+            }
+        } else {
+            ev
+        }
+    } else {
+        ev
+    };
+    let _ = event_tx.send(ev);
+    if !window_hidden.load(Ordering::Acquire) {
+        (repaint_notify)();
     }
 }
 
