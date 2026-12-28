@@ -233,11 +233,13 @@ impl TrayController {
         let next_tip = truncate_win_tooltip(&raw_tip);
         let mut guard = self.last_tooltip.lock().unwrap_or_else(|e| e.into_inner());
         if *guard != next_tip {
-            *guard = next_tip.clone();
-            if self.notify_target.has_guid() {
-                let _ = self.notify_target.set_tooltip(&next_tip);
+            let applied = if self.notify_target.has_guid() {
+                self.notify_target.set_tooltip(&next_tip)
             } else {
-                let _ = self.tray.set_tooltip(Some(next_tip));
+                self.tray.set_tooltip(Some(next_tip.clone())).is_ok()
+            };
+            if applied {
+                *guard = next_tip;
             }
         }
     }

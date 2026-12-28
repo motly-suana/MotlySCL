@@ -867,7 +867,7 @@ fn render_notifications_card(
                         ui_text_secondary(),
                     );
                     ui.add_space(4.0);
-                    let btn_reserve = 112.0_f32;
+                    let btn_reserve = 128.0_f32;
                     let hint_w = (ui.available_width() - btn_reserve).max(90.0);
                     ui.allocate_ui_with_layout(
                         vec2(hint_w, 0.0),

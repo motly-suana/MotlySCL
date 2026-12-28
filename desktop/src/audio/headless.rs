@@ -641,8 +641,6 @@ fn handle_bg_action(
                 } else {
                     let entered_preview = quality.is_preview() && !g.is_preview;
                     g.active_load_gen = generation;
-                    let playback_id = notifications.begin_track_playback();
-                    g.active_playback_id = playback_id;
                     g.is_buffering = false;
                     g.quality = Some(quality);
                     g.load_error = None;
@@ -701,8 +699,6 @@ fn handle_bg_action(
                     FailOutcome::Stale
                 } else {
                     g.active_load_gen = generation;
-                    let playback_id = notifications.begin_track_playback();
-                    g.active_playback_id = playback_id;
                     g.is_buffering = false;
                     let cur_track = g.queue_index.and_then(|i| g.queue.get(i));
                     let can_skip = g.auto_skip_unplayable
@@ -998,6 +994,7 @@ fn play_index_locked(
             g.queue.len(),
             g.manual_queue_count,
         );
+        g.active_playback_id = notifications.begin_track_playback();
         g.is_buffering = true;
         g.quality = None;
         g.load_error = None;
@@ -1028,7 +1025,6 @@ fn play_index_locked(
     sync_tray(Some((track.title.clone(), track.artist.clone())), true);
     // While the window is hidden in tray, MotlyApp is not draining TrackLoadReady, so update presence eagerly here.
     presence.update_playback(Some(&track), true, 0.0, false, artwork_off);
-    let playback_id = notifications.begin_track_playback();
 
     let gen = audio.play_track(
         client.clone(),
@@ -1047,7 +1043,6 @@ fn play_index_locked(
 
     let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
     g.active_load_gen = gen;
-    g.active_playback_id = playback_id;
 }
 
 #[cfg(test)]

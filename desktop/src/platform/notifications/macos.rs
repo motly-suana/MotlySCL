@@ -22,7 +22,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use block2::RcBlock;
 use image::codecs::png::PngEncoder;
@@ -40,6 +40,7 @@ use super::TransientThumbnail;
 const NOTIF_ID: &str = "org.motlysuana.MotlySCL.now-playing";
 
 static AUTH_REQUESTED: AtomicBool = AtomicBool::new(false);
+static HAS_APP_BUNDLE: OnceLock<bool> = OnceLock::new();
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
@@ -56,8 +57,8 @@ impl TempFileGuard {
         Self { path: Some(path) }
     }
 
-    fn disarm(&mut self) {
-        self.path = None;
+    fn take_path(&mut self) -> Option<PathBuf> {
+        self.path.take()
     }
 }
 
@@ -70,8 +71,12 @@ impl Drop for TempFileGuard {
 }
 
 fn has_app_bundle() -> bool {
-    let bundle = NSBundle::mainBundle();
-    bundle.bundleIdentifier().is_some()
+    *HAS_APP_BUNDLE.get_or_init(|| {
+        autoreleasepool(|_| {
+            let bundle = NSBundle::mainBundle();
+            bundle.bundleIdentifier().is_some()
+        })
+    })
 }
 
 fn with_notification_center(f: impl FnOnce(&UNUserNotificationCenter)) {
@@ -104,7 +109,7 @@ pub(super) fn request_authorization_once() {
 
 fn build_temp_png_attachment(
     thumb: &TransientThumbnail,
-) -> Option<Retained<UNNotificationAttachment>> {
+) -> Option<(Retained<UNNotificationAttachment>, TempFileGuard)> {
     let mut png_bytes = Vec::with_capacity(8 * 1024);
     let encoder = PngEncoder::new(&mut png_bytes);
     encoder
@@ -118,7 +123,7 @@ fn build_temp_png_attachment(
 
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!("motly_notif_{}_{}.png", std::process::id(), seq));
-    let mut guard = TempFileGuard::new(path.clone());
+    let guard = TempFileGuard::new(path.clone());
     let mut file = OpenOptions::new()
         .create_new(true)
         .write(true)
@@ -141,9 +146,9 @@ fn build_temp_png_attachment(
         )
     }
     .ok()?;
-    // `UNNotificationAttachment` takes ownership and moves the temp file into Apple's store.
-    guard.disarm();
-    Some(attachment)
+    // Keep `guard` armed until `addNotificationRequest_withCompletionHandler` takes ownership
+    // (or cleans up on denied permission / error via its completion block).
+    Some((attachment, guard))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -174,14 +179,27 @@ pub(super) fn send_fenced(
             content.setBody(&NSString::from_str(body));
         }
         content.setSound(None);
-        if let Some(att) = thumb.as_ref().and_then(build_temp_png_attachment) {
+        let mut temp_guard: Option<TempFileGuard> = None;
+        if let Some((att, guard)) = thumb.as_ref().and_then(build_temp_png_attachment) {
             let arr = NSArray::from_retained_slice(&[att]);
             content.setAttachments(&arr);
+            temp_guard = Some(guard);
         }
         let id = NSString::from_str(NOTIF_ID);
         let request =
             UNNotificationRequest::requestWithIdentifier_content_trigger(&id, &content, None);
-        center.addNotificationRequest_withCompletionHandler(&request, None);
+        if let Some(cleanup_path) = temp_guard.as_mut().and_then(TempFileGuard::take_path) {
+            // If `usernoted` moved the attachment into its managed store, `remove_file` returns
+            // harmless `ENOENT`; if notification permission was denied or delivery failed, this
+            // guarantees zero orphaned PNG files ever accumulate in `$TMPDIR`.
+            let completion = RcBlock::new(move |_err: *mut NSError| {
+                let _ = fs::remove_file(&cleanup_path);
+            });
+            let completion_ref: &block2::DynBlock<dyn Fn(*mut NSError)> = &completion;
+            center.addNotificationRequest_withCompletionHandler(&request, Some(completion_ref));
+        } else {
+            center.addNotificationRequest_withCompletionHandler(&request, None);
+        }
     });
 }
 

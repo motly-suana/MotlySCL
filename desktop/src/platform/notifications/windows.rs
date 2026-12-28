@@ -99,11 +99,14 @@ impl WinTrayNotifyTarget {
 
     /// Updates the Win32 tray tooltip using `NIF_TIP | NIF_GUID` + `guidItem`, working around
     /// `tray-icon 0.28`'s `set_tooltip` omitting `NIF_GUID` on GUID-registered icons.
+    /// Uses `try_lock` so a slow Explorer balloon RPC on the blocking pool never stalls the GUI.
     pub(crate) fn set_tooltip(&self, tooltip: &str) -> bool {
         let Some(guid) = self.guid else {
             return false;
         };
-        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(st) = self.state.try_lock() else {
+            return false;
+        };
         if !st.alive || self.hwnd == 0 {
             return false;
         }
@@ -165,6 +168,13 @@ impl PlatformState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WinSendOutcome {
+    SentWithIcon,
+    SentNoIcon,
+    Failed,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn send(
     platform: &PlatformState,
@@ -175,17 +185,17 @@ pub(super) fn send(
     item_seq: u64,
     cancel_seq: &AtomicU64,
     enabled: &AtomicBool,
-) -> bool {
+) -> WinSendOutcome {
     let target = platform
         .target
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     let Some(target) = target else {
-        return false;
+        return WinSendOutcome::Failed;
     };
     let Some(guid) = target.guid else {
-        return false;
+        return WinSendOutcome::Failed;
     };
 
     let new_icon = thumb.and_then(|img| create_hicon_from_rgba(img.width, img.height, &img.rgba));
@@ -196,7 +206,7 @@ pub(super) fn send(
         || item_seq < cancel_seq.load(Ordering::Acquire)
         || (!is_test && !enabled.load(Ordering::Acquire))
     {
-        return false;
+        return WinSendOutcome::Failed;
     }
 
     // SAFETY: `NOTIFYICONDATAW` is a plain C POD struct initialized with zeroed fields and
@@ -229,13 +239,17 @@ pub(super) fn send(
 
     let sent = unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) != 0 };
     if !sent {
-        return false;
+        return WinSendOutcome::Failed;
     }
 
     // Replace retained handle AFTER `Shell_NotifyIconW` succeeds so the previous `HICON` drops
     // cleanly while the new `HICON` stays valid until Explorer renders it or TTL expires.
     st.balloon_icon = new_icon;
-    used_custom_icon
+    if used_custom_icon {
+        WinSendOutcome::SentWithIcon
+    } else {
+        WinSendOutcome::SentNoIcon
+    }
 }
 
 pub(super) fn clear(platform: &PlatformState) {

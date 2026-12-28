@@ -707,6 +707,21 @@ mod tests {
     }
 
     #[test]
+    fn bell_icon_parses_dome_and_clapper_within_viewbox() {
+        let polys = flatten_paths(LUCIDE_BELL, false);
+        assert_eq!(polys.len(), 2, "expected bell dome + clapper subpaths");
+        for poly in &polys {
+            assert!(poly.len() >= 6);
+            for pt in poly {
+                assert!(
+                    (0.0..=24.0).contains(&pt[0]) && (0.0..=24.0).contains(&pt[1]),
+                    "bell point out of 24x24 viewBox: {pt:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn icon_cache_evicts_stale_textures_when_monitor_dpi_changes() {
         let ctx = egui::Context::default();
         let key_1x = Id::new(("motly_lucide", LUCIDE_COPY.as_ptr() as usize, 14usize));

@@ -1639,6 +1639,8 @@ impl MotlyRunner {
         st.last_smooth_lyrics_paint = None;
         st.held_mouse_buttons = 0;
         hidden.store(false, Ordering::Release);
+        st.window_focused
+            .store(sess.gl_state.window.has_focus(), Ordering::Release);
         if sess.gl_state.ensure_current() {
             Self::flush_pending_textures_into(&mut st.pending_textures_delta, &mut sess.painter);
         } else {

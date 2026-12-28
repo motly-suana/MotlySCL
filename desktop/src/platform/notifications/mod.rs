@@ -284,7 +284,7 @@ impl NotificationController {
 
     fn cancel_and_clear(&self) {
         let next = self.inner.next_seq.fetch_add(1, Ordering::AcqRel);
-        self.inner.cancel_seq.store(next, Ordering::Release);
+        self.inner.cancel_seq.fetch_max(next, Ordering::AcqRel);
         {
             let mut guard = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
             *guard = None;
@@ -420,17 +420,23 @@ async fn run_single_flight_worker(inner: Arc<NotificationInner>) {
                 #[cfg(target_os = "windows")]
                 let cancel_before_send = inner.cancel_seq.load(Ordering::Acquire);
                 #[cfg(target_os = "windows")]
-                let used_custom_icon = deliver_platform(&inner, &item, thumb).await;
+                let outcome = deliver_platform(&inner, &item, thumb).await;
                 #[cfg(not(target_os = "windows"))]
                 deliver_platform(&inner, &item, thumb).await;
 
                 #[cfg(target_os = "windows")]
-                {
-                    win_icon_expiry = if used_custom_icon {
-                        Some((Instant::now() + WIN_BALLOON_ICON_TTL, cancel_before_send))
-                    } else {
-                        None
-                    };
+                match outcome {
+                    windows::WinSendOutcome::SentWithIcon => {
+                        win_icon_expiry =
+                            Some((Instant::now() + WIN_BALLOON_ICON_TTL, cancel_before_send));
+                    }
+                    windows::WinSendOutcome::SentNoIcon => {
+                        win_icon_expiry = None;
+                    }
+                    windows::WinSendOutcome::Failed => {
+                        // Preserve any existing `win_icon_expiry` so a previously retained
+                        // `OwnedHicon` still expires cleanly at its TTL instead of leaking.
+                    }
                 }
             }
         }
@@ -459,17 +465,28 @@ async fn deliver_platform(
     inner: &Arc<NotificationInner>,
     item: &PendingNotification,
     thumb: Option<TransientThumbnail>,
-) -> bool {
-    windows::send(
-        &inner.platform,
-        &item.title,
-        &item.body,
-        thumb,
-        item.is_test,
-        item.seq,
-        &inner.cancel_seq,
-        &inner.enabled,
-    )
+) -> windows::WinSendOutcome {
+    let inner_cloned = Arc::clone(inner);
+    let title = item.title.clone();
+    let body = item.body.clone();
+    let is_test = item.is_test;
+    let seq = item.seq;
+    // Run Win32 `Shell_NotifyIconW` RPC on the blocking pool so a momentarily stalled Explorer
+    // never blocks Tokio async worker threads (audio streaming HTTP / timers).
+    tokio::task::spawn_blocking(move || {
+        windows::send(
+            &inner_cloned.platform,
+            &title,
+            &body,
+            thumb,
+            is_test,
+            seq,
+            &inner_cloned.cancel_seq,
+            &inner_cloned.enabled,
+        )
+    })
+    .await
+    .unwrap_or(windows::WinSendOutcome::Failed)
 }
 
 #[cfg(target_os = "macos")]
@@ -747,15 +764,29 @@ pub(crate) fn decode_transient_thumbnail(bytes: Vec<u8>) -> Option<TransientThum
     })
 }
 
-/// Converts tightly packed RGBA8 pixels to BGRA8 for Win32 32-bit DIB sections.
+/// Converts tightly packed straight RGBA8 pixels to premultiplied BGRA8 for Win32 32-bit
+/// alpha DIB icons (preventing additive bright halos on translucent PNG/WebP cover artwork).
 #[cfg(any(target_os = "windows", test))]
 pub(crate) fn rgba_to_bgra(rgba: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(rgba.len());
     for px in rgba.as_chunks::<4>().0 {
-        out.push(px[2]);
-        out.push(px[1]);
-        out.push(px[0]);
-        out.push(px[3]);
+        let a = px[3];
+        match a {
+            255 => {
+                out.push(px[2]);
+                out.push(px[1]);
+                out.push(px[0]);
+                out.push(255);
+            }
+            0 => out.extend_from_slice(&[0, 0, 0, 0]),
+            _ => {
+                let a16 = u16::from(a);
+                out.push(((u16::from(px[2]) * a16 + 127) / 255) as u8);
+                out.push(((u16::from(px[1]) * a16 + 127) / 255) as u8);
+                out.push(((u16::from(px[0]) * a16 + 127) / 255) as u8);
+                out.push(a);
+            }
+        }
     }
     out
 }
@@ -882,8 +913,12 @@ mod tests {
 
     #[test]
     fn rgba_to_bgra_swaps_red_and_blue_channels() {
-        let bgra = rgba_to_bgra(&[10, 20, 30, 255, 1, 2, 3, 128]);
-        assert_eq!(bgra, vec![30, 20, 10, 255, 3, 2, 1, 128]);
+        let bgra = rgba_to_bgra(&[
+            10, 20, 30, 255, // opaque
+            100, 200, 50, 128, // translucent -> premultiplied
+            255, 255, 255, 0, // fully transparent -> zeroed RGB
+        ]);
+        assert_eq!(bgra, vec![30, 20, 10, 255, 25, 100, 50, 128, 0, 0, 0, 0]);
     }
 
     #[test]
