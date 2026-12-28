@@ -107,6 +107,9 @@ impl WinTrayNotifyTarget {
         let Some(guid) = self.guid else {
             return false;
         };
+        if self.hwnd == 0 {
+            return false;
+        }
         let st = match self.state.try_lock() {
             Ok(g) => g,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -118,7 +121,7 @@ impl WinTrayNotifyTarget {
                 return true;
             }
         };
-        if !st.alive || self.hwnd == 0 {
+        if !st.alive {
             return false;
         }
         *self
@@ -128,11 +131,21 @@ impl WinTrayNotifyTarget {
         set_tooltip_raw(self.hwnd, guid, tooltip)
     }
 
-    fn take_pending_tooltip(&self) -> Option<String> {
-        self.pending_tooltip
+    fn flush_pending_tooltip(&self, st: &WinBalloonState) {
+        if !st.alive {
+            return;
+        }
+        let Some(guid) = self.guid else {
+            return;
+        };
+        let pending = self
+            .pending_tooltip
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .take()
+            .take();
+        if let Some(tip) = pending {
+            let _ = set_tooltip_raw(self.hwnd, guid, &tip);
+        }
     }
 
     /// Synchronously clears any active balloon and destroys the retained `HICON` before
@@ -158,11 +171,13 @@ impl WinTrayNotifyTarget {
             clear_balloon_raw(self.hwnd, guid);
         }
         st.balloon_icon = None;
+        self.flush_pending_tooltip(&st);
     }
 
     fn release_icon_only(&self) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.balloon_icon = None;
+        self.flush_pending_tooltip(&st);
     }
 }
 
@@ -259,9 +274,7 @@ pub(super) fn send(
 
     let sent = unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) != 0 };
     // Flush any tooltip update deferred while `target.state` was busy sending the balloon.
-    if let Some(tip) = target.take_pending_tooltip() {
-        set_tooltip_raw(target.hwnd, guid, &tip);
-    }
+    target.flush_pending_tooltip(&st);
     if !sent {
         return WinSendOutcome::Failed;
     }

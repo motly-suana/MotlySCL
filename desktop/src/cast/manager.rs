@@ -96,11 +96,18 @@ impl CastPlaybackState {
     /// Marks the active cast track as playing; on the first transition to `Playing` after
     /// `TrackLoadReady` already fired during buffering, returns `(active_gen, quality)` so
     /// deferred notification / UI ready hooks fire once without duplicating local playback.
-    fn mark_playing_and_take_deferred_ready(&mut self, now: Instant) -> Option<(u64, StreamQuality)> {
+    /// Pass `sync_clock = None` when polling without a fresh position sample so the interpolation
+    /// clock is preserved.
+    fn mark_playing_and_take_deferred_ready(
+        &mut self,
+        sync_clock: Option<Instant>,
+    ) -> Option<(u64, StreamQuality)> {
         let first_play = !self.has_ever_played;
         self.is_playing = true;
         self.has_ever_played = true;
-        self.last_sync = now;
+        if let Some(now) = sync_clock {
+            self.last_sync = now;
+        }
         if first_play {
             self.ready_quality.map(|q| (self.active_gen, q))
         } else {
@@ -1310,7 +1317,7 @@ async fn run_google_cast_session(
                         }
                         match upd.player_state {
                             Some(CastPlayerState::Playing) => {
-                                deferred_ready = st.mark_playing_and_take_deferred_ready(now);
+                                deferred_ready = st.mark_playing_and_take_deferred_ready(Some(now));
                             }
                             Some(CastPlayerState::Paused) => {
                                 st.is_playing = false;
@@ -1475,8 +1482,12 @@ async fn run_dlna_session(
                         }
                         let deferred_ready = {
                             let mut st = lock_unpoisoned(&snap);
-                            st.loading_gen = 0;
-                            st.mark_playing_and_take_deferred_ready(Instant::now())
+                            if st.active_gen == gen {
+                                st.loading_gen = 0;
+                                st.mark_playing_and_take_deferred_ready(Some(Instant::now()))
+                            } else {
+                                None
+                            }
                         };
                         (emit_track)(AppEvent::TrackBuffering {
                             generation: gen,
@@ -1559,7 +1570,9 @@ async fn run_dlna_session(
                         }
                         match t_state {
                             DlnaTransportState::Playing => {
-                                deferred_ready = st.mark_playing_and_take_deferred_ready(now);
+                                // `pos_info` already updated `last_sync` when present; pass `None`
+                                // so polls without fresh position data preserve interpolation.
+                                deferred_ready = st.mark_playing_and_take_deferred_ready(None);
                             }
                             DlnaTransportState::Paused => {
                                 st.is_playing = false;
@@ -1646,19 +1659,22 @@ mod tests {
     fn cast_ready_before_playing_defers_ready_signal_once() {
         let mut st = CastPlaybackState::new(0.8);
         st.active_gen = 7;
-        st.ready_quality = Some(StreamQuality::Hq);
+        st.ready_quality = Some(StreamQuality::Hq256);
         let t0 = Instant::now();
-        // First transition to Playing emits the deferred ready signal once.
+        let initial_sync = st.last_sync;
+        // First transition to Playing emits the deferred ready signal once and preserves
+        // `last_sync` when `sync_clock` is `None`.
         assert_eq!(
-            st.mark_playing_and_take_deferred_ready(t0),
-            Some((7, StreamQuality::Hq))
+            st.mark_playing_and_take_deferred_ready(None),
+            Some((7, StreamQuality::Hq256))
         );
         assert!(st.is_playing);
         assert!(st.has_ever_played);
+        assert_eq!(st.last_sync, initial_sync);
         // Subsequent Playing status polls (or resume after pause) must NOT re-emit.
-        assert_eq!(st.mark_playing_and_take_deferred_ready(t0), None);
+        assert_eq!(st.mark_playing_and_take_deferred_ready(Some(t0)), None);
         st.is_playing = false;
-        assert_eq!(st.mark_playing_and_take_deferred_ready(t0), None);
+        assert_eq!(st.mark_playing_and_take_deferred_ready(Some(t0)), None);
     }
 
     #[test]
