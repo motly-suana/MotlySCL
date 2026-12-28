@@ -80,7 +80,6 @@ struct NotificationInner {
     include_artwork: AtomicBool,
     artwork_mode_off: AtomicBool,
     next_playback_id: AtomicU64,
-    current_playback_id: AtomicU64,
     last_notified_id: AtomicU64,
     next_seq: AtomicU64,
     cancel_seq: AtomicU64,
@@ -167,7 +166,6 @@ impl NotificationController {
                 include_artwork: AtomicBool::new(cfg.track_notification_artwork),
                 artwork_mode_off: AtomicBool::new(cfg.artwork_mode == ArtworkMode::Off),
                 next_playback_id: AtomicU64::new(1),
-                current_playback_id: AtomicU64::new(0),
                 last_notified_id: AtomicU64::new(0),
                 next_seq: AtomicU64::new(1),
                 cancel_seq: AtomicU64::new(0),
@@ -208,30 +206,16 @@ impl NotificationController {
         }
     }
 
-    /// Advances the playback-start identity whenever a new track (or deliberate replay /
-    /// crossfade) begins so seeks and duplicate progressive `TrackLoadReady` events share the
-    /// same identity and never emit redundant banners.
+    /// Allocates a strictly monotonic playback-start identity whenever a new track (or deliberate
+    /// replay / crossfade) begins so callers can pair track metadata with its exact identity;
+    /// seeks and duplicate progressive `TrackLoadReady` events keep the same ID and never re-notify.
     pub fn begin_track_playback(&self) -> u64 {
-        let id = self.inner.next_playback_id.fetch_add(1, Ordering::AcqRel);
-        self.inner.current_playback_id.store(id, Ordering::Release);
-        id
-    }
-
-    /// Enqueues a debounced track-change notification for the currently active playback start
-    /// if enabled, unseen for this playback start, and permitted by the configured visibility scope.
-    pub fn notify_current_track_if_eligible(
-        &self,
-        title: &str,
-        artist: &str,
-        artwork_url: Option<&str>,
-    ) {
-        let playback_id = self.inner.current_playback_id.load(Ordering::Acquire);
-        self.notify_track_if_eligible(title, artist, artwork_url, playback_id);
+        self.inner.next_playback_id.fetch_add(1, Ordering::AcqRel)
     }
 
     /// Enqueues a debounced track-change notification if enabled, unseen for `playback_id`,
     /// and permitted by the configured window/tray visibility scope.
-    pub(crate) fn notify_track_if_eligible(
+    pub fn notify_track_if_eligible(
         &self,
         title: &str,
         artist: &str,
@@ -295,7 +279,6 @@ impl NotificationController {
     /// Cancels any pending notification and synchronously releases OS notification resources.
     pub fn shutdown(&self) {
         self.inner.enabled.store(false, Ordering::Release);
-        self.inner.current_playback_id.store(0, Ordering::Release);
         self.cancel_and_clear();
     }
 
@@ -355,7 +338,6 @@ async fn run_single_flight_worker(inner: Arc<NotificationInner>) {
                         if let Some((exp, icon_cancel_seq)) = win_icon_expiry {
                             if inner.cancel_seq.load(Ordering::Acquire) != icon_cancel_seq {
                                 // `cancel_and_clear` already released the icon; exit to 0 tasks now.
-                                win_icon_expiry = None;
                                 inner.worker_active.store(false, Ordering::Release);
                                 active_guard.disarm();
                                 break;
@@ -365,7 +347,6 @@ async fn run_single_flight_worker(inner: Arc<NotificationInner>) {
                                 Err(exp - now)
                             } else {
                                 inner.platform.release_balloon_icon();
-                                win_icon_expiry = None;
                                 inner.worker_active.store(false, Ordering::Release);
                                 active_guard.disarm();
                                 break;
@@ -983,11 +964,11 @@ mod tests {
             NotificationController::new(rt.handle().clone(), http_slot, hidden, focused, &cfg);
         let id1 = ctrl.begin_track_playback();
         // Empty title must NOT claim `id1`.
-        ctrl.notify_current_track_if_eligible("   \n ", "Artist", None);
+        ctrl.notify_track_if_eligible("   \n ", "Artist", None, id1);
         assert_eq!(ctrl.inner.last_notified_id.load(Ordering::Acquire), 0);
 
         // Once the real title arrives, `id1` claims cleanly.
-        ctrl.notify_current_track_if_eligible("Track 1", "Artist 1", None);
+        ctrl.notify_track_if_eligible("Track 1", "Artist 1", None, id1);
         assert_eq!(ctrl.inner.last_notified_id.load(Ordering::Acquire), id1);
 
         // A seek keeps the same playback_id and must NOT enqueue a second notification.
@@ -999,7 +980,7 @@ mod tests {
             .as_ref()
             .expect("queued")
             .seq;
-        ctrl.notify_current_track_if_eligible("Track 1", "Artist 1", None);
+        ctrl.notify_track_if_eligible("Track 1", "Artist 1", None, id1);
         assert_eq!(
             ctrl.inner
                 .pending
@@ -1014,7 +995,7 @@ mod tests {
         // Deliberate new track / replay advances playback_id and replaces pending.
         let id2 = ctrl.begin_track_playback();
         assert!(id2 > id1);
-        ctrl.notify_current_track_if_eligible("Track 2", "Artist 2", None);
+        ctrl.notify_track_if_eligible("Track 2", "Artist 2", None, id2);
         assert_eq!(
             ctrl.inner
                 .pending

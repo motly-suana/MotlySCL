@@ -54,7 +54,7 @@ async fn server_supports_body_markup(conn: &Connection, state: &PlatformState) -
         CAP_PLAIN => return false,
         _ => {}
     }
-    let supported = conn
+    let caps_opt = conn
         .call_method(
             Some("org.freedesktop.Notifications"),
             "/org/freedesktop/Notifications",
@@ -64,8 +64,13 @@ async fn server_supports_body_markup(conn: &Connection, state: &PlatformState) -
         )
         .await
         .ok()
-        .and_then(|reply| reply.body().deserialize::<Vec<String>>().ok())
-        .is_some_and(|caps| caps.iter().any(|c| c == "body-markup"));
+        .and_then(|reply| reply.body().deserialize::<Vec<String>>().ok());
+    // Cache ONLY when `GetCapabilities` succeeds; leave `CAP_UNKNOWN` on transient D-Bus errors
+    // so subsequent sends retry rather than permanently disabling markup escaping.
+    let Some(caps) = caps_opt else {
+        return false;
+    };
+    let supported = caps.iter().any(|c| c == "body-markup");
     state.body_markup_cap.store(
         if supported {
             CAP_BODY_MARKUP

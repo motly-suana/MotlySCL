@@ -59,11 +59,14 @@ pub(crate) fn apply_balanced_profile(config: &mut AppConfig) {
     config.enable_discord_rpc = false;
 }
 
-/// Returns `true` strictly when the exact Ultra-Lite preset (`NowPlayingOnly` artwork +
-/// all 20 performance features disabled) is active so choosing `ArtworkMode::Off` inside
-/// Ultra-Lite still lets clicking the Ultra-Lite segment restore `NowPlayingOnly`.
+/// Returns `true` strictly when the exact Ultra-Lite preset (`NowPlayingOnly` artwork,
+/// all 20 performance features disabled, and opt-in notifications off) is active so toggling
+/// `ArtworkMode::Off` or enabling notifications inside Ultra-Lite lets clicking Ultra-Lite
+/// reapply the full Ultra-Lite preset cleanly.
 pub(crate) fn is_exact_ultra_lite_profile(config: &AppConfig) -> bool {
-    config.is_ultra_lite() && config.artwork_mode == ArtworkMode::NowPlayingOnly
+    config.is_ultra_lite()
+        && config.artwork_mode == ArtworkMode::NowPlayingOnly
+        && !config.enable_track_notifications
 }
 
 /// Checks ALL 20 performance feature flags so `Balanced` highlights strictly when the exact
@@ -981,6 +984,15 @@ mod tests {
         assert!(is_balanced_profile(&cfg));
         assert!(cfg.enable_track_notifications);
 
+        cfg.apply_ultra_lite();
+        assert!(!cfg.enable_track_notifications);
+        assert!(is_exact_ultra_lite_profile(&cfg));
+
+        // Enabling notifications inside Ultra-Lite unselects the exact Ultra-Lite segment so
+        // clicking Ultra-Lite again can turn notifications back off cleanly.
+        cfg.enable_track_notifications = true;
+        assert!(cfg.is_ultra_lite());
+        assert!(!is_exact_ultra_lite_profile(&cfg));
         cfg.apply_ultra_lite();
         assert!(!cfg.enable_track_notifications);
         assert!(is_exact_ultra_lite_profile(&cfg));

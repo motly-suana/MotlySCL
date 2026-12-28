@@ -577,6 +577,7 @@ pub struct MotlyApp {
     consecutive_unplayable_skips: usize,
     current_quality: Option<StreamQuality>,
     active_load_gen: u64,
+    active_playback_id: u64,
     is_buffering: bool,
     like_toggle_gens: HashMap<u64, PendingLikeToggle>,
     next_like_toggle_gen: u64,
@@ -1151,6 +1152,7 @@ impl MotlyApp {
             consecutive_unplayable_skips: 0,
             current_quality: None,
             active_load_gen: 0,
+            active_playback_id: 0,
             is_buffering: false,
             like_toggle_gens: HashMap::new(),
             next_like_toggle_gen: 0,
@@ -1343,6 +1345,7 @@ impl MotlyApp {
                 self.config.audio_cache_limit_mb,
                 transitions_enabled,
                 self.active_load_gen,
+                self.active_playback_id,
                 self.is_buffering,
                 self.current_quality == Some(StreamQuality::Preview),
                 self.config.artwork_mode == ArtworkMode::Off,
@@ -5106,6 +5109,7 @@ impl MotlyApp {
         self.oauth_flow_gen = self.oauth_flow_gen.wrapping_add(1);
         self.auth_session_gen = self.auth_session_gen.wrapping_add(1);
         self.active_load_gen = self.active_load_gen.wrapping_add(1);
+        self.active_playback_id = 0;
         self.web_boost_gen = self.web_boost_gen.wrapping_add(1);
         self.profile_load_gen = self.profile_load_gen.wrapping_add(1);
         self.search_gen = self.search_gen.wrapping_add(1);

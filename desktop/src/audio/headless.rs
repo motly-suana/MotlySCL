@@ -82,6 +82,7 @@ pub struct HeadlessSnapshot {
     pub queue_index: Option<usize>,
     pub manual_queue_count: usize,
     pub active_load_gen: u64,
+    pub active_playback_id: u64,
     pub is_buffering: bool,
     pub quality: Option<StreamQuality>,
     pub load_error: Option<String>,
@@ -100,6 +101,7 @@ struct SharedInner {
     cache_limit_mb: u64,
     transitions_enabled: bool,
     active_load_gen: u64,
+    active_playback_id: u64,
     is_buffering: bool,
     quality: Option<StreamQuality>,
     load_error: Option<String>,
@@ -212,6 +214,7 @@ impl HeadlessController {
         cache_limit_mb: u64,
         transitions_enabled: bool,
         active_load_gen: u64,
+        active_playback_id: u64,
         is_buffering: bool,
         is_preview: bool,
         artwork_off: bool,
@@ -230,6 +233,7 @@ impl HeadlessController {
         g.cache_limit_mb = cache_limit_mb;
         g.transitions_enabled = transitions_enabled;
         g.active_load_gen = active_load_gen;
+        g.active_playback_id = active_playback_id;
         g.is_buffering = is_buffering;
         g.quality = None;
         g.load_error = None;
@@ -257,6 +261,7 @@ impl HeadlessController {
             g.queue_index = None;
             g.manual_queue_count = 0;
             g.active_load_gen = g.active_load_gen.wrapping_add(1);
+            g.active_playback_id = 0;
             g.is_buffering = false;
             g.quality = None;
             g.load_error = None;
@@ -282,6 +287,7 @@ impl HeadlessController {
             queue_index: g.queue_index,
             manual_queue_count: g.manual_queue_count,
             active_load_gen: g.active_load_gen,
+            active_playback_id: g.active_playback_id,
             is_buffering: g.is_buffering,
             quality: g.quality.take(),
             load_error: g.load_error.take(),
@@ -296,10 +302,15 @@ fn current_tray_meta(state: &Arc<Mutex<SharedInner>>) -> Option<(String, String)
         .map(|t| (t.title.clone(), t.artist.clone()))
 }
 
-fn current_presence_state(state: &Arc<Mutex<SharedInner>>) -> (Option<Track>, bool, bool) {
+fn current_playback_state(state: &Arc<Mutex<SharedInner>>) -> (Option<Track>, bool, bool, u64, bool) {
     let g = state.lock().unwrap_or_else(|e| e.into_inner());
     let track = g.queue_index.and_then(|i| g.queue.get(i)).cloned();
-    (track, g.is_preview, g.artwork_off)
+    (track, g.is_preview, g.artwork_off, g.active_playback_id, g.is_buffering)
+}
+
+fn current_presence_state(state: &Arc<Mutex<SharedInner>>) -> (Option<Track>, bool, bool) {
+    let (track, is_preview, artwork_off, _, _) = current_playback_state(state);
+    (track, is_preview, artwork_off)
 }
 
 fn flush_bg_progress(
@@ -387,15 +398,16 @@ fn handle_bg_action(
             let snap = audio.snapshot();
             media.set_playback(true, snap.position_secs);
             sync_tray(current_tray_meta(state), true);
-            let (track, is_preview, artwork_off) = current_presence_state(state);
+            let (track, is_preview, artwork_off, playback_id, is_buffering) =
+                current_playback_state(state);
             presence.update_playback(track.as_ref(), true, snap.position_secs, is_preview, artwork_off);
-            let not_buffering = !state.lock().unwrap_or_else(|e| e.into_inner()).is_buffering;
-            if snap.has_track && snap.is_playing && not_buffering {
+            if snap.has_track && snap.is_playing && !is_buffering {
                 if let Some(ref tr) = track {
-                    notifications.notify_current_track_if_eligible(
+                    notifications.notify_track_if_eligible(
                         &tr.title,
                         &tr.artist,
                         tr.artwork_url.as_deref(),
+                        playback_id,
                     );
                 }
             }
@@ -425,7 +437,8 @@ fn handle_bg_action(
                 let now_playing = audio.toggle_pause();
                 media.set_playback(now_playing, snap.position_secs);
                 sync_tray(current_tray_meta(state), now_playing);
-                let (track, is_preview, artwork_off) = current_presence_state(state);
+                let (track, is_preview, artwork_off, playback_id, is_buffering) =
+                    current_playback_state(state);
                 presence.update_playback(
                     track.as_ref(),
                     now_playing,
@@ -434,14 +447,13 @@ fn handle_bg_action(
                     artwork_off,
                 );
                 if now_playing {
-                    let not_buffering =
-                        !state.lock().unwrap_or_else(|e| e.into_inner()).is_buffering;
-                    if not_buffering {
+                    if !is_buffering {
                         if let Some(ref tr) = track {
-                            notifications.notify_current_track_if_eligible(
+                            notifications.notify_track_if_eligible(
                                 &tr.title,
                                 &tr.artist,
                                 tr.artwork_url.as_deref(),
+                                playback_id,
                             );
                         }
                     }
@@ -629,6 +641,8 @@ fn handle_bg_action(
                 } else {
                     let entered_preview = quality.is_preview() && !g.is_preview;
                     g.active_load_gen = generation;
+                    let playback_id = notifications.begin_track_playback();
+                    g.active_playback_id = playback_id;
                     g.is_buffering = false;
                     g.quality = Some(quality);
                     g.load_error = None;
@@ -636,10 +650,18 @@ fn handle_bg_action(
                     g.is_preview = quality.is_preview();
                     g.dirty = true;
                     let track = g.queue_index.and_then(|i| g.queue.get(i)).cloned();
-                    Some((track, entered_preview, g.is_preview, g.artwork_off))
+                    Some((
+                        track,
+                        entered_preview,
+                        g.is_preview,
+                        g.artwork_off,
+                        g.active_playback_id,
+                    ))
                 }
             };
-            if let Some((Some(track), entered_preview, is_preview, artwork_off)) = update {
+            if let Some((Some(track), entered_preview, is_preview, artwork_off, playback_id)) =
+                update
+            {
                 let snap = audio.snapshot();
                 if entered_preview {
                     media.set_metadata(
@@ -658,10 +680,11 @@ fn handle_bg_action(
                     artwork_off,
                 );
                 if snap.is_playing {
-                    notifications.notify_current_track_if_eligible(
+                    notifications.notify_track_if_eligible(
                         &track.title,
                         &track.artist,
                         track.artwork_url.as_deref(),
+                        playback_id,
                     );
                 }
             }
@@ -678,6 +701,8 @@ fn handle_bg_action(
                     FailOutcome::Stale
                 } else {
                     g.active_load_gen = generation;
+                    let playback_id = notifications.begin_track_playback();
+                    g.active_playback_id = playback_id;
                     g.is_buffering = false;
                     let cur_track = g.queue_index.and_then(|i| g.queue.get(i));
                     let can_skip = g.auto_skip_unplayable
@@ -746,7 +771,15 @@ fn handle_bg_action(
             generation,
             quality,
         } => {
-            let (meta_opt, next_hint, presence_track, artwork_off, finished_old, progress_enabled) = {
+            let (
+                meta_opt,
+                next_hint,
+                presence_track,
+                artwork_off,
+                finished_old,
+                progress_enabled,
+                crossfade_playback_id,
+            ) = {
                 let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
                 if generation < g.active_load_gen {
                     return;
@@ -767,6 +800,8 @@ fn handle_bg_action(
                         g.manual_queue_count,
                     );
                     g.active_load_gen = generation;
+                    let playback_id = notifications.begin_track_playback();
+                    g.active_playback_id = playback_id;
                     g.is_buffering = false;
                     g.quality = Some(quality);
                     g.load_error = None;
@@ -802,9 +837,10 @@ fn handle_bg_action(
                         g.artwork_off,
                         prev_track.filter(|p| p.id != track_id && !outgoing_preview),
                         g.progress_enabled,
+                        playback_id,
                     )
                 } else {
-                    (None, None, None, g.artwork_off, None, g.progress_enabled)
+                    (None, None, None, g.artwork_off, None, g.progress_enabled, 0)
                 }
             };
             if progress_enabled {
@@ -833,11 +869,11 @@ fn handle_bg_action(
             }
             if let Some(tr) = presence_track {
                 presence.update_playback(Some(&tr), true, 0.0, quality.is_preview(), artwork_off);
-                notifications.begin_track_playback();
-                notifications.notify_current_track_if_eligible(
+                notifications.notify_track_if_eligible(
                     &tr.title,
                     &tr.artist,
                     tr.artwork_url.as_deref(),
+                    crossfade_playback_id,
                 );
             }
             audio.set_next_track_hint(next_hint);
@@ -921,6 +957,7 @@ fn quiesce_shared_state(state: &Arc<Mutex<SharedInner>>, ack: Sender<()>) {
         g.queue_index = None;
         g.manual_queue_count = 0;
         g.active_load_gen = g.active_load_gen.wrapping_add(1);
+        g.active_playback_id = 0;
         g.is_buffering = false;
         g.quality = None;
         g.load_error = None;
@@ -991,7 +1028,7 @@ fn play_index_locked(
     sync_tray(Some((track.title.clone(), track.artist.clone())), true);
     // While the window is hidden in tray, MotlyApp is not draining TrackLoadReady, so update presence eagerly here.
     presence.update_playback(Some(&track), true, 0.0, false, artwork_off);
-    notifications.begin_track_playback();
+    let playback_id = notifications.begin_track_playback();
 
     let gen = audio.play_track(
         client.clone(),
@@ -1010,6 +1047,7 @@ fn play_index_locked(
 
     let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
     g.active_load_gen = gen;
+    g.active_playback_id = playback_id;
 }
 
 #[cfg(test)]

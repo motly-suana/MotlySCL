@@ -227,12 +227,13 @@ pub(super) fn send(
         false
     };
 
-    unsafe {
-        Shell_NotifyIconW(NIM_MODIFY, &nid);
+    let sent = unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) != 0 };
+    if !sent {
+        return false;
     }
 
-    // Replace retained handle AFTER `Shell_NotifyIconW` so the previous `HICON` drops cleanly
-    // while the new `HICON` stays valid until Explorer renders it or TTL expires.
+    // Replace retained handle AFTER `Shell_NotifyIconW` succeeds so the previous `HICON` drops
+    // cleanly while the new `HICON` stays valid until Explorer renders it or TTL expires.
     st.balloon_icon = new_icon;
     used_custom_icon
 }
