@@ -37,6 +37,8 @@ pub use self::primitives::{
     setting_toggle_row, setting_toggle_row_badged, settings_button, settings_button_enabled,
     settings_choice_btn, with_slider_width, RADIUS_CTRL, RADIUS_MICRO,
 };
+#[cfg(target_os = "linux")]
+pub use self::primitives::semantic_amber;
 
 use self::about::render_about_tab;
 use self::account::render_account_tab;

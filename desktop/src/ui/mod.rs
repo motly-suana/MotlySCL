@@ -4759,11 +4759,8 @@ impl NativeApp for MotlyApp {
                 );
             }
             if bm_act.clear_all
-                && self.try_mutate_bookmarks(
-                    ctx,
-                    |bm| bm.clear_track(track.id),
-                    |&cleared| cleared,
-                ) == Some(true)
+                && self.try_mutate_bookmarks(ctx, |bm| bm.clear_track(track.id), |&cleared| cleared)
+                    == Some(true)
             {
                 let msg = tr(self.config.language).bookmarks_toast_cleared;
                 self.show_toast(ctx, ToastKind::Info, msg);
@@ -5019,17 +5016,23 @@ impl NativeApp for MotlyApp {
             LIBRARY_KAWARP_IDLE_DELAY
         };
         let user_idle = self.last_user_input_at.elapsed() >= idle_threshold;
-        let mut delay = compute_repaint_delay(FramePacingInput {
-            window_focused,
-            is_playing: snap.is_playing,
-            toast_active,
-            visible_spinner,
-            animating_ui,
-            kawarp_backdrop: living_backdrop_active,
-            now_playing_active,
-            synced_lyrics_active: lyrics_smooth_needed,
-            user_idle,
-        });
+        let software_renderer = crate::platform::render::is_software_renderer_active();
+        let cpu_backdrop_fallback = living_backdrop_active && !ambient_gl::is_supported();
+        let mut delay = compute_repaint_delay_for(
+            FramePacingInput {
+                window_focused,
+                is_playing: snap.is_playing,
+                toast_active,
+                visible_spinner,
+                animating_ui,
+                kawarp_backdrop: living_backdrop_active,
+                now_playing_active,
+                synced_lyrics_active: lyrics_smooth_needed,
+                user_idle,
+            },
+            software_renderer,
+            cpu_backdrop_fallback,
+        );
         if let Some(wake_secs) = main_action.now_playing.lyrics_next_wake_secs {
             if wake_secs.is_finite() {
                 let wake_dur = Duration::from_secs_f64(wake_secs.clamp(0.0, 60.0));
@@ -5626,12 +5629,27 @@ struct FramePacingInput {
     user_idle: bool,
 }
 
+#[cfg(test)]
 fn compute_repaint_delay(p: FramePacingInput) -> Option<Duration> {
+    compute_repaint_delay_for(p, false, false)
+}
+
+fn compute_repaint_delay_for(
+    p: FramePacingInput,
+    software_renderer: bool,
+    cpu_backdrop_fallback: bool,
+) -> Option<Duration> {
     if p.is_playing && p.synced_lyrics_active {
         // Cap visible synced Lyrics / Karaoke to <= 60 FPS focused and <= 30 FPS unfocused
-        // so high-refresh displays (144–240 Hz) stay cool; `runner.rs` pauses GPU work
-        // completely when minimized, hidden in Tray, or fully covered.
-        if p.window_focused {
+        // (<= 30 FPS focused / <= 15 FPS unfocused under CPU software rendering) so high-refresh
+        // displays stay cool; `runner.rs` pauses rendering completely when hidden or covered.
+        if software_renderer {
+            if p.window_focused {
+                Some(Duration::from_millis(33))
+            } else {
+                Some(Duration::from_millis(66))
+            }
+        } else if p.window_focused {
             Some(Duration::from_millis(13))
         } else {
             Some(Duration::from_millis(33))
@@ -5645,12 +5663,27 @@ fn compute_repaint_delay(p: FramePacingInput) -> Option<Duration> {
             None
         }
     } else if p.visible_spinner {
-        Some(Duration::from_millis(16))
+        if software_renderer {
+            Some(Duration::from_millis(50))
+        } else {
+            Some(Duration::from_millis(16))
+        }
     } else if p.animating_ui {
         Some(Duration::from_millis(33))
     } else if p.is_playing {
         if p.kawarp_backdrop {
-            if p.now_playing_active {
+            if software_renderer {
+                // Defensive guard: software renderer freezes continuous backdrop drift.
+                Some(Duration::from_millis(1000))
+            } else if cpu_backdrop_fallback {
+                // `DynamicBackdrop` updates its 64×48 CPU texture every `0.115s` (~8.7 fps);
+                // pacing at 120ms/333ms avoids ~3.4x wasted full-screen repaints at 33ms.
+                if p.user_idle {
+                    Some(Duration::from_millis(333))
+                } else {
+                    Some(Duration::from_millis(120))
+                }
+            } else if p.now_playing_active {
                 if p.user_idle {
                     // ~18 fps calm Living Light flow once Cover Focus / Queue has been idle >= 30s
                     Some(Duration::from_millis(55))
@@ -5664,11 +5697,18 @@ fn compute_repaint_delay(p: FramePacingInput) -> Option<Duration> {
             } else {
                 Some(Duration::from_millis(120))
             }
+        } else if software_renderer {
+            // 1 fps matches the visible `mm:ss` timestamp and halves Library CPU usage.
+            Some(Duration::from_millis(1000))
         } else {
             Some(Duration::from_millis(500))
         }
     } else if p.toast_active {
-        Some(Duration::from_millis(66))
+        if software_renderer {
+            Some(Duration::from_millis(100))
+        } else {
+            Some(Duration::from_millis(66))
+        }
     } else {
         None
     }
@@ -5960,6 +6000,96 @@ mod tests {
             user_idle: false,
         });
         assert_eq!(glow_np_paused, None);
+    }
+
+    #[test]
+    fn frame_pacing_software_renderer_and_cpu_backdrop_avoid_30fps_waste() {
+        // Software renderer freezes continuous backdrop drift in Now Playing.
+        assert_eq!(
+            chrome::living_backdrop_motion_scale_for(BackdropStyle::Kawarp, true, true),
+            0.0
+        );
+        assert_eq!(
+            chrome::living_backdrop_motion_scale_for(BackdropStyle::AmbientGlow, true, true),
+            0.0
+        );
+
+        let playing_input = FramePacingInput {
+            window_focused: true,
+            is_playing: true,
+            toast_active: false,
+            visible_spinner: false,
+            animating_ui: false,
+            kawarp_backdrop: false,
+            now_playing_active: false,
+            synced_lyrics_active: false,
+            user_idle: false,
+        };
+        // Software Library / Now Playing runs at 1 Hz (1000ms) instead of 2 Hz / 30 Hz.
+        assert_eq!(
+            compute_repaint_delay_for(playing_input, true, false),
+            Some(Duration::from_millis(1000))
+        );
+
+        // Software spinner caps at 20 fps (50ms) and smooth lyrics at 30 fps (33ms).
+        assert_eq!(
+            compute_repaint_delay_for(
+                FramePacingInput {
+                    visible_spinner: true,
+                    is_playing: false,
+                    ..playing_input
+                },
+                true,
+                false,
+            ),
+            Some(Duration::from_millis(50))
+        );
+        assert_eq!(
+            compute_repaint_delay_for(
+                FramePacingInput {
+                    synced_lyrics_active: true,
+                    ..playing_input
+                },
+                true,
+                false,
+            ),
+            Some(Duration::from_millis(33))
+        );
+        // Software paused idles at 0 Hz.
+        assert_eq!(
+            compute_repaint_delay_for(
+                FramePacingInput {
+                    is_playing: false,
+                    ..playing_input
+                },
+                true,
+                false,
+            ),
+            None
+        );
+
+        // Non-shader CPU DynamicBackdrop fallback aligns with `UPLOAD_INTERVAL_SECS` (120ms),
+        // never wasting 33ms/30fps full-screen repaints.
+        let cpu_fb_np = FramePacingInput {
+            kawarp_backdrop: true,
+            now_playing_active: true,
+            ..playing_input
+        };
+        assert_eq!(
+            compute_repaint_delay_for(cpu_fb_np, false, true),
+            Some(Duration::from_millis(120))
+        );
+        assert_eq!(
+            compute_repaint_delay_for(
+                FramePacingInput {
+                    user_idle: true,
+                    ..cpu_fb_np
+                },
+                false,
+                true,
+            ),
+            Some(Duration::from_millis(333))
+        );
     }
 
     #[test]

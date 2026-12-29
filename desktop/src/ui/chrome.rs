@@ -9,10 +9,19 @@ use crate::config::ThemePreset;
 const TOAST_LIFETIME_SECS: f64 = 4.0;
 
 /// Returns the ambient color-flow speed multiplier for the current backdrop style and view.
+/// - Software renderer: strictly static (`0.0` / `0 Hz` drift) to keep CPU usage near idle
+///   while preserving cover-derived static palettes and track-change crossfades.
 /// - `Kawarp`: strictly static (`0.0` / `0 Hz` GPU) in Library, full fluid warp (`1.0`) in Now Playing.
 /// - `AmbientGlow` (Studio Mesh): strictly static (`0.0`) in Library, gentle drift (`0.72`) in Now Playing.
 /// - `StaticCover` / `SolidDark` / `Oled`: strictly static (`0.0`) to respect reduced-motion preferences.
-pub(super) fn living_backdrop_motion_scale(style: BackdropStyle, in_now_playing: bool) -> f64 {
+pub(super) fn living_backdrop_motion_scale_for(
+    style: BackdropStyle,
+    in_now_playing: bool,
+    software_renderer: bool,
+) -> f64 {
+    if software_renderer {
+        return 0.0;
+    }
     match style {
         BackdropStyle::Kawarp if in_now_playing => 1.0,
         BackdropStyle::AmbientGlow if in_now_playing => 0.72,
@@ -22,6 +31,14 @@ pub(super) fn living_backdrop_motion_scale(style: BackdropStyle, in_now_playing:
         | BackdropStyle::SolidDark
         | BackdropStyle::Oled => 0.0,
     }
+}
+
+pub(super) fn living_backdrop_motion_scale(style: BackdropStyle, in_now_playing: bool) -> f64 {
+    living_backdrop_motion_scale_for(
+        style,
+        in_now_playing,
+        crate::platform::render::is_software_renderer_active(),
+    )
 }
 
 impl MotlyApp {
@@ -60,8 +77,7 @@ impl MotlyApp {
         self.last_frame_time = now;
 
         let in_now_playing = now_playing_t > 0.01 && !self.miniplayer_mode;
-        let motion_scale =
-            living_backdrop_motion_scale(self.config.backdrop_style, in_now_playing);
+        let motion_scale = living_backdrop_motion_scale(self.config.backdrop_style, in_now_playing);
         let animated = motion_scale > 0.0 && is_playing && window_focused;
         if animated {
             self.bg_time += dt * motion_scale;
@@ -87,7 +103,8 @@ impl MotlyApp {
         let wants_cover_backdrop = matches!(
             self.config.backdrop_style,
             BackdropStyle::Kawarp | BackdropStyle::StaticCover
-        ) || (in_now_playing && self.config.backdrop_style == BackdropStyle::SolidDark);
+        ) || (in_now_playing
+            && self.config.backdrop_style == BackdropStyle::SolidDark);
         if wants_cover_backdrop {
             if let Some(url) = current_art_url {
                 self.artwork.ensure_active_ambient(ctx, url);

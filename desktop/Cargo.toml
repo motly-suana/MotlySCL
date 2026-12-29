@@ -60,6 +60,11 @@ egui-winit = { version = "0.33", default-features = false, features = ["x11", "w
 glutin = { version = "0.32", default-features = false, features = ["glx", "x11", "wayland", "egl"] }
 glutin-winit = { version = "0.5", default-features = false, features = ["glx", "x11", "wayland", "egl"] }
 winit = { version = "0.30", default-features = false, features = ["x11", "wayland", "wayland-dlopen", "rwh_06"] }
+# Optional runtime CPU software renderer (`--software` / `MOTLY_RENDERER=software` / Settings -> Performance)
+# for low-RAM Linux setups without loading Mesa/libGL/libEGL.
+bytemuck = "1"
+egui_software_backend = { version = "0.0.2", default-features = false, features = ["std"] }
+softbuffer = { version = "0.4.8", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
 souvlaki = "0.9"
 ksni = { version = "0.4", default-features = false, features = ["tokio"] }
 secret-service = { version = "6", default-features = false, features = ["rt-tokio", "crypto-rust"] }

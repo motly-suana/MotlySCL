@@ -1893,7 +1893,17 @@ fn render_synced_depth_lyrics(
 
     action.needs_smooth_pacing = needs_smooth;
     if needs_smooth {
-        let frame_ms = if props.is_playing && !focused { 33 } else { 13 };
+        let frame_ms = if crate::platform::render::is_software_renderer_active() {
+            if props.is_playing && !focused {
+                66
+            } else {
+                33
+            }
+        } else if props.is_playing && !focused {
+            33
+        } else {
+            13
+        };
         lyr_ui
             .ctx()
             .request_repaint_after(std::time::Duration::from_millis(frame_ms));

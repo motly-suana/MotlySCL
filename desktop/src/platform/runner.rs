@@ -16,48 +16,31 @@
 //!    freed on transition to tray, the Win32 working set is trimmed once while parked, and
 //!    the UI thread sleeps in kernel `WaitMessage()` at 0.0% CPU.
 
-use std::ffi::CString;
-use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use egui::{ViewportCommand, ViewportId, ViewportInfo, ViewportOutput};
 use egui_winit::ActionRequested;
-use glow::HasContext as _;
-use glutin::config::{ConfigTemplateBuilder, GlConfig as _};
-use glutin::context::{
-    ContextApi, ContextAttributesBuilder, NotCurrentGlContext as _, PossiblyCurrentContext,
-    PossiblyCurrentGlContext as _,
-};
-use glutin::display::{GetGlDisplay as _, GlDisplay as _};
-use glutin::surface::{GlSurface as _, Surface, SurfaceAttributesBuilder, WindowSurface};
-use glutin_winit::{ApiPreference, DisplayBuilder};
+#[cfg(target_os = "windows")]
 use raw_window_handle::HasWindowHandle as _;
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
 #[cfg(any(target_os = "linux", test))]
 use winit::dpi::PhysicalPosition;
 #[cfg(any(target_os = "linux", test))]
 use winit::event::MouseScrollDelta;
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-#[cfg(target_os = "linux")]
-use winit::platform::startup_notify::WindowAttributesExtStartupNotify;
-#[cfg(target_os = "linux")]
-use winit::platform::wayland::WindowAttributesExtWayland;
-#[cfg(target_os = "linux")]
-use winit::platform::x11::WindowAttributesExtX11;
-#[cfg(target_os = "linux")]
-use winit::window::ActivationToken;
-use winit::window::{Icon, UserAttentionType, Window, WindowAttributes, WindowId, WindowLevel};
+use winit::window::{UserAttentionType, Window, WindowId};
 
+use crate::platform::render::{
+    is_software_renderer_active, RenderBackend, RenderDisplay, RenderMode,
+};
 use crate::platform::tray::{TrayWakeFn, TrayWakeIntent};
 use crate::platform::wayland_lifecycle::{
     clamp_non_blocking_swap_deadline, classify_window_restore_event, merge_textures_delta,
-    preferred_swap_interval, should_enter_minimized_sleep_on_command,
-    should_ignore_destroyed_window, should_park_windowless_for_tray,
-    should_recreate_wayland_window_on_show, should_shrink_and_detach_gl_on_sleep,
+    should_enter_minimized_sleep_on_command, should_ignore_destroyed_window,
+    should_park_windowless_for_tray, should_recreate_wayland_window_on_show,
     should_skip_redundant_tray_hide, should_wake_from_minimized_sleep, WindowRestoreTrigger,
     WAYLAND_MINIMIZE_SETTLE_GRACE,
 };
@@ -144,6 +127,7 @@ pub struct NativeWindowConfig {
     pub maximized: bool,
     pub decorations: bool,
     pub icon_rgba: Option<(Vec<u8>, u32, u32)>,
+    pub render_mode: RenderMode,
 }
 
 /// Result returned by [`NativeApp::on_window_close_requested`] when the user closes
@@ -233,348 +217,6 @@ pub type HiddenTrimFn = Arc<dyn Fn(Duration) + Send + Sync>;
 pub type AppFactory =
     Box<dyn FnOnce(&egui::Context, &Window, TrayWakeFn, TraySyncFn) -> Box<dyn NativeApp>>;
 
-// Drop order matters: GL context & surface MUST be destroyed BEFORE the native Window!
-struct GlState {
-    gl_context: Option<PossiblyCurrentContext>,
-    gl_surface: Surface<WindowSurface>,
-    surface_size: (u32, u32),
-    context_current: bool,
-    is_wayland: bool,
-    gl: Arc<glow::Context>,
-    window: Window,
-}
-
-fn build_window_attributes(
-    cfg: &NativeWindowConfig,
-    icon_rgba: Option<(Vec<u8>, u32, u32)>,
-    always_on_top: bool,
-    activation_token: Option<String>,
-) -> WindowAttributes {
-    let mut attrs = WindowAttributes::default()
-        .with_title(cfg.title.clone())
-        .with_decorations(cfg.decorations)
-        .with_resizable(true)
-        .with_inner_size(LogicalSize::new(
-            f64::from(cfg.inner_size[0]),
-            f64::from(cfg.inner_size[1]),
-        ))
-        .with_min_inner_size(LogicalSize::new(
-            f64::from(cfg.min_inner_size[0]),
-            f64::from(cfg.min_inner_size[1]),
-        ))
-        .with_visible(false);
-
-    if always_on_top {
-        attrs = attrs.with_window_level(WindowLevel::AlwaysOnTop);
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    if cfg.maximized && !always_on_top {
-        attrs = attrs.with_maximized(true);
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        attrs = WindowAttributesExtX11::with_name(attrs, "motly-scl", "motly-scl");
-        attrs = WindowAttributesExtWayland::with_name(attrs, "motly-scl", "motly-scl");
-        if let Some(token) = activation_token {
-            attrs = attrs.with_activation_token(ActivationToken::from_raw(token));
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = activation_token;
-
-    if let Some((rgba, w, h)) = icon_rgba {
-        if let Ok(icon) = Icon::from_rgba(rgba, w, h) {
-            attrs = attrs.with_window_icon(Some(icon));
-        }
-    }
-    attrs
-}
-
-impl GlState {
-    fn from_window_and_config(
-        window: Window,
-        gl_config: &glutin::config::Config,
-    ) -> Result<Self, String> {
-        let raw_wh = window
-            .window_handle()
-            .map_err(|e| format!("window_handle failed: {e}"))?
-            .as_raw();
-        let is_wayland = matches!(raw_wh, raw_window_handle::RawWindowHandle::Wayland(_));
-
-        let primary_ctx = ContextAttributesBuilder::new().build(Some(raw_wh));
-        let fallback_ctx = ContextAttributesBuilder::new()
-            .with_context_api(ContextApi::Gles(None))
-            .build(Some(raw_wh));
-
-        let gl_display = gl_config.display();
-        let not_current = unsafe {
-            gl_display
-                .create_context(gl_config, &primary_ctx)
-                .or_else(|_| gl_display.create_context(gl_config, &fallback_ctx))
-                .map_err(|e| format!("GL create_context failed: {e}"))?
-        };
-
-        let (w_px, h_px): (u32, u32) = window.inner_size().into();
-        let surf_attrs = SurfaceAttributesBuilder::<WindowSurface>::new().build(
-            raw_wh,
-            NonZeroU32::new(w_px.max(1)).unwrap(),
-            NonZeroU32::new(h_px.max(1)).unwrap(),
-        );
-        let gl_surface = unsafe {
-            gl_display
-                .create_window_surface(gl_config, &surf_attrs)
-                .map_err(|e| format!("create_window_surface failed: {e}"))?
-        };
-        let gl_context = not_current
-            .make_current(&gl_surface)
-            .map_err(|e| format!("make_current failed: {e}"))?;
-
-        let gl = unsafe {
-            Arc::new(glow::Context::from_loader_function(|s| {
-                let cstr = CString::new(s).expect("valid C proc name");
-                gl_display.get_proc_address(&cstr)
-            }))
-        };
-
-        let state = Self {
-            gl_context: Some(gl_context),
-            gl_surface,
-            surface_size: (w_px.max(1), h_px.max(1)),
-            context_current: true,
-            is_wayland,
-            gl,
-            window,
-        };
-        state.apply_swap_interval();
-        Ok(state)
-    }
-
-    fn create_initial(
-        event_loop: &ActiveEventLoop,
-        cfg: &mut NativeWindowConfig,
-    ) -> Result<(glutin::config::Config, Self), String> {
-        let icon_rgba = cfg.icon_rgba.take();
-        let attrs = build_window_attributes(cfg, icon_rgba, false, None);
-
-        let template = ConfigTemplateBuilder::new()
-            .prefer_hardware_accelerated(None)
-            .with_depth_size(0)
-            .with_stencil_size(0)
-            .with_transparency(false);
-
-        let (window, gl_config) = DisplayBuilder::new()
-            .with_preference(ApiPreference::FallbackEgl)
-            .with_window_attributes(Some(attrs.clone()))
-            .build(event_loop, template, |configs| {
-                // egui performs its own 2D feathering anti-aliasing and needs zero MSAA,
-                // depth, or stencil buffers. Picking the minimal config avoids 15-35 MB
-                // of unused driver framebuffer/MSAA overhead on discrete GPUs & HiDPI displays.
-                configs
-                    .reduce(|best, cand| {
-                        let best_key = (best.num_samples(), best.depth_size(), best.stencil_size());
-                        let cand_key = (cand.num_samples(), cand.depth_size(), cand.stencil_size());
-                        if cand_key < best_key {
-                            cand
-                        } else {
-                            best
-                        }
-                    })
-                    .expect("No compatible OpenGL configuration available")
-            })
-            .map_err(|e| format!("DisplayBuilder failed: {e}"))?;
-
-        let window = match window {
-            Some(w) => w,
-            None => glutin_winit::finalize_window(event_loop, attrs, &gl_config)
-                .map_err(|e| format!("finalize_window failed: {e}"))?,
-        };
-
-        // Install native DWM frameless window styling, 1px glass frame shadow, Win11 rounded corners,
-        // `WM_NCCALCSIZE` chrome stripping, and smooth `WM_NCHITTEST` border resizing.
-        #[cfg(target_os = "windows")]
-        if !cfg.decorations {
-            if let Ok(wh) = window.window_handle() {
-                if let raw_window_handle::RawWindowHandle::Win32(h) = wh.as_raw() {
-                    win_frameless::install_frameless_window(h.hwnd.get() as *mut std::ffi::c_void);
-                }
-            }
-        }
-
-        let state = Self::from_window_and_config(window, &gl_config)?;
-        Ok((gl_config, state))
-    }
-
-    fn recreate_from_config(
-        event_loop: &ActiveEventLoop,
-        gl_config: &glutin::config::Config,
-        cfg: &NativeWindowConfig,
-        always_on_top: bool,
-        activation_token: Option<String>,
-    ) -> Result<Self, String> {
-        let attrs = build_window_attributes(cfg, None, always_on_top, activation_token);
-        let window = glutin_winit::finalize_window(event_loop, attrs, gl_config)
-            .map_err(|e| format!("finalize_window failed: {e}"))?;
-        Self::from_window_and_config(window, gl_config)
-    }
-
-    fn apply_swap_interval(&self) {
-        if let Some(ref ctx) = self.gl_context {
-            let interval = preferred_swap_interval(self.is_wayland);
-            if let Err(err) = self.gl_surface.set_swap_interval(ctx, interval) {
-                eprintln!("[gl] set_swap_interval({interval:?}) failed: {err}");
-            }
-        }
-    }
-
-    fn ensure_current(&mut self) -> bool {
-        if self.context_current {
-            return true;
-        }
-        if let Some(ref ctx) = self.gl_context {
-            match ctx.make_current(&self.gl_surface) {
-                Ok(()) => {
-                    self.context_current = true;
-                    self.apply_swap_interval();
-                    unsafe {
-                        self.gl.viewport(
-                            0,
-                            0,
-                            self.surface_size.0 as i32,
-                            self.surface_size.1 as i32,
-                        );
-                    }
-                    return true;
-                }
-                Err(err) => {
-                    eprintln!("[gl] Failed to make OpenGL context current: {err}");
-                    return false;
-                }
-            }
-        }
-        false
-    }
-
-    fn resize(&mut self, physical_size: winit::dpi::PhysicalSize<u32>) {
-        if physical_size.width == 0
-            || physical_size.height == 0
-            || self.surface_size == (physical_size.width, physical_size.height)
-        {
-            return;
-        }
-        if !self.ensure_current() {
-            return;
-        }
-        if let Some(ref ctx) = self.gl_context {
-            let w = NonZeroU32::new(physical_size.width).unwrap();
-            let h = NonZeroU32::new(physical_size.height).unwrap();
-            self.gl_surface.resize(ctx, w, h);
-            self.surface_size = (physical_size.width, physical_size.height);
-            unsafe {
-                self.gl.viewport(
-                    0,
-                    0,
-                    physical_size.width as i32,
-                    physical_size.height as i32,
-                );
-            }
-        }
-    }
-
-    fn ensure_surface_size(&mut self, physical_size: winit::dpi::PhysicalSize<u32>) {
-        if physical_size.width == 0 || physical_size.height == 0 {
-            return;
-        }
-        if !self.ensure_current() {
-            return;
-        }
-        if self.surface_size != (physical_size.width, physical_size.height) {
-            self.resize(physical_size);
-        }
-    }
-
-    /// Shrinks the OpenGL swapchain backbuffer to 1×1, unbinds all GPU state, runs a single
-    /// consolidated `gl.finish()`, and detaches the context from the UI thread so WDDM /
-    /// Intel / NVIDIA / AMD / Mesa drivers release full-screen backbuffers and stay completely
-    /// idle while hidden in System Tray or minimized to Taskbar.
-    fn suspend_for_sleep(&mut self) {
-        if !self.context_current {
-            return;
-        }
-        if let Some(ref ctx) = self.gl_context {
-            let shrink_and_detach = should_shrink_and_detach_gl_on_sleep(self.is_wayland);
-            if shrink_and_detach && self.surface_size != (1, 1) {
-                let one = NonZeroU32::MIN;
-                self.gl_surface.resize(ctx, one, one);
-                self.surface_size = (1, 1);
-            }
-            unsafe {
-                self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-                if shrink_and_detach {
-                    self.gl.viewport(0, 0, 1, 1);
-                }
-                self.gl.active_texture(glow::TEXTURE1);
-                self.gl.bind_texture(glow::TEXTURE_2D, None);
-                self.gl.active_texture(glow::TEXTURE0);
-                self.gl.bind_texture(glow::TEXTURE_2D, None);
-                self.gl.bind_vertex_array(None);
-                self.gl.bind_buffer(glow::ARRAY_BUFFER, None);
-                self.gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None);
-                self.gl.use_program(None);
-                self.gl.finish();
-            }
-            if shrink_and_detach {
-                #[cfg(target_os = "macos")]
-                {
-                    use glutin::context::{AsRawContext as _, RawContext};
-                    let RawContext::Cgl(raw_ctx) = ctx.raw_context();
-                    if !raw_ctx.is_null() {
-                        // `glutin`'s CGL `make_not_current` only clears the thread-local
-                        // context and leaves `NSOpenGLContext` bound to the `NSView`
-                        // drawable (pinning full-resolution Retina backing stores).
-                        // Detaching the drawable releases it cleanly; `make_current()`
-                        // re-attaches the `NSView` automatically upon wake.
-                        objc2::rc::autoreleasepool(|_pool| unsafe {
-                            let obj = raw_ctx.cast::<objc2::runtime::AnyObject>();
-                            let _: () = objc2::msg_send![obj, clearDrawable];
-                        });
-                    }
-                }
-                if ctx.make_not_current_in_place().is_ok() {
-                    self.context_current = false;
-                }
-            }
-        }
-    }
-
-    fn swap_buffers(&mut self) {
-        if !self.ensure_current() {
-            return;
-        }
-        if let Some(ref ctx) = self.gl_context {
-            if let Err(err) = self.gl_surface.swap_buffers(ctx) {
-                eprintln!("[gl] swap_buffers failed: {err}");
-            }
-        }
-    }
-
-    fn release_context(&mut self) {
-        if let Some(ctx) = self.gl_context.take() {
-            if self.context_current {
-                let _ = ctx.make_not_current();
-                self.context_current = false;
-            }
-        }
-    }
-}
-
-impl Drop for GlState {
-    fn drop(&mut self) {
-        self.release_context();
-    }
-}
-
 /// Minimum interval between free-hover `CursorMoved` repaints (~60 Hz) when no mouse
 /// button is held, preventing 144–240 Hz displays from triggering full-rate Liquid
 /// Glass blurs on idle cursor movement while always scheduling the final cursor position.
@@ -630,18 +272,6 @@ fn viewport_repaint_deadline(
     } else {
         now + delay
     }
-}
-
-/// Cap `egui`'s reported `max_texture_side` at `2048` (`2048×2048` = 4.19M px).
-/// Modern GPUs report `16384`–`32768`, which makes `epaint::FontsImpl` allocate a huge
-/// glyph atlas on both CPU (`ColorImage`) and GPU. Every non-atlas texture in MotlySCL is
-/// `<= 320×320`, while `2048×2048` still holds ~4,600 UI glyphs or ~1,330 giant 2× HiDPI
-/// Lyrics glyphs and halves every font atlas tier (`256 KiB` empty vs `512 KiB` at 4096).
-const MAX_UI_TEXTURE_SIDE: usize = 2048;
-
-#[inline]
-fn cap_ui_texture_side(gl_max_texture_side: usize) -> usize {
-    gl_max_texture_side.min(MAX_UI_TEXTURE_SIDE)
 }
 
 const STARTUP_TRIM_DELAY: Duration = Duration::from_secs(4);
@@ -809,22 +439,41 @@ impl Drop for ScopedHiResTimer {
 #[cfg(target_os = "windows")]
 const COVER_RECHECK_INTERVAL: Duration = Duration::from_millis(300);
 
-const fn smooth_lyrics_frame_interval(window_focused: bool) -> Duration {
-    if window_focused {
+const fn smooth_lyrics_frame_interval_for(
+    window_focused: bool,
+    software_renderer: bool,
+) -> Duration {
+    if software_renderer {
+        if window_focused {
+            Duration::from_millis(33)
+        } else {
+            Duration::from_millis(66)
+        }
+    } else if window_focused {
         SMOOTH_LYRICS_FOCUSED_INTERVAL
     } else {
         SMOOTH_LYRICS_UNFOCUSED_INTERVAL
     }
 }
 
+fn smooth_lyrics_next_due_for(
+    last_paint: Option<Instant>,
+    window_focused: bool,
+    software_renderer: bool,
+    now: Instant,
+) -> Instant {
+    last_paint.map_or(now, |last| {
+        last + smooth_lyrics_frame_interval_for(window_focused, software_renderer)
+    })
+}
+
+#[cfg(test)]
 fn smooth_lyrics_next_due(
     last_paint: Option<Instant>,
     window_focused: bool,
     now: Instant,
 ) -> Instant {
-    last_paint.map_or(now, |last| {
-        last + smooth_lyrics_frame_interval(window_focused)
-    })
+    smooth_lyrics_next_due_for(last_paint, window_focused, false, now)
 }
 
 /// Returns `true` when Windows foreground-occlusion polling should run:
@@ -950,75 +599,72 @@ impl Drop for RepaintSuppressGuard<'_> {
     }
 }
 
-// Drop order is critical: `painter` drops OpenGL objects BEFORE `gl_state` drops
-// `gl_context` -> `gl_surface` -> native `window` (`wl_surface`).
+// Drop order is critical: `backend` (OpenGL painter/context/surface or `softbuffer::Surface`)
+// and `egui_winit` (Wayland clipboard) MUST drop BEFORE `window` (`wl_surface`).
 struct WindowSession {
-    painter: egui_glow::Painter,
-    gl_state: GlState,
+    backend: RenderBackend,
     egui_winit: egui_winit::State,
+    window: Arc<Window>,
     viewport_info: ViewportInfo,
     window_id: WindowId,
 }
 
 impl WindowSession {
-    fn from_gl(
+    fn new(
         event_loop: &ActiveEventLoop,
-        gl_state: GlState,
+        window: Arc<Window>,
+        backend: RenderBackend,
         egui_ctx: &egui::Context,
-    ) -> Result<Self, String> {
-        let painter = egui_glow::Painter::new(gl_state.gl.clone(), "", None, true)
-            .map_err(|err| format!("egui_glow::Painter::new failed: {err}"))?;
-        let _ = crate::ui::glass_gl::probe_gpu_support(&gl_state.gl);
-
-        let max_tex = cap_ui_texture_side(painter.max_texture_side());
+    ) -> Self {
+        let max_tex = backend.max_texture_side();
         let egui_winit = egui_winit::State::new(
             egui_ctx.clone(),
             ViewportId::ROOT,
             event_loop,
-            Some(gl_state.window.scale_factor() as f32),
+            Some(window.scale_factor() as f32),
             event_loop.system_theme(),
             Some(max_tex),
         );
 
         let mut viewport_info = ViewportInfo::default();
-        egui_winit::update_viewport_info(&mut viewport_info, egui_ctx, &gl_state.window, true);
-        let ppp = egui_winit::pixels_per_point(egui_ctx, &gl_state.window);
+        egui_winit::update_viewport_info(&mut viewport_info, egui_ctx, &window, true);
+        let ppp = egui_winit::pixels_per_point(egui_ctx, &window);
         egui_ctx.input_mut(|i| {
             i.pixels_per_point = ppp;
             i.raw
                 .viewports
                 .insert(ViewportId::ROOT, viewport_info.clone());
         });
-        let window_id = gl_state.window.id();
+        let window_id = window.id();
 
-        Ok(Self {
-            painter,
-            gl_state,
+        Self {
+            backend,
             egui_winit,
+            window,
             viewport_info,
             window_id,
-        })
+        }
     }
 
     fn present_dark_initial_frame(&mut self) {
-        let init_dims: [u32; 2] = self.gl_state.window.inner_size().into();
+        let init_dims: [u32; 2] = self.window.inner_size().into();
         if init_dims[0] > 0 && init_dims[1] > 0 {
-            self.painter.clear(init_dims, [0.03, 0.03, 0.05, 1.0]);
-            self.gl_state.swap_buffers();
+            self.backend
+                .clear_and_present(&self.window, init_dims, [0.03, 0.03, 0.05, 1.0]);
         }
-        self.gl_state.window.set_visible(true);
+        self.window.set_visible(true);
     }
 }
 
 struct ActiveRunner {
-    /// Active native window + GL context + `egui_glow::Painter`.
-    /// `None` while parked in Windowless Headless Tray mode on Wayland (~3–5 MB RAM,
-    /// 0 B EGL/Mesa backbuffers, 0% CPU, genuinely absent from the taskbar).
+    /// Active native window + rendering backend (`OpenGl` or Linux `Software`).
+    /// `None` while parked in Windowless Headless Tray mode on Wayland (~2–8 MB RAM,
+    /// 0 B backbuffers, 0% CPU, genuinely absent from the taskbar).
+    /// Declared BEFORE `display` so window/surface always drop before display handles.
     session: Option<WindowSession>,
-    /// Persistent GL config holding the process-wide `GlDisplay` (`EGLDisplay`), kept
-    /// alive across Wayland windowless tray cycles so `eglInitialize`/`eglTerminate`
-    /// never re-runs.
-    gl_config: glutin::config::Config,
+    /// Persistent display handle (`glutin::config::Config` or `softbuffer::Context`),
+    /// kept alive across Wayland windowless tray cycles.
+    display: RenderDisplay,
     is_wayland: bool,
     window_cfg: NativeWindowConfig,
     base_decorations: bool,
@@ -1105,7 +751,6 @@ impl MotlyRunner {
         }
         st.last_cover_check = now;
         let covered = sess
-            .gl_state
             .window
             .window_handle()
             .ok()
@@ -1153,8 +798,8 @@ impl MotlyRunner {
 
     fn tear_down_window_session(st: &mut ActiveRunner) -> Option<[f32; 2]> {
         let mut sess = st.session.take()?;
-        let scale = sess.gl_state.window.scale_factor().max(1.0) as f32;
-        let inner = sess.gl_state.window.inner_size();
+        let scale = sess.window.scale_factor().max(1.0) as f32;
+        let inner = sess.window.inner_size();
         let miniplayer = st.app.is_miniplayer_active();
         let mut captured_normal_size = None;
         if inner.width > 0 && inner.height > 0 {
@@ -1178,18 +823,7 @@ impl MotlyRunner {
             st.window_cfg.maximized = st.is_maximized;
         }
 
-        if sess.gl_state.ensure_current() {
-            let _ = crate::ui::glass_gl::release_gpu_resources(&sess.gl_state.gl);
-            let _ = crate::ui::ambient_gl::release_gpu_resources(&sess.gl_state.gl);
-            sess.painter.destroy();
-            unsafe {
-                sess.gl_state.gl.finish();
-            }
-        } else {
-            crate::ui::glass_gl::forget_gpu_resources();
-            crate::ui::ambient_gl::forget_gpu_resources();
-        }
-        sess.gl_state.release_context();
+        sess.backend.destroy();
         drop(sess);
         st.pending_textures_delta = egui::TexturesDelta::default();
         st.gpu_idle_release_at = None;
@@ -1206,7 +840,7 @@ impl MotlyRunner {
         #[cfg(target_os = "windows")]
         st.hi_res_timer.set(false);
         st.app
-            .on_exit(st.session.as_ref().map(|s| &s.gl_state.window));
+            .on_exit(st.session.as_ref().map(|s| s.window.as_ref()));
         Self::tear_down_window_session(st);
     }
 
@@ -1229,40 +863,30 @@ impl MotlyRunner {
 
     fn flush_pending_textures_into(
         pending_delta: &mut egui::TexturesDelta,
-        painter: &mut egui_glow::Painter,
+        backend: &mut RenderBackend,
     ) {
         if pending_delta.is_empty() {
             return;
         }
         let pending = std::mem::take(pending_delta);
-        for (id, image_delta) in &pending.set {
-            painter.set_texture(*id, image_delta);
-        }
-        for id in pending.free {
-            painter.free_texture(id);
-        }
+        backend.apply_textures_delta(&pending);
     }
 
     /// Commits or preserves only the primary font-atlas delta (`TextureId::default()`)
     /// plus texture frees right before entering Tray or Taskbar-Minimize sleep on backends
-    /// that retain `egui_glow::Painter` across sleep.
+    /// that retain their renderer across sleep.
     fn commit_sleep_textures_delta(
         st: &mut ActiveRunner,
-        gl_ready: bool,
+        render_ready: bool,
         textures_delta: egui::TexturesDelta,
     ) {
         let filtered = filter_sleep_textures_delta(textures_delta);
         if filtered.is_empty() {
             return;
         }
-        if gl_ready {
+        if render_ready {
             if let Some(ref mut sess) = st.session {
-                for (id, image_delta) in &filtered.set {
-                    sess.painter.set_texture(*id, image_delta);
-                }
-                for &id in &filtered.free {
-                    sess.painter.free_texture(id);
-                }
+                sess.backend.apply_textures_delta(&filtered);
             }
         } else {
             merge_textures_delta(&mut st.pending_textures_delta, filtered);
@@ -1292,39 +916,10 @@ impl MotlyRunner {
         let (raw_flush, raw_delta) = Self::drain_egui_sleep_pass(st);
         let flush_delta = filter_sleep_textures_delta(raw_flush);
         let delta = filter_sleep_textures_delta(raw_delta);
-        let has_tex_work = !flush_delta.is_empty() || !delta.is_empty();
 
-        // Only touch OpenGL if the context is currently active or pending font-atlas/free
-        // work exists (avoids waking the GPU driver when transitioning Minimized -> Tray).
         if let Some(ref mut sess) = st.session {
-            if (sess.gl_state.context_current
-                || has_tex_work
-                || !st.pending_textures_delta.is_empty())
-                && sess.gl_state.ensure_current()
-            {
-                Self::flush_pending_textures_into(
-                    &mut st.pending_textures_delta,
-                    &mut sess.painter,
-                );
-                for (id, image_delta) in &flush_delta.set {
-                    sess.painter.set_texture(*id, image_delta);
-                }
-                for id in flush_delta.free {
-                    sess.painter.free_texture(id);
-                }
-                for (id, image_delta) in &delta.set {
-                    sess.painter.set_texture(*id, image_delta);
-                }
-                for id in delta.free {
-                    sess.painter.free_texture(id);
-                }
-                let _ = crate::ui::glass_gl::release_gpu_resources(&sess.gl_state.gl);
-                let _ = crate::ui::ambient_gl::release_gpu_resources(&sess.gl_state.gl);
-                sess.gl_state.suspend_for_sleep();
-            } else if has_tex_work {
-                merge_textures_delta(&mut st.pending_textures_delta, flush_delta);
-                merge_textures_delta(&mut st.pending_textures_delta, delta);
-            }
+            sess.backend
+                .suspend_for_sleep(&mut st.pending_textures_delta, flush_delta, delta);
         }
         crate::platform::trim_process_memory();
     }
@@ -1368,7 +963,7 @@ impl MotlyRunner {
             // `WindowSession` genuinely hides the app from both screen and taskbar at
             // ~3–5 MB RAM, 0% CPU, and 0 EGL deadlock risk.
             if let Some(ref sess) = st.session {
-                st.app.on_hide_to_tray(&st.egui_ctx, &sess.gl_state.window);
+                st.app.on_hide_to_tray(&st.egui_ctx, &sess.window);
             }
             let _ = Self::drain_egui_sleep_pass(st);
             Self::tear_down_window_session(st);
@@ -1378,14 +973,14 @@ impl MotlyRunner {
             // Hide window first, release caches & trim RAM before parking at 0% CPU.
             if let Some(ref sess) = st.session {
                 #[cfg(target_os = "windows")]
-                if let Ok(wh) = sess.gl_state.window.window_handle() {
+                if let Ok(wh) = sess.window.window_handle() {
                     if let raw_window_handle::RawWindowHandle::Win32(h) = wh.as_raw() {
                         win_frameless::hide_to_tray(h.hwnd.get() as *mut std::ffi::c_void);
                     }
                 }
                 #[cfg(not(target_os = "windows"))]
-                sess.gl_state.window.set_visible(false);
-                st.app.on_hide_to_tray(&st.egui_ctx, &sess.gl_state.window);
+                sess.window.set_visible(false);
+                st.app.on_hide_to_tray(&st.egui_ctx, &sess.window);
             }
             Self::flush_and_trim_working_set(st);
             crate::platform::font_mmap::advise_dontneed_all();
@@ -1434,8 +1029,7 @@ impl MotlyRunner {
         // Release GPU textures, heavy CJK fonts, and trim working set while keeping
         // the Taskbar button intact and routing track changes via HeadlessController.
         if let Some(ref sess) = st.session {
-            st.app
-                .on_minimize_to_taskbar(&st.egui_ctx, &sess.gl_state.window);
+            st.app.on_minimize_to_taskbar(&st.egui_ctx, &sess.window);
         }
         if st.app.explicit_quit_requested() {
             Self::shutdown_once(st);
@@ -1477,7 +1071,7 @@ impl MotlyRunner {
         let now = Instant::now();
         st.next_repaint = Some(now);
         st.redraw_queued_at = Some(now);
-        sess.gl_state.window.request_redraw();
+        sess.window.request_redraw();
         if !event_loop.exiting() {
             event_loop.set_control_flow(ControlFlow::WaitUntil(now + REDRAW_QUEUE_TIMEOUT));
         }
@@ -1494,10 +1088,10 @@ impl MotlyRunner {
         st.occluded_since = None;
         st.occluded_gpu_released = false;
         st.hidden_trim.clear();
-        if sess.gl_state.ensure_current() {
-            Self::flush_pending_textures_into(&mut st.pending_textures_delta, &mut sess.painter);
-            let inner = sess.gl_state.window.inner_size();
-            sess.gl_state.ensure_surface_size(inner);
+        if sess.backend.ensure_ready(&sess.window) {
+            Self::flush_pending_textures_into(&mut st.pending_textures_delta, &mut sess.backend);
+            let inner = sess.window.inner_size();
+            sess.backend.ensure_surface_size(&sess.window, inner);
         }
         Self::schedule_immediate_redraw(st, event_loop);
     }
@@ -1547,12 +1141,15 @@ impl MotlyRunner {
     ) -> bool {
         let live_normal_size = if st.session.is_some() {
             if let Some(ref sess) = st.session {
-                let live_window = (!st.minimized_sleep).then_some(&sess.gl_state.window);
+                let live_window = (!st.minimized_sleep).then_some(sess.window.as_ref());
                 st.app.on_before_window_recreate(&st.egui_ctx, live_window);
             }
             let _ = Self::drain_egui_sleep_pass(st);
             Self::tear_down_window_session(st)
         } else {
+            // Ensure no stale artwork/backdrop/icon `TextureHandle` survived across
+            // a windowless tray park before mounting a fresh GL or Software renderer.
+            st.app.on_before_window_recreate(&st.egui_ctx, None);
             None
         };
         let miniplayer = st.app.is_miniplayer_active();
@@ -1565,6 +1162,7 @@ impl MotlyRunner {
                 maximized: false,
                 decorations: false,
                 icon_rgba: None,
+                render_mode: st.window_cfg.render_mode,
             }
         } else {
             NativeWindowConfig {
@@ -1576,30 +1174,24 @@ impl MotlyRunner {
                 maximized: st.is_maximized,
                 decorations: st.base_decorations,
                 icon_rgba: None,
+                render_mode: st.window_cfg.render_mode,
             }
         };
-        let gl_state = match GlState::recreate_from_config(
+        let (window, backend) = match RenderBackend::recreate(
             event_loop,
-            &st.gl_config,
+            &st.display,
             &create_cfg,
             miniplayer,
             activation_token,
         ) {
-            Ok(s) => s,
+            Ok(pair) => pair,
             Err(err) => {
                 eprintln!("[wayland] Failed to recreate window from tray: {err}");
                 Self::park_headless_after_recreate_failure(st, hidden, event_loop);
                 return false;
             }
         };
-        let mut sess = match WindowSession::from_gl(event_loop, gl_state, &st.egui_ctx) {
-            Ok(s) => s,
-            Err(err) => {
-                eprintln!("[wayland] Failed to recreate egui painter from tray: {err}");
-                Self::park_headless_after_recreate_failure(st, hidden, event_loop);
-                return false;
-            }
-        };
+        let mut sess = WindowSession::new(event_loop, window, backend, &st.egui_ctx);
 
         st.pending_textures_delta = egui::TexturesDelta::default();
         st.minimized_sleep = false;
@@ -1619,9 +1211,9 @@ impl MotlyRunner {
         st.session = Some(sess);
         let font_epoch_before = crate::ui::theme::queued_font_defs_epoch();
         st.app.on_restore_from_tray();
-        // Guarantee the fresh `egui_glow::Painter` receives a full font atlas upload
-        // (`TextureId::Managed(0)`) on frame 1 without rebuilding `FontDefinitions` twice
-        // if `on_restore_from_tray()` already queued script fonts.
+        // Guarantee the fresh backend (`egui_glow::Painter` or `EguiSoftwareRender`) receives
+        // a full font atlas upload (`TextureId::Managed(0)`) on frame 1 without rebuilding
+        // `FontDefinitions` twice if `on_restore_from_tray()` already queued script fonts.
         if crate::ui::theme::queued_font_defs_epoch() == font_epoch_before {
             crate::ui::theme::force_reupload_font_atlas(&st.egui_ctx);
         }
@@ -1652,17 +1244,17 @@ impl MotlyRunner {
         st.held_mouse_buttons = 0;
         hidden.store(false, Ordering::Release);
         st.window_focused
-            .store(sess.gl_state.window.has_focus(), Ordering::Release);
-        if sess.gl_state.ensure_current() {
-            Self::flush_pending_textures_into(&mut st.pending_textures_delta, &mut sess.painter);
+            .store(sess.window.has_focus(), Ordering::Release);
+        if sess.backend.ensure_ready(&sess.window) {
+            Self::flush_pending_textures_into(&mut st.pending_textures_delta, &mut sess.backend);
         } else {
-            eprintln!("[gl] Deferring surface resize until redraw after minimize wake");
+            eprintln!("[render] Deferring surface resize until redraw after minimize wake");
         }
         st.app.on_restore_from_minimize();
-        let inner = sess.gl_state.window.inner_size();
-        sess.gl_state.ensure_surface_size(inner);
+        let inner = sess.window.inner_size();
+        sess.backend.ensure_surface_size(&sess.window, inner);
         if raise_window {
-            Self::raise_window_to_front(&sess.gl_state.window);
+            Self::raise_window_to_front(&sess.window);
         }
         Self::schedule_immediate_redraw(st, event_loop);
     }
@@ -1671,8 +1263,7 @@ impl MotlyRunner {
         let Some(ref sess) = st.session else {
             return;
         };
-        let max =
-            crate::platform::window_geometry::is_window_actually_maximized(&sess.gl_state.window);
+        let max = crate::platform::window_geometry::is_window_actually_maximized(&sess.window);
         if st.is_maximized != max {
             st.is_maximized = max;
             crate::ui::titlebar::set_window_maximized(max);
@@ -1698,21 +1289,21 @@ impl MotlyRunner {
         st.hidden_trim.clear();
         st.redraw_queued_at = None;
         st.last_smooth_lyrics_paint = None;
-        // Clear `hidden` and re-attach GL context BEFORE showing the native window so
-        // Win32/X11/AppKit paint & focus events delivered during show never discard or miss GL.
+        // Clear `hidden` and re-attach rendering surface BEFORE showing the native window so
+        // Win32/X11/AppKit paint & focus events delivered during show never discard or miss it.
         hidden.store(false, Ordering::Release);
         if let Some(ref mut sess) = st.session {
-            if sess.gl_state.ensure_current() {
+            if sess.backend.ensure_ready(&sess.window) {
                 Self::flush_pending_textures_into(
                     &mut st.pending_textures_delta,
-                    &mut sess.painter,
+                    &mut sess.backend,
                 );
             } else {
-                eprintln!("[gl] Deferring surface resize until redraw after tray restore");
+                eprintln!("[render] Deferring surface resize until redraw after tray restore");
             }
             #[cfg(target_os = "windows")]
             {
-                if let Ok(wh) = sess.gl_state.window.window_handle() {
+                if let Ok(wh) = sess.window.window_handle() {
                     if let raw_window_handle::RawWindowHandle::Win32(h) = wh.as_raw() {
                         win_frameless::show_from_tray(
                             h.hwnd.get() as *mut std::ffi::c_void,
@@ -1720,20 +1311,20 @@ impl MotlyRunner {
                         );
                     }
                 }
-                sess.gl_state.window.focus_window();
+                sess.window.focus_window();
             }
             #[cfg(not(target_os = "windows"))]
             {
-                sess.gl_state.window.set_visible(true);
-                sess.gl_state.window.set_minimized(false);
+                sess.window.set_visible(true);
+                sess.window.set_minimized(false);
                 if st.is_maximized {
-                    sess.gl_state.window.set_maximized(true);
+                    sess.window.set_maximized(true);
                 }
-                Self::raise_window_to_front(&sess.gl_state.window);
+                Self::raise_window_to_front(&sess.window);
             }
             st.app.on_restore_from_tray();
-            let inner = sess.gl_state.window.inner_size();
-            sess.gl_state.ensure_surface_size(inner);
+            let inner = sess.window.inner_size();
+            sess.backend.ensure_surface_size(&sess.window, inner);
         }
         Self::schedule_immediate_redraw(st, event_loop);
     }
@@ -1744,10 +1335,7 @@ impl MotlyRunner {
         event_loop: &ActiveEventLoop,
         activation_token: Option<String>,
     ) {
-        let window_focused = st
-            .session
-            .as_ref()
-            .is_some_and(|s| s.gl_state.window.has_focus());
+        let window_focused = st.session.as_ref().is_some_and(|s| s.window.has_focus());
         if should_recreate_wayland_window_on_show(
             st.is_wayland,
             st.session.is_some(),
@@ -1760,20 +1348,20 @@ impl MotlyRunner {
         }
         if st.minimized_sleep {
             if let Some(ref sess) = st.session {
-                sess.gl_state.window.set_minimized(false);
+                sess.window.set_minimized(false);
             }
             Self::wake_from_minimized(st, hidden, event_loop, true);
         } else if hidden.load(Ordering::Acquire)
             || st
                 .session
                 .as_ref()
-                .is_none_or(|s| s.gl_state.window.is_visible() == Some(false))
+                .is_none_or(|s| s.window.is_visible() == Some(false))
         {
             Self::restore_from_tray(st, hidden, event_loop, activation_token);
         } else {
             if let Some(ref sess) = st.session {
                 #[cfg(target_os = "windows")]
-                if let Ok(wh) = sess.gl_state.window.window_handle() {
+                if let Ok(wh) = sess.window.window_handle() {
                     if let raw_window_handle::RawWindowHandle::Win32(h) = wh.as_raw() {
                         win_frameless::show_from_tray(
                             h.hwnd.get() as *mut std::ffi::c_void,
@@ -1783,11 +1371,11 @@ impl MotlyRunner {
                 }
                 #[cfg(not(target_os = "windows"))]
                 {
-                    sess.gl_state.window.set_visible(true);
-                    sess.gl_state.window.set_minimized(false);
-                    Self::raise_window_to_front(&sess.gl_state.window);
+                    sess.window.set_visible(true);
+                    sess.window.set_minimized(false);
+                    Self::raise_window_to_front(&sess.window);
                 }
-                sess.gl_state.window.focus_window();
+                sess.window.focus_window();
             }
             st.last_smooth_lyrics_paint = None;
             Self::resume_visible_rendering(st, event_loop);
@@ -1807,8 +1395,9 @@ impl MotlyRunner {
 
         let gpu_occluded = Self::is_gpu_occluded(st);
         let is_wayland = st.is_wayland;
+        let mut pending_screenshot_user_data: Option<Arc<egui::UserData>> = None;
         let (
-            gl_ready,
+            render_ready,
             textures_delta,
             shapes,
             pixels_per_point,
@@ -1820,15 +1409,15 @@ impl MotlyRunner {
             let Some(ref mut sess) = st.session else {
                 return;
             };
-            let gl_ready = sess.gl_state.ensure_current();
-            if gl_ready {
+            let render_ready = sess.backend.ensure_ready(&sess.window);
+            if render_ready {
                 Self::flush_pending_textures_into(
                     &mut st.pending_textures_delta,
-                    &mut sess.painter,
+                    &mut sess.backend,
                 );
             }
 
-            let win = &sess.gl_state.window;
+            let win = &sess.window;
             #[cfg(target_os = "windows")]
             if let Ok(wh) = win.window_handle() {
                 if let raw_window_handle::RawWindowHandle::Win32(h) = wh.as_raw() {
@@ -2035,21 +1624,26 @@ impl MotlyRunner {
                     }
                     ActionRequested::Screenshot(user_data) => {
                         let dims: [u32; 2] = win.inner_size().into();
-                        let image = sess.painter.read_screen_rgba(dims);
-                        sess.egui_winit
-                            .egui_input_mut()
-                            .events
-                            .push(egui::Event::Screenshot {
-                                viewport_id: ViewportId::ROOT,
-                                user_data,
-                                image: Arc::new(image),
-                            });
+                        if let Some(image) = sess.backend.read_screen_rgba(dims) {
+                            sess.egui_winit
+                                .egui_input_mut()
+                                .events
+                                .push(egui::Event::Screenshot {
+                                    viewport_id: ViewportId::ROOT,
+                                    user_data,
+                                    image: Arc::new(image),
+                                });
+                        } else {
+                            // Wayland software backend cannot call `softbuffer::Surface::fetch()`;
+                            // capture straight from the pixel buffer during `paint_and_present`.
+                            pending_screenshot_user_data = Some(user_data);
+                        }
                     }
                 }
             }
 
             (
-                gl_ready,
+                render_ready,
                 textures_delta,
                 shapes,
                 pixels_per_point,
@@ -2069,20 +1663,18 @@ impl MotlyRunner {
 
         if hide_now || close_decision == Some(CloseDecision::HideToTray) {
             // Commit only the primary font-atlas delta before hiding (non-Wayland keeps
-            // the painter alive; Wayland tears it down cleanly in `enter_tray_mode`).
+            // the renderer alive; Wayland tears it down cleanly in `enter_tray_mode`).
             if !should_park_windowless_for_tray(is_wayland) {
-                Self::commit_sleep_textures_delta(st, gl_ready, textures_delta);
+                Self::commit_sleep_textures_delta(st, render_ready, textures_delta);
             }
             Self::enter_tray_mode(st, hidden, event_loop);
             return;
         }
 
         if close_decision == Some(CloseDecision::Quit) {
-            if gl_ready {
+            if render_ready {
                 if let Some(ref mut sess) = st.session {
-                    for &id in &textures_delta.free {
-                        sess.painter.free_texture(id);
-                    }
+                    sess.backend.free_textures(&textures_delta.free);
                 }
             }
             Self::shutdown_once(st);
@@ -2094,86 +1686,73 @@ impl MotlyRunner {
         }
 
         if minimize_cmd && should_enter_minimized_sleep_on_command(is_wayland) {
-            Self::commit_sleep_textures_delta(st, gl_ready, textures_delta);
+            Self::commit_sleep_textures_delta(st, render_ready, textures_delta);
             Self::enter_minimized_sleep(st, hidden, event_loop);
             return;
         }
 
         #[cfg(feature = "demo-capture")]
         let mut demo_capture_exit = false;
+        let mut schedule_screenshot_delivery = false;
 
         {
             let Some(ref mut sess) = st.session else {
                 return;
             };
-            let phys_size = sess.gl_state.window.inner_size();
-            let is_minimized = sess.gl_state.window.is_minimized() == Some(true);
+            let phys_size = sess.window.inner_size();
+            let is_minimized = sess.window.is_minimized() == Some(true);
             let dims: [u32; 2] = phys_size.into();
-            if gl_ready && !gpu_occluded && dims[0] > 0 && dims[1] > 0 && !is_minimized {
+            if render_ready && !gpu_occluded && dims[0] > 0 && dims[1] > 0 && !is_minimized {
                 // Capture frame start BEFORE tessellation/swap so blocking VSync swaps on 60 Hz
                 // displays never miss the next refresh (16.67ms >= 16ms -> stays at full 60 FPS),
                 // while high-refresh displays (144-240 Hz, 4-7ms swaps) still wait until 16ms/33ms.
                 let frame_start = Instant::now();
                 st.last_paint_at = Some(frame_start);
-                sess.gl_state.ensure_surface_size(phys_size);
-                let mut released_disabled_gl = false;
-                let glass_frame_id = if crate::ui::glass_gl::should_use_shader() {
-                    Some(crate::ui::glass_gl::begin_frame())
+                let clipped = st.egui_ctx.tessellate(shapes, pixels_per_point);
+
+                #[cfg(feature = "demo-capture")]
+                let demo_screenshot_path = if !st.screenshot_saved && st.frame_count + 1 >= 4 {
+                    std::env::var("EFRAME_SCREENSHOT_TO").ok()
                 } else {
-                    released_disabled_gl |=
-                        crate::ui::glass_gl::release_gpu_resources(&sess.gl_state.gl);
                     None
                 };
-                let ambient_frame_id = crate::ui::ambient_gl::begin_frame();
-                if !crate::ui::theme::backdrop_effects_enabled() {
-                    released_disabled_gl |=
-                        crate::ui::ambient_gl::release_gpu_resources(&sess.gl_state.gl);
-                }
-                if released_disabled_gl {
-                    unsafe {
-                        sess.gl_state.gl.finish();
-                    }
-                    crate::platform::trim_process_memory();
-                }
-                let clipped = st.egui_ctx.tessellate(shapes, pixels_per_point);
-                sess.painter.clear(dims, [0.03, 0.03, 0.05, 1.0]);
-                sess.painter.paint_and_update_textures(
-                    dims,
+                #[cfg(feature = "demo-capture")]
+                let want_demo_capture = demo_screenshot_path.is_some();
+                #[cfg(not(feature = "demo-capture"))]
+                let want_demo_capture = false;
+
+                let capture_rgba = want_demo_capture || pending_screenshot_user_data.is_some();
+                let outcome = sess.backend.paint_and_present(
+                    &sess.window,
+                    phys_size,
                     pixels_per_point,
                     &clipped,
                     &textures_delta,
-                );
-                let now_post = Instant::now();
-                let (fbos_released, glass_idle_due) = match glass_frame_id {
-                    Some(fid) => {
-                        st.last_glass_frame_id = fid;
-                        crate::ui::glass_gl::poll_unused_fbos(
-                            &sess.gl_state.gl,
-                            fid,
-                            now_post,
-                            GPU_IDLE_RELEASE_DELAY,
-                        )
-                    }
-                    None => {
-                        st.last_glass_frame_id = 0;
-                        (false, None)
-                    }
-                };
-                st.last_ambient_frame_id = ambient_frame_id;
-                let (ambient_released, ambient_idle_due) = crate::ui::ambient_gl::poll_unused_gpu(
-                    &sess.gl_state.gl,
-                    ambient_frame_id,
-                    now_post,
                     GPU_IDLE_RELEASE_DELAY,
+                    capture_rgba,
                 );
-                st.gpu_idle_release_at = [glass_idle_due, ambient_idle_due]
-                    .into_iter()
-                    .flatten()
-                    .min();
+                st.last_glass_frame_id = outcome.last_glass_frame_id;
+                st.last_ambient_frame_id = outcome.last_ambient_frame_id;
+                st.gpu_idle_release_at = outcome.gpu_idle_release_at;
                 st.occluded_since = None;
                 st.occluded_gpu_released = false;
-                sess.gl_state.swap_buffers();
-                let gpu_released = fbos_released || ambient_released;
+
+                if let (Some(user_data), Some(img)) = (
+                    pending_screenshot_user_data.take(),
+                    outcome.captured_rgba.as_ref(),
+                ) {
+                    sess.egui_winit
+                        .egui_input_mut()
+                        .events
+                        .push(egui::Event::Screenshot {
+                            viewport_id: ViewportId::ROOT,
+                            user_data,
+                            image: Arc::new(img.clone()),
+                        });
+                    schedule_screenshot_delivery = true;
+                }
+
+                let gpu_released = outcome.gpu_released;
                 let app_trim = st.app.take_post_paint_trim_request();
                 if (gpu_released || app_trim)
                     && !st.app.wants_smooth_lyrics_pacing()
@@ -2202,43 +1781,35 @@ impl MotlyRunner {
                 if !st.first_frame_shown {
                     st.first_frame_shown = true;
                     st.startup_trim_at = Some(Instant::now() + STARTUP_TRIM_DELAY);
-                    sess.gl_state.window.set_visible(true);
+                    sess.window.set_visible(true);
                 }
 
                 #[cfg(feature = "demo-capture")]
                 {
                     st.frame_count += 1;
-                    if !st.screenshot_saved && st.frame_count >= 4 {
-                        if let Ok(path) = std::env::var("EFRAME_SCREENSHOT_TO") {
-                            st.screenshot_saved = true;
-                            let img = sess.painter.read_screen_rgba(dims);
-                            let mut raw = Vec::with_capacity(img.pixels.len() * 4);
-                            for px in img.pixels {
-                                raw.push(px.r());
-                                raw.push(px.g());
-                                raw.push(px.b());
-                                raw.push(px.a());
-                            }
-                            let _ = image::save_buffer(
-                                &path,
-                                &raw,
-                                img.size[0] as u32,
-                                img.size[1] as u32,
-                                image::ColorType::Rgba8,
-                            );
-                            demo_capture_exit = true;
+                    if let (Some(path), Some(img)) = (demo_screenshot_path, outcome.captured_rgba) {
+                        st.screenshot_saved = true;
+                        let mut raw = Vec::with_capacity(img.pixels.len() * 4);
+                        for px in img.pixels {
+                            raw.push(px.r());
+                            raw.push(px.g());
+                            raw.push(px.b());
+                            raw.push(px.a());
                         }
+                        let _ = image::save_buffer(
+                            &path,
+                            &raw,
+                            img.size[0] as u32,
+                            img.size[1] as u32,
+                            image::ColorType::Rgba8,
+                        );
+                        demo_capture_exit = true;
                     }
                 }
-            } else if gl_ready {
+            } else if render_ready {
                 // Preserve texture uploads (artwork, font atlas updates) produced during
-                // occluded non-GPU frames so un-occluding never renders missing textures/glyphs.
-                for (id, image_delta) in &textures_delta.set {
-                    sess.painter.set_texture(*id, image_delta);
-                }
-                for &id in &textures_delta.free {
-                    sess.painter.free_texture(id);
-                }
+                // occluded non-paint frames so un-occluding never renders missing textures/glyphs.
+                sess.backend.apply_textures_delta(&textures_delta);
             } else {
                 if !textures_delta.is_empty() {
                     merge_textures_delta(&mut st.pending_textures_delta, textures_delta);
@@ -2256,6 +1827,10 @@ impl MotlyRunner {
             }
         }
 
+        if schedule_screenshot_delivery {
+            Self::schedule_immediate_redraw(st, event_loop);
+        }
+
         #[cfg(feature = "demo-capture")]
         if demo_capture_exit {
             Self::shutdown_once(st);
@@ -2269,25 +1844,19 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
         if self.state.is_some() {
             return;
         }
-        let (gl_config, gl_state) = match GlState::create_initial(event_loop, &mut self.cfg) {
-            Ok(pair) => pair,
-            Err(err) => {
-                self.startup_error = Some(err);
-                event_loop.exit();
-                return;
-            }
-        };
-        let is_wayland = gl_state.is_wayland;
+        let render_mode = self.cfg.render_mode;
+        let (display, window, backend, is_wayland) =
+            match RenderBackend::create_initial(event_loop, &mut self.cfg, render_mode) {
+                Ok(tuple) => tuple,
+                Err(err) => {
+                    self.startup_error = Some(err);
+                    event_loop.exit();
+                    return;
+                }
+            };
 
         let egui_ctx = egui::Context::default();
-        let mut sess = match WindowSession::from_gl(event_loop, gl_state, &egui_ctx) {
-            Ok(s) => s,
-            Err(err) => {
-                self.startup_error = Some(err);
-                event_loop.exit();
-                return;
-            }
-        };
+        let mut sess = WindowSession::new(event_loop, window, backend, &egui_ctx);
 
         let proxy_repaint = self.proxy.clone();
         let hidden_repaint = self.window_hidden.clone();
@@ -2321,15 +1890,15 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
         });
 
         let factory = self.factory.take().expect("AppFactory called once");
-        let mut app = factory(&egui_ctx, &sess.gl_state.window, wake_tray, sync_tray);
+        let mut app = factory(&egui_ctx, &sess.window, wake_tray, sync_tray);
         app.attach_hidden_trim(schedule_hidden_trim);
 
-        // Clear framebuffer to dark obsidian and swap once BEFORE showing to eliminate white flash.
+        // Clear framebuffer to dark obsidian and present once BEFORE showing to eliminate white flash.
         sess.present_dark_initial_frame();
         let mut initial_maximized = false;
         #[cfg(target_os = "windows")]
         if self.cfg.maximized {
-            if let Ok(wh) = sess.gl_state.window.window_handle() {
+            if let Ok(wh) = sess.window.window_handle() {
                 if let raw_window_handle::RawWindowHandle::Win32(h) = wh.as_raw() {
                     let hwnd = h.hwnd.get() as *mut std::ffi::c_void;
                     win_frameless::set_maximized(hwnd, true);
@@ -2338,13 +1907,13 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             }
         }
         #[cfg(not(target_os = "windows"))]
-        if self.cfg.maximized || sess.gl_state.window.is_maximized() {
+        if self.cfg.maximized || sess.window.is_maximized() {
             initial_maximized = true;
         }
         if initial_maximized {
             crate::ui::titlebar::set_window_maximized(true);
         }
-        sess.gl_state.window.request_redraw();
+        sess.window.request_redraw();
 
         let window_cfg = NativeWindowConfig {
             title: self.cfg.title.clone(),
@@ -2353,11 +1922,12 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             maximized: initial_maximized,
             decorations: self.cfg.decorations,
             icon_rgba: None,
+            render_mode: self.cfg.render_mode,
         };
 
         self.state = Some(ActiveRunner {
             session: Some(sess),
-            gl_config,
+            display,
             is_wayland,
             base_decorations: self.cfg.decorations,
             base_min_inner_size: self.cfg.min_inner_size,
@@ -2409,10 +1979,7 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
         }
         if matches!(cause, StartCause::ResumeTimeReached { .. }) {
             let now = Instant::now();
-            let focused = st
-                .session
-                .as_ref()
-                .is_some_and(|s| s.gl_state.window.has_focus());
+            let focused = st.session.as_ref().is_some_and(|s| s.window.has_focus());
             if focused {
                 st.covered_by_foreground = false;
                 st.occluded_since = None;
@@ -2449,7 +2016,12 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
                         st.next_repaint = Some(now);
                     }
                 } else if st.app.wants_smooth_lyrics_pacing() {
-                    let due_at = smooth_lyrics_next_due(st.last_smooth_lyrics_paint, focused, now);
+                    let due_at = smooth_lyrics_next_due_for(
+                        st.last_smooth_lyrics_paint,
+                        focused,
+                        is_software_renderer_active(),
+                        now,
+                    );
                     if now >= due_at
                         && !is_redraw_pending_within(
                             st.redraw_queued_at,
@@ -2460,7 +2032,7 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
                         st.next_repaint = None;
                         st.redraw_queued_at = Some(now);
                         if let Some(ref sess) = st.session {
-                            sess.gl_state.window.request_redraw();
+                            sess.window.request_redraw();
                         }
                     }
                 } else {
@@ -2468,7 +2040,7 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
                     if !is_redraw_pending_within(st.redraw_queued_at, now, REDRAW_QUEUE_TIMEOUT) {
                         st.redraw_queued_at = Some(now);
                         if let Some(ref sess) = st.session {
-                            sess.gl_state.window.request_redraw();
+                            sess.window.request_redraw();
                         }
                     }
                 }
@@ -2549,7 +2121,7 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
         if let DeviceEvent::MouseMotion { delta } = event {
             if let Some(st) = self.state.as_mut() {
                 if let Some(ref mut sess) = st.session {
-                    if sess.gl_state.window.has_focus() {
+                    if sess.window.has_focus() {
                         sess.egui_winit.on_mouse_motion(delta);
                     }
                 }
@@ -2608,8 +2180,8 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
                         Self::activate_and_focus_window(st, &self.window_hidden, event_loop, None);
                     } else {
                         if let Some(ref sess) = st.session {
-                            sess.gl_state.window.set_minimized(false);
-                            sess.gl_state.window.focus_window();
+                            sess.window.set_minimized(false);
+                            sess.window.focus_window();
                         }
                         Self::schedule_immediate_redraw(st, event_loop);
                     }
@@ -2619,10 +2191,7 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
         }
 
         // Wake smoothly from taskbar minimize before checking `window_hidden`.
-        let is_minimized = st
-            .session
-            .as_ref()
-            .and_then(|s| s.gl_state.window.is_minimized());
+        let is_minimized = st.session.as_ref().and_then(|s| s.window.is_minimized());
         let restore_trigger = classify_window_restore_event(&event, is_minimized);
         if st.minimized_sleep {
             let elapsed = st
@@ -2674,7 +2243,7 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
 
         if matches!(event, WindowEvent::Focused(true)) {
             if let Some(ref sess) = st.session {
-                sess.gl_state.window.request_user_attention(None);
+                sess.window.request_user_attention(None);
             }
             if is_minimized != Some(true) {
                 Self::resume_visible_rendering(st, event_loop);
@@ -2713,13 +2282,13 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
                 st.occluded_gpu_released = false;
                 st.hidden_trim.clear();
                 if let Some(ref mut sess) = st.session {
-                    if sess.gl_state.ensure_current() {
+                    if sess.backend.ensure_ready(&sess.window) {
                         Self::flush_pending_textures_into(
                             &mut st.pending_textures_delta,
-                            &mut sess.painter,
+                            &mut sess.backend,
                         );
                     }
-                    sess.gl_state.resize(*size);
+                    sess.backend.resize(&sess.window, *size);
                 }
                 Self::sync_maximized_state(st);
                 Self::schedule_immediate_redraw(st, event_loop);
@@ -2748,10 +2317,8 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
         let is_scale_changed = matches!(event, WindowEvent::ScaleFactorChanged { .. });
         let is_cursor_moved = matches!(event, WindowEvent::CursorMoved { .. });
         let Some((resp_repaint, inner)) = st.session.as_mut().map(|sess| {
-            let resp = sess
-                .egui_winit
-                .on_window_event(&sess.gl_state.window, &event);
-            (resp.repaint, sess.gl_state.window.inner_size())
+            let resp = sess.egui_winit.on_window_event(&sess.window, &event);
+            (resp.repaint, sess.window.inner_size())
         }) else {
             return;
         };
@@ -2789,7 +2356,7 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
         let is_minimized = st
             .session
             .as_ref()
-            .is_some_and(|s| s.gl_state.window.is_minimized() == Some(true));
+            .is_some_and(|s| s.window.is_minimized() == Some(true));
         if !self.window_hidden.load(Ordering::Acquire) && is_minimized {
             Self::enter_minimized_sleep(st, &self.window_hidden, event_loop);
             return;
@@ -2824,33 +2391,21 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
                 && now.saturating_duration_since(since) >= OCCLUDED_GPU_RELEASE_DELAY
             {
                 st.gpu_idle_release_at = None;
-                if !crate::ui::glass_gl::has_fbos()
-                    && !crate::ui::ambient_gl::has_gpu_resources()
-                {
-                    st.occluded_gpu_released = true;
-                } else {
-                    let acquired = if let Some(ref mut sess) = st.session {
-                        if sess.gl_state.ensure_current() {
-                            let released_glass =
-                                crate::ui::glass_gl::release_fbos_only(&sess.gl_state.gl);
-                            let released_ambient =
-                                crate::ui::ambient_gl::release_gpu_resources(&sess.gl_state.gl);
-                            if released_glass || released_ambient {
-                                unsafe {
-                                    sess.gl_state.gl.finish();
-                                }
-                                crate::platform::trim_process_memory();
-                            }
-                            true
-                        } else {
-                            false
+                let released_outcome = st
+                    .session
+                    .as_mut()
+                    .and_then(|sess| sess.backend.release_occluded_resources());
+                match released_outcome {
+                    Some(released) => {
+                        if released {
+                            crate::platform::trim_process_memory();
                         }
-                    } else {
-                        false
-                    };
-                    if acquired {
                         st.occluded_gpu_released = true;
-                    } else {
+                    }
+                    None if st.session.is_none() => {
+                        st.occluded_gpu_released = true;
+                    }
+                    None => {
                         // Retry after a bounded backoff instead of leaving an expired deadline
                         // that would wake `about_to_wait` at the 8 ms wait floor.
                         st.occluded_since = Some(now);
@@ -2862,44 +2417,24 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             st.occluded_gpu_released = false;
             if let Some(due) = st.gpu_idle_release_at {
                 if now >= due {
-                    if !crate::ui::glass_gl::has_fbos()
-                        && !crate::ui::ambient_gl::has_gpu_resources()
-                    {
-                        st.gpu_idle_release_at = None;
-                    } else if active_ui_anim || smooth_lyrics_visible {
+                    if active_ui_anim || smooth_lyrics_visible {
                         st.gpu_idle_release_at = Some(now + Duration::from_millis(250));
                     } else if let Some(ref mut sess) = st.session {
-                        if sess.gl_state.ensure_current() {
-                            let (released_glass, glass_next) = if st.last_glass_frame_id != 0 {
-                                crate::ui::glass_gl::poll_unused_fbos(
-                                    &sess.gl_state.gl,
-                                    st.last_glass_frame_id,
-                                    now,
-                                    GPU_IDLE_RELEASE_DELAY,
-                                )
-                            } else {
-                                (false, None)
-                            };
-                            let (released_ambient, ambient_next) =
-                                crate::ui::ambient_gl::poll_unused_gpu(
-                                    &sess.gl_state.gl,
-                                    st.last_ambient_frame_id,
-                                    now,
-                                    GPU_IDLE_RELEASE_DELAY,
-                                );
-                            // Re-arm any remaining renderer whose idle deadline has not arrived.
-                            st.gpu_idle_release_at = [glass_next, ambient_next]
-                                .into_iter()
-                                .flatten()
-                                .min();
-                            if released_glass || released_ambient {
-                                unsafe {
-                                    sess.gl_state.gl.finish();
+                        match sess.backend.poll_idle_resources(
+                            st.last_glass_frame_id,
+                            st.last_ambient_frame_id,
+                            now,
+                            GPU_IDLE_RELEASE_DELAY,
+                        ) {
+                            Some((released, next_due)) => {
+                                st.gpu_idle_release_at = next_due;
+                                if released {
+                                    crate::platform::trim_process_memory();
                                 }
-                                crate::platform::trim_process_memory();
                             }
-                        } else {
-                            st.gpu_idle_release_at = Some(now + Duration::from_secs(2));
+                            None => {
+                                st.gpu_idle_release_at = Some(now + Duration::from_secs(2));
+                            }
                         }
                     } else {
                         st.gpu_idle_release_at = None;
@@ -2920,10 +2455,7 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             }
         }
 
-        let focused = st
-            .session
-            .as_ref()
-            .is_some_and(|s| s.gl_state.window.has_focus());
+        let focused = st.session.as_ref().is_some_and(|s| s.window.has_focus());
         if st.app.wants_smooth_lyrics_pacing() {
             if focused {
                 st.covered_by_foreground = false;
@@ -2941,12 +2473,17 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
                 #[cfg(target_os = "windows")]
                 st.hi_res_timer.set(focused);
                 st.next_repaint = None;
-                let due_at = smooth_lyrics_next_due(st.last_smooth_lyrics_paint, focused, now);
+                let due_at = smooth_lyrics_next_due_for(
+                    st.last_smooth_lyrics_paint,
+                    focused,
+                    is_software_renderer_active(),
+                    now,
+                );
                 if now >= due_at {
                     if !is_redraw_pending_within(st.redraw_queued_at, now, SMOOTH_LYRICS_WATCHDOG) {
                         st.redraw_queued_at = Some(now);
                         if let Some(ref sess) = st.session {
-                            sess.gl_state.window.request_redraw();
+                            sess.window.request_redraw();
                         }
                     }
                     if !event_loop.exiting() {
@@ -3031,7 +2568,7 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             {
                 st.redraw_queued_at = Some(now);
                 if let Some(ref sess) = st.session {
-                    sess.gl_state.window.request_redraw();
+                    sess.window.request_redraw();
                 }
             }
         }
@@ -3047,7 +2584,7 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
                 } else if !is_redraw_pending_within(st.redraw_queued_at, now, redraw_timeout) {
                     st.redraw_queued_at = Some(now);
                     if let Some(ref sess) = st.session {
-                        sess.gl_state.window.request_redraw();
+                        sess.window.request_redraw();
                     }
                 }
                 if !event_loop.exiting() {
@@ -3224,11 +2761,25 @@ mod tests {
 
     #[test]
     fn ui_texture_side_caps_16k_gpus_to_2048_while_preserving_smaller_limits() {
+        use crate::platform::render::cap_ui_texture_side;
         assert_eq!(cap_ui_texture_side(32_768), 2048);
         assert_eq!(cap_ui_texture_side(16_384), 2048);
         assert_eq!(cap_ui_texture_side(4096), 2048);
         assert_eq!(cap_ui_texture_side(2048), 2048);
         assert_eq!(cap_ui_texture_side(1024), 1024);
+    }
+
+    #[test]
+    fn smooth_lyrics_next_due_uses_30fps_cap_under_software_renderer() {
+        let t0 = Instant::now();
+        assert_eq!(
+            smooth_lyrics_next_due_for(Some(t0), true, true, t0),
+            t0 + Duration::from_millis(33)
+        );
+        assert_eq!(
+            smooth_lyrics_next_due_for(Some(t0), false, true, t0),
+            t0 + Duration::from_millis(66)
+        );
     }
 
     #[test]

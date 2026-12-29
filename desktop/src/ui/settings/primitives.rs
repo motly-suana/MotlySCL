@@ -195,7 +195,7 @@ pub fn semantic_green() -> Color32 {
     }
 }
 
-fn semantic_amber() -> Color32 {
+pub fn semantic_amber() -> Color32 {
     if is_light_theme() {
         Color32::from_rgb(166, 98, 0)
     } else {
@@ -298,8 +298,29 @@ pub fn section_card_with_footer(
     ui.add_space(12.0);
 }
 
-pub fn render_gpu_fallback_hint(ui: &mut Ui, text: &str) {
-    if !crate::ui::glass_gl::gpu_supported() {
+pub fn render_gpu_fallback_hint(ui: &mut Ui, lang: Language, text: &str) {
+    if crate::platform::render::is_software_renderer_active() {
+        let sw_note = pick_lang(
+            lang,
+            [
+                "Software renderer active — OpenGL Liquid Glass shader is disabled (using low-RAM 2D rendering).",
+                "Đang dùng Software renderer — shader Liquid Glass (OpenGL) được tắt để giữ RAM tối thiểu.",
+                "Software-Renderer aktiv — der OpenGL-Liquid-Glass-Shader ist für minimalen RAM deaktiviert.",
+                "Активен программный рендер — шейдер Liquid Glass (OpenGL) отключён для экономии ОЗУ.",
+                "Renderizado por software activo — el shader Liquid Glass (OpenGL) está desactivado para ahorrar RAM.",
+                "软件渲染已启用 — 已关闭 OpenGL 液态玻璃着色器以保持低内存占用。",
+            ],
+        );
+        ui.add_space(4.0);
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(sw_note)
+                    .font(regular(11.5))
+                    .color(ui_text_secondary()),
+            )
+            .wrap(),
+        );
+    } else if !crate::ui::glass_gl::gpu_supported() {
         ui.add_space(4.0);
         ui.add(
             egui::Label::new(
