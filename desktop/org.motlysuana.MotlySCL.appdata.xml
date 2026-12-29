@@ -31,6 +31,12 @@
   </screenshots>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="1.9.1" date="2026-12-29">
+      <url>https://github.com/motly-suana/MotlySCL/releases/tag/v1.9.1</url>
+      <description>
+        <p>MotlySCL v1.9.1 release: opt-in Linux CPU software renderer with low-CPU pacing and automatic OpenGL fallback, opt-in native track-change notifications across Linux, Windows and macOS, track play counts and customizable close-action dialog, faster bounded DLNA speaker discovery, lower static-playback wakeups and Queue/Likes memory use, bookmarks and playback fixes, and comprehensive token/account-switch/cache security hardening.</p>
+      </description>
+    </release>
     <release version="1.9.0" date="2026-12-27">
       <url>https://github.com/motly-suana/MotlySCL/releases/tag/v1.9.0</url>
       <description>

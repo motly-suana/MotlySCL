@@ -13,7 +13,7 @@ use crate::i18n::Language;
 use crate::ui::theme::GREEN_GO;
 
 /// Release identifier paired with `CARGO_PKG_VERSION` for the top changelog entry.
-pub const CHANGELOG_HEAD_ID: &str = "1.9.0";
+pub const CHANGELOG_HEAD_ID: &str = "1.9.1";
 
 /// Compile-time unique version stamp persisted in `config.json` (`last_seen_version`).
 pub const EFFECTIVE_RELEASE_STAMP: &str = env!("CARGO_PKG_VERSION");
@@ -164,6 +164,59 @@ impl ReleaseNote {
         }
     }
 }
+
+const V1_9_1_ITEMS: &[ChangeItem] = &[
+    ChangeItem::new(
+        "Opt-in Linux CPU software renderer (--software / Settings) with low-CPU pacing and OpenGL fallback",
+        "Trình kết xuất phần mềm CPU tùy chọn trên Linux (--software / Cài đặt) tiết kiệm RAM, tự dự phòng OpenGL",
+    )
+    .prs(&[123]),
+    ChangeItem::new(
+        "Opt-in native track-change notifications on Linux, Windows and macOS",
+        "Thông báo đổi bài gốc của hệ điều hành (tùy chọn) trên Linux, Windows và macOS",
+    )
+    .prs(&[118]),
+    ChangeItem::new(
+        "Track play counts in List, Grid and Wave views, plus close-action dialog",
+        "Hiển thị lượt nghe bài hát ở List/Grid/Wave và hộp thoại chọn hành động khi đóng cửa sổ",
+    )
+    .prs(&[122]),
+    ChangeItem::improved(
+        "1 fps static playback wakeups, faster bounded DLNA discovery and zero-clone backdrop upload",
+        "Giảm nhịp phát tĩnh xuống 1 fps, quét loa DLNA song song nhanh hơn và bỏ clone đệm nền",
+    )
+    .prs(&[125]),
+    ChangeItem::improved(
+        "Lower Queue and Likes memory usage with artwork, progress, history and lyrics fixes",
+        "Giảm RAM cho Hàng đợi và Yêu thích cùng các bản sửa ảnh bìa, tiến độ, lịch sử và lời bài hát",
+    )
+    .prs(&[108]),
+    ChangeItem::improved(
+        "Upgraded Linux tray (ksni 0.4), Secret Service (zbus 6.9) and tokio 1.55 with fewer dependencies",
+        "Nâng cấp tray Linux (ksni 0.4), Secret Service (zbus 6.9) và tokio 1.55, giảm gói phụ thuộc",
+    )
+    .prs(&[117]),
+    ChangeItem::fixed(
+        "Removed stuttering equalizer bars in track rows and fixed bookmark limits and dedup",
+        "Bỏ thanh nhảy giật ở hàng bài hát, sửa giới hạn dung lượng và trùng lặp dấu trang",
+    )
+    .prs(&[115, 122]),
+    ChangeItem::fixed(
+        "Cast stale .part cleanup, 0-byte stall timeout, async prefetch offload and Windows taskbar COM lifecycle",
+        "Dọn tệp .part Cast mồ côi, ngắt treo 0-byte, tách I/O prefetch bất đồng bộ và ổn định COM Taskbar Windows",
+    )
+    .prs(&[124]),
+    ChangeItem::security(
+        "Wipe token input undo history, revoke prior session on account switch, strip error URLs and cap streams at 512 MiB",
+        "Xóa lịch sử hoàn tác ô token, thu hồi phiên cũ khi đổi tài khoản, ẩn URL lỗi mạng và giới hạn stream 512 MiB",
+    )
+    .prs(&[124]),
+    ChangeItem::security(
+        "Isolate Portable secrets.key, verify Discord Unix IPC peer UID and tighten audio cache permissions",
+        "Cô lập secrets.key bản Portable, xác thực UID tiến trình Discord IPC và siết quyền 0600/0700 bộ đệm âm thanh",
+    )
+    .prs(&[124]),
+];
 
 const V1_9_0_ITEMS: &[ChangeItem] = &[
     ChangeItem::new(
@@ -319,8 +372,19 @@ const RC3_ITEMS: &[ChangeItem] = &[
 pub const RELEASES: &[ReleaseNote] = &[
     ReleaseNote {
         version: CHANGELOG_HEAD_ID,
-        short_label_en: "v1.9.0 (Latest)",
-        short_label_vi: "v1.9.0 (Mới nhất)",
+        short_label_en: "v1.9.1 (Latest)",
+        short_label_vi: "v1.9.1 (Mới nhất)",
+        date: "2026-12-29",
+        title_en: "v1.9.1 — Linux Software Renderer, Notifications & Hardening",
+        title_vi: "v1.9.1 — Kết xuất phần mềm Linux, Thông báo & Gia cố bảo mật",
+        summary_en: "Optional Linux CPU software renderer for lower RAM, native track notifications, play counts, close-action dialog, faster DLNA discovery and security hardening.",
+        summary_vi: "Trình kết xuất phần mềm CPU tùy chọn trên Linux giúp giảm RAM, thông báo đổi bài gốc, lượt nghe bài hát, hộp thoại đóng cửa sổ, quét DLNA nhanh hơn và gia cố bảo mật.",
+        items: V1_9_1_ITEMS,
+    },
+    ReleaseNote {
+        version: "1.9.0",
+        short_label_en: "v1.9.0",
+        short_label_vi: "v1.9.0",
         date: "2026-12-27",
         title_en: "v1.9.0 Stable",
         title_vi: "Bản chính thức v1.9.0",
@@ -723,11 +787,12 @@ mod tests {
             find_release_index_from_stamp(EFFECTIVE_RELEASE_STAMP),
             Some(0)
         );
-        assert_eq!(find_release_index_from_stamp("1.9.0-rc.2"), Some(2));
-        assert_eq!(find_release_index_from_stamp("v1.9.0-rc.2"), Some(2));
-        assert_eq!(find_release_index_from_stamp("1.8.3"), Some(4));
-        assert_eq!(find_release_index_from_stamp("1.7.9"), Some(8));
-        assert_eq!(find_release_index_from_stamp("1.4.2"), Some(9));
+        assert_eq!(find_release_index_from_stamp("1.9.0"), Some(1));
+        assert_eq!(find_release_index_from_stamp("1.9.0-rc.2"), Some(3));
+        assert_eq!(find_release_index_from_stamp("v1.9.0-rc.2"), Some(3));
+        assert_eq!(find_release_index_from_stamp("1.8.3"), Some(5));
+        assert_eq!(find_release_index_from_stamp("1.7.9"), Some(9));
+        assert_eq!(find_release_index_from_stamp("1.4.2"), Some(10));
         assert_eq!(find_release_index_from_stamp(""), None);
     }
 
