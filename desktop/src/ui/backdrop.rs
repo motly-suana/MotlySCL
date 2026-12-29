@@ -43,7 +43,8 @@ impl FloatRgb {
 
 pub struct DynamicBackdrop {
     tex: Option<TextureHandle>,
-    pixels: Vec<Color32>,
+    #[cfg(test)]
+    last_pixels: Vec<Color32>,
     cur: [FloatRgb; 3],
     target: [FloatRgb; 3],
     last_target: ArtworkPalette,
@@ -70,7 +71,8 @@ impl DynamicBackdrop {
         ];
         Self {
             tex: None,
-            pixels: Vec::new(),
+            #[cfg(test)]
+            last_pixels: Vec::new(),
             cur: f_idle,
             target: f_idle,
             last_target: idle,
@@ -99,9 +101,10 @@ impl DynamicBackdrop {
         self.tex = None;
         self.last_upload_time = -1.0;
         self.needs_upload = true;
-        if self.pixels.capacity() > 0 {
-            self.pixels.clear();
-            self.pixels.shrink_to_fit();
+        #[cfg(test)]
+        if self.last_pixels.capacity() > 0 {
+            self.last_pixels.clear();
+            self.last_pixels.shrink_to_fit();
         }
     }
 
@@ -175,8 +178,14 @@ impl DynamicBackdrop {
             // `motion_time` carries the exact phase (retained frozen clock when paused on
             // animated styles, `0.0` on static styles), decoupled from `animated` scheduling
             // so pausing during a palette crossfade never jumps the phase back to 0.
-            self.rasterize(motion_time as f32, brightness, boost, light_k);
-            let img = ColorImage::new([TEX_W, TEX_H], self.pixels.clone());
+            // Rasterize directly into the owned upload buffer (no persistent 12 KB staging copy
+            // and no `.clone()` per upload).
+            let pixels = self.rasterize_pixels(motion_time as f32, brightness, boost, light_k);
+            #[cfg(test)]
+            {
+                self.last_pixels = pixels.clone();
+            }
+            let img = ColorImage::new([TEX_W, TEX_H], pixels);
             match self.tex.as_mut() {
                 Some(handle) => handle.set(img, TextureOptions::LINEAR),
                 None => {
@@ -209,10 +218,8 @@ impl DynamicBackdrop {
         transitioning
     }
 
-    fn rasterize(&mut self, t: f32, brightness: f32, boost: f32, light_k: f32) {
-        if self.pixels.len() != TEX_W * TEX_H {
-            self.pixels.resize(TEX_W * TEX_H, Color32::BLACK);
-        }
+    fn rasterize_pixels(&self, t: f32, brightness: f32, boost: f32, light_k: f32) -> Vec<Color32> {
+        let mut pixels = Vec::with_capacity(TEX_W * TEX_H);
         // Calm irrational drift periods (~20.5s, 25.2s, 18.4s) keep color motion gentle and
         // unhurried without phase jumps when `boost` interpolates between Library and Now Playing.
         let w1 = t * (std::f32::consts::TAU / 20.5);
@@ -287,9 +294,10 @@ impl DynamicBackdrop {
                 let r = (r_f + hash * 1.1).clamp(0.0, 255.0) as u8;
                 let g = (g_f + hash * 1.1).clamp(0.0, 255.0) as u8;
                 let b = (b_f + hash * 1.1).clamp(0.0, 255.0) as u8;
-                self.pixels[y * TEX_W + x] = Color32::from_rgb(r, g, b);
+                pixels.push(Color32::from_rgb(r, g, b));
             }
         }
+        pixels
     }
 }
 
@@ -314,22 +322,21 @@ mod tests {
     #[test]
     fn dynamic_backdrop_rasterizes_without_nan_or_panic() {
         let mut bd = DynamicBackdrop::new();
-        assert_eq!(bd.pixels.capacity(), 0);
-        bd.rasterize(12.5, 1.0, 0.5, 0.0);
-        assert_eq!(bd.pixels.len(), TEX_W * TEX_H);
-        let center = bd.pixels[(TEX_H / 2) * TEX_W + (TEX_W / 2)];
+        assert_eq!(bd.last_pixels.capacity(), 0);
+        let dark = bd.rasterize_pixels(12.5, 1.0, 0.5, 0.0);
+        assert_eq!(dark.len(), TEX_W * TEX_H);
+        let center = dark[(TEX_H / 2) * TEX_W + (TEX_W / 2)];
         assert!(center.r() > 0 || center.b() > 0);
-        bd.rasterize(12.5, 1.0, 0.0, 1.0);
-        let light_center = bd.pixels[(TEX_H / 2) * TEX_W + (TEX_W / 2)];
+        let light = bd.rasterize_pixels(12.5, 1.0, 0.0, 1.0);
+        let light_center = light[(TEX_H / 2) * TEX_W + (TEX_W / 2)];
         assert!(light_center.r() > 180 && light_center.b() > 180);
 
         // Now Playing boost produces visible color motion over a few seconds without NaNs.
-        bd.rasterize(0.0, 1.0, 1.0, 0.0);
-        let frame_a = bd.pixels.clone();
-        bd.rasterize(3.5, 1.0, 1.0, 0.0);
+        let frame_a = bd.rasterize_pixels(0.0, 1.0, 1.0, 0.0);
+        let frame_b = bd.rasterize_pixels(3.5, 1.0, 1.0, 0.0);
         let max_delta = frame_a
             .iter()
-            .zip(bd.pixels.iter())
+            .zip(frame_b.iter())
             .map(|(a, b)| {
                 a.r().abs_diff(b.r())
                     .max(a.g().abs_diff(b.g()))
@@ -340,7 +347,7 @@ mod tests {
         assert!(max_delta >= 8, "expected visible backdrop drift, got max_delta={max_delta}");
 
         bd.release_texture();
-        assert_eq!(bd.pixels.capacity(), 0);
+        assert_eq!(bd.last_pixels.capacity(), 0);
     }
 
     #[test]
@@ -397,14 +404,14 @@ mod tests {
                 1.0,
             );
         });
-        let paused_pixels = bd.pixels.clone();
+        let paused_pixels = bd.last_pixels.clone();
 
         // Compare against rasterizing the same blended palette at `frozen_phase` vs `0.0`:
         // paused pixels must match `frozen_phase`, NOT reset to phase `0.0`.
-        bd.rasterize(frozen_phase as f32, 1.0, 1.0, 0.0);
-        assert_eq!(paused_pixels, bd.pixels);
+        let at_frozen = bd.rasterize_pixels(frozen_phase as f32, 1.0, 1.0, 0.0);
+        assert_eq!(paused_pixels, at_frozen);
 
-        bd.rasterize(0.0, 1.0, 1.0, 0.0);
-        assert_ne!(paused_pixels, bd.pixels);
+        let at_zero = bd.rasterize_pixels(0.0, 1.0, 1.0, 0.0);
+        assert_ne!(paused_pixels, at_zero);
     }
 }

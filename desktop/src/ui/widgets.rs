@@ -818,6 +818,14 @@ pub fn paint_artwork(
     paint_artwork_alpha(ui, artwork, url, rect, radius, 1.0);
 }
 
+/// Returns `true` when newly decoded artwork should run the 220ms fade-in repaint loop.
+/// Disabled under the CPU software renderer (or when backdrop effects are off) so rapid
+/// scrolling through long track lists never triggers 60 Hz full-window software repaints.
+#[inline]
+const fn should_animate_artwork_fade(backdrop_effects: bool, software_renderer: bool) -> bool {
+    backdrop_effects && !software_renderer
+}
+
 /// Paints rounded artwork with a smooth 220ms crossfade when a newly fetched cover finishes
 /// decoding (eliminating jarring pop-in during fast scrolling at ~0 KB RAM and 0% idle CPU).
 pub fn paint_artwork_alpha(
@@ -834,7 +842,10 @@ pub fn paint_artwork_alpha(
     }
     let cr = CornerRadius::same(radius.round() as u8);
     let draw_visible = ui.is_rect_visible(rect);
-    let animate = crate::ui::theme::backdrop_effects_enabled();
+    let animate = should_animate_artwork_fade(
+        crate::ui::theme::backdrop_effects_enabled(),
+        crate::platform::render::is_software_renderer_active(),
+    );
     if let Some(u) = url {
         if let Some((tex, raw_fade)) = artwork.get_or_request_with_fade(ui.ctx(), u, 0.22) {
             if draw_visible {
@@ -3082,5 +3093,13 @@ mod tests {
         assert!(!grid_play_pill_fits(110.0, 48.0));
         assert!(!grid_play_pill_fits(172.0, 0.0));
         assert!(!grid_play_pill_fits(f32::NAN, 50.0));
+    }
+
+    #[test]
+    fn artwork_fade_animation_skips_software_renderer_and_reduced_effects() {
+        assert!(should_animate_artwork_fade(true, false));
+        assert!(!should_animate_artwork_fade(true, true));
+        assert!(!should_animate_artwork_fade(false, false));
+        assert!(!should_animate_artwork_fade(false, true));
     }
 }

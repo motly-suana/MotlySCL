@@ -5702,17 +5702,15 @@ fn compute_repaint_delay_for(
             } else {
                 Some(Duration::from_millis(120))
             }
-        } else if software_renderer {
-            // Honor toast fade cadence while a toast is visible; otherwise 1 fps matches `mm:ss`.
-            if p.toast_active {
+        } else if p.toast_active {
+            if software_renderer {
                 Some(Duration::from_millis(100))
             } else {
-                Some(Duration::from_millis(1000))
+                Some(Duration::from_millis(66))
             }
-        } else if p.toast_active {
-            Some(Duration::from_millis(66))
         } else {
-            Some(Duration::from_millis(500))
+            // 1 fps matches the visible `mm:ss` counter across both OpenGL and software modes.
+            Some(Duration::from_millis(1000))
         }
     } else if p.toast_active {
         if software_renderer {
@@ -5946,7 +5944,20 @@ mod tests {
             synced_lyrics_active: false,
             user_idle: false,
         });
-        assert_eq!(plain_focused_static, Some(Duration::from_millis(500)));
+        assert_eq!(plain_focused_static, Some(Duration::from_millis(1000)));
+
+        let plain_focused_static_toast = compute_repaint_delay(FramePacingInput {
+            window_focused: true,
+            is_playing: true,
+            toast_active: true,
+            visible_spinner: false,
+            animating_ui: false,
+            kawarp_backdrop: false,
+            now_playing_active: true,
+            synced_lyrics_active: false,
+            user_idle: false,
+        });
+        assert_eq!(plain_focused_static_toast, Some(Duration::from_millis(66)));
 
         let plain_unfocused = compute_repaint_delay(FramePacingInput {
             window_focused: false,
@@ -6014,7 +6025,7 @@ mod tests {
             synced_lyrics_active: false,
             user_idle: false,
         });
-        assert_eq!(glow_library, Some(Duration::from_millis(500)));
+        assert_eq!(glow_library, Some(Duration::from_millis(1000)));
 
         let static_np = compute_repaint_delay(FramePacingInput {
             window_focused: true,
@@ -6028,7 +6039,7 @@ mod tests {
             synced_lyrics_active: false,
             user_idle: false,
         });
-        assert_eq!(static_np, Some(Duration::from_millis(500)));
+        assert_eq!(static_np, Some(Duration::from_millis(1000)));
 
         let glow_np_paused = compute_repaint_delay(FramePacingInput {
             window_focused: true,
