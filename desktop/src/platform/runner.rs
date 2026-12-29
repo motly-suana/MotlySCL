@@ -439,6 +439,22 @@ impl Drop for ScopedHiResTimer {
 #[cfg(target_os = "windows")]
 const COVER_RECHECK_INTERVAL: Duration = Duration::from_millis(300);
 
+/// Bounded exponential retry backoff after a transient unpresented frame or surface
+/// setup failure. Caps consecutive automated retries so a permanently invalidated
+/// compositor surface never spins CPU indefinitely; resets on the next `Resized`,
+/// `Focused(true)`, or explicit restore/wake event.
+const fn present_retry_backoff(consecutive_failures: u8) -> Option<Duration> {
+    match consecutive_failures {
+        0 => None,
+        1 => Some(Duration::from_millis(100)),
+        2 => Some(Duration::from_millis(250)),
+        3 => Some(Duration::from_millis(500)),
+        4 => Some(Duration::from_millis(1000)),
+        5 => Some(Duration::from_millis(2000)),
+        _ => None,
+    }
+}
+
 const fn smooth_lyrics_frame_interval_for(
     window_focused: bool,
     software_renderer: bool,
@@ -690,6 +706,7 @@ struct ActiveRunner {
     redraw_queued_at: Option<Instant>,
     last_paint_at: Option<Instant>,
     last_smooth_lyrics_paint: Option<Instant>,
+    present_failure_streak: u8,
     held_mouse_buttons: u8,
     first_frame_shown: bool,
     is_maximized: bool,
@@ -834,6 +851,7 @@ impl MotlyRunner {
         st.gpu_idle_release_at = None;
         st.occluded_since = None;
         st.occluded_gpu_released = false;
+        st.present_failure_streak = 0;
         captured_normal_size
     }
 
@@ -1092,6 +1110,7 @@ impl MotlyRunner {
         st.covered_by_foreground = false;
         st.occluded_since = None;
         st.occluded_gpu_released = false;
+        st.present_failure_streak = 0;
         st.hidden_trim.clear();
         if sess.backend.ensure_ready(&sess.window) {
             Self::flush_pending_textures_into(&mut st.pending_textures_delta, &mut sess.backend);
@@ -1246,18 +1265,22 @@ impl MotlyRunner {
         st.occluded_gpu_released = false;
         st.hidden_trim.clear();
         st.last_smooth_lyrics_paint = None;
+        st.present_failure_streak = 0;
         st.held_mouse_buttons = 0;
         hidden.store(false, Ordering::Release);
         st.window_focused
             .store(sess.window.has_focus(), Ordering::Release);
-        if sess.backend.ensure_ready(&sess.window) {
+        let ready = sess.backend.ensure_ready(&sess.window);
+        if ready {
             Self::flush_pending_textures_into(&mut st.pending_textures_delta, &mut sess.backend);
         } else {
             eprintln!("[render] Deferring surface resize until redraw after minimize wake");
         }
         st.app.on_restore_from_minimize();
-        let inner = sess.window.inner_size();
-        sess.backend.ensure_surface_size(&sess.window, inner);
+        if ready {
+            let inner = sess.window.inner_size();
+            sess.backend.ensure_surface_size(&sess.window, inner);
+        }
         if raise_window {
             Self::raise_window_to_front(&sess.window);
         }
@@ -1294,11 +1317,13 @@ impl MotlyRunner {
         st.hidden_trim.clear();
         st.redraw_queued_at = None;
         st.last_smooth_lyrics_paint = None;
+        st.present_failure_streak = 0;
         // Clear `hidden` and re-attach rendering surface BEFORE showing the native window so
         // Win32/X11/AppKit paint & focus events delivered during show never discard or miss it.
         hidden.store(false, Ordering::Release);
         if let Some(ref mut sess) = st.session {
-            if sess.backend.ensure_ready(&sess.window) {
+            let ready = sess.backend.ensure_ready(&sess.window);
+            if ready {
                 Self::flush_pending_textures_into(
                     &mut st.pending_textures_delta,
                     &mut sess.backend,
@@ -1328,8 +1353,10 @@ impl MotlyRunner {
                 Self::raise_window_to_front(&sess.window);
             }
             st.app.on_restore_from_tray();
-            let inner = sess.window.inner_size();
-            sess.backend.ensure_surface_size(&sess.window, inner);
+            if ready {
+                let inner = sess.window.inner_size();
+                sess.backend.ensure_surface_size(&sess.window, inner);
+            }
         }
         Self::schedule_immediate_redraw(st, event_loop);
     }
@@ -1727,7 +1754,7 @@ impl MotlyRunner {
                 let want_demo_capture = false;
 
                 let capture_rgba = want_demo_capture || pending_screenshot_user_data.is_some();
-                let outcome = sess.backend.paint_and_present(
+                let mut outcome = sess.backend.paint_and_present(
                     &sess.window,
                     phys_size,
                     pixels_per_point,
@@ -1741,29 +1768,34 @@ impl MotlyRunner {
                 st.gpu_idle_release_at = outcome.gpu_idle_release_at;
                 st.occluded_since = None;
                 st.occluded_gpu_released = false;
-                if !outcome.presented
-                    && !hidden.load(Ordering::Acquire)
-                    && !gpu_occluded
-                    && !is_minimized
-                {
-                    let retry_at = Instant::now() + Duration::from_millis(100);
-                    st.next_repaint =
-                        Some(st.next_repaint.map_or(retry_at, |prev| prev.min(retry_at)));
+                if outcome.presented {
+                    st.present_failure_streak = 0;
+                } else if !hidden.load(Ordering::Acquire) && !gpu_occluded && !is_minimized {
+                    st.present_failure_streak = st.present_failure_streak.saturating_add(1);
+                    if let Some(backoff) = present_retry_backoff(st.present_failure_streak) {
+                        let retry_at = Instant::now() + backoff;
+                        st.next_repaint =
+                            Some(st.next_repaint.map_or(retry_at, |prev| prev.min(retry_at)));
+                    }
                 }
 
-                if let (Some(user_data), Some(img)) = (
-                    pending_screenshot_user_data.take(),
-                    outcome.captured_rgba.as_ref(),
-                ) {
-                    sess.egui_winit
-                        .egui_input_mut()
-                        .events
-                        .push(egui::Event::Screenshot {
-                            viewport_id: ViewportId::ROOT,
-                            user_data,
-                            image: Arc::new(img.clone()),
-                        });
-                    schedule_screenshot_delivery = true;
+                if let Some(user_data) = pending_screenshot_user_data.take() {
+                    let captured = if want_demo_capture {
+                        outcome.captured_rgba.clone()
+                    } else {
+                        outcome.captured_rgba.take()
+                    };
+                    if let Some(img) = captured {
+                        sess.egui_winit
+                            .egui_input_mut()
+                            .events
+                            .push(egui::Event::Screenshot {
+                                viewport_id: ViewportId::ROOT,
+                                user_data,
+                                image: Arc::new(img),
+                            });
+                        schedule_screenshot_delivery = true;
+                    }
                 }
 
                 let gpu_released = outcome.gpu_released;
@@ -1834,9 +1866,12 @@ impl MotlyRunner {
                     && dims[1] > 0
                     && !is_minimized
                 {
-                    let retry_at = Instant::now() + Duration::from_millis(50);
-                    st.next_repaint =
-                        Some(st.next_repaint.map_or(retry_at, |prev| prev.min(retry_at)));
+                    st.present_failure_streak = st.present_failure_streak.saturating_add(1);
+                    if let Some(backoff) = present_retry_backoff(st.present_failure_streak) {
+                        let retry_at = Instant::now() + backoff;
+                        st.next_repaint =
+                            Some(st.next_repaint.map_or(retry_at, |prev| prev.min(retry_at)));
+                    }
                 }
             }
         }
@@ -1959,6 +1994,7 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             redraw_queued_at: Some(Instant::now()),
             last_paint_at: None,
             last_smooth_lyrics_paint: None,
+            present_failure_streak: 0,
             held_mouse_buttons: 0,
             first_frame_shown: false,
             is_maximized: initial_maximized,
@@ -2294,15 +2330,17 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
                 st.covered_by_foreground = false;
                 st.occluded_since = None;
                 st.occluded_gpu_released = false;
+                st.present_failure_streak = 0;
                 st.hidden_trim.clear();
                 if let Some(ref mut sess) = st.session {
-                    if sess.backend.ensure_ready(&sess.window) {
+                    let ready = sess.backend.ensure_ready(&sess.window);
+                    if ready {
                         Self::flush_pending_textures_into(
                             &mut st.pending_textures_delta,
                             &mut sess.backend,
                         );
+                        sess.backend.resize(&sess.window, *size);
                     }
-                    sess.backend.resize(&sess.window, *size);
                 }
                 Self::sync_maximized_state(st);
                 Self::schedule_immediate_redraw(st, event_loop);
@@ -3092,5 +3130,17 @@ mod tests {
             Some(t0 + OCCLUDED_GPU_RELEASE_DELAY)
         );
         assert_eq!(occluded_gpu_release_deadline(true, Some(t0), true), None);
+    }
+
+    #[test]
+    fn present_retry_backoff_is_exponential_and_bounded() {
+        assert_eq!(present_retry_backoff(0), None);
+        assert_eq!(present_retry_backoff(1), Some(Duration::from_millis(100)));
+        assert_eq!(present_retry_backoff(2), Some(Duration::from_millis(250)));
+        assert_eq!(present_retry_backoff(3), Some(Duration::from_millis(500)));
+        assert_eq!(present_retry_backoff(4), Some(Duration::from_millis(1000)));
+        assert_eq!(present_retry_backoff(5), Some(Duration::from_millis(2000)));
+        assert_eq!(present_retry_backoff(6), None);
+        assert_eq!(present_retry_backoff(u8::MAX), None);
     }
 }

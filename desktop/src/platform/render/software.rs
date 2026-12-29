@@ -150,6 +150,11 @@ impl SoftwareBackend {
         true
     }
 
+    fn invalidate_surface(&mut self) {
+        self.surface = None;
+        self.surface_size = (0, 0);
+    }
+
     pub(crate) fn resize(&mut self, window: &Arc<Window>, physical_size: PhysicalSize<u32>) {
         // Safely guard 0×0 sizes emitted by tiling WMs or minimize transitions.
         let (Some(w), Some(h)) = (
@@ -164,15 +169,16 @@ impl SoftwareBackend {
         if !self.ensure_ready(window) {
             return;
         }
-        if let Some(ref mut surface) = self.surface {
-            match surface.resize(w, h) {
-                Ok(()) => {
-                    self.surface_size = (w.get(), h.get());
-                }
-                Err(err) => {
-                    eprintln!("[sw] softbuffer resize({w}x{h}) failed: {err}");
-                }
+        let resize_res = self.surface.as_mut().map(|surface| surface.resize(w, h));
+        match resize_res {
+            Some(Ok(())) => {
+                self.surface_size = (w.get(), h.get());
             }
+            Some(Err(err)) => {
+                eprintln!("[sw] softbuffer resize({w}x{h}) failed: {err}");
+                self.invalidate_surface();
+            }
+            None => {}
         }
     }
 
@@ -227,20 +233,23 @@ impl SoftwareBackend {
         if self.surface_size != (w.get(), h.get()) {
             return;
         }
-        let Some(ref mut surface) = self.surface else {
-            return;
-        };
         let fill = float_rgba_to_softbuffer_u32(color);
-        match surface.buffer_mut() {
-            Ok(mut buffer) => {
-                buffer.fill(fill);
-                if let Err(err) = buffer.present() {
-                    eprintln!("[sw] initial clear present failed: {err}");
+        let clear_err = match self.surface.as_mut() {
+            Some(surface) => match surface.buffer_mut() {
+                Ok(mut buffer) => {
+                    buffer.fill(fill);
+                    buffer
+                        .present()
+                        .err()
+                        .map(|err| format!("[sw] initial clear present failed: {err}"))
                 }
-            }
-            Err(err) => {
-                eprintln!("[sw] initial clear buffer_mut failed: {err}");
-            }
+                Err(err) => Some(format!("[sw] initial clear buffer_mut failed: {err}")),
+            },
+            None => return,
+        };
+        if let Some(msg) = clear_err {
+            eprintln!("{msg}");
+            self.invalidate_surface();
         }
     }
 
@@ -276,68 +285,87 @@ impl SoftwareBackend {
             self.apply_textures_delta(textures_delta);
             return empty;
         }
-        let Some(ref mut surface) = self.surface else {
-            self.apply_textures_delta(textures_delta);
-            return empty;
-        };
-
-        let mut buffer = match surface.buffer_mut() {
-            Ok(buf) => buf,
-            Err(err) => {
-                eprintln!("[sw] softbuffer buffer_mut failed: {err}");
-                self.apply_textures_delta(textures_delta);
-                return empty;
-            }
-        };
-
         let width = w.get() as usize;
         let height = h.get() as usize;
         let Some(pixel_count) = width.checked_mul(height) else {
             self.apply_textures_delta(textures_delta);
             return empty;
         };
-        if buffer.len() < pixel_count {
+
+        let (rendered, presented, captured_rgba, invalidate) = match self.surface.as_mut() {
+            Some(surface) => match surface.buffer_mut() {
+                Ok(mut buffer) => {
+                    if buffer.len() < pixel_count {
+                        eprintln!(
+                            "[sw] softbuffer buffer length mismatch: {} < {pixel_count}",
+                            buffer.len()
+                        );
+                        (false, false, None, true)
+                    } else {
+                        let pixels = &mut buffer[..pixel_count];
+                        pixels.fill(DEFAULT_CLEAR_RGBX);
+
+                        #[cfg(target_endian = "little")]
+                        {
+                            let bytes_mut: &mut [[u8; 4]] = bytemuck::cast_slice_mut(pixels);
+                            let mut buf_ref = BufferMutRef::new(bytes_mut, width, height);
+                            self.renderer.render(
+                                &mut buf_ref,
+                                clipped,
+                                textures_delta,
+                                pixels_per_point,
+                            );
+                        }
+                        #[cfg(target_endian = "big")]
+                        {
+                            let clear_bgra = [
+                                (DEFAULT_CLEAR_RGBX & 0xFF) as u8,
+                                ((DEFAULT_CLEAR_RGBX >> 8) & 0xFF) as u8,
+                                ((DEFAULT_CLEAR_RGBX >> 16) & 0xFF) as u8,
+                                0,
+                            ];
+                            let mut staging = vec![clear_bgra; pixel_count];
+                            let mut buf_ref = BufferMutRef::new(&mut staging, width, height);
+                            self.renderer.render(
+                                &mut buf_ref,
+                                clipped,
+                                textures_delta,
+                                pixels_per_point,
+                            );
+                            for (dst, src) in pixels.iter_mut().zip(staging.iter()) {
+                                *dst = ((src[2] as u32) << 16)
+                                    | ((src[1] as u32) << 8)
+                                    | (src[0] as u32);
+                            }
+                        }
+
+                        let captured_rgba = capture_rgba
+                            .then(|| softbuffer_u32_to_color_image(pixels, width, height));
+
+                        match buffer.present() {
+                            Ok(()) => (true, true, captured_rgba, false),
+                            Err(err) => {
+                                eprintln!("[sw] softbuffer present failed: {err}");
+                                (true, false, captured_rgba, true)
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    eprintln!("[sw] softbuffer buffer_mut failed: {err}");
+                    (false, false, None, true)
+                }
+            },
+            None => (false, false, None, false),
+        };
+
+        if invalidate {
+            self.invalidate_surface();
+        }
+        if !rendered {
             self.apply_textures_delta(textures_delta);
             return empty;
         }
-
-        let pixels = &mut buffer[..pixel_count];
-        pixels.fill(DEFAULT_CLEAR_RGBX);
-
-        #[cfg(target_endian = "little")]
-        {
-            let bytes_mut: &mut [[u8; 4]] = bytemuck::cast_slice_mut(pixels);
-            let mut buf_ref = BufferMutRef::new(bytes_mut, width, height);
-            self.renderer
-                .render(&mut buf_ref, clipped, textures_delta, pixels_per_point);
-        }
-        #[cfg(target_endian = "big")]
-        {
-            let clear_bgra = [
-                (DEFAULT_CLEAR_RGBX & 0xFF) as u8,
-                ((DEFAULT_CLEAR_RGBX >> 8) & 0xFF) as u8,
-                ((DEFAULT_CLEAR_RGBX >> 16) & 0xFF) as u8,
-                0,
-            ];
-            let mut staging = vec![clear_bgra; pixel_count];
-            let mut buf_ref = BufferMutRef::new(&mut staging, width, height);
-            self.renderer
-                .render(&mut buf_ref, clipped, textures_delta, pixels_per_point);
-            for (dst, src) in pixels.iter_mut().zip(staging.iter()) {
-                *dst = ((src[2] as u32) << 16) | ((src[1] as u32) << 8) | (src[0] as u32);
-            }
-        }
-
-        let captured_rgba =
-            capture_rgba.then(|| softbuffer_u32_to_color_image(pixels, width, height));
-
-        let presented = match buffer.present() {
-            Ok(()) => true,
-            Err(err) => {
-                eprintln!("[sw] softbuffer present failed: {err}");
-                false
-            }
-        };
 
         PaintOutcome {
             presented,

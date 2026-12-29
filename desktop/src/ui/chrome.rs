@@ -98,13 +98,16 @@ impl MotlyApp {
             0.0_f32
         };
 
-        // Ensure the active track's single-slot 64x64 Linear-Light cover is available even
-        // when playing a track whose thumbnail was already cached from a scrolling list.
-        let wants_cover_backdrop = matches!(
-            self.config.backdrop_style,
-            BackdropStyle::Kawarp | BackdropStyle::StaticCover
-        ) || (in_now_playing
-            && self.config.backdrop_style == BackdropStyle::SolidDark);
+        // Ensure the active track's single-slot 64x64 Linear-Light cover is available only when
+        // the GLSL ambient backdrop is supported (software/CPU fallback derives colors from
+        // `palette` directly and never reads `ambient_64`, avoiding wasted fetches/RAM).
+        let ambient_gl_supported = crate::ui::ambient_gl::is_supported();
+        let wants_cover_backdrop = ambient_gl_supported
+            && (matches!(
+                self.config.backdrop_style,
+                BackdropStyle::Kawarp | BackdropStyle::StaticCover
+            ) || (in_now_playing
+                && self.config.backdrop_style == BackdropStyle::SolidDark));
         if wants_cover_backdrop {
             if let Some(url) = current_art_url {
                 self.artwork.ensure_active_ambient(ctx, url);
@@ -127,7 +130,7 @@ impl MotlyApp {
         };
 
         if let Some(use_studio_mesh) = gpu_backdrop_style {
-            if crate::ui::ambient_gl::is_supported() {
+            if ambient_gl_supported {
                 let np_k = if self.miniplayer_mode {
                     0.0_f32
                 } else {
@@ -203,22 +206,30 @@ impl MotlyApp {
                     brightness,
                     now_playing_t,
                     light_blend,
+                    1.0,
                 )
             }
-            BackdropStyle::SolidDark if now_playing_t > 0.35 => self.backdrop.paint(
-                ctx,
-                &bg_painter,
-                screen,
-                palette,
-                ambient_motion_time,
-                dt,
-                now,
-                false,
-                false,
-                brightness,
-                now_playing_t,
-                0.0,
-            ),
+            BackdropStyle::SolidDark if in_now_playing => {
+                let np_k = now_playing_t.clamp(0.0, 1.0);
+                if np_k < 0.999 {
+                    bg_painter.rect_filled(screen, 0.0, crate::ui::theme::ui_bg_base());
+                }
+                self.backdrop.paint(
+                    ctx,
+                    &bg_painter,
+                    screen,
+                    palette,
+                    ambient_motion_time,
+                    dt,
+                    now,
+                    false,
+                    false,
+                    brightness,
+                    now_playing_t,
+                    0.0,
+                    np_k,
+                )
+            }
             BackdropStyle::SolidDark => {
                 self.backdrop.release_texture();
                 bg_painter.rect_filled(screen, 0.0, crate::ui::theme::ui_bg_base());

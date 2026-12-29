@@ -3241,19 +3241,15 @@ impl NativeApp for MotlyApp {
             self.poll_deferred_sidebar_save(ctx);
             self.poll_deferred_trim(ctx, false, None);
             track_anim::prune();
-            if mini_toast_active {
-                ctx.request_repaint_after(Duration::from_millis(33));
-            } else if snap.is_playing {
-                let base_ms: u64 = if window_focused { 250 } else { 1000 };
-                let delay_ms = match mini_action.next_lyric_change_secs {
-                    Some(secs) if secs.is_finite() => {
-                        let speed = f64::from(self.config.playback_speed.clamp(0.5, 2.0));
-                        let until_ms = ((secs / speed) * 1000.0).clamp(50.0, base_ms as f64) as u64;
-                        until_ms.min(base_ms)
-                    }
-                    _ => base_ms,
-                };
-                ctx.request_repaint_after(Duration::from_millis(delay_ms));
+            if let Some(delay) = compute_miniplayer_repaint_delay_for(
+                mini_toast_active,
+                snap.is_playing,
+                window_focused,
+                mini_action.next_lyric_change_secs,
+                self.config.playback_speed,
+                crate::platform::render::is_software_renderer_active(),
+            ) {
+                ctx.request_repaint_after(delay);
             }
             return;
         }
@@ -5718,6 +5714,38 @@ fn compute_repaint_delay_for(
     }
 }
 
+fn compute_miniplayer_repaint_delay_for(
+    mini_toast_active: bool,
+    is_playing: bool,
+    window_focused: bool,
+    next_lyric_change_secs: Option<f64>,
+    playback_speed: f32,
+    software_renderer: bool,
+) -> Option<Duration> {
+    if mini_toast_active {
+        let ms = if software_renderer { 100 } else { 33 };
+        Some(Duration::from_millis(ms))
+    } else if is_playing {
+        let base_ms: u64 = if software_renderer || !window_focused {
+            1000
+        } else {
+            250
+        };
+        let min_lyric_ms: f64 = if software_renderer { 100.0 } else { 50.0 };
+        let delay_ms = match next_lyric_change_secs {
+            Some(secs) if secs.is_finite() => {
+                let speed = f64::from(playback_speed.clamp(0.5, 2.0));
+                let until_ms = ((secs / speed) * 1000.0).clamp(min_lyric_ms, base_ms as f64) as u64;
+                until_ms.min(base_ms)
+            }
+            _ => base_ms,
+        };
+        Some(Duration::from_millis(delay_ms))
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6312,5 +6340,45 @@ mod tests {
             &imported_ids,
             imported.id,
         ));
+    }
+
+    #[test]
+    fn miniplayer_repaint_delay_respects_software_renderer_pacing() {
+        // Software renderer caps toast fade at 100ms, focused playing at 1000ms,
+        // and imminent lyric boundary wakeups at >= 100ms.
+        assert_eq!(
+            compute_miniplayer_repaint_delay_for(true, true, true, Some(0.02), 1.0, true),
+            Some(Duration::from_millis(100))
+        );
+        assert_eq!(
+            compute_miniplayer_repaint_delay_for(false, true, true, None, 1.0, true),
+            Some(Duration::from_millis(1000))
+        );
+        assert_eq!(
+            compute_miniplayer_repaint_delay_for(false, true, true, Some(0.02), 1.0, true),
+            Some(Duration::from_millis(100))
+        );
+        assert_eq!(
+            compute_miniplayer_repaint_delay_for(false, true, true, Some(0.4), 1.0, true),
+            Some(Duration::from_millis(400))
+        );
+        assert_eq!(
+            compute_miniplayer_repaint_delay_for(false, false, true, None, 1.0, true),
+            None
+        );
+
+        // OpenGL preserves responsive 33ms toast, 250ms focused playing, and 50ms lyric floor.
+        assert_eq!(
+            compute_miniplayer_repaint_delay_for(true, false, true, None, 1.0, false),
+            Some(Duration::from_millis(33))
+        );
+        assert_eq!(
+            compute_miniplayer_repaint_delay_for(false, true, true, None, 1.0, false),
+            Some(Duration::from_millis(250))
+        );
+        assert_eq!(
+            compute_miniplayer_repaint_delay_for(false, true, true, Some(0.02), 1.0, false),
+            Some(Duration::from_millis(50))
+        );
     }
 }
