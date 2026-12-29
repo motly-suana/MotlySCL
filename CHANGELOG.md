@@ -4,6 +4,15 @@ All notable changes to **MotlySCL** are summarized below. Detailed bilingual rel
 
 ## [Unreleased]
 
+## [v1.9.1] — 2026-12-29
+
+Full bilingual notes & checksums: [`docs/releases/v1.9.1.md`](docs/releases/v1.9.1.md) · [GitHub Release](https://github.com/motly-suana/MotlySCL/releases/tag/v1.9.1)
+
+- **Linux Software Renderer:** Opt-in CPU renderer (`--software` / `MOTLY_RENDERER=software` / Settings → Performance) with low-CPU pacing and automatic OpenGL fallback (`#123`, closes `#112`).
+- **Notifications & Controls:** Opt-in native track-change notifications (`#118`); play counts, close-action dialog, lower Queue/Likes memory (`#122`); progress, artwork, history, lyrics and bookmark fixes (`#108`, `#115`).
+- **Performance & Networking:** Fewer idle wakeups, no duplicate backdrop copy, bounded 4-way DLNA discovery (`#125`); Linux tray/Secret Service/`tokio` upgrades with 10 fewer dependencies (`#117`).
+- **Security, Privacy & Resources:** Token undo-history wipe, account-switch session revocation and state isolation, URL-stripped network errors, Portable `secrets.key` isolation, Discord IPC peer-UID check, `0o700`/`0o600` audio cache with `512 MiB` cap, Cast/prefetch/sleep-timer leak fixes (`#124`).
+
 ## [v1.9.0] — 2026-12-27
 
 Full bilingual notes & checksums: [`docs/releases/v1.9.0.md`](docs/releases/v1.9.0.md) · [GitHub Release](https://github.com/motly-suana/MotlySCL/releases/tag/v1.9.0)

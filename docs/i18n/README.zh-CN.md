@@ -47,15 +47,15 @@ MotlySCL 是一款独立的 SoundCloud 桌面播放器，不包含 Electron、Ch
 
 ---
 
-## 下载 (`v1.9.0`)
+## 下载 (`v1.9.1`)
 
 | 平台 | 直接下载 | 大小 | 说明 |
 | :--- | :--- | :--- | :--- |
-| **Windows (x64)** | [`MotlySCL-Setup-x64.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0/MotlySCL-Setup-x64.exe) · [`motly-scl.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0/motly-scl.exe) | `5.95 MiB` · `12.95 MiB` | 单用户安装程序（无需管理员/UAC）或独立便携可执行文件 |
-| **macOS (11+ Universal)** | [`MotlySCL-macos.dmg`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0/MotlySCL-macos.dmg) · [`.zip`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0/MotlySCL-macos.zip) | `12.59 MiB` · `11.71 MiB` | 同时支持 Apple Silicon (`arm64`) 与 Intel (`x86_64`) |
-| **Linux (`x86_64`)** | [`AppImage`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0/MotlySCL-x86_64.AppImage) · [`.deb`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0/MotlySCL-x86_64.deb) · [`.rpm`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0/MotlySCL-x86_64.rpm) | `9.19 MiB` · `5.26 MiB` · `5.33 MiB` | 便携 AppImage、Debian/Ubuntu `.deb`、Fedora/RHEL/openSUSE `.rpm` (`GLIBC >= 2.31`) |
+| **Windows (x64)** | [`MotlySCL-Setup-x64.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.1/MotlySCL-Setup-x64.exe) · [`motly-scl.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.1/motly-scl.exe) | `5.99 MiB` · `13.16 MiB` | 单用户安装程序（无需管理员/UAC）或独立便携可执行文件 |
+| **macOS (11+ Universal)** | [`MotlySCL-macos.dmg`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.1/MotlySCL-macos.dmg) · [`.zip`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.1/MotlySCL-macos.zip) | `12.75 MiB` · `11.85 MiB` | 同时支持 Apple Silicon (`arm64`) 与 Intel (`x86_64`) |
+| **Linux (`x86_64`)** | [`AppImage`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.1/MotlySCL-x86_64.AppImage) · [`.deb`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.1/MotlySCL-x86_64.deb) · [`.rpm`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.1/MotlySCL-x86_64.rpm) | `9.33 MiB` · `5.36 MiB` · `5.44 MiB` | 便携 AppImage、Debian/Ubuntu `.deb`、Fedora/RHEL/openSUSE `.rpm` (`GLIBC >= 2.31`) |
 
-所有版本均在 [GitHub Releases](https://github.com/motly-suana/MotlySCL/releases/latest) 随附 [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0/SHA256SUMS.txt)。有关构建完整性与 Windows 代码签名，请参阅 **[Code signing policy](#code-signing-policy)**（[`CODE_SIGNING_POLICY.md`](../../CODE_SIGNING_POLICY.md)）。
+所有版本均在 [GitHub Releases](https://github.com/motly-suana/MotlySCL/releases/latest) 随附 [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.1/SHA256SUMS.txt)。有关构建完整性与 Windows 代码签名，请参阅 **[Code signing policy](#code-signing-policy)**（[`CODE_SIGNING_POLICY.md`](../../CODE_SIGNING_POLICY.md)）。
 
 <details>
 <summary>更喜欢命令行安装？（从 GitHub Releases 下载并校验 SHA256SUMS.txt）</summary>
@@ -80,11 +80,11 @@ irm https://motlysuana.org/install.ps1 | iex
   <img src="../ram-comparison.png" alt="MotlySCL 内存占用比浏览器标签页低 73 倍 — 托盘播放 3.9 MB / 窗口播放 34.9 MB，对比 WebView2 客户端 246+ MB 与浏览器标签页 286 MB" width="100%" />
 </p>
 
-| 指标 | **MotlySCL (`v1.9.0`)** | WebView2 SoundCloud 客户端 | SoundCloud Web（浏览器标签页） |
+| 指标 | **MotlySCL (`v1.9.1`)** | WebView2 SoundCloud 客户端 | SoundCloud Web（浏览器标签页） |
 | :--- | :--- | :--- | :--- |
 | **正在播放（最小化至托盘）— Private Working Set** | **3.9 MB** (`0%` CPU) | **246+ MB** *（仅计 WebView2 进程）* | **286 MB** |
 | **正在播放（窗口打开）— Private Working Set** | **34.9 MB** (`0%` CPU · 低于 `50 MB`) | **246+ MB** *（仅计 WebView2 进程）* | **286 MB** |
-| **下载 / 安装包体积** | **5.95 MiB** (安装程序) · **12.95 MiB** (`.exe`) · **5.26 MiB** (`.deb`) · **5.33 MiB** (`.rpm`) · **9.19 MiB** (AppImage) · **12.59 MiB** (`.dmg`) | **~43 MB** 便携版 · **~220 MB** 安装包 | 完整浏览器 |
+| **下载 / 安装包体积** | **5.99 MiB** (安装程序) · **13.16 MiB** (`.exe`) · **5.36 MiB** (`.deb`) · **5.44 MiB** (`.rpm`) · **9.33 MiB** (AppImage) · **12.75 MiB** (`.dmg`) | **~43 MB** 便携版 · **~220 MB** 安装包 | 完整浏览器 |
 | **内嵌浏览器内核** | **否** | 是（WebView2 / Chromium） | 是 |
 
 | 状态 | Windows 11 任务管理器（`v1.8.2` · 内存列 / Private Working Set） |
@@ -160,7 +160,7 @@ irm https://motlysuana.org/install.ps1 | iex
 
 Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
 
-> **状态：** 正在等待 SignPath Foundation 审批。`v1.9.0` 及之前的 Windows 安装包均通过 [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/latest)（`motly-scl --verify-sha256`）校验；获批后，GitHub Actions 构建的官方 Windows 发行版（`MotlySCL-Setup-x64.exe` 与 `motly-scl.exe`）将使用签发给 **SignPath Foundation** 的 Authenticode 证书签名。
+> **状态：** 正在等待 SignPath Foundation 审批。`v1.9.1` 及之前的 Windows 安装包均通过 [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/latest)（`motly-scl --verify-sha256`）校验；获批后，GitHub Actions 构建的官方 Windows 发行版（`MotlySCL-Setup-x64.exe` 与 `motly-scl.exe`）将使用签发给 **SignPath Foundation** 的 Authenticode 证书签名。
 
 - **完整政策：** [`CODE_SIGNING_POLICY.md`](../../CODE_SIGNING_POLICY.md) · [`motlysuana.org/code-signing`](https://motlysuana.org/code-signing)
 - **团队角色（个人维护项目，GitHub 与 SignPath 均已开启 MFA/2FA）：** Committers / Authors、Reviewers 与 Approvers — Motlysuana（[`@motly-suana`](https://github.com/motly-suana)）

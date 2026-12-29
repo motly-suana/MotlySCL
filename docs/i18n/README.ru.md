@@ -47,15 +47,15 @@ MotlySCL — самостоятельный настольный плеер Soun
 
 ---
 
-## Скачать (`v1.9.0`)
+## Скачать (`v1.9.1`)
 
 | Платформа | Прямая ссылка | Размер | Примечания |
 | :--- | :--- | :--- | :--- |
-| **Windows (x64)** | [`MotlySCL-Setup-x64.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0/MotlySCL-Setup-x64.exe) · [`motly-scl.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0/motly-scl.exe) | `5.95 MiB` · `12.95 MiB` | Пользовательский установщик (без UAC) или портативный exe |
-| **macOS (11+ Universal)** | [`MotlySCL-macos.dmg`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0/MotlySCL-macos.dmg) · [`.zip`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0/MotlySCL-macos.zip) | `12.59 MiB` · `11.71 MiB` | Apple Silicon (`arm64`) + Intel (`x86_64`) |
-| **Linux (`x86_64`)** | [`AppImage`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0/MotlySCL-x86_64.AppImage) · [`.deb`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0/MotlySCL-x86_64.deb) · [`.rpm`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0/MotlySCL-x86_64.rpm) | `9.19 MiB` · `5.26 MiB` · `5.33 MiB` | Портативный AppImage, Debian/Ubuntu `.deb`, Fedora/RHEL/openSUSE `.rpm` (`GLIBC >= 2.31`) |
+| **Windows (x64)** | [`MotlySCL-Setup-x64.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.1/MotlySCL-Setup-x64.exe) · [`motly-scl.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.1/motly-scl.exe) | `5.99 MiB` · `13.16 MiB` | Пользовательский установщик (без UAC) или портативный exe |
+| **macOS (11+ Universal)** | [`MotlySCL-macos.dmg`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.1/MotlySCL-macos.dmg) · [`.zip`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.1/MotlySCL-macos.zip) | `12.75 MiB` · `11.85 MiB` | Apple Silicon (`arm64`) + Intel (`x86_64`) |
+| **Linux (`x86_64`)** | [`AppImage`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.1/MotlySCL-x86_64.AppImage) · [`.deb`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.1/MotlySCL-x86_64.deb) · [`.rpm`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.1/MotlySCL-x86_64.rpm) | `9.33 MiB` · `5.36 MiB` · `5.44 MiB` | Портативный AppImage, Debian/Ubuntu `.deb`, Fedora/RHEL/openSUSE `.rpm` (`GLIBC >= 2.31`) |
 
-Все сборки публикуются с [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0/SHA256SUMS.txt) на [GitHub Releases](https://github.com/motly-suana/MotlySCL/releases/latest). Подробности о проверке и подписи Windows — в **[Code signing policy](#code-signing-policy)** ([`CODE_SIGNING_POLICY.md`](../../CODE_SIGNING_POLICY.md)).
+Все сборки публикуются с [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.1/SHA256SUMS.txt) на [GitHub Releases](https://github.com/motly-suana/MotlySCL/releases/latest). Подробности о проверке и подписи Windows — в **[Code signing policy](#code-signing-policy)** ([`CODE_SIGNING_POLICY.md`](../../CODE_SIGNING_POLICY.md)).
 
 <details>
 <summary>Предпочитаете установку через CLI? (скачивает с GitHub Releases и проверяет SHA256SUMS.txt)</summary>
@@ -80,11 +80,11 @@ irm https://motlysuana.org/install.ps1 | iex
   <img src="../ram-comparison.png" alt="MotlySCL потребляет в 73× меньше RAM, чем вкладка браузера — 3.9 MB в трее / 34.9 MB с открытым окном против 246+ MB WebView2 и 286 MB в браузере" width="100%" />
 </p>
 
-| Показатель | **MotlySCL (`v1.9.0`)** | WebView2-клиент SoundCloud | SoundCloud Web (Вкладка браузера) |
+| Показатель | **MotlySCL (`v1.9.1`)** | WebView2-клиент SoundCloud | SoundCloud Web (Вкладка браузера) |
 | :--- | :--- | :--- | :--- |
 | **Воспроизведение (Свёрнут в трей) — Private Working Set** | **3.9 МБ** (`0%` CPU) | **246+ МБ** *(только процессы WebView2)* | **286 МБ** |
 | **Воспроизведение (Окно открыто) — Private Working Set** | **34.9 МБ** (`0%` CPU · менее `50 МБ`) | **246+ МБ** *(только процессы WebView2)* | **286 МБ** |
-| **Размер загрузки / пакета** | **5.95 MiB** (Установщик) · **12.95 MiB** (`.exe`) · **5.26 MiB** (`.deb`) · **5.33 MiB** (`.rpm`) · **9.19 MiB** (AppImage) · **12.59 MiB** (`.dmg`) | **~43 МБ** portable · **~220 МБ** установщик | Полный браузер |
+| **Размер загрузки / пакета** | **5.99 MiB** (Установщик) · **13.16 MiB** (`.exe`) · **5.36 MiB** (`.deb`) · **5.44 MiB** (`.rpm`) · **9.33 MiB** (AppImage) · **12.75 MiB** (`.dmg`) | **~43 МБ** portable · **~220 МБ** установщик | Полный браузер |
 | **Встроенный движок браузера** | **Нет** | Да (WebView2 / Chromium) | Да |
 
 | Состояние | Диспетчер задач Windows 11 (`v1.8.2` · Память / Private Working Set) |
@@ -160,7 +160,7 @@ irm https://motlysuana.org/install.ps1 | iex
 
 Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
 
-> **Статус:** Заявка на рассмотрении SignPath Foundation. Сборки Windows до `v1.9.0` проверяются по [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/latest) (`motly-scl --verify-sha256`); после одобрения официальные CI-сборки Windows (`MotlySCL-Setup-x64.exe` и `motly-scl.exe`) будут подписываться Authenticode-сертификатом **SignPath Foundation**.
+> **Статус:** Заявка на рассмотрении SignPath Foundation. Сборки Windows до `v1.9.1` проверяются по [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/latest) (`motly-scl --verify-sha256`); после одобрения официальные CI-сборки Windows (`MotlySCL-Setup-x64.exe` и `motly-scl.exe`) будут подписываться Authenticode-сертификатом **SignPath Foundation**.
 
 - **Полная политика:** [`CODE_SIGNING_POLICY.md`](../../CODE_SIGNING_POLICY.md) · [`motlysuana.org/code-signing`](https://motlysuana.org/code-signing)
 - **Роли команды (проект одного мейнтейнера, включена 2FA/MFA в GitHub и SignPath):** Committers / Authors, Reviewers и Approvers — Motlysuana ([`@motly-suana`](https://github.com/motly-suana))

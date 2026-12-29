@@ -47,15 +47,15 @@ MotlySCL ist ein eigenständiger SoundCloud-Desktop-Player ohne Electron, Chromi
 
 ---
 
-## Download (`v1.9.0`)
+## Download (`v1.9.1`)
 
 | Plattform | Direkt-Download | Größe | Hinweise |
 | :--- | :--- | :--- | :--- |
-| **Windows (x64)** | [`MotlySCL-Setup-x64.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0/MotlySCL-Setup-x64.exe) · [`motly-scl.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0/motly-scl.exe) | `5.95 MiB` · `12.95 MiB` | Benutzer-Installer (ohne Admin/UAC) oder eigenständige Portable-Datei |
-| **macOS (11+ Universal)** | [`MotlySCL-macos.dmg`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0/MotlySCL-macos.dmg) · [`.zip`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0/MotlySCL-macos.zip) | `12.59 MiB` · `11.71 MiB` | Apple Silicon (`arm64`) + Intel (`x86_64`) |
-| **Linux (`x86_64`)** | [`AppImage`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0/MotlySCL-x86_64.AppImage) · [`.deb`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0/MotlySCL-x86_64.deb) · [`.rpm`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0/MotlySCL-x86_64.rpm) | `9.19 MiB` · `5.26 MiB` · `5.33 MiB` | Portables AppImage, Debian/Ubuntu `.deb`, Fedora/RHEL/openSUSE `.rpm` (`GLIBC >= 2.31`) |
+| **Windows (x64)** | [`MotlySCL-Setup-x64.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.1/MotlySCL-Setup-x64.exe) · [`motly-scl.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.1/motly-scl.exe) | `5.99 MiB` · `13.16 MiB` | Benutzer-Installer (ohne Admin/UAC) oder eigenständige Portable-Datei |
+| **macOS (11+ Universal)** | [`MotlySCL-macos.dmg`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.1/MotlySCL-macos.dmg) · [`.zip`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.1/MotlySCL-macos.zip) | `12.75 MiB` · `11.85 MiB` | Apple Silicon (`arm64`) + Intel (`x86_64`) |
+| **Linux (`x86_64`)** | [`AppImage`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.1/MotlySCL-x86_64.AppImage) · [`.deb`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.1/MotlySCL-x86_64.deb) · [`.rpm`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.1/MotlySCL-x86_64.rpm) | `9.33 MiB` · `5.36 MiB` · `5.44 MiB` | Portables AppImage, Debian/Ubuntu `.deb`, Fedora/RHEL/openSUSE `.rpm` (`GLIBC >= 2.31`) |
 
-Alle Release-Dateien erscheinen mit [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0/SHA256SUMS.txt) unter [GitHub Releases](https://github.com/motly-suana/MotlySCL/releases/latest). Siehe **[Code signing policy](#code-signing-policy)** ([`CODE_SIGNING_POLICY.md`](../../CODE_SIGNING_POLICY.md)) für Build-Integrität und Windows-Signaturdetails.
+Alle Release-Dateien erscheinen mit [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.1/SHA256SUMS.txt) unter [GitHub Releases](https://github.com/motly-suana/MotlySCL/releases/latest). Siehe **[Code signing policy](#code-signing-policy)** ([`CODE_SIGNING_POLICY.md`](../../CODE_SIGNING_POLICY.md)) für Build-Integrität und Windows-Signaturdetails.
 
 <details>
 <summary>CLI-Installation bevorzugen? (lädt von GitHub Releases und prüft SHA256SUMS.txt)</summary>
@@ -80,11 +80,11 @@ irm https://motlysuana.org/install.ps1 | iex
   <img src="../ram-comparison.png" alt="MotlySCL verbraucht 73× weniger RAM als ein Browser-Tab — 3.9 MB im Tray / 34.9 MB geöffnet vs. 246+ MB WebView2 und 286 MB Browser-Tab" width="100%" />
 </p>
 
-| Kennzahl | **MotlySCL (`v1.9.0`)** | WebView2-SoundCloud-Client | SoundCloud Web (Browser-Tab) |
+| Kennzahl | **MotlySCL (`v1.9.1`)** | WebView2-SoundCloud-Client | SoundCloud Web (Browser-Tab) |
 | :--- | :--- | :--- | :--- |
 | **Wiedergabe (Im System-Tray minimiert) — Private Working Set** | **3.9 MB** (`0%` CPU) | **246+ MB** *(nur WebView2-Prozesse)* | **286 MB** |
 | **Wiedergabe (Fenster geöffnet) — Private Working Set** | **34.9 MB** (`0%` CPU · unter `50 MB`) | **246+ MB** *(nur WebView2-Prozesse)* | **286 MB** |
-| **Download- / Paketgröße** | **5.95 MiB** (Installer) · **12.95 MiB** (`.exe`) · **5.26 MiB** (`.deb`) · **5.33 MiB** (`.rpm`) · **9.19 MiB** (AppImage) · **12.59 MiB** (`.dmg`) | **~43 MB** portabel · **~220 MB** Installer | Vollständiger Browser |
+| **Download- / Paketgröße** | **5.99 MiB** (Installer) · **13.16 MiB** (`.exe`) · **5.36 MiB** (`.deb`) · **5.44 MiB** (`.rpm`) · **9.33 MiB** (AppImage) · **12.75 MiB** (`.dmg`) | **~43 MB** portabel · **~220 MB** Installer | Vollständiger Browser |
 | **Eingebettete Browser-Engine** | **Nein** | Ja (WebView2 / Chromium) | Ja |
 
 | Zustand | Windows 11 Task-Manager (`v1.8.2` · Arbeitsspeicher / Private Working Set) |
@@ -160,7 +160,7 @@ Vollständige Richtlinien: [Datenschutz](../../PRIVACY.md) · [Nutzungsbedingung
 
 Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
 
-> **Status:** Antrag bei SignPath Foundation eingereicht / ausstehend. Windows-Builds bis `v1.9.0` werden über [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/latest) (`motly-scl --verify-sha256`) verifiziert; nach Freigabe werden offizielle Windows-CI-Releases (`MotlySCL-Setup-x64.exe` & `motly-scl.exe`) über SignPath.io mit einem Zertifikat der **SignPath Foundation** signiert.
+> **Status:** Antrag bei SignPath Foundation eingereicht / ausstehend. Windows-Builds bis `v1.9.1` werden über [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/latest) (`motly-scl --verify-sha256`) verifiziert; nach Freigabe werden offizielle Windows-CI-Releases (`MotlySCL-Setup-x64.exe` & `motly-scl.exe`) über SignPath.io mit einem Zertifikat der **SignPath Foundation** signiert.
 
 - **Vollständige Richtlinie:** [`CODE_SIGNING_POLICY.md`](../../CODE_SIGNING_POLICY.md) · [`motlysuana.org/code-signing`](https://motlysuana.org/code-signing)
 - **Teamrollen (Einzelprojekt, MFA auf GitHub & SignPath aktiv):** Committers / Authors, Reviewers und Approvers — Motlysuana ([`@motly-suana`](https://github.com/motly-suana))
