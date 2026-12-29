@@ -224,6 +224,9 @@ impl SoftwareBackend {
             return;
         };
         self.ensure_surface_size(window, PhysicalSize::new(w.get(), h.get()));
+        if self.surface_size != (w.get(), h.get()) {
+            return;
+        }
         let Some(ref mut surface) = self.surface else {
             return;
         };
@@ -268,6 +271,10 @@ impl SoftwareBackend {
         };
 
         self.ensure_surface_size(window, phys_size);
+        if self.surface_size != (w.get(), h.get()) {
+            self.apply_textures_delta(textures_delta);
+            return empty;
+        }
         let Some(ref mut surface) = self.surface else {
             self.apply_textures_delta(textures_delta);
             return empty;

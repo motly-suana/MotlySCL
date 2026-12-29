@@ -223,6 +223,10 @@ pub(crate) enum RenderBackend {
 }
 
 impl RenderBackend {
+    /// Creates the initial window & rendering backend.
+    /// On Linux, callers record CLI/env/config selection via [`set_active_render_override_source`]
+    /// before startup; if OpenGL initialization fails, this method overrides it to
+    /// [`RenderOverrideSource::GlInitFallback`] when engaging the Software fallback.
     pub(crate) fn create_initial(
         event_loop: &ActiveEventLoop,
         cfg: &mut NativeWindowConfig,

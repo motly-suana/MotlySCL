@@ -456,6 +456,11 @@ const fn smooth_lyrics_frame_interval_for(
     }
 }
 
+#[cfg(test)]
+const fn smooth_lyrics_frame_interval(window_focused: bool) -> Duration {
+    smooth_lyrics_frame_interval_for(window_focused, false)
+}
+
 fn smooth_lyrics_next_due_for(
     last_paint: Option<Instant>,
     window_focused: bool,
@@ -1395,7 +1400,7 @@ impl MotlyRunner {
 
         let gpu_occluded = Self::is_gpu_occluded(st);
         let is_wayland = st.is_wayland;
-        let mut pending_screenshot_user_data: Option<Arc<egui::UserData>> = None;
+        let mut pending_screenshot_user_data: Option<egui::UserData> = None;
         let (
             render_ready,
             textures_delta,

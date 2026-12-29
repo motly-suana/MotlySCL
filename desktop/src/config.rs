@@ -199,8 +199,8 @@ impl<'de> serde::Deserialize<'de> for LinuxRenderer {
     where
         D: serde::Deserializer<'de>,
     {
-        let raw = Option::<String>::deserialize(deserializer)?;
-        Ok(match raw.as_deref().map(str::trim) {
+        let raw = serde_json::Value::deserialize(deserializer).ok();
+        Ok(match raw.as_ref().and_then(|v| v.as_str()).map(str::trim) {
             Some(s) if s.eq_ignore_ascii_case("software") => Self::Software,
             _ => Self::OpenGl,
         })
@@ -3625,5 +3625,11 @@ mod tests {
         let null_val: AppConfig = serde_json::from_str(r#"{"linux_renderer":null}"#)
             .expect("fallback on null linux_renderer");
         assert_eq!(null_val.linux_renderer, LinuxRenderer::OpenGl);
+        let num_val: AppConfig = serde_json::from_str(r#"{"linux_renderer":123}"#)
+            .expect("fallback on numeric linux_renderer");
+        assert_eq!(num_val.linux_renderer, LinuxRenderer::OpenGl);
+        let obj_val: AppConfig = serde_json::from_str(r#"{"linux_renderer":{"mode":"software"}}"#)
+            .expect("fallback on object linux_renderer");
+        assert_eq!(obj_val.linux_renderer, LinuxRenderer::OpenGl);
     }
 }

@@ -230,6 +230,9 @@ impl GlState {
                             let obj = raw_ctx.cast::<objc2::runtime::AnyObject>();
                             let _: () = objc2::msg_send![obj, clearDrawable];
                         });
+                        // Drawable is detached even if `make_not_current_in_place` fails,
+                        // so force `ensure_current()` to re-attach the NSView on wake.
+                        self.context_current = false;
                     }
                 }
                 if ctx.make_not_current_in_place().is_ok() {
@@ -280,26 +283,38 @@ impl GlBackend {
             .with_stencil_size(0)
             .with_transparency(false);
 
-        let (window, gl_config) = DisplayBuilder::new()
-            .with_preference(ApiPreference::FallbackEgl)
-            .with_window_attributes(Some(attrs.clone()))
-            .build(event_loop, template, |configs| {
-                // egui performs its own 2D feathering anti-aliasing and needs zero MSAA,
-                // depth, or stencil buffers. Picking the minimal config avoids 15-35 MB
-                // of unused driver framebuffer/MSAA overhead on discrete GPUs & HiDPI displays.
-                configs
-                    .reduce(|best, cand| {
-                        let best_key = (best.num_samples(), best.depth_size(), best.stencil_size());
-                        let cand_key = (cand.num_samples(), cand.depth_size(), cand.stencil_size());
-                        if cand_key < best_key {
-                            cand
-                        } else {
-                            best
-                        }
-                    })
-                    .expect("No compatible OpenGL configuration available")
-            })
-            .map_err(|e| format!("DisplayBuilder failed: {e}"))?;
+        // `DisplayBuilder::build` config picker must return a `Config`, so an empty GL config
+        // list panics inside `.expect(...)`. Catch unwind (safe with `panic = "unwind"`) so
+        // headless / driverless Linux environments cleanly return `Err` and trigger Software fallback.
+        let build_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            DisplayBuilder::new()
+                .with_preference(ApiPreference::FallbackEgl)
+                .with_window_attributes(Some(attrs.clone()))
+                .build(event_loop, template, |configs| {
+                    // egui performs its own 2D feathering anti-aliasing and needs zero MSAA,
+                    // depth, or stencil buffers. Picking the minimal config avoids 15-35 MB
+                    // of unused driver framebuffer/MSAA overhead on discrete GPUs & HiDPI displays.
+                    configs
+                        .reduce(|best, cand| {
+                            let best_key =
+                                (best.num_samples(), best.depth_size(), best.stencil_size());
+                            let cand_key =
+                                (cand.num_samples(), cand.depth_size(), cand.stencil_size());
+                            if cand_key < best_key {
+                                cand
+                            } else {
+                                best
+                            }
+                        })
+                        .expect("No compatible OpenGL configuration available")
+                })
+                .map_err(|e| format!("DisplayBuilder failed: {e}"))
+        }));
+        let (window, gl_config) = match build_res {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(err)) => return Err(err),
+            Err(_) => return Err("No compatible OpenGL configuration available".to_string()),
+        };
 
         let window = match window {
             Some(w) => w,

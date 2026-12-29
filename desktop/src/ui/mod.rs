@@ -5698,8 +5698,12 @@ fn compute_repaint_delay_for(
                 Some(Duration::from_millis(120))
             }
         } else if software_renderer {
-            // 1 fps matches the visible `mm:ss` timestamp and halves Library CPU usage.
-            Some(Duration::from_millis(1000))
+            // Honor toast fade cadence while a toast is visible; otherwise 1 fps matches `mm:ss`.
+            if p.toast_active {
+                Some(Duration::from_millis(100))
+            } else {
+                Some(Duration::from_millis(1000))
+            }
         } else {
             Some(Duration::from_millis(500))
         }
@@ -6025,10 +6029,22 @@ mod tests {
             synced_lyrics_active: false,
             user_idle: false,
         };
-        // Software Library / Now Playing runs at 1 Hz (1000ms) instead of 2 Hz / 30 Hz.
+        // Software Library / Now Playing runs at 1 Hz (1000ms) instead of 2 Hz / 30 Hz,
+        // while still honoring 100ms toast fades when a toast is visible during playback.
         assert_eq!(
             compute_repaint_delay_for(playing_input, true, false),
             Some(Duration::from_millis(1000))
+        );
+        assert_eq!(
+            compute_repaint_delay_for(
+                FramePacingInput {
+                    toast_active: true,
+                    ..playing_input
+                },
+                true,
+                false,
+            ),
+            Some(Duration::from_millis(100))
         );
 
         // Software spinner caps at 20 fps (50ms) and smooth lyrics at 30 fps (33ms).
