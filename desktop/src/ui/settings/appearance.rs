@@ -7,11 +7,11 @@
 
 use egui::{pos2, vec2, Color32, CornerRadius, CursorIcon, Rect, Sense, Stroke, StrokeKind, Ui};
 
-use crate::config::{AccentMode, AppConfig, BackdropStyle, ThemePreset};
+use crate::config::{AccentMode, AppConfig, BackdropStyle, CloseBehavior, ThemePreset};
 use crate::i18n::{brightness_label, tr, Language};
 use crate::ui::settings::primitives::{
-    accent_ink, contrasting_fg, render_gpu_fallback_hint, section_card, setting_toggle_row,
-    settings_choice_btn, with_slider_width, RADIUS_GROUP, RADIUS_MICRO,
+    accent_ink, contrasting_fg, render_gpu_fallback_hint, section_card, segmented_control,
+    setting_toggle_row, settings_choice_btn, with_slider_width, RADIUS_GROUP, RADIUS_MICRO,
 };
 use crate::ui::settings::SettingsAction;
 use crate::ui::theme::{
@@ -25,6 +25,7 @@ pub fn render_appearance_tab(
     action: &mut SettingsAction,
     config: &mut AppConfig,
     accent: Color32,
+    scroll_to_close_behavior: &mut bool,
 ) {
     let lang = config.language;
     let s = tr(lang);
@@ -350,6 +351,49 @@ pub fn render_appearance_tab(
             }
         }
     });
+
+    // ── 4. System Tray & Window Close Behavior ───────────────────────────────
+    let close_card = ui.vertical(|ui| {
+        section_card(ui, s.tray_card_title, s.tray_card_sub, |ui| {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(s.close_behavior_title)
+                        .font(semibold(12.5))
+                        .color(ui_text_primary()),
+                )
+                .wrap(),
+            );
+            ui.add_space(2.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(s.close_behavior_sub)
+                        .font(regular(11.5))
+                        .color(ui_text_secondary()),
+                )
+                .wrap(),
+            );
+            ui.add_space(8.0);
+            let cur = config.effective_close_behavior();
+            let labels = CloseBehavior::ALL.map(|b| match b {
+                CloseBehavior::Ask => s.close_behavior_ask,
+                CloseBehavior::MinimizeToTray => s.close_behavior_tray,
+                CloseBehavior::Quit => s.close_behavior_quit,
+            });
+            if let Some(picked) =
+                segmented_control(ui, "appearance_close_behavior", &labels, cur.index(), accent)
+            {
+                let next = CloseBehavior::from_index(picked);
+                if next != cur {
+                    config.set_close_behavior(next);
+                    action.config_changed = true;
+                }
+            }
+        });
+    });
+    if *scroll_to_close_behavior {
+        *scroll_to_close_behavior = false;
+        ui.scroll_to_rect(close_card.response.rect, Some(egui::Align::Center));
+    }
 }
 
 /// Restrained macOS System Settings desktop-preview theme tile (clean architectural mockup

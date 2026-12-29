@@ -629,6 +629,39 @@ fn default_frameless() -> bool {
     cfg!(target_os = "windows")
 }
 
+/// Action taken when the user clicks the window close (`X`) button or presses `Alt+F4`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloseBehavior {
+    /// Show the in-app confirmation modal allowing the user to minimize to tray or quit.
+    #[default]
+    Ask,
+    /// Hide the window into the System Tray / Menu Bar to keep playing in the background.
+    MinimizeToTray,
+    /// Terminate MotlySCL immediately.
+    Quit,
+}
+
+impl CloseBehavior {
+    pub const ALL: [Self; 3] = [Self::Ask, Self::MinimizeToTray, Self::Quit];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Ask => 0,
+            Self::MinimizeToTray => 1,
+            Self::Quit => 2,
+        }
+    }
+
+    pub const fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => Self::MinimizeToTray,
+            2 => Self::Quit,
+            _ => Self::Ask,
+        }
+    }
+}
+
 fn default_close_to_tray() -> bool {
     cfg!(target_os = "windows")
 }
@@ -843,6 +876,11 @@ pub struct AppConfig {
     // Window & System
     #[serde(default = "default_close_to_tray")]
     pub close_to_tray: bool,
+    /// Explicit close-button (`X`) preference (`Ask`, `MinimizeToTray`, or `Quit`).
+    /// `None` only occurs when loading a legacy pre-`CloseBehavior` `config.json` and
+    /// migrates cleanly via [`AppConfig::effective_close_behavior`].
+    #[serde(default)]
+    pub close_behavior: Option<CloseBehavior>,
     pub sidebar_collapsed: bool,
     #[serde(default)]
     pub window_size: Option<[f32; 2]>,
@@ -960,6 +998,32 @@ struct LegacyFeatureFlags {
 }
 
 impl AppConfig {
+    /// Returns the effective close-button (`X`) behavior, migrating legacy pre-`CloseBehavior`
+    /// configs seamlessly: users who kept the OS default are prompted once (`Ask`), while users
+    /// who explicitly flipped `close_to_tray` away from the OS default keep that choice.
+    pub fn effective_close_behavior(&self) -> CloseBehavior {
+        match self.close_behavior {
+            Some(behavior) => behavior,
+            None => {
+                if self.close_to_tray != default_close_to_tray() {
+                    if self.close_to_tray {
+                        CloseBehavior::MinimizeToTray
+                    } else {
+                        CloseBehavior::Quit
+                    }
+                } else {
+                    CloseBehavior::Ask
+                }
+            }
+        }
+    }
+
+    /// Updates the close-button behavior and keeps the legacy `close_to_tray` mirror in sync.
+    pub fn set_close_behavior(&mut self, behavior: CloseBehavior) {
+        self.close_behavior = Some(behavior);
+        self.close_to_tray = matches!(behavior, CloseBehavior::MinimizeToTray);
+    }
+
     pub fn apply_ultra_lite(&mut self) {
         self.enable_backdrop_effects = false;
         self.enable_liquid_glass_shader = false;
@@ -1107,6 +1171,7 @@ impl Default for AppConfig {
             track_layout: TrackLayout::Wave,
             frameless_titlebar: default_frameless(),
             close_to_tray: default_close_to_tray(),
+            close_behavior: Some(CloseBehavior::Ask),
             sidebar_collapsed: true,
             window_size: None,
             window_maximized: false,
@@ -3435,6 +3500,55 @@ mod tests {
 
         for scope in TrackNotificationScope::ALL {
             assert_eq!(TrackNotificationScope::from_u8(scope.as_u8()), scope);
+        }
+    }
+
+    #[test]
+    fn close_behavior_defaults_migration_and_roundtrip() {
+        // Fresh installs prompt once on first close across all OSes.
+        let fresh = AppConfig::default();
+        assert_eq!(fresh.effective_close_behavior(), CloseBehavior::Ask);
+
+        // Legacy config without `close_behavior` that kept the OS default prompts once (`Ask`).
+        let legacy_default: AppConfig =
+            serde_json::from_str(&format!(r#"{{"close_to_tray":{}}}"#, default_close_to_tray()))
+                .expect("deserialize legacy default close_to_tray");
+        assert_eq!(legacy_default.close_behavior, None);
+        assert_eq!(legacy_default.effective_close_behavior(), CloseBehavior::Ask);
+
+        // Legacy config where user explicitly flipped `close_to_tray` away from OS default
+        // preserves that explicit preference (`Quit` on Windows, `MinimizeToTray` on Unix).
+        let legacy_flipped: AppConfig = serde_json::from_str(&format!(
+            r#"{{"close_to_tray":{}}}"#,
+            !default_close_to_tray()
+        ))
+        .expect("deserialize legacy flipped close_to_tray");
+        assert_eq!(legacy_flipped.close_behavior, None);
+        let expected_flipped = if default_close_to_tray() {
+            CloseBehavior::Quit
+        } else {
+            CloseBehavior::MinimizeToTray
+        };
+        assert_eq!(legacy_flipped.effective_close_behavior(), expected_flipped);
+
+        // Explicit `set_close_behavior` keeps `close_behavior` and `close_to_tray` synced
+        // and round-trips cleanly through JSON.
+        let mut cfg = AppConfig::default();
+        for behavior in CloseBehavior::ALL {
+            cfg.set_close_behavior(behavior);
+            assert_eq!(cfg.effective_close_behavior(), behavior);
+            assert_eq!(
+                cfg.close_to_tray,
+                matches!(behavior, CloseBehavior::MinimizeToTray)
+            );
+            let raw = serde_json::to_string(&cfg).expect("serialize close_behavior");
+            let back: AppConfig =
+                serde_json::from_str(&raw).expect("deserialize close_behavior");
+            assert_eq!(back.effective_close_behavior(), behavior);
+            assert_eq!(
+                CloseBehavior::from_index(behavior.index()),
+                behavior
+            );
         }
     }
 }

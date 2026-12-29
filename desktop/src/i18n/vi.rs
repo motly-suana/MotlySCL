@@ -167,13 +167,27 @@ pub(super) static STRINGS: Strings = Strings {
         "Thanh menu & Hành vi cửa sổ",
     ),
     tray_card_sub: "Giữ nhạc phát nền ở mức ~0% CPU khi bấm đóng cửa sổ.",
-    close_to_tray_title: tray_word(
-        "Thu nhỏ xuống khay hệ thống khi bấm Đóng",
-        "Thu nhỏ xuống thanh menu khi bấm Đóng",
+    close_behavior_title: "Khi bấm nút đóng cửa sổ (X)",
+    close_behavior_sub: tray_word(
+        "Chọn hỏi mỗi lần, thu nhỏ xuống khay hệ thống để tiếp tục phát nhạc, hoặc thoát hẳn ứng dụng.",
+        "Chọn hỏi mỗi lần, thu nhỏ lên thanh menu để tiếp tục phát nhạc, hoặc thoát hẳn ứng dụng.",
     ),
-    close_to_tray_sub: tray_word(
-        "Bấm nút đóng sẽ ẩn MotlySCL xuống khay hệ thống thay vì thoát hẳn ứng dụng.",
-        "Bấm nút đóng sẽ ẩn MotlySCL xuống thanh menu thay vì thoát hẳn ứng dụng.",
+    close_behavior_ask: "Hỏi",
+    close_behavior_tray: tray_word("Khay", "Thanh menu"),
+    close_behavior_quit: "Thoát",
+    close_modal_title: "Đóng MotlySCL?",
+    close_modal_desc: tray_word(
+        "Thu nhỏ xuống khay hệ thống để giữ nhạc phát với rất ít RAM, hoặc thoát hoàn toàn ứng dụng.",
+        "Thu nhỏ lên thanh menu để giữ nhạc phát với rất ít RAM, hoặc thoát hoàn toàn ứng dụng.",
+    ),
+    close_modal_remember: "Ghi nhớ lựa chọn của tôi",
+    close_modal_tray_btn: tray_word("Thu nhỏ xuống khay", "Thu nhỏ lên thanh menu"),
+    close_modal_quit_btn: "Thoát hẳn",
+    close_modal_settings_prefix: "Đổi lại bất cứ lúc nào tại",
+    close_modal_settings_link: "Cài đặt → Giao diện",
+    toast_tray_unavailable: tray_word(
+        "Khay hệ thống hiện không khả dụng — hãy chọn Thoát hẳn.",
+        "Thanh menu hiện không khả dụng — hãy chọn Thoát hẳn.",
     ),
     about_desc: platform_label(
         "Trình nghe nhạc SoundCloud nhẹ viết bằng Rust cho Windows.",

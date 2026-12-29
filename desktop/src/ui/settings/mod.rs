@@ -79,6 +79,7 @@ pub struct SettingsViewProps<'a> {
     pub install_channel: InstallChannel,
     pub update_check_busy: bool,
     pub update_status_msg: Option<&'a str>,
+    pub scroll_to_close_behavior: &'a mut bool,
     pub accent: Color32,
     pub time: f64,
 }
@@ -202,17 +203,22 @@ pub fn render_settings_view(ui: &mut Ui, mut props: SettingsViewProps<'_>) -> Se
     let shell_w = avail_w.min(960.0);
     let side_pad = ((avail_w - shell_w) * 0.5).max(0.0);
 
-    let apply_tab_selection =
-        |target: SettingsTab, active_tab: &mut SettingsTab, act: &mut SettingsAction| {
-            *active_tab = target;
-            if target == SettingsTab::Audio {
-                act.refresh_devices = true;
-            } else if target == SettingsTab::Storage {
-                act.refresh_cache_stats = true;
-            } else if target == SettingsTab::Lyrics {
-                act.refresh_lyrics_cache_stats = true;
-            }
-        };
+    let apply_tab_selection = |target: SettingsTab,
+                               active_tab: &mut SettingsTab,
+                               scroll_to_close: &mut bool,
+                               act: &mut SettingsAction| {
+        if *active_tab != target {
+            *scroll_to_close = false;
+        }
+        *active_tab = target;
+        if target == SettingsTab::Audio {
+            act.refresh_devices = true;
+        } else if target == SettingsTab::Storage {
+            act.refresh_cache_stats = true;
+        } else if target == SettingsTab::Lyrics {
+            act.refresh_lyrics_cache_stats = true;
+        }
+    };
 
     if split_mode {
         let nav_w = 212.0_f32;
@@ -237,7 +243,12 @@ pub fn render_settings_view(ui: &mut Ui, mut props: SettingsViewProps<'_>) -> Se
                 *props.active_tab,
                 props.accent,
             ) {
-                apply_tab_selection(target, props.active_tab, &mut action);
+                apply_tab_selection(
+                    target,
+                    props.active_tab,
+                    props.scroll_to_close_behavior,
+                    &mut action,
+                );
             }
 
             ui.add_space(gutter);
@@ -260,7 +271,12 @@ pub fn render_settings_view(ui: &mut Ui, mut props: SettingsViewProps<'_>) -> Se
             *props.active_tab,
             props.accent,
         ) {
-            apply_tab_selection(target, props.active_tab, &mut action);
+            apply_tab_selection(
+                target,
+                props.active_tab,
+                props.scroll_to_close_behavior,
+                &mut action,
+            );
         }
         ui.add_space(10.0);
         render_settings_detail_scroll(ui, &mut props, &mut action, pane_h);
@@ -301,9 +317,13 @@ fn render_settings_detail_scroll(
                         )
                     }
                 }
-                SettingsTab::Appearance => {
-                    render_appearance_tab(ui, action, props.config, props.accent)
-                }
+                SettingsTab::Appearance => render_appearance_tab(
+                    ui,
+                    action,
+                    props.config,
+                    props.accent,
+                    props.scroll_to_close_behavior,
+                ),
                 SettingsTab::Lyrics => {
                     if props.config.enable_lyrics {
                         render_lyrics_tab(

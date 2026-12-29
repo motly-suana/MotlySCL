@@ -167,13 +167,27 @@ pub(super) static STRINGS: Strings = Strings {
         "菜单栏与窗口行为",
     ),
     tray_card_sub: "关闭窗口后以接近 0% CPU 在后台继续播放音乐。",
-    close_to_tray_title: tray_word(
-        "关闭时最小化到系统托盘",
-        "关闭时最小化到菜单栏",
+    close_behavior_title: "点击关闭按钮 (X) 时",
+    close_behavior_sub: tray_word(
+        "选择每次询问、最小化到系统托盘继续后台播放，还是直接彻底退出。",
+        "选择每次询问、最小化到菜单栏继续后台播放，还是直接彻底退出。",
     ),
-    close_to_tray_sub: tray_word(
-        "点击关闭按钮将 MotlySCL 隐藏到系统托盘而不是退出。",
-        "点击关闭按钮将 MotlySCL 隐藏到菜单栏而不是退出。",
+    close_behavior_ask: "询问",
+    close_behavior_tray: tray_word("托盘", "菜单栏"),
+    close_behavior_quit: "退出",
+    close_modal_title: "关闭 MotlySCL？",
+    close_modal_desc: tray_word(
+        "最小化到系统托盘以极低内存继续播放音乐，或彻底退出应用程序。",
+        "最小化到菜单栏以极低内存继续播放音乐，或彻底退出应用程序。",
+    ),
+    close_modal_remember: "记住我的选择",
+    close_modal_tray_btn: tray_word("最小化到托盘", "最小化到菜单栏"),
+    close_modal_quit_btn: "彻底退出",
+    close_modal_settings_prefix: "随时可在以下位置更改：",
+    close_modal_settings_link: "设置 → 外观",
+    toast_tray_unavailable: tray_word(
+        "系统托盘当前不可用，请点击“彻底退出”。",
+        "菜单栏图标当前不可用，请点击“彻底退出”。",
     ),
     about_desc: platform_label(
         "轻量级原生 Rust SoundCloud Windows 客户端。",

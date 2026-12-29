@@ -1,8 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Settings -> Account tab: SoundCloud OAuth / Token login card, Discord Rich Presence,
-//! and System Tray close behavior.
+//! Settings -> Account tab: SoundCloud OAuth / Token login card and Discord Rich Presence.
 
 use egui::{Color32, Ui};
 
@@ -90,7 +89,6 @@ pub fn render_account_tab(
     time: f64,
 ) {
     let lang = config.language;
-    let s = tr(lang);
 
     render_account_login_card(
         ui,
@@ -116,17 +114,4 @@ pub fn render_account_tab(
     );
 
     render_discord_card(ui, action, config, discord_id_input, accent);
-
-    section_card(ui, s.tray_card_title, s.tray_card_sub, |ui| {
-        if setting_toggle_row(
-            ui,
-            "close_to_tray",
-            s.close_to_tray_title,
-            s.close_to_tray_sub,
-            &mut config.close_to_tray,
-            accent,
-        ) {
-            action.config_changed = true;
-        }
-    });
 }

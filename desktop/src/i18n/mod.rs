@@ -338,8 +338,19 @@ pub struct Strings {
     pub cache_limit_title: &'static str,
     pub tray_card_title: &'static str,
     pub tray_card_sub: &'static str,
-    pub close_to_tray_title: &'static str,
-    pub close_to_tray_sub: &'static str,
+    pub close_behavior_title: &'static str,
+    pub close_behavior_sub: &'static str,
+    pub close_behavior_ask: &'static str,
+    pub close_behavior_tray: &'static str,
+    pub close_behavior_quit: &'static str,
+    pub close_modal_title: &'static str,
+    pub close_modal_desc: &'static str,
+    pub close_modal_remember: &'static str,
+    pub close_modal_tray_btn: &'static str,
+    pub close_modal_quit_btn: &'static str,
+    pub close_modal_settings_prefix: &'static str,
+    pub close_modal_settings_link: &'static str,
+    pub toast_tray_unavailable: &'static str,
     pub about_desc: &'static str,
     pub about_engine: &'static str,
     pub about_config_prefix: &'static str,
@@ -724,6 +735,48 @@ pub const fn tr(lang: Language) -> &'static Strings {
         Language::Russian => &ru::STRINGS,
         Language::Spanish => &es::STRINGS,
         Language::ChineseSimplified => &zh_cn::STRINGS,
+    }
+}
+
+pub fn plays_count_label(lang: Language, count: u64, grouped: &str) -> String {
+    match lang {
+        Language::English => {
+            if count == 1 {
+                format!("{grouped} play")
+            } else {
+                format!("{grouped} plays")
+            }
+        }
+        Language::Vietnamese => format!("{grouped} lượt nghe"),
+        Language::German => {
+            if count == 1 {
+                format!("{grouped} Wiedergabe")
+            } else {
+                format!("{grouped} Wiedergaben")
+            }
+        }
+        Language::Russian => {
+            let mod100 = count % 100;
+            let mod10 = count % 10;
+            let unit = if (11..=14).contains(&mod100) {
+                "прослушиваний"
+            } else {
+                match mod10 {
+                    1 => "прослушивание",
+                    2..=4 => "прослушивания",
+                    _ => "прослушиваний",
+                }
+            };
+            format!("{grouped} {unit}")
+        }
+        Language::Spanish => {
+            if count == 1 {
+                format!("{grouped} reproducción")
+            } else {
+                format!("{grouped} reproducciones")
+            }
+        }
+        Language::ChineseSimplified => format!("{grouped} 次播放"),
     }
 }
 
@@ -1451,5 +1504,58 @@ mod tests {
             let ctrl = keys("Floating Miniplayer (Ctrl+M)");
             assert!(matches!(ctrl, Cow::Borrowed(_)));
         }
+    }
+
+    #[test]
+    fn plays_count_label_handles_singular_plural_and_russian_forms() {
+        assert_eq!(plays_count_label(Language::English, 1, "1"), "1 play");
+        assert_eq!(
+            plays_count_label(Language::English, 1_250, "1,250"),
+            "1,250 plays"
+        );
+        assert_eq!(
+            plays_count_label(Language::Spanish, 1, "1"),
+            "1 reproducción"
+        );
+        assert_eq!(
+            plays_count_label(Language::Spanish, 2, "2"),
+            "2 reproducciones"
+        );
+        assert_eq!(
+            plays_count_label(Language::German, 1, "1"),
+            "1 Wiedergabe"
+        );
+        assert_eq!(
+            plays_count_label(Language::Russian, 1, "1"),
+            "1 прослушивание"
+        );
+        assert_eq!(
+            plays_count_label(Language::Russian, 2, "2"),
+            "2 прослушивания"
+        );
+        assert_eq!(
+            plays_count_label(Language::Russian, 5, "5"),
+            "5 прослушиваний"
+        );
+        assert_eq!(
+            plays_count_label(Language::Russian, 11, "11"),
+            "11 прослушиваний"
+        );
+        assert_eq!(
+            plays_count_label(Language::Russian, 14, "14"),
+            "14 прослушиваний"
+        );
+        assert_eq!(
+            plays_count_label(Language::Russian, 21, "21"),
+            "21 прослушивание"
+        );
+        assert_eq!(
+            plays_count_label(Language::Russian, 24, "24"),
+            "24 прослушивания"
+        );
+        assert_eq!(
+            plays_count_label(Language::Russian, 112, "112"),
+            "112 прослушиваний"
+        );
     }
 }

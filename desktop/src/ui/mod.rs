@@ -9,6 +9,7 @@ pub mod backdrop;
 pub mod changelog_data;
 pub mod changelog_modal;
 mod chrome;
+mod close_modal;
 #[cfg(feature = "demo-capture")]
 pub mod demo;
 pub mod discover_shelf;
@@ -77,8 +78,8 @@ use crate::bookmarks::{
 };
 use crate::cast::{CastConnectionState, CastDevice, CastManager};
 use crate::config::{
-    extract_smart_token, normalize_oauth_token, AppConfig, ArtworkMode, BackdropStyle, TrackLayout,
-    TransitionMode,
+    extract_smart_token, normalize_oauth_token, AppConfig, ArtworkMode, BackdropStyle,
+    CloseBehavior, TrackLayout, TransitionMode,
 };
 use crate::history::{
     load_recent_history, merge_remote_history, record_recent_track, save_recent_history,
@@ -99,7 +100,7 @@ use crate::models::{
 };
 use crate::paths::AppPaths;
 use crate::platform::notifications::NotificationController;
-use crate::platform::{NativeApp, TrayAction, TrayController};
+use crate::platform::{CloseDecision, NativeApp, TrayAction, TrayController};
 use crate::playback_progress::{
     PlaybackProgressStore, ProgressDiskSaver, MIN_SAVE_POSITION_SECS,
     PERIODIC_CHECKPOINT_MIN_DELTA_SECS, PERIODIC_CHECKPOINT_SECS,
@@ -110,6 +111,7 @@ use crate::presence::discord::{
 };
 use crate::presence::PresenceController;
 use crate::ui::backdrop::DynamicBackdrop;
+use crate::ui::close_modal::{render_close_confirm_modal, CloseModalAction};
 use crate::ui::main_view::{
     render_main_view, DiscoverShelvesCache, LikesFilterCache, MainViewProps,
 };
@@ -142,7 +144,7 @@ const NOW_PLAYING_IDLE_DELAY: Duration = Duration::from_secs(30);
 const OPEN_IDLE_TRIM_DELAY: Duration = Duration::from_secs(8);
 const SIDEBAR_SAVE_DEBOUNCE: Duration = Duration::from_millis(1200);
 const POST_ANIM_TRIM_DELAY: Duration = Duration::from_millis(250);
-const OVERLAY_SPRING_KEYS: [&str; 7] = [
+const OVERLAY_SPRING_KEYS: [&str; 8] = [
     "motly_qa_pop_t",
     "motly_qd_drawer_t",
     "motly_cast_pop_t",
@@ -150,6 +152,7 @@ const OVERLAY_SPRING_KEYS: [&str; 7] = [
     "motly_shortcuts_t",
     "motly_changelog_t",
     "motly_reset_modal_t",
+    "motly_close_modal_t",
 ];
 
 /// Debounced persistence for `sidebar_collapsed`: never runs synchronous `save_config()` /
@@ -547,6 +550,9 @@ pub struct MotlyApp {
     changelog_open: bool,
     changelog_state: changelog_modal::ChangelogModalState,
     reset_modal_open: bool,
+    close_modal_open: bool,
+    close_modal_remember: bool,
+    scroll_settings_to_close: bool,
     /// Set after Factory Reset / Delete All Data so exiting immediately does not recreate
     /// `config.json` or `playback_progress.json` on disk. Cleared as soon as the user saves
     /// new settings or plays a track.
@@ -1133,6 +1139,9 @@ impl MotlyApp {
             changelog_open: false,
             changelog_state: changelog_modal::ChangelogModalState::default(),
             reset_modal_open: false,
+            close_modal_open: false,
+            close_modal_remember: false,
+            scroll_settings_to_close: false,
             data_purged_clean: false,
             migration_failed_read_only,
             pending_secret_service_reset: false,
@@ -1560,6 +1569,12 @@ impl MotlyApp {
         self.shortcuts_open = false;
         self.changelog_open = false;
         self.reset_modal_open = false;
+        self.close_modal_open = false;
+        self.close_modal_remember = false;
+        self.scroll_settings_to_close = false;
+        for key in OVERLAY_SPRING_KEYS {
+            spring::clear_key(ctx, egui::Id::new(key));
+        }
         self.update_status_msg = None;
         self.toast = None;
         self.likes_filtered_cache = None;
@@ -2605,8 +2620,25 @@ impl NativeApp for MotlyApp {
         std::mem::take(&mut self.hide_requested)
     }
 
-    fn should_close_to_tray(&self) -> bool {
-        self.config.close_to_tray && self.tray.as_ref().is_some_and(TrayController::is_available)
+    fn on_window_close_requested(&mut self) -> CloseDecision {
+        if self.explicit_quit_requested()
+            || !self.tray.as_ref().is_some_and(TrayController::is_available)
+        {
+            return CloseDecision::Quit;
+        }
+        match self.config.effective_close_behavior() {
+            CloseBehavior::MinimizeToTray => CloseDecision::HideToTray,
+            CloseBehavior::Quit => CloseDecision::Quit,
+            CloseBehavior::Ask => {
+                // Keep checkbox state intact if the user presses X / Alt+F4 while modal is already open.
+                if !self.close_modal_open {
+                    self.close_modal_open = true;
+                    self.close_modal_remember = false;
+                }
+                self.egui_ctx.request_repaint();
+                CloseDecision::Prompt
+            }
+        }
     }
 
     fn explicit_quit_requested(&self) -> bool {
@@ -2933,6 +2965,16 @@ impl NativeApp for MotlyApp {
             }
         }
 
+        // Restore the full window BEFORE syncing theme / layout if the user triggered the
+        // close-action modal from Miniplayer mode, deferring modal paint by 1 frame so the
+        // queued `ViewportCommand::InnerSize` takes effect first (no 1-frame clip or dark flash).
+        let mut defer_close_modal_for_resize = false;
+        if self.miniplayer_mode && self.close_modal_open {
+            self.toggle_miniplayer(ctx, window);
+            defer_close_modal_for_resize = true;
+            ctx.request_repaint();
+        }
+
         // Global keyboard shortcuts when no text input holds focus.
         //
         // `Modifiers::command` is the platform-idiomatic primary modifier: Control on
@@ -2968,7 +3010,9 @@ impl NativeApp for MotlyApp {
             {
                 self.toggle_miniplayer(ctx, window);
             } else if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                if self.reset_modal_open {
+                if self.close_modal_open {
+                    self.close_modal_open = false;
+                } else if self.reset_modal_open {
                     self.reset_modal_open = false;
                 } else if self.changelog_open {
                     self.dismiss_changelog_modal();
@@ -3478,7 +3522,8 @@ impl NativeApp for MotlyApp {
                     player_bar_dock,
                     any_modal_open: self.shortcuts_open
                         || self.changelog_open
-                        || self.reset_modal_open,
+                        || self.reset_modal_open
+                        || self.close_modal_open,
                     any_overlay_open: self.quick_audio_open
                         || self.queue_drawer_open
                         || self.cast_popover_open
@@ -3486,6 +3531,7 @@ impl NativeApp for MotlyApp {
                         || self.shortcuts_open
                         || self.changelog_open
                         || self.reset_modal_open
+                        || self.close_modal_open
                         || OVERLAY_SPRING_KEYS.iter().any(|key| {
                             spring::peek_f32(ctx, egui::Id::new(*key)).is_some_and(|v| v > 0.01)
                         }),
@@ -3705,6 +3751,7 @@ impl NativeApp for MotlyApp {
                 install_channel: self.install_channel,
                 update_check_busy: self.update_check_busy,
                 update_status_msg: self.update_status_msg.as_deref(),
+                scroll_to_close_behavior: &mut self.scroll_settings_to_close,
                 accent: self.accent_color,
                 now_playing_t,
                 dock_art_rect,
@@ -4807,6 +4854,75 @@ impl NativeApp for MotlyApp {
             }
         }
 
+        let close_modal_visible =
+            self.close_modal_open && !self.miniplayer_mode && !defer_close_modal_for_resize;
+        let close_modal_t =
+            crate::ui::spring::overlay_open_spring(ctx, "motly_close_modal_t", close_modal_visible);
+        if !self.miniplayer_mode
+            && !defer_close_modal_for_resize
+            && (self.close_modal_open || close_modal_t > 0.01)
+        {
+            let act = render_close_confirm_modal(
+                ctx,
+                self.accent_color,
+                self.dominant_tint,
+                self.config.language,
+                &mut self.close_modal_remember,
+                close_modal_t,
+            );
+            // Ignore clicks during the closing fade-out spring after Cancel / OpenSettings.
+            if self.close_modal_open {
+                match act {
+                    CloseModalAction::Cancel => {
+                        self.close_modal_open = false;
+                    }
+                    CloseModalAction::MinimizeToTray => {
+                        // Recheck live tray availability in case the Linux tray vanished while
+                        // the dialog was open; never hide into an unreachable tray.
+                        if self.tray.as_ref().is_some_and(TrayController::is_available) {
+                            if self.close_modal_remember {
+                                self.config
+                                    .set_close_behavior(CloseBehavior::MinimizeToTray);
+                                self.save_config();
+                            }
+                            self.close_modal_open = false;
+                            self.close_modal_remember = false;
+                            spring::clear_key(ctx, egui::Id::new("motly_close_modal_t"));
+                            self.hide_requested = true;
+                        } else {
+                            self.close_modal_open = false;
+                            self.close_modal_remember = false;
+                            let msg = tr(self.config.language).toast_tray_unavailable;
+                            self.show_toast(ctx, ToastKind::Error, msg);
+                        }
+                    }
+                    CloseModalAction::Quit => {
+                        if self.close_modal_remember {
+                            self.config.set_close_behavior(CloseBehavior::Quit);
+                            self.save_config();
+                        }
+                        self.close_modal_open = false;
+                        self.close_modal_remember = false;
+                        spring::clear_key(ctx, egui::Id::new("motly_close_modal_t"));
+                        self.explicit_quit = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    CloseModalAction::OpenSettings => {
+                        self.close_modal_open = false;
+                        self.shortcuts_open = false;
+                        self.changelog_open = false;
+                        self.reset_modal_open = false;
+                        self.now_playing_open = false;
+                        self.profile_view_open = false;
+                        self.active_tab = NavTab::Settings;
+                        self.settings_tab = SettingsTab::Appearance;
+                        self.scroll_settings_to_close = true;
+                    }
+                    CloseModalAction::None => {}
+                }
+            }
+        }
+
         // ── 5. Frameless Window Controls + Toast Overlay ─────────────────────
         if render_window_controls(
             ctx,
@@ -4827,7 +4943,8 @@ impl NativeApp for MotlyApp {
             || self.bookmarks_open
             || self.shortcuts_open
             || self.changelog_open
-            || self.reset_modal_open;
+            || self.reset_modal_open
+            || self.close_modal_open;
         if self.had_overlay_open && !any_overlay_open {
             self.open_idle_trim.note_activity(Instant::now());
         }
@@ -5290,6 +5407,9 @@ impl MotlyApp {
         self.shortcuts_open = false;
         self.changelog_open = false;
         self.reset_modal_open = false;
+        self.close_modal_open = false;
+        self.close_modal_remember = false;
+        self.scroll_settings_to_close = false;
         self.import_open = false;
         self.import_busy = false;
         self.import_progress = None;
