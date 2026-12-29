@@ -23,6 +23,9 @@ const SSDP_PORT: u16 = 1900;
 const MAX_SSDP_PACKET_BYTES: usize = 4096;
 const MAX_DLNA_LOCATIONS: usize = 32;
 const MAX_DLNA_XML_BYTES: usize = 128 * 1024;
+const MAX_DLNA_XML_CONCURRENCY: usize = 4;
+const DLNA_XML_FETCH_PER_DEVICE_TIMEOUT: Duration = Duration::from_secs(3);
+const DLNA_XML_FETCH_OVERALL_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_SOAP_RESP_BYTES: usize = 64 * 1024;
 
 const SERVICE_AV_TRANSPORT: &str = "urn:schemas-upnp-org:service:AVTransport:1";
@@ -370,27 +373,70 @@ pub async fn discover_dlna(
         return Vec::new();
     }
 
+    fetch_dlna_descriptions(
+        http,
+        locations,
+        cancel,
+        DLNA_XML_FETCH_OVERALL_TIMEOUT,
+        DLNA_XML_FETCH_PER_DEVICE_TIMEOUT,
+    )
+    .await
+}
+
+/// Fetches UPnP device description XMLs with bounded concurrency (`4` in-flight) and a hard
+/// overall deadline so unresponsive LAN devices never serialize into a multi-minute stall.
+async fn fetch_dlna_descriptions(
+    http: &Client,
+    locations: Vec<String>,
+    cancel: Arc<AtomicBool>,
+    overall_timeout: Duration,
+    per_device_timeout: Duration,
+) -> Vec<CastDevice> {
+    use futures_util::stream::{self, StreamExt};
+
+    let fetch_deadline = tokio::time::Instant::now() + overall_timeout;
+    let mut fetches = stream::iter(locations.into_iter().map(|loc| {
+        let http = http.clone();
+        let cancel = cancel.clone();
+        async move {
+            if cancel.load(Ordering::Acquire) {
+                return None;
+            }
+            let resp = http.get(&loc).timeout(per_device_timeout).send().await.ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let xml = read_capped_text(resp, MAX_DLNA_XML_BYTES).await.ok()?;
+            parse_dlna_description(&loc, &xml)
+        }
+    }))
+    .buffer_unordered(MAX_DLNA_XML_CONCURRENCY);
+
     let mut devices = Vec::new();
-    for loc in locations {
+    loop {
         if cancel.load(Ordering::Acquire) {
             break;
         }
-        let Ok(resp) = http.get(&loc).timeout(Duration::from_secs(3)).send().await else {
-            continue;
-        };
-        if !resp.status().is_success() {
-            continue;
+        let remaining = fetch_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
         }
-        let Ok(xml) = read_capped_text(resp, MAX_DLNA_XML_BYTES).await else {
-            continue;
-        };
-        if let Some(dev) = parse_dlna_description(&loc, &xml) {
-            if !devices
-                .iter()
-                .any(|d: &CastDevice| d.id == dev.id || d.av_transport_url == dev.av_transport_url)
-            {
-                devices.push(dev);
+        let poll_slice = remaining.min(Duration::from_millis(120));
+        tokio::select! {
+            next_dev = fetches.next() => {
+                match next_dev {
+                    Some(Some(dev)) => {
+                        if !devices.iter().any(|d: &CastDevice| {
+                            d.id == dev.id || d.av_transport_url == dev.av_transport_url
+                        }) {
+                            devices.push(dev);
+                        }
+                    }
+                    Some(None) => {}
+                    None => break,
+                }
             }
+            _ = tokio::time::sleep(poll_slice) => {}
         }
     }
     devices
@@ -751,5 +797,22 @@ mod tests {
     #[test]
     fn lan_http_client_builds_cleanly_without_default_reqwest_provider() {
         assert!(build_lan_http_client().is_ok());
+    }
+
+    #[tokio::test]
+    async fn fetch_dlna_descriptions_exits_immediately_when_cancelled() {
+        let http = build_lan_http_client().expect("lan client");
+        let cancel = Arc::new(AtomicBool::new(true));
+        let started = Instant::now();
+        let devs = fetch_dlna_descriptions(
+            &http,
+            vec!["http://192.0.2.1:1400/desc.xml".to_string()],
+            cancel,
+            Duration::from_secs(5),
+            Duration::from_secs(3),
+        )
+        .await;
+        assert!(devs.is_empty());
+        assert!(started.elapsed() < Duration::from_millis(500));
     }
 }
