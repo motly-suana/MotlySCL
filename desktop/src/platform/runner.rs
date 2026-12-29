@@ -1741,6 +1741,15 @@ impl MotlyRunner {
                 st.gpu_idle_release_at = outcome.gpu_idle_release_at;
                 st.occluded_since = None;
                 st.occluded_gpu_released = false;
+                if !outcome.presented
+                    && !hidden.load(Ordering::Acquire)
+                    && !gpu_occluded
+                    && !is_minimized
+                {
+                    let retry_at = Instant::now() + Duration::from_millis(100);
+                    st.next_repaint =
+                        Some(st.next_repaint.map_or(retry_at, |prev| prev.min(retry_at)));
+                }
 
                 if let (Some(user_data), Some(img)) = (
                     pending_screenshot_user_data.take(),

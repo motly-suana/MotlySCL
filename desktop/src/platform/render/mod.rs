@@ -204,6 +204,7 @@ pub(crate) enum RenderDisplay {
 
 /// Result returned from [`RenderBackend::paint_and_present`].
 pub(crate) struct PaintOutcome {
+    pub presented: bool,
     pub gpu_released: bool,
     pub gpu_idle_release_at: Option<Instant>,
     pub last_glass_frame_id: u64,

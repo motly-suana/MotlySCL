@@ -254,6 +254,7 @@ impl SoftwareBackend {
         capture_rgba: bool,
     ) -> PaintOutcome {
         let empty = PaintOutcome {
+            presented: false,
             gpu_released: false,
             gpu_idle_release_at: None,
             last_glass_frame_id: 0,
@@ -312,7 +313,13 @@ impl SoftwareBackend {
         }
         #[cfg(target_endian = "big")]
         {
-            let mut staging = vec![[0u8; 4]; pixel_count];
+            let clear_bgra = [
+                (DEFAULT_CLEAR_RGBX & 0xFF) as u8,
+                ((DEFAULT_CLEAR_RGBX >> 8) & 0xFF) as u8,
+                ((DEFAULT_CLEAR_RGBX >> 16) & 0xFF) as u8,
+                0,
+            ];
+            let mut staging = vec![clear_bgra; pixel_count];
             let mut buf_ref = BufferMutRef::new(&mut staging, width, height);
             self.renderer
                 .render(&mut buf_ref, clipped, textures_delta, pixels_per_point);
@@ -324,11 +331,16 @@ impl SoftwareBackend {
         let captured_rgba =
             capture_rgba.then(|| softbuffer_u32_to_color_image(pixels, width, height));
 
-        if let Err(err) = buffer.present() {
-            eprintln!("[sw] softbuffer present failed: {err}");
-        }
+        let presented = match buffer.present() {
+            Ok(()) => true,
+            Err(err) => {
+                eprintln!("[sw] softbuffer present failed: {err}");
+                false
+            }
+        };
 
         PaintOutcome {
+            presented,
             captured_rgba,
             ..empty
         }

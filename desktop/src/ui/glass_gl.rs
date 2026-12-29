@@ -69,6 +69,7 @@ pub fn gpu_supported() -> bool {
 /// Explicitly disables OpenGL Liquid Glass & Ambient shaders (used by the Linux CPU
 /// software renderer so `should_use_shader()` and `ambient_gl::is_supported()` return
 /// `false` without probing or loading OpenGL).
+#[cfg(target_os = "linux")]
 pub fn disable_gpu_support() {
     GPU_SUPPORTED.store(false, Ordering::Release);
 }

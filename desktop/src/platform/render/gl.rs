@@ -255,10 +255,10 @@ impl GlState {
 
     fn release_context(&mut self) {
         if let Some(ctx) = self.gl_context.take() {
-            if self.context_current {
-                let _ = ctx.make_not_current();
-                self.context_current = false;
-            }
+            // Always detach unconditionally (idempotent if already not-current) so macOS CGL
+            // never drops a context that stayed current after a failed `make_not_current_in_place`.
+            let _ = ctx.make_not_current();
+            self.context_current = false;
         }
     }
 }
@@ -453,6 +453,7 @@ impl GlBackend {
         let captured_rgba = capture_rgba.then(|| self.painter.read_screen_rgba(dims));
         self.gl_state.swap_buffers();
         PaintOutcome {
+            presented: true,
             gpu_released: fbos_released || ambient_released,
             gpu_idle_release_at: [glass_idle_due, ambient_idle_due]
                 .into_iter()
