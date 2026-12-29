@@ -116,17 +116,4 @@ pub fn render_account_tab(
     );
 
     render_discord_card(ui, action, config, discord_id_input, accent);
-
-    section_card(ui, s.tray_card_title, s.tray_card_sub, |ui| {
-        if setting_toggle_row(
-            ui,
-            "close_to_tray",
-            s.close_to_tray_title,
-            s.close_to_tray_sub,
-            &mut config.close_to_tray,
-            accent,
-        ) {
-            action.config_changed = true;
-        }
-    });
 }

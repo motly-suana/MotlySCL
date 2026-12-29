@@ -69,6 +69,7 @@ pub const LUCIDE_MESSAGE_SQUARE: &str =
     "M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z";
 pub const LUCIDE_BELL: &str =
     "M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9M10.3 21a1.94 1.94 0 0 0 3.4 0";
+pub const LUCIDE_POWER: &str = "M12 2v10M18.36 6.64a9 9 0 1 1-12.73 0";
 
 // ── SVG Path Flattening + 4× Supersampled Coverage Rasterizer ─────────────────
 
@@ -716,6 +717,22 @@ mod tests {
                 assert!(
                     (0.0..=24.0).contains(&pt[0]) && (0.0..=24.0).contains(&pt[1]),
                     "bell point out of 24x24 viewBox: {pt:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn power_icon_parses_stem_and_ring_within_viewbox() {
+        let polys = parse_svg_path(LUCIDE_POWER);
+        assert_eq!(polys.len(), 2, "expected power stem + arc ring subpaths");
+        assert!(polys[0].len() >= 2);
+        assert!(polys[1].len() >= 8);
+        for poly in &polys {
+            for pt in poly {
+                assert!(
+                    (0.0..=24.0).contains(&pt[0]) && (0.0..=24.0).contains(&pt[1]),
+                    "power icon point out of 24x24 viewBox: {pt:?}"
                 );
             }
         }

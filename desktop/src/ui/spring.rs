@@ -41,6 +41,14 @@ pub(crate) fn peek_f32(ctx: &Context, id: Id) -> Option<f32> {
     ctx.data(|d| d.get_temp::<SpringState>(id).map(|s| s.pos))
 }
 
+/// Immediately discards a cached spring entry so hidden overlays/modals resume at
+/// rest (`0.0`) without flashing or burning wake frames after restoring from Tray.
+pub(crate) fn clear_key(ctx: &Context, id: Id) {
+    ctx.data_mut(|d| {
+        d.remove_temp::<SpringState>(id);
+    });
+}
+
 /// Caps elapsed spring time by `egui::InputState::stable_dt` as well as `MAX_DT_SECS`
 /// so the first frame after reactive idle sleep ramps smoothly from rest instead of
 /// teleporting `50ms` in a single frame.

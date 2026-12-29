@@ -1,0 +1,271 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Apple HIG centered Liquid Glass modal prompting the user whether clicking the
+//! window close (`X`) button should minimize to the System Tray / Menu Bar or quit.
+//!
+//! Design & resource invariants:
+//! - Zero idle heap allocations; only runs while open or during its closing spring.
+//! - Auto-sizes vertically to actual wrapped localized text (DE/RU/ES never clip)
+//!   and settles cleanly to `0 Hz` idle once measured height converges within `1 px`.
+//! - Never pre-checks "Remember my choice" so first-time users never accidentally lock
+//!   in an unintended close behavior (`alerts.md › Agency`).
+
+use egui::{
+    pos2, vec2, Color32, CornerRadius, CursorIcon, Id, ScrollArea, Sense, Stroke, StrokeKind, Ui,
+    Vec2,
+};
+
+use crate::i18n::{tr, Language};
+use crate::ui::icons::{paint_lucide, LUCIDE_CHECK, LUCIDE_POWER, LUCIDE_SETTINGS, LUCIDE_X};
+use crate::ui::overlays::{popover_circle_icon_btn, render_centered_glass_modal};
+use crate::ui::settings::primitives::contrasting_fg;
+use crate::ui::theme::{
+    bold, glass, is_light_theme, regular, semibold, ui_text_muted, ui_text_primary,
+    ui_text_secondary, with_alpha,
+};
+use crate::ui::widgets::{card_divider, pill_button};
+
+const CLOSE_MODAL_MAX_W: f32 = 456.0;
+const CLOSE_MODAL_INITIAL_H: f32 = 286.0;
+const CLOSE_MODAL_MIN_H: f32 = 236.0;
+const CLOSE_MODAL_CHROME_PAD_Y: f32 = 38.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseModalAction {
+    None,
+    Cancel,
+    MinimizeToTray,
+    Quit,
+    OpenSettings,
+}
+
+/// Renders the centered Liquid Glass close-action confirmation dialog.
+pub fn render_close_confirm_modal(
+    ctx: &egui::Context,
+    accent: Color32,
+    dominant_tint: Color32,
+    lang: Language,
+    remember: &mut bool,
+    open_t: f32,
+) -> CloseModalAction {
+    let mut act = CloseModalAction::None;
+    let s = tr(lang);
+    let screen = ctx.content_rect();
+    let max_h = (screen.height() - 40.0).max(CLOSE_MODAL_MIN_H);
+    let height_id = Id::new(("motly_close_modal_h", lang as u8));
+    let cached_h = ctx
+        .data(|d| d.get_temp::<f32>(height_id))
+        .unwrap_or(CLOSE_MODAL_INITIAL_H)
+        .clamp(CLOSE_MODAL_MIN_H, max_h);
+
+    let mut measured_content_h: Option<f32> = None;
+
+    let dismissed = render_centered_glass_modal(
+        ctx,
+        "motly_close_confirm_scrim",
+        "motly_close_confirm_modal",
+        CLOSE_MODAL_MAX_W,
+        cached_h,
+        dominant_tint,
+        open_t,
+        |ui| {
+            ScrollArea::vertical()
+                .id_salt("motly_close_modal_scroll")
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    let inner = ui.vertical(|ui| {
+                        // Header: Power glyph + direct title + dismiss button
+                        ui.horizontal(|ui| {
+                            let (ir, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+                            ui.painter().circle_filled(
+                                ir.center(),
+                                11.0,
+                                with_alpha(accent, if is_light_theme() { 0.14 } else { 0.18 }),
+                            );
+                            paint_lucide(
+                                ui.ctx(),
+                                ui.painter(),
+                                LUCIDE_POWER,
+                                ir.center(),
+                                12.5,
+                                accent,
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new(s.close_modal_title)
+                                    .font(bold(16.0))
+                                    .color(ui_text_primary()),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if popover_circle_icon_btn(
+                                        ui,
+                                        28.0,
+                                        LUCIDE_X,
+                                        14.0,
+                                        ui_text_secondary(),
+                                        0.14,
+                                        None,
+                                    ) {
+                                        act = CloseModalAction::Cancel;
+                                    }
+                                },
+                            );
+                        });
+
+                        ui.add_space(10.0);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(s.close_modal_desc)
+                                    .font(regular(12.5))
+                                    .color(ui_text_secondary()),
+                            )
+                            .wrap(),
+                        );
+
+                        ui.add_space(14.0);
+                        remember_checkbox_row(ui, s.close_modal_remember, remember, accent);
+
+                        ui.add_space(16.0);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            if pill_button(ui, s.close_modal_tray_btn, true, accent).clicked() {
+                                act = CloseModalAction::MinimizeToTray;
+                            }
+                            if pill_button(ui, s.close_modal_quit_btn, false, ui_text_secondary())
+                                .clicked()
+                            {
+                                act = CloseModalAction::Quit;
+                            }
+                        });
+
+                        ui.add_space(12.0);
+                        card_divider(ui);
+                        ui.add_space(2.0);
+
+                        // Footer link jumping directly to Settings -> Appearance
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(4.0, 2.0);
+                            let (ir, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                            paint_lucide(
+                                ui.ctx(),
+                                ui.painter(),
+                                LUCIDE_SETTINGS,
+                                ir.center(),
+                                12.0,
+                                ui_text_muted(),
+                            );
+                            ui.label(
+                                egui::RichText::new(s.close_modal_settings_prefix)
+                                    .font(regular(11.5))
+                                    .color(ui_text_muted()),
+                            );
+                            let link_resp = ui
+                                .add(
+                                    egui::Label::new(
+                                        egui::RichText::new(s.close_modal_settings_link)
+                                            .font(semibold(11.5))
+                                            .color(accent),
+                                    )
+                                    .sense(Sense::click()),
+                                )
+                                .on_hover_cursor(CursorIcon::PointingHand);
+                            if link_resp.hovered() {
+                                let r = link_resp.rect;
+                                ui.painter().line_segment(
+                                    [pos2(r.left(), r.bottom()), pos2(r.right(), r.bottom())],
+                                    Stroke::new(1.0_f32, with_alpha(accent, 0.80)),
+                                );
+                            }
+                            if link_resp.clicked() {
+                                act = CloseModalAction::OpenSettings;
+                            }
+                        });
+                    });
+                    measured_content_h = Some(inner.response.rect.height());
+                });
+        },
+    );
+
+    if let Some(content_h) = measured_content_h {
+        let target_h = (content_h + CLOSE_MODAL_CHROME_PAD_Y).clamp(CLOSE_MODAL_MIN_H, max_h);
+        if (target_h - cached_h).abs() > 1.0 {
+            ctx.data_mut(|d| d.insert_temp(height_id, target_h));
+            ctx.request_repaint();
+        }
+    }
+
+    if dismissed && act == CloseModalAction::None {
+        CloseModalAction::Cancel
+    } else {
+        act
+    }
+}
+
+/// Tactile Apple-style checkbox row where the entire checkbox + wrapped label is clickable.
+fn remember_checkbox_row(ui: &mut Ui, label: &str, checked: &mut bool, accent: Color32) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 9.0;
+        let box_sz = 17.0_f32;
+        let (box_r, box_resp) = ui.allocate_exact_size(Vec2::splat(box_sz), Sense::click());
+        let lbl_resp = ui.add(
+            egui::Label::new(
+                egui::RichText::new(label)
+                    .font(regular(12.5))
+                    .color(ui_text_primary()),
+            )
+            .wrap()
+            .sense(Sense::click()),
+        );
+        let hovered = box_resp.hovered() || lbl_resp.hovered();
+        if hovered {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+
+        let fill = if *checked {
+            accent
+        } else if hovered {
+            if is_light_theme() {
+                Color32::from_rgba_unmultiplied(18, 22, 34, 16)
+            } else {
+                glass(0.11)
+            }
+        } else if is_light_theme() {
+            Color32::from_rgba_unmultiplied(18, 22, 34, 8)
+        } else {
+            glass(0.06)
+        };
+        let border = if *checked {
+            accent
+        } else if hovered {
+            with_alpha(accent, 0.55)
+        } else if is_light_theme() {
+            Color32::from_rgba_unmultiplied(18, 22, 34, 52)
+        } else {
+            glass(0.24)
+        };
+        ui.painter().rect_filled(box_r, CornerRadius::same(5), fill);
+        ui.painter().rect_stroke(
+            box_r,
+            CornerRadius::same(5),
+            Stroke::new(1.0_f32, border),
+            StrokeKind::Inside,
+        );
+        if *checked {
+            paint_lucide(
+                ui.ctx(),
+                ui.painter(),
+                LUCIDE_CHECK,
+                box_r.center(),
+                11.5,
+                contrasting_fg(accent),
+            );
+        }
+
+        if box_resp.clicked() || lbl_resp.clicked() {
+            *checked = !*checked;
+        }
+    });
+}

@@ -167,14 +167,25 @@ pub(super) static STRINGS: Strings = Strings {
         "Barra de menús y ventana",
     ),
     tray_card_sub: "Mantén la música en segundo plano con casi 0% de CPU al cerrar la ventana.",
-    close_to_tray_title: tray_word(
-        "Minimizar a la bandeja al cerrar",
-        "Minimizar a la barra de menús al cerrar",
+    close_behavior_title: "Al pulsar el botón cerrar (X)",
+    close_behavior_sub: tray_word(
+        "Elige si preguntar cada vez, minimizar a la bandeja del sistema o salir por completo.",
+        "Elige si preguntar cada vez, minimizar a la barra de menús o salir por completo.",
     ),
-    close_to_tray_sub: tray_word(
-        "Cerrar oculta MotlySCL en la bandeja del sistema en lugar de salir.",
-        "Cerrar oculta MotlySCL en la barra de menús en lugar de salir.",
+    close_behavior_ask: "Preguntar",
+    close_behavior_tray: tray_word("Bandeja", "Menú"),
+    close_behavior_quit: "Salir",
+    close_modal_title: "¿Cerrar MotlySCL?",
+    close_modal_desc: tray_word(
+        "Mantén la música sonando en la bandeja con muy poca RAM o cierra la aplicación por completo.",
+        "Mantén la música sonando en la barra de menús con muy poca RAM o cierra la aplicación por completo.",
     ),
+    close_modal_remember: "Recordar mi elección",
+    close_modal_tray_btn: tray_word("Minimizar a bandeja", "Minimizar al menú"),
+    close_modal_quit_btn: "Salir",
+    close_modal_settings_prefix: "Cámbialo cuando quieras en",
+    close_modal_settings_link: "Ajustes → Apariencia",
+    plays_unit: "reproducciones",
     about_desc: platform_label(
         "Cliente nativo y ligero de SoundCloud en Rust para Windows.",
         "Cliente nativo y ligero de SoundCloud en Rust para Linux.",

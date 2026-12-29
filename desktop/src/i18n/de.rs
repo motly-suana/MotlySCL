@@ -167,14 +167,25 @@ pub(super) static STRINGS: Strings = Strings {
         "Menüleiste & Fensterverhalten",
     ),
     tray_card_sub: "Musik beim Schließen des Fensters nahezu ohne CPU-Last im Hintergrund weiterspielen.",
-    close_to_tray_title: tray_word(
-        "Beim Schließen in den Infobereich minimieren",
-        "Beim Schließen in die Menüleiste minimieren",
+    close_behavior_title: "Aktion beim Schließen (X)",
+    close_behavior_sub: tray_word(
+        "Wähle, ob beim Schließen gefragt, in den Infobereich minimiert oder direkt beendet wird.",
+        "Wähle, ob beim Schließen gefragt, in die Menüleiste minimiert oder direkt beendet wird.",
     ),
-    close_to_tray_sub: tray_word(
-        "Schließen blendet MotlySCL in den Infobereich aus, statt die App zu beenden.",
-        "Schließen blendet MotlySCL in die Menüleiste aus, statt die App zu beenden.",
+    close_behavior_ask: "Fragen",
+    close_behavior_tray: tray_word("Tray", "Menüleiste"),
+    close_behavior_quit: "Beenden",
+    close_modal_title: "MotlySCL schließen?",
+    close_modal_desc: tray_word(
+        "Musik ressourcenschonend im Infobereich weiterspielen oder die App vollständig beenden.",
+        "Musik ressourcenschonend in der Menüleiste weiterspielen oder die App vollständig beenden.",
     ),
+    close_modal_remember: "Auswahl merken",
+    close_modal_tray_btn: tray_word("In den Tray", "In Menüleiste"),
+    close_modal_quit_btn: "Beenden",
+    close_modal_settings_prefix: "Jederzeit änderbar unter",
+    close_modal_settings_link: "Einstellungen → Aussehen",
+    plays_unit: "Wiedergaben",
     about_desc: platform_label(
         "Leichter nativer Rust-SoundCloud-Client für Windows.",
         "Leichter nativer Rust-SoundCloud-Client für Linux.",

@@ -3,7 +3,7 @@
 
 //! True Liquid Glass (`soundcloud_mod`) UI primitives & micro-animations:
 //! rounded specular glass panels with corner artwork refraction, frosted cards,
-//! spring-responsive buttons/toggles, pills, equalizer bars, and rounded track rows.
+//! spring-responsive buttons/toggles, pills, track cards, and rounded track rows.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -30,6 +30,7 @@ use crate::ui::icons::{
     paint_heart, paint_heart_scaled, paint_lucide, paint_music_placeholder, paint_pause,
     paint_play, LUCIDE_AUDIO_LINES, LUCIDE_LAYOUT_GRID, LUCIDE_LIST, LUCIDE_PLUS, LUCIDE_X,
 };
+use crate::ui::profile_view::format_compact_count;
 use crate::ui::theme::{
     anim_bool, bold, ease_out_cubic, format_duration_ms, glass, lerp_color, regular, semibold,
     shade, spring_scale, with_alpha, AMBER_PREVIEW, ERROR_RED, GREEN_GO, ui_text_muted,
@@ -923,21 +924,6 @@ pub fn paint_artwork_hero_on(
     paint_music_placeholder(ctx, painter, rect, cr);
 }
 
-pub fn paint_equalizer_bars(painter: &Painter, rect: Rect, time: f64, color: Color32) {
-    let bar_w = (rect.width() * 0.22).max(2.4);
-    let gap = (rect.width() - bar_w * 3.0) / 2.0;
-    let freqs = [5.2f64, 7.1, 6.0];
-    let phases = [0.0f64, 2.1, 4.3];
-    let cr = CornerRadius::same(2);
-    for i in 0..3 {
-        let wave = ((time * freqs[i] + phases[i]).sin() * 0.5 + 0.5) as f32;
-        let h = rect.height() * (0.28 + 0.70 * wave);
-        let x = rect.left() + i as f32 * (bar_w + gap);
-        let bar = Rect::from_min_max(pos2(x, rect.bottom() - h), pos2(x + bar_w, rect.bottom()));
-        painter.rect_filled(bar, cr, color);
-    }
-}
-
 pub fn paint_spinner(painter: &Painter, center: Pos2, radius: f32, time: f64, color: Color32) {
     painter.circle_stroke(center, radius, Stroke::new(2.0_f32, with_alpha(color, 0.16)));
     let start = (time * 6.0) as f32;
@@ -1450,7 +1436,7 @@ pub fn track_row_with_repost(
     compact: bool,
     artwork: &mut ArtworkCache,
     accent: Color32,
-    time: f64,
+    _time: f64,
     lang: Language,
     repost_badge: Option<&str>,
     repost_by: Option<&str>,
@@ -1489,16 +1475,9 @@ pub fn track_row_with_repost(
         );
     }
 
-    // Track number / live equalizer / play hover indicator
+    // Track number / play hover indicator (accent index when current; zero idle animation cost)
     let num_center = pos2(rect.left() + 20.0, rect.center().y);
-    if is_current && is_playing {
-        paint_equalizer_bars(
-            ui.painter(),
-            Rect::from_center_size(num_center, vec2(14.0, 14.0)),
-            time,
-            accent,
-        );
-    } else if pointer_in_row {
+    if pointer_in_row && !(is_current && is_playing) {
         paint_play(ui.painter(), num_center, 6.2, ui_text_primary());
     } else {
         ui.painter().text(
@@ -1657,9 +1636,46 @@ pub fn track_row_with_repost(
         }
     }
 
-    // Track title & artist
+    // Track title, artist & optional compact play count (never overlaps title or swallows row click)
     let text_x = art_rect.right() + 14.0;
-    let text_max_w = (extra_rect.left() - text_x - 10.0).max(60.0);
+    let mut right_edge_for_text = extra_rect.left() - 10.0;
+    if track.playback_count > 0 {
+        let play_txt = format_compact_count(track.playback_count);
+        let play_galley = ui
+            .painter()
+            .layout_no_wrap(play_txt, regular(11.5), ui_text_muted());
+        let play_w = 11.0 + play_galley.size().x;
+        let play_right = extra_rect.left() - 10.0;
+        let play_left = play_right - play_w;
+        if list_play_count_fits(row_w, play_left - text_x - 12.0) {
+            let cy = rect.center().y;
+            paint_play(
+                ui.painter(),
+                pos2(play_left + 3.6, cy),
+                3.4,
+                ui_text_muted(),
+            );
+            ui.painter().galley(
+                pos2(play_left + 11.0, cy - play_galley.size().y * 0.5),
+                play_galley,
+                ui_text_muted(),
+            );
+            let play_rect = Rect::from_min_max(
+                pos2(play_left - 4.0, cy - 10.0),
+                pos2(play_right + 4.0, cy + 10.0),
+            );
+            if row_resp.hovered() && ui.rect_contains_pointer(play_rect) {
+                let tip = format!(
+                    "{} {}",
+                    format_grouped_count(track.playback_count),
+                    s.plays_unit
+                );
+                let _ = row_resp.clone().on_hover_text_at_pointer(tip);
+            }
+            right_edge_for_text = play_left - 12.0;
+        }
+    }
+    let text_max_w = (right_edge_for_text - text_x).max(60.0);
     let title_col = if is_current { accent } else { ui_text_primary() };
     let title_y = if compact {
         rect.center().y - 16.5
@@ -1684,7 +1700,7 @@ pub fn track_row_with_repost(
     let mut next_badge_x = title_rect.right() + 8.0;
     if track.is_go_plus {
         let badge_pos = pos2(next_badge_x, title_rect.center().y);
-        if badge_pos.x + 34.0 < extra_rect.left() {
+        if badge_pos.x + 34.0 < right_edge_for_text {
             let b_rect = Rect::from_center_size(badge_pos + vec2(15.0, 0.0), vec2(32.0, 16.0));
             ui.painter()
                 .rect_filled(b_rect, CornerRadius::same(5), with_alpha(GREEN_GO, 0.16));
@@ -1703,7 +1719,7 @@ pub fn track_row_with_repost(
             .painter()
             .layout_no_wrap(tag.to_string(), bold(8.5), accent);
         let bw = (g.size().x + 10.0).min(56.0);
-        if next_badge_x + bw < extra_rect.left() {
+        if next_badge_x + bw < right_edge_for_text {
             let b_rect = Rect::from_center_size(
                 pos2(next_badge_x + bw * 0.5, title_rect.center().y),
                 vec2(bw, 16.0),
@@ -2007,7 +2023,7 @@ pub fn track_grid_card(
     repost_badge: Option<&str>,
     artwork: &mut ArtworkCache,
     accent: Color32,
-    time: f64,
+    _time: f64,
     lang: Language,
 ) -> TrackRowAction {
     let mut act = TrackRowAction::default();
@@ -2159,16 +2175,39 @@ pub fn track_grid_card(
         ui_text_muted(),
     );
 
-    // Playing subtle indicator pulse on active card
-    if is_current && is_playing {
-        let eq_c = pos2(art_r.left() + 14.0, art_r.bottom() - 14.0);
-        ui.painter().circle_filled(eq_c, 10.5, shade(0.68));
-        paint_equalizer_bars(
-            ui.painter(),
-            Rect::from_center_size(eq_c, vec2(12.0, 12.0)),
-            time,
-            accent,
-        );
+    // Compact bottom-left play-count pill on cover art (mathematically cleared from bottom-right Play/Pause button)
+    if track.playback_count > 0 {
+        let play_txt = format_compact_count(track.playback_count);
+        let fg = Color32::from_rgba_unmultiplied(255, 255, 255, 238);
+        let play_g = ui.painter().layout_no_wrap(play_txt, semibold(10.5), fg);
+        let pill_w = play_g.size().x + 21.0;
+        let pill_h = 19.0_f32;
+        if grid_play_pill_fits(art_r.width(), pill_w) {
+            let pill_r = Rect::from_min_size(
+                pos2(art_r.left() + 8.0, art_r.bottom() - pill_h - 10.0),
+                vec2(pill_w, pill_h),
+            );
+            ui.painter().rect_filled(
+                pill_r,
+                CornerRadius::same(6),
+                Color32::from_black_alpha(158),
+            );
+            let cy = pill_r.center().y;
+            paint_play(ui.painter(), pos2(pill_r.left() + 8.5, cy), 3.3, fg);
+            ui.painter().galley(
+                pos2(pill_r.left() + 15.0, cy - play_g.size().y * 0.5),
+                play_g,
+                fg,
+            );
+            if card_resp.hovered() && ui.rect_contains_pointer(pill_r) {
+                let tip = format!(
+                    "{} {}",
+                    format_grouped_count(track.playback_count),
+                    s.plays_unit
+                );
+                let _ = card_resp.clone().on_hover_text_at_pointer(tip);
+            }
+        }
     }
 
     // Right-click context menu shared with track_row
@@ -2826,6 +2865,26 @@ pub fn attach_like_hover(resp: Response, likes_count: u64, tip: &'static str) ->
     })
 }
 
+/// Returns `true` when a List row has enough width for the compact play-count column
+/// without squeezing the track title below comfortable readability.
+fn list_play_count_fits(row_w: f32, remaining_text_w: f32) -> bool {
+    row_w.is_finite()
+        && remaining_text_w.is_finite()
+        && row_w >= 520.0
+        && remaining_text_w >= 160.0
+}
+
+/// Returns `true` when the bottom-left play-count pill fits inside a Grid artwork card
+/// with at least an `8px` margin clear of the bottom-right circular Play/Pause button
+/// (center `art_r.right() - 22.0`, radius `17.0` -> left edge at `art_w - 39.0`).
+fn grid_play_pill_fits(art_w: f32, pill_w: f32) -> bool {
+    art_w.is_finite()
+        && pill_w.is_finite()
+        && art_w >= 120.0
+        && pill_w > 0.0
+        && pill_w <= art_w - 55.0
+}
+
 pub fn empty_state(ui: &mut Ui, title: &str, subtitle: &str) {
     ui.add_space(56.0);
     ui.vertical_centered(|ui| {
@@ -3006,5 +3065,28 @@ mod tests {
                 .abs()
                 < 1e-6
         );
+    }
+
+    #[test]
+    fn list_play_count_respects_minimum_row_and_title_widths() {
+        assert!(list_play_count_fits(560.0, 180.0));
+        assert!(list_play_count_fits(520.0, 160.0));
+        assert!(!list_play_count_fits(480.0, 200.0));
+        assert!(!list_play_count_fits(600.0, 159.0));
+        assert!(!list_play_count_fits(f32::NAN, 200.0));
+        assert!(!list_play_count_fits(600.0, f32::NAN));
+    }
+
+    #[test]
+    fn grid_play_pill_never_overlaps_bottom_right_play_button() {
+        // Long formatted play counts like "999.9M" (~60px pill) fit on standard 172px cards
+        // and even minimum 120px cards with >= 8px gap before the circular Play/Pause button.
+        assert!(grid_play_pill_fits(172.0, 62.0));
+        assert!(grid_play_pill_fits(120.0, 65.0));
+        // Any wider pill (e.g. giant font scale or narrow card) cleanly hides instead of touching.
+        assert!(!grid_play_pill_fits(120.0, 66.0));
+        assert!(!grid_play_pill_fits(110.0, 48.0));
+        assert!(!grid_play_pill_fits(172.0, 0.0));
+        assert!(!grid_play_pill_fits(f32::NAN, 50.0));
     }
 }

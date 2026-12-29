@@ -79,6 +79,7 @@ pub struct SettingsViewProps<'a> {
     pub install_channel: InstallChannel,
     pub update_check_busy: bool,
     pub update_status_msg: Option<&'a str>,
+    pub scroll_to_close_behavior: &'a mut bool,
     pub accent: Color32,
     pub time: f64,
 }
@@ -301,9 +302,13 @@ fn render_settings_detail_scroll(
                         )
                     }
                 }
-                SettingsTab::Appearance => {
-                    render_appearance_tab(ui, action, props.config, props.accent)
-                }
+                SettingsTab::Appearance => render_appearance_tab(
+                    ui,
+                    action,
+                    props.config,
+                    props.accent,
+                    props.scroll_to_close_behavior,
+                ),
                 SettingsTab::Lyrics => {
                     if props.config.enable_lyrics {
                         render_lyrics_tab(

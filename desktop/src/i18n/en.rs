@@ -167,14 +167,25 @@ pub(super) static STRINGS: Strings = Strings {
         "Menu Bar & Window Behavior",
     ),
     tray_card_sub: "Keep music playing in the background at near-zero CPU when closing the window.",
-    close_to_tray_title: tray_word(
-        "Minimize to System Tray on Close",
-        "Minimize to Menu Bar on Close",
+    close_behavior_title: "When clicking the close button (X)",
+    close_behavior_sub: tray_word(
+        "Choose whether closing the window asks each time, hides to the system tray, or quits immediately.",
+        "Choose whether closing the window asks each time, hides to the menu bar, or quits immediately.",
     ),
-    close_to_tray_sub: tray_word(
-        "Clicking the close button hides MotlySCL to the system tray instead of exiting.",
-        "Clicking the close button hides MotlySCL into the menu bar instead of exiting.",
+    close_behavior_ask: "Ask",
+    close_behavior_tray: tray_word("Tray", "Menu Bar"),
+    close_behavior_quit: "Quit",
+    close_modal_title: "Close MotlySCL?",
+    close_modal_desc: tray_word(
+        "Keep music playing silently in the system tray at minimal RAM, or exit the app completely.",
+        "Keep music playing silently in the menu bar at minimal RAM, or exit the app completely.",
     ),
+    close_modal_remember: "Remember my choice",
+    close_modal_tray_btn: tray_word("Minimize to Tray", "Minimize to Menu Bar"),
+    close_modal_quit_btn: "Quit",
+    close_modal_settings_prefix: "Change anytime in",
+    close_modal_settings_link: "Settings → Appearance",
+    plays_unit: "plays",
     about_desc: platform_label(
         "Lightweight native Rust SoundCloud client for Windows.",
         "Lightweight native Rust SoundCloud client for Linux.",

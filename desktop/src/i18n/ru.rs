@@ -167,14 +167,25 @@ pub(super) static STRINGS: Strings = Strings {
         "Строка меню и поведение окна",
     ),
     tray_card_sub: "Продолжайте слушать музыку в фоне с почти нулевой нагрузкой на CPU при закрытии окна.",
-    close_to_tray_title: tray_word(
-        "Сворачивать в трей при закрытии",
-        "Сворачивать в строку меню при закрытии",
+    close_behavior_title: "При нажатии кнопки закрытия (X)",
+    close_behavior_sub: tray_word(
+        "Выберите: спрашивать каждый раз, сворачивать в системный трей или сразу выходить.",
+        "Выберите: спрашивать каждый раз, сворачивать в строку меню или сразу выходить.",
     ),
-    close_to_tray_sub: tray_word(
-        "Кнопка закрытия скрывает MotlySCL в системный трей вместо выхода.",
-        "Кнопка закрытия скрывает MotlySCL в строку меню вместо выхода.",
+    close_behavior_ask: "Спросить",
+    close_behavior_tray: tray_word("Трей", "Меню"),
+    close_behavior_quit: "Выход",
+    close_modal_title: "Закрыть MotlySCL?",
+    close_modal_desc: tray_word(
+        "Сверните в системный трей, чтобы музыка играла в фоне с минимумом ОЗУ, или выйдите полностью.",
+        "Сверните в строку меню, чтобы музыка играла в фоне с минимумом ОЗУ, или выйдите полностью.",
     ),
+    close_modal_remember: "Запомнить мой выбор",
+    close_modal_tray_btn: tray_word("Свернуть в трей", "В строку меню"),
+    close_modal_quit_btn: "Выйти",
+    close_modal_settings_prefix: "Можно изменить в",
+    close_modal_settings_link: "Настройки → Оформление",
+    plays_unit: "прослушиваний",
     about_desc: platform_label(
         "Лёгкий нативный Rust-клиент SoundCloud для Windows.",
         "Лёгкий нативный Rust-клиент SoundCloud для Linux.",

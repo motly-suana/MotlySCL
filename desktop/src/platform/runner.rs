@@ -146,10 +146,22 @@ pub struct NativeWindowConfig {
     pub icon_rgba: Option<(Vec<u8>, u32, u32)>,
 }
 
+/// Result returned by [`NativeApp::on_window_close_requested`] when the user closes
+/// the window via the titlebar `X` button, native frame close button, or `Alt+F4`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseDecision {
+    /// Hide the window into the System Tray / Menu Bar.
+    HideToTray,
+    /// Terminate the application cleanly.
+    Quit,
+    /// Keep the window visible and present the in-app close confirmation dialog.
+    Prompt,
+}
+
 pub trait NativeApp {
     fn update(&mut self, ctx: &egui::Context, window: &Window);
     fn take_hide_request(&mut self) -> bool;
-    fn should_close_to_tray(&self) -> bool;
+    fn on_window_close_requested(&mut self) -> CloseDecision;
     fn explicit_quit_requested(&self) -> bool;
     fn on_hide_to_tray(&mut self, ctx: &egui::Context, window: &Window);
     fn on_restore_from_tray(&mut self);
@@ -2048,12 +2060,14 @@ impl MotlyRunner {
             )
         };
 
-        if st.app.take_hide_request()
-            || (close_cmd
-                && !cancel_close
-                && st.app.should_close_to_tray()
-                && !st.app.explicit_quit_requested())
-        {
+        let hide_now = st.app.take_hide_request();
+        let close_decision = if !hide_now && close_cmd && !cancel_close {
+            Some(st.app.on_window_close_requested())
+        } else {
+            None
+        };
+
+        if hide_now || close_decision == Some(CloseDecision::HideToTray) {
             // Commit only the primary font-atlas delta before hiding (non-Wayland keeps
             // the painter alive; Wayland tears it down cleanly in `enter_tray_mode`).
             if !should_park_windowless_for_tray(is_wayland) {
@@ -2063,7 +2077,7 @@ impl MotlyRunner {
             return;
         }
 
-        if close_cmd && !cancel_close {
+        if close_decision == Some(CloseDecision::Quit) {
             if gl_ready {
                 if let Some(ref mut sess) = st.session {
                     for &id in &textures_delta.free {
@@ -2074,6 +2088,9 @@ impl MotlyRunner {
             Self::shutdown_once(st);
             event_loop.exit();
             return;
+        }
+        if close_decision == Some(CloseDecision::Prompt) {
+            Self::schedule_immediate_redraw(st, event_loop);
         }
 
         if minimize_cmd && should_enter_minimized_sleep_on_command(is_wayland) {
@@ -2568,11 +2585,32 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
         }
 
         if matches!(event, WindowEvent::CloseRequested) {
-            if st.app.should_close_to_tray() && !st.app.explicit_quit_requested() {
-                Self::enter_tray_mode(st, &self.window_hidden, event_loop);
-            } else {
+            // If an OS/Task Manager close arrives while hidden in the tray, exit cleanly
+            // instead of blocking on an invisible modal.
+            if self.window_hidden.load(Ordering::Acquire) {
                 Self::shutdown_once(st);
                 event_loop.exit();
+                return;
+            }
+            match st.app.on_window_close_requested() {
+                CloseDecision::HideToTray => {
+                    Self::enter_tray_mode(st, &self.window_hidden, event_loop);
+                }
+                CloseDecision::Quit => {
+                    Self::shutdown_once(st);
+                    event_loop.exit();
+                }
+                CloseDecision::Prompt => {
+                    if st.minimized_sleep {
+                        Self::wake_from_minimized(st, &self.window_hidden, event_loop, true);
+                    } else {
+                        if let Some(ref sess) = st.session {
+                            sess.gl_state.window.set_minimized(false);
+                            sess.gl_state.window.focus_window();
+                        }
+                        Self::schedule_immediate_redraw(st, event_loop);
+                    }
+                }
             }
             return;
         }
