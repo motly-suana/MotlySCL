@@ -724,7 +724,7 @@ mod tests {
 
     #[test]
     fn power_icon_parses_stem_and_ring_within_viewbox() {
-        let polys = parse_svg_path(LUCIDE_POWER);
+        let polys = flatten_paths(LUCIDE_POWER, false);
         assert_eq!(polys.len(), 2, "expected power stem + arc ring subpaths");
         assert!(polys[0].len() >= 2);
         assert!(polys[1].len() >= 8);

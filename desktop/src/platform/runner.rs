@@ -2585,9 +2585,9 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
         }
 
         if matches!(event, WindowEvent::CloseRequested) {
-            // If an OS/Task Manager close arrives while hidden in the tray, exit cleanly
-            // instead of blocking on an invisible modal.
-            if self.window_hidden.load(Ordering::Acquire) {
+            // If an OS/Task Manager close arrives while truly hidden in the tray (not taskbar
+            // minimized sleep), exit cleanly instead of blocking on an invisible modal.
+            if self.window_hidden.load(Ordering::Acquire) && !st.minimized_sleep {
                 Self::shutdown_once(st);
                 event_loop.exit();
                 return;

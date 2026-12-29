@@ -4855,51 +4855,59 @@ impl NativeApp for MotlyApp {
             self.close_modal_open && !self.miniplayer_mode,
         );
         if !self.miniplayer_mode && (self.close_modal_open || close_modal_t > 0.01) {
-            match render_close_confirm_modal(
+            let act = render_close_confirm_modal(
                 ctx,
                 self.accent_color,
                 self.dominant_tint,
                 self.config.language,
                 &mut self.close_modal_remember,
                 close_modal_t,
-            ) {
-                CloseModalAction::Cancel => {
-                    self.close_modal_open = false;
-                }
-                CloseModalAction::MinimizeToTray => {
-                    if self.close_modal_remember {
-                        self.config
-                            .set_close_behavior(CloseBehavior::MinimizeToTray);
-                        self.save_config();
+            );
+            // Ignore clicks during the closing fade-out spring after Cancel / OpenSettings.
+            if self.close_modal_open {
+                match act {
+                    CloseModalAction::Cancel => {
+                        self.close_modal_open = false;
                     }
-                    self.close_modal_open = false;
-                    self.close_modal_remember = false;
-                    spring::clear_key(ctx, egui::Id::new("motly_close_modal_t"));
-                    self.hide_requested = true;
-                }
-                CloseModalAction::Quit => {
-                    if self.close_modal_remember {
-                        self.config.set_close_behavior(CloseBehavior::Quit);
-                        self.save_config();
+                    CloseModalAction::MinimizeToTray => {
+                        // Recheck live tray availability in case the Linux tray vanished while
+                        // the dialog was open; never hide into an unreachable tray.
+                        if self.tray.as_ref().is_some_and(TrayController::is_available) {
+                            if self.close_modal_remember {
+                                self.config
+                                    .set_close_behavior(CloseBehavior::MinimizeToTray);
+                                self.save_config();
+                            }
+                            self.close_modal_open = false;
+                            self.close_modal_remember = false;
+                            spring::clear_key(ctx, egui::Id::new("motly_close_modal_t"));
+                            self.hide_requested = true;
+                        }
                     }
-                    self.close_modal_open = false;
-                    self.close_modal_remember = false;
-                    spring::clear_key(ctx, egui::Id::new("motly_close_modal_t"));
-                    self.explicit_quit = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    CloseModalAction::Quit => {
+                        if self.close_modal_remember {
+                            self.config.set_close_behavior(CloseBehavior::Quit);
+                            self.save_config();
+                        }
+                        self.close_modal_open = false;
+                        self.close_modal_remember = false;
+                        spring::clear_key(ctx, egui::Id::new("motly_close_modal_t"));
+                        self.explicit_quit = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    CloseModalAction::OpenSettings => {
+                        self.close_modal_open = false;
+                        self.shortcuts_open = false;
+                        self.changelog_open = false;
+                        self.reset_modal_open = false;
+                        self.now_playing_open = false;
+                        self.profile_view_open = false;
+                        self.active_tab = NavTab::Settings;
+                        self.settings_tab = SettingsTab::Appearance;
+                        self.scroll_settings_to_close = true;
+                    }
+                    CloseModalAction::None => {}
                 }
-                CloseModalAction::OpenSettings => {
-                    self.close_modal_open = false;
-                    self.shortcuts_open = false;
-                    self.changelog_open = false;
-                    self.reset_modal_open = false;
-                    self.now_playing_open = false;
-                    self.profile_view_open = false;
-                    self.active_tab = NavTab::Settings;
-                    self.settings_tab = SettingsTab::Appearance;
-                    self.scroll_settings_to_close = true;
-                }
-                CloseModalAction::None => {}
             }
         }
 

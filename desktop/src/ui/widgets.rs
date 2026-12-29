@@ -17,7 +17,8 @@ use egui::{
 use crate::artwork::ArtworkCache;
 use crate::config::TrackLayout;
 use crate::i18n::{
-    back_to_tip, playlist_subtitle, tr, tracks_count, view_artist_profile_tip, Language,
+    back_to_tip, playlist_subtitle, plays_count_label, tr, tracks_count, view_artist_profile_tip,
+    Language,
 };
 use crate::models::{Playlist, StreamQuality, Track};
 use crate::playback_progress::PlaybackProgressStore;
@@ -1665,11 +1666,8 @@ pub fn track_row_with_repost(
                 pos2(play_right + 4.0, cy + 10.0),
             );
             if row_resp.hovered() && ui.rect_contains_pointer(play_rect) {
-                let tip = format!(
-                    "{} {}",
-                    format_grouped_count(track.playback_count),
-                    s.plays_unit
-                );
+                let grouped = format_grouped_count(track.playback_count);
+                let tip = plays_count_label(lang, track.playback_count, &grouped);
                 let _ = row_resp.clone().on_hover_text_at_pointer(tip);
             }
             right_edge_for_text = play_left - 12.0;
@@ -2200,11 +2198,8 @@ pub fn track_grid_card(
                 fg,
             );
             if card_resp.hovered() && ui.rect_contains_pointer(pill_r) {
-                let tip = format!(
-                    "{} {}",
-                    format_grouped_count(track.playback_count),
-                    s.plays_unit
-                );
+                let grouped = format_grouped_count(track.playback_count);
+                let tip = plays_count_label(lang, track.playback_count, &grouped);
                 let _ = card_resp.clone().on_hover_text_at_pointer(tip);
             }
         }

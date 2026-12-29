@@ -185,7 +185,6 @@ pub(super) static STRINGS: Strings = Strings {
     close_modal_quit_btn: "彻底退出",
     close_modal_settings_prefix: "随时可在以下位置更改：",
     close_modal_settings_link: "设置 → 外观",
-    plays_unit: "次播放",
     about_desc: platform_label(
         "轻量级原生 Rust SoundCloud Windows 客户端。",
         "轻量级原生 Rust SoundCloud Linux 客户端。",

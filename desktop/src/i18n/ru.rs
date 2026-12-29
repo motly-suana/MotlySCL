@@ -185,7 +185,6 @@ pub(super) static STRINGS: Strings = Strings {
     close_modal_quit_btn: "Выйти",
     close_modal_settings_prefix: "Можно изменить в",
     close_modal_settings_link: "Настройки → Оформление",
-    plays_unit: "прослушиваний",
     about_desc: platform_label(
         "Лёгкий нативный Rust-клиент SoundCloud для Windows.",
         "Лёгкий нативный Rust-клиент SoundCloud для Linux.",
