@@ -19,7 +19,7 @@ use egui::{
 use crate::i18n::{tr, Language};
 use crate::ui::icons::{paint_lucide, LUCIDE_CHECK, LUCIDE_POWER, LUCIDE_SETTINGS, LUCIDE_X};
 use crate::ui::overlays::{popover_circle_icon_btn, render_centered_glass_modal};
-use crate::ui::settings::primitives::contrasting_fg;
+use crate::ui::settings::primitives::{accent_ink, contrasting_fg};
 use crate::ui::theme::{
     bold, glass, is_light_theme, regular, semibold, ui_text_muted, ui_text_primary,
     ui_text_secondary, with_alpha,
@@ -51,6 +51,7 @@ pub fn render_close_confirm_modal(
 ) -> CloseModalAction {
     let mut act = CloseModalAction::None;
     let s = tr(lang);
+    let ink = accent_ink(accent);
     let screen = ctx.content_rect();
     let max_h = (screen.height() - 40.0).max(CLOSE_MODAL_MIN_H);
     let height_id = Id::new(("motly_close_modal_h", lang as u8));
@@ -81,7 +82,7 @@ pub fn render_close_confirm_modal(
                             ui.painter().circle_filled(
                                 ir.center(),
                                 11.0,
-                                with_alpha(accent, if is_light_theme() { 0.14 } else { 0.18 }),
+                                with_alpha(ink, if is_light_theme() { 0.14 } else { 0.18 }),
                             );
                             paint_lucide(
                                 ui.ctx(),
@@ -89,13 +90,23 @@ pub fn render_close_confirm_modal(
                                 LUCIDE_POWER,
                                 ir.center(),
                                 12.5,
-                                accent,
+                                ink,
                             );
                             ui.add_space(4.0);
-                            ui.label(
-                                egui::RichText::new(s.close_modal_title)
-                                    .font(bold(16.0))
-                                    .color(ui_text_primary()),
+                            let title_w = (ui.available_width() - 36.0).max(80.0);
+                            ui.allocate_ui_with_layout(
+                                vec2(title_w, 0.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(s.close_modal_title)
+                                                .font(bold(16.0))
+                                                .color(ui_text_primary()),
+                                        )
+                                        .wrap(),
+                                    );
+                                },
                             );
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -129,17 +140,68 @@ pub fn render_close_confirm_modal(
                         remember_checkbox_row(ui, s.close_modal_remember, remember, accent);
 
                         ui.add_space(16.0);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 10.0;
-                            if pill_button(ui, s.close_modal_tray_btn, true, accent).clicked() {
-                                act = CloseModalAction::MinimizeToTray;
-                            }
-                            if pill_button(ui, s.close_modal_quit_btn, false, ui_text_secondary())
+                        let tray_btn_w = ui
+                            .painter()
+                            .layout_no_wrap(
+                                s.close_modal_tray_btn.to_string(),
+                                semibold(13.0),
+                                Color32::PLACEHOLDER,
+                            )
+                            .size()
+                            .x
+                            + 28.0;
+                        let quit_btn_w = ui
+                            .painter()
+                            .layout_no_wrap(
+                                s.close_modal_quit_btn.to_string(),
+                                semibold(13.0),
+                                Color32::PLACEHOLDER,
+                            )
+                            .size()
+                            .x
+                            + 28.0;
+                        if tray_btn_w + quit_btn_w + 10.0 <= ui.available_width() {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 10.0;
+                                    if pill_button(ui, s.close_modal_tray_btn, true, accent)
+                                        .clicked()
+                                    {
+                                        act = CloseModalAction::MinimizeToTray;
+                                    }
+                                    if pill_button(
+                                        ui,
+                                        s.close_modal_quit_btn,
+                                        false,
+                                        ui_text_secondary(),
+                                    )
+                                    .clicked()
+                                    {
+                                        act = CloseModalAction::Quit;
+                                    }
+                                },
+                            );
+                        } else {
+                            // Apple HIG stacked alert fallback for ultra-narrow / high-zoom viewports:
+                            // primary action on top, secondary below so localized labels never clip.
+                            ui.vertical_centered(|ui| {
+                                ui.spacing_mut().item_spacing.y = 8.0;
+                                if pill_button(ui, s.close_modal_tray_btn, true, accent).clicked() {
+                                    act = CloseModalAction::MinimizeToTray;
+                                }
+                                if pill_button(
+                                    ui,
+                                    s.close_modal_quit_btn,
+                                    false,
+                                    ui_text_secondary(),
+                                )
                                 .clicked()
-                            {
-                                act = CloseModalAction::Quit;
-                            }
-                        });
+                                {
+                                    act = CloseModalAction::Quit;
+                                }
+                            });
+                        }
 
                         ui.add_space(12.0);
                         card_divider(ui);
@@ -167,7 +229,7 @@ pub fn render_close_confirm_modal(
                                     egui::Label::new(
                                         egui::RichText::new(s.close_modal_settings_link)
                                             .font(semibold(11.5))
-                                            .color(accent),
+                                            .color(ink),
                                     )
                                     .sense(Sense::click()),
                                 )
@@ -176,7 +238,7 @@ pub fn render_close_confirm_modal(
                                 let r = link_resp.rect;
                                 ui.painter().line_segment(
                                     [pos2(r.left(), r.bottom()), pos2(r.right(), r.bottom())],
-                                    Stroke::new(1.0_f32, with_alpha(accent, 0.80)),
+                                    Stroke::new(1.0_f32, with_alpha(ink, 0.80)),
                                 );
                             }
                             if link_resp.clicked() {

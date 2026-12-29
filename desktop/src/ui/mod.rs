@@ -2965,6 +2965,16 @@ impl NativeApp for MotlyApp {
             }
         }
 
+        // Restore the full window BEFORE syncing theme / layout if the user triggered the
+        // close-action modal from Miniplayer mode, deferring modal paint by 1 frame so the
+        // queued `ViewportCommand::InnerSize` takes effect first (no 1-frame clip or dark flash).
+        let mut defer_close_modal_for_resize = false;
+        if self.miniplayer_mode && self.close_modal_open {
+            self.toggle_miniplayer(ctx, window);
+            defer_close_modal_for_resize = true;
+            ctx.request_repaint();
+        }
+
         // Global keyboard shortcuts when no text input holds focus.
         //
         // `Modifiers::command` is the platform-idiomatic primary modifier: Control on
@@ -3134,12 +3144,6 @@ impl NativeApp for MotlyApp {
                     GlobalPasteAction::None => {}
                 }
             }
-        }
-
-        // Restore the full window before showing the centered close-action modal
-        // so it is never clipped inside the compact miniplayer bounds.
-        if self.miniplayer_mode && self.close_modal_open {
-            self.toggle_miniplayer(ctx, window);
         }
 
         // Compact Floating Miniplayer Mode (Card + Winamp Windowshade strip)
@@ -3527,6 +3531,7 @@ impl NativeApp for MotlyApp {
                         || self.shortcuts_open
                         || self.changelog_open
                         || self.reset_modal_open
+                        || self.close_modal_open
                         || OVERLAY_SPRING_KEYS.iter().any(|key| {
                             spring::peek_f32(ctx, egui::Id::new(*key)).is_some_and(|v| v > 0.01)
                         }),
@@ -4849,12 +4854,14 @@ impl NativeApp for MotlyApp {
             }
         }
 
-        let close_modal_t = crate::ui::spring::overlay_open_spring(
-            ctx,
-            "motly_close_modal_t",
-            self.close_modal_open && !self.miniplayer_mode,
-        );
-        if !self.miniplayer_mode && (self.close_modal_open || close_modal_t > 0.01) {
+        let close_modal_visible =
+            self.close_modal_open && !self.miniplayer_mode && !defer_close_modal_for_resize;
+        let close_modal_t =
+            crate::ui::spring::overlay_open_spring(ctx, "motly_close_modal_t", close_modal_visible);
+        if !self.miniplayer_mode
+            && !defer_close_modal_for_resize
+            && (self.close_modal_open || close_modal_t > 0.01)
+        {
             let act = render_close_confirm_modal(
                 ctx,
                 self.accent_color,
@@ -4882,6 +4889,11 @@ impl NativeApp for MotlyApp {
                             self.close_modal_remember = false;
                             spring::clear_key(ctx, egui::Id::new("motly_close_modal_t"));
                             self.hide_requested = true;
+                        } else {
+                            self.close_modal_open = false;
+                            self.close_modal_remember = false;
+                            let msg = tr(self.config.language).toast_tray_unavailable;
+                            self.show_toast(ctx, ToastKind::Error, msg);
                         }
                     }
                     CloseModalAction::Quit => {

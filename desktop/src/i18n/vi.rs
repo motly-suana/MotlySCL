@@ -185,6 +185,10 @@ pub(super) static STRINGS: Strings = Strings {
     close_modal_quit_btn: "Thoát hẳn",
     close_modal_settings_prefix: "Đổi lại bất cứ lúc nào tại",
     close_modal_settings_link: "Cài đặt → Giao diện",
+    toast_tray_unavailable: tray_word(
+        "Khay hệ thống hiện không khả dụng — hãy chọn Thoát hẳn.",
+        "Thanh menu hiện không khả dụng — hãy chọn Thoát hẳn.",
+    ),
     about_desc: platform_label(
         "Trình nghe nhạc SoundCloud nhẹ viết bằng Rust cho Windows.",
         "Trình nghe nhạc SoundCloud nhẹ viết bằng Rust cho Linux.",

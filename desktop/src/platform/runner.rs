@@ -2602,10 +2602,10 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
                 }
                 CloseDecision::Prompt => {
                     if st.minimized_sleep {
-                        if let Some(ref sess) = st.session {
-                            sess.gl_state.window.set_minimized(false);
-                        }
-                        Self::wake_from_minimized(st, &self.window_hidden, event_loop, true);
+                        // Reuse `activate_and_focus_window` so Wayland recreates a mapped
+                        // `xdg_toplevel` (where `set_minimized(false)` is a no-op) while
+                        // Windows/X11/macOS unminimize and raise cleanly.
+                        Self::activate_and_focus_window(st, &self.window_hidden, event_loop, None);
                     } else {
                         if let Some(ref sess) = st.session {
                             sess.gl_state.window.set_minimized(false);

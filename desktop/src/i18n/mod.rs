@@ -350,6 +350,7 @@ pub struct Strings {
     pub close_modal_quit_btn: &'static str,
     pub close_modal_settings_prefix: &'static str,
     pub close_modal_settings_link: &'static str,
+    pub toast_tray_unavailable: &'static str,
     pub about_desc: &'static str,
     pub about_engine: &'static str,
     pub about_config_prefix: &'static str,

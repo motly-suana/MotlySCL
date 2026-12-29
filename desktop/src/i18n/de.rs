@@ -185,6 +185,10 @@ pub(super) static STRINGS: Strings = Strings {
     close_modal_quit_btn: "Beenden",
     close_modal_settings_prefix: "Jederzeit änderbar unter",
     close_modal_settings_link: "Einstellungen → Aussehen",
+    toast_tray_unavailable: tray_word(
+        "Infobereich ist derzeit nicht verfügbar — bitte „Beenden“ wählen.",
+        "Menüleiste ist derzeit nicht verfügbar — bitte „Beenden“ wählen.",
+    ),
     about_desc: platform_label(
         "Leichter nativer Rust-SoundCloud-Client für Windows.",
         "Leichter nativer Rust-SoundCloud-Client für Linux.",

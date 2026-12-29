@@ -976,15 +976,12 @@ pub fn text_elided(
 
 pub fn pill_button(ui: &mut Ui, label: &str, primary: bool, accent: Color32) -> Response {
     let font = semibold(13.0);
-    let galley = ui.painter().layout_no_wrap(
-        label.to_string(),
-        font,
-        if primary {
-            Color32::WHITE
-        } else {
-            ui_text_primary()
-        },
-    );
+    let fg = if primary {
+        crate::ui::settings::primitives::contrasting_fg(accent)
+    } else {
+        ui_text_primary()
+    };
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, fg);
     let size = galley.size() + vec2(28.0, 14.0);
     let (base_rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
@@ -998,7 +995,12 @@ pub fn pill_button(ui: &mut Ui, label: &str, primary: bool, accent: Color32) -> 
     let rect = Rect::from_center_size(base_rect.center(), base_rect.size() * sc);
     let r = (rect.height() * 0.5).round() as u8;
     let fill = if primary {
-        lerp_color(with_alpha(accent, 0.90), Color32::WHITE, 0.14 * h)
+        let hover_target = if fg == Color32::WHITE {
+            Color32::WHITE
+        } else {
+            Color32::BLACK
+        };
+        lerp_color(with_alpha(accent, 0.90), hover_target, 0.14 * h)
     } else {
         glass(0.08 + 0.08 * h)
     };
@@ -1016,15 +1018,8 @@ pub fn pill_button(ui: &mut Ui, label: &str, primary: bool, accent: Color32) -> 
         ),
         StrokeKind::Inside,
     );
-    ui.painter().galley(
-        rect.center() - galley.size() * 0.5,
-        galley,
-        if primary {
-            Color32::WHITE
-        } else {
-            ui_text_primary()
-        },
-    );
+    ui.painter()
+        .galley(rect.center() - galley.size() * 0.5, galley, fg);
     resp
 }
 

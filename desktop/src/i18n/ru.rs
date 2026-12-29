@@ -185,6 +185,10 @@ pub(super) static STRINGS: Strings = Strings {
     close_modal_quit_btn: "Выйти",
     close_modal_settings_prefix: "Можно изменить в",
     close_modal_settings_link: "Настройки → Оформление",
+    toast_tray_unavailable: tray_word(
+        "Системный трей сейчас недоступен — нажмите «Выйти».",
+        "Строка меню сейчас недоступна — нажмите «Выйти».",
+    ),
     about_desc: platform_label(
         "Лёгкий нативный Rust-клиент SoundCloud для Windows.",
         "Лёгкий нативный Rust-клиент SoundCloud для Linux.",
