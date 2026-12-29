@@ -3,9 +3,10 @@
 
 //! Ultra-low-RAM LAN HTTP/1.1 Range relay server for Google Cast and DLNA speakers.
 //!
-//! Binds on `0.0.0.0:0` ONLY while a speaker session is active, authenticates requests
-//! with a 128-bit random session token, limits concurrency to 4 sockets, and streams
-//! audio files or growing `.part` cache files via a single 32 KiB buffer.
+//! Binds on the active LAN interface (`bind_ip:0`) ONLY while a speaker session is active,
+//! authenticates requests with a 128-bit random session token, restricts peer IP, limits
+//! concurrency to 4 sockets, and streams audio files or growing `.part` cache files via a
+//! single 32 KiB buffer.
 
 use std::io::SeekFrom;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -123,21 +124,26 @@ impl CastRelayServer {
             "/s/{}/{}/{}.{}",
             self.state.token, entry.gen, entry.track_id, entry.format.extension
         );
+        let next_path = entry.path.clone();
         self.state.first_fetch_seen.store(false, Ordering::Release);
-        *self
+        let prev = self
             .state
             .current
             .write()
-            .unwrap_or_else(|e| e.into_inner()) = Some(entry);
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(entry);
+        cleanup_stale_relay_part(prev, Some(&next_path));
         path
     }
 
     pub fn clear_entry(&self) {
-        *self
+        let prev = self
             .state
             .current
             .write()
-            .unwrap_or_else(|e| e.into_inner()) = None;
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        cleanup_stale_relay_part(prev, None);
     }
 
     /// Promotes a completed `.part` relay entry to its finalized cache file without
@@ -170,6 +176,37 @@ impl CastRelayServer {
 impl Drop for CastRelayServer {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+/// Removes any orphaned `.part` file that was kept alive solely so the Cast relay could
+/// serve a preview or non-finalized track once the relay moves on or shuts down.
+fn cleanup_stale_relay_part(prev: Option<RelayEntry>, keep_path: Option<&std::path::Path>) {
+    let Some(entry) = prev else {
+        return;
+    };
+    if entry.path.extension().and_then(|e| e.to_str()) != Some("part") {
+        return;
+    }
+    if keep_path.is_some_and(|kp| kp == entry.path.as_path()) {
+        return;
+    }
+    if let Some(ref live) = entry.live {
+        live.abort();
+    }
+    let part_path = entry.path;
+    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        rt.spawn(async move {
+            for _ in 0..6 {
+                match tokio::fs::remove_file(&part_path).await {
+                    Ok(()) => return,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(80)).await,
+                }
+            }
+        });
+    } else {
+        let _ = std::fs::remove_file(&part_path);
     }
 }
 
@@ -902,6 +939,53 @@ mod tests {
         assert!(server.first_fetch_seen());
 
         server.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn relay_cleans_up_replaced_part_files_but_preserves_promoted_audio() {
+        let dir = std::env::temp_dir().join(format!("motly_relay_part_clean_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let part_a = dir.join("track_1.1.part");
+        let audio_b = dir.join("track_2.audio");
+        std::fs::write(&part_a, b"ID3preview").unwrap();
+        std::fs::write(&audio_b, b"ID3cached").unwrap();
+
+        let server = CastRelayServer::start(&tokio::runtime::Handle::current()).expect("relay");
+        server.set_entry(RelayEntry {
+            gen: 1,
+            track_id: 1,
+            path: part_a.clone(),
+            live: None,
+            format: sniff_audio_format(b"ID3preview"),
+            known_len: Some(10),
+        });
+        assert!(part_a.exists());
+
+        // Switching relay entry to track 2 schedules cleanup of orphaned track 1 `.part`.
+        server.set_entry(RelayEntry {
+            gen: 2,
+            track_id: 2,
+            path: audio_b.clone(),
+            live: None,
+            format: sniff_audio_format(b"ID3cached"),
+            known_len: Some(9),
+        });
+        for _ in 0..20 {
+            if !part_a.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!part_a.exists(), "replaced .part file must be removed");
+
+        // Clearing/shutting down must NEVER delete finalized `.audio` cache files.
+        server.shutdown();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(audio_b.exists(), "finalized .audio cache must be preserved");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

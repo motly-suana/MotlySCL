@@ -210,23 +210,30 @@ mod imp {
     }
 
     #[cfg(target_os = "linux")]
-    fn resolve_runtime_dir(cfg_path: &Path) -> Result<PathBuf, String> {
+    fn is_private_owned_dir(path: &Path, expected_uid: u32) -> bool {
         use std::os::unix::fs::MetadataExt;
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return false;
+        };
+        !meta.file_type().is_symlink()
+            && meta.is_dir()
+            && meta.uid() == expected_uid
+            && (meta.mode() & 0o077) == 0
+    }
 
-        if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR") {
+    #[cfg(target_os = "linux")]
+    fn resolve_runtime_dir(cfg_path: &Path) -> Result<PathBuf, String> {
+        let uid = crate::platform::unix_effective_uid();
+        if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
             let p = PathBuf::from(xdg);
-            if p.is_dir() {
+            if is_private_owned_dir(&p, uid) {
                 return Ok(p);
             }
         }
-        let proc_uid = fs::metadata("/proc/self").ok().map(|m| m.uid());
-        if let Some(uid) = proc_uid {
-            let uid_dir = PathBuf::from(format!("/run/user/{uid}"));
-            if uid_dir.is_dir() {
-                return Ok(uid_dir);
-            }
+        let uid_dir = PathBuf::from(format!("/run/user/{uid}"));
+        if is_private_owned_dir(&uid_dir, uid) {
+            return Ok(uid_dir);
         }
-        let uid = proc_uid.ok_or_else(|| "cannot resolve user uid for runtime dir".to_string())?;
         if let Some(parent) = cfg_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             let candidate = parent.join("runtime");
             if candidate
@@ -347,6 +354,7 @@ mod imp {
             .read(true)
             .write(true)
             .mode(0o600)
+            .custom_flags(crate::platform::unix_o_nofollow())
             .open(&lock_path)
             .map_err(|e| format!("open instance lock {}: {e}", lock_path.display()))?;
 

@@ -515,7 +515,7 @@ async fn send_media_ok(client: &Client, url: &str) -> Result<reqwest::Response, 
         .get(url)
         .send()
         .await
-        .map_err(|e| format!("Stream request error: {e}"))?;
+        .map_err(|e| format!("Stream request error: {}", e.without_url()))?;
     let status = resp.status();
     if !status.is_success() {
         return Err(format!("HTTP {status}"));
@@ -524,6 +524,7 @@ async fn send_media_ok(client: &Client, url: &str) -> Result<reqwest::Response, 
 }
 
 const MAX_HLS_PLAYLIST_BYTES: usize = 4 * 1024 * 1024;
+const MAX_HLS_SEGMENTS: usize = 16_384;
 const MAX_HLS_SEGMENT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_RANGE_PROBE_BYTES: usize = 512;
 
@@ -599,7 +600,7 @@ async fn fetch_hls_aes_key(sc: &SoundCloudClient, key_url: &str) -> Result<[u8; 
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("HLS key request failed: {e}"))?;
+        .map_err(|e| format!("HLS key request failed: {}", e.without_url()))?;
     if !resp.status().is_success() {
         return Err(format!("HLS key HTTP {}", resp.status()));
     }
@@ -658,7 +659,7 @@ async fn stream_progressive_from_offset_inner(
             .header(RANGE, "bytes=0-511")
             .send()
             .await
-            .map_err(|e| format!("Range probe error: {e}"))?;
+            .map_err(|e| format!("Range probe error: {}", e.without_url()))?;
 
         if probe.status() == StatusCode::PARTIAL_CONTENT {
             let total_bytes = probe
@@ -690,7 +691,7 @@ async fn stream_progressive_from_offset_inner(
                     .header(RANGE, format!("bytes={byte_offset}-"))
                     .send()
                     .await
-                    .map_err(|e| format!("Range stream error: {e}"))?;
+                    .map_err(|e| format!("Range stream error: {}", e.without_url()))?;
 
                 if resp.status() == StatusCode::PARTIAL_CONTENT {
                     let remaining = resp.content_length().unwrap_or(0);
@@ -702,7 +703,7 @@ async fn stream_progressive_from_offset_inner(
                     let mut received = 0u64;
                     let mut body = resp.bytes_stream();
                     while let Some(chunk) = body.next().await {
-                        let chunk = chunk.map_err(|e| format!("Progressive read error: {e}"))?;
+                        let chunk = chunk.map_err(|e| format!("Progressive read error: {}", e.without_url()))?;
                         if chunk.is_empty() {
                             continue;
                         }
@@ -761,7 +762,7 @@ async fn stream_progressive_from_offset_inner(
         let mut header_checked = false;
         let mut body = resp.bytes_stream();
         while let Some(chunk) = body.next().await {
-            let chunk = chunk.map_err(|e| format!("Progressive read error: {e}"))?;
+            let chunk = chunk.map_err(|e| format!("Progressive read error: {}", e.without_url()))?;
             if chunk.is_empty() {
                 continue;
             }
@@ -844,6 +845,11 @@ async fn stream_hls_from_offset_inner(
     if playlist.segments.is_empty() {
         return Err("No HLS segments found in playlist".to_string());
     }
+    if playlist.segments.len() > MAX_HLS_SEGMENTS {
+        return Err(format!(
+            "HLS playlist exceeded {MAX_HLS_SEGMENTS} segment safety limit"
+        ));
+    }
 
     let total_dur = playlist.total_duration_secs();
     if !allow_preview && expected_duration_secs >= 50.0 && total_dur > 0.0 && total_dur <= 34.0 {
@@ -862,12 +868,18 @@ async fn stream_hls_from_offset_inner(
             return Err(format!("Unsupported HLS init DRM method: {m}"));
         }
         HlsKeyDirective::Aes128 { uri, .. } if !key_cache.contains_key(uri) => {
+            if sink.is_aborted() {
+                return Err("Stream aborted".to_string());
+            }
             let key = fetch_hls_aes_key(sc, uri).await?;
             key_cache.insert(uri.clone(), key);
         }
         _ => {}
     }
     for seg in &playlist.segments[start_idx..] {
+        if sink.is_aborted() {
+            return Err("Stream aborted".to_string());
+        }
         match &seg.key {
             HlsKeyDirective::UnsupportedDrm(m) => {
                 return Err(format!("Unsupported HLS DRM method: {m}"));
@@ -1007,7 +1019,7 @@ impl SoundCloudClient {
         let resp = req
             .send()
             .await
-            .map_err(|e| format!("Transcoding resolve error: {e}"))?;
+            .map_err(|e| format!("Transcoding resolve error: {}", e.without_url()))?;
         if resp.status().is_success() {
             let body = super::read_bounded_json_bytes(resp).await?;
             let resolved: TranscodingResolveResponse = serde_json::from_slice(&body)
@@ -1032,7 +1044,7 @@ impl SoundCloudClient {
                     let retry_resp = retry_req
                         .send()
                         .await
-                        .map_err(|e| format!("Transcoding retry error: {e}"))?;
+                        .map_err(|e| format!("Transcoding retry error: {}", e.without_url()))?;
                     if retry_resp.status().is_success() {
                         let body = super::read_bounded_json_bytes(retry_resp).await?;
                         let resolved: TranscodingResolveResponse = serde_json::from_slice(&body)
@@ -1053,7 +1065,7 @@ impl SoundCloudClient {
             .sc_api_request(Method::GET, &append_client_id(&base_url, &cid))
             .send()
             .await
-            .map_err(|e| format!("Anonymous track lookup error: {e}"))?;
+            .map_err(|e| format!("Anonymous track lookup error: {}", e.without_url()))?;
         if resp.status().is_success() {
             let body = super::read_bounded_json_bytes(resp).await?;
             return serde_json::from_slice::<ResolvedTrackDto>(&body)
@@ -1067,7 +1079,7 @@ impl SoundCloudClient {
                         .sc_api_request(Method::GET, &append_client_id(&base_url, &new_cid))
                         .send()
                         .await
-                        .map_err(|e| format!("Anonymous track retry error: {e}"))?;
+                        .map_err(|e| format!("Anonymous track retry error: {}", e.without_url()))?;
                     if retry.status().is_success() {
                         let body = super::read_bounded_json_bytes(retry).await?;
                         return serde_json::from_slice::<ResolvedTrackDto>(&body)

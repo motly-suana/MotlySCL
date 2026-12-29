@@ -5,6 +5,26 @@
 
 use super::*;
 
+pub(super) const OAUTH_TOKEN_INPUT_ID: &str = "motly_oauth_input";
+pub(super) const WEB_BOOST_TOKEN_INPUT_ID: &str = "motly_web_boost_input";
+
+/// Wipes `egui::text_edit::TextEditState` (and its in-memory undoer history) for a sensitive
+/// token input widget so `Ctrl+Z` / `Cmd+Z` can never recover cleared credentials after
+/// sign-in, logout, disconnect, or Factory Reset.
+pub(super) fn clear_secret_text_edit_state(ctx: &egui::Context, id_key: &str) {
+    let id = egui::Id::new(id_key);
+    if let Some(mut state) = egui::text_edit::TextEditState::load(ctx, id) {
+        state.clear_undoer();
+        state.store(ctx, id);
+    }
+    ctx.data_mut(|d| d.remove::<egui::text_edit::TextEditState>(id));
+}
+
+pub(super) fn clear_all_secret_text_edit_states(ctx: &egui::Context) {
+    clear_secret_text_edit_state(ctx, OAUTH_TOKEN_INPUT_ID);
+    clear_secret_text_edit_state(ctx, WEB_BOOST_TOKEN_INPUT_ID);
+}
+
 impl MotlyApp {
     pub(super) fn trigger_verify_auth(&mut self) {
         if self.auth_busy {
@@ -93,7 +113,8 @@ impl MotlyApp {
             return;
         };
         if self.user.is_some() || self.has_session_auth {
-            let _ = self.clear_account_session_state();
+            let (prev_sid, prev_host) = self.clear_account_session_state();
+            self.revoke_remote_session_bg(prev_sid, prev_host);
         }
         self.oauth_cancel.store(true, Ordering::Release);
         self.auth_session_gen = self.auth_session_gen.wrapping_add(1);
@@ -124,6 +145,8 @@ impl MotlyApp {
             client.set_oauth_token(Some(token)).await;
         });
         self.token_input.clear();
+        self.token_input.shrink_to_fit();
+        clear_secret_text_edit_state(&self.egui_ctx, OAUTH_TOKEN_INPUT_ID);
         self.trigger_verify_auth();
     }
 
@@ -199,6 +222,7 @@ impl MotlyApp {
         self.web_boost_error = None;
         self.web_boost_input.clear();
         self.web_boost_input.shrink_to_fit();
+        clear_secret_text_edit_state(ctx, WEB_BOOST_TOKEN_INPUT_ID);
         self.config.web_discover_token = None;
         self.config.invalidate_secrets_cache();
         self.fence_background_config_saves();
@@ -226,46 +250,26 @@ impl MotlyApp {
         self.show_toast(ctx, ToastKind::Info, msg);
     }
 
-    /// Shared account-session teardown used by both explicit [`Self::logout`] and automatic
-    /// [`Self::clear_expired_auth_session`], ensuring all per-account caches (Likes, Feed,
-    /// Discover, Profile, Waveform, pending imports/syncs) are wiped symmetrically while
-    /// preserving local user-imported playlists.
-    fn clear_account_session_state(&mut self) -> (Option<String>, Option<String>) {
-        self.oauth_cancel.store(true, Ordering::Release);
-        self.oauth_flow_gen = self.oauth_flow_gen.wrapping_add(1);
-        self.auth_session_gen = self.auth_session_gen.wrapping_add(1);
-        self.oauth_waiting_url = None;
-        self.oauth_waiting_host = None;
-        self.auth_busy = false;
-        self.user = None;
+    /// Spawns a best-effort remote gateway session revocation (`DELETE /session`) when
+    /// signing out or switching away from an existing OAuth session.
+    pub(super) fn revoke_remote_session_bg(
+        &self,
+        prev_sid: Option<String>,
+        prev_host: Option<String>,
+    ) {
+        if let Some(sid) = prev_sid {
+            let http = self.client.no_redirect_http_client();
+            self.rt.spawn(async move {
+                SoundCloudClient::logout_remote_session(http, sid, prev_host).await;
+            });
+        }
+    }
+
+    /// Clears all per-account in-memory views, caches, and remote-synced play history so
+    /// switching accounts or signing out never bleeds data across accounts while preserving
+    /// local user-imported playlists.
+    pub(super) fn reset_per_account_view_state(&mut self) {
         self.show_token_plain = false;
-        let prev_sid = self.config.oauth_session_id.take();
-        let prev_host = self.config.oauth_api_host.take();
-        self.config.oauth_token = None;
-        self.config.web_discover_token = None;
-        self.config.invalidate_secrets_cache();
-        self.has_session_auth = false;
-        self.token_pending_persist = false;
-        self.web_boost_gen = self.web_boost_gen.wrapping_add(1);
-        self.web_boost_busy = false;
-        self.web_boost_error = None;
-        self.web_boost_input.clear();
-        self.web_boost_input.shrink_to_fit();
-        // Fence any in-flight/queued off-thread sidebar config save BEFORE deleting OS keyring
-        // credentials so an older snapshot cannot recreate deleted Secret Service entries.
-        self.fence_background_config_saves();
-        if !self.is_config_read_only() {
-            let _ = crate::platform::secrets::delete_secret_for(self.paths.mode, "oauth_token");
-            let _ =
-                crate::platform::secrets::delete_secret_for(self.paths.mode, "oauth_session_id");
-            let _ =
-                crate::platform::secrets::delete_secret_for(self.paths.mode, "web_discover_token");
-            clear_library_cache_at(&self.paths.library_cache_path, &self.paths.config_path);
-        }
-        self.save_config();
-        if !self.is_config_read_only() {
-            let _ = std::fs::remove_file(self.cfg_path.with_extension("json.bak"));
-        }
         self.likes_tracks = Arc::new(Vec::new());
         self.likes_rev = self.likes_rev.wrapping_add(1);
         self.likes_filtered_cache = None;
@@ -277,6 +281,14 @@ impl MotlyApp {
         self.like_toggle_gens.shrink_to_fit();
         self.likes_native_paging_shifted = false;
         self.play_history_busy = false;
+        self.recent_history.clear();
+        self.recent_history.shrink_to_fit();
+        self.recent_history_rev = self.recent_history_rev.wrapping_add(1);
+        self.removed_history_ids.clear();
+        self.removed_history_ids.shrink_to_fit();
+        if !self.is_config_read_only() {
+            let _ = std::fs::remove_file(crate::history::recent_history_path(&self.cfg_path));
+        }
         self.waveform.clear();
         super::wave_card::clear_active_scrub(&self.egui_ctx);
         self.clear_feed_state();
@@ -300,8 +312,51 @@ impl MotlyApp {
         }
         self.pending_play_playlist_id = None;
         self.pending_playlist_removed = None;
-        self.removed_history_ids.clear();
-        self.removed_history_ids.shrink_to_fit();
+        clear_all_secret_text_edit_states(&self.egui_ctx);
+    }
+
+    /// Shared account-session teardown used by both explicit [`Self::logout`] and automatic
+    /// [`Self::clear_expired_auth_session`], ensuring all per-account caches (Likes, Feed,
+    /// Discover, Profile, Recent History, Waveform, pending imports/syncs) are wiped
+    /// symmetrically while preserving local user-imported playlists.
+    fn clear_account_session_state(&mut self) -> (Option<String>, Option<String>) {
+        self.oauth_cancel.store(true, Ordering::Release);
+        self.oauth_flow_gen = self.oauth_flow_gen.wrapping_add(1);
+        self.auth_session_gen = self.auth_session_gen.wrapping_add(1);
+        self.oauth_waiting_url = None;
+        self.oauth_waiting_host = None;
+        self.auth_busy = false;
+        self.user = None;
+        let prev_sid = self.config.oauth_session_id.take();
+        let prev_host = self.config.oauth_api_host.take();
+        self.config.oauth_token = None;
+        self.config.web_discover_token = None;
+        self.config.invalidate_secrets_cache();
+        self.has_session_auth = false;
+        self.token_pending_persist = false;
+        self.web_boost_gen = self.web_boost_gen.wrapping_add(1);
+        self.web_boost_busy = false;
+        self.web_boost_error = None;
+        self.token_input.clear();
+        self.token_input.shrink_to_fit();
+        self.web_boost_input.clear();
+        self.web_boost_input.shrink_to_fit();
+        // Fence any in-flight/queued off-thread sidebar config save BEFORE deleting OS keyring
+        // credentials so an older snapshot cannot recreate deleted Secret Service entries.
+        self.fence_background_config_saves();
+        if !self.is_config_read_only() {
+            let _ = crate::platform::secrets::delete_secret_for(self.paths.mode, "oauth_token");
+            let _ =
+                crate::platform::secrets::delete_secret_for(self.paths.mode, "oauth_session_id");
+            let _ =
+                crate::platform::secrets::delete_secret_for(self.paths.mode, "web_discover_token");
+            clear_library_cache_at(&self.paths.library_cache_path, &self.paths.config_path);
+        }
+        self.save_config();
+        if !self.is_config_read_only() {
+            let _ = std::fs::remove_file(self.cfg_path.with_extension("json.bak"));
+        }
+        self.reset_per_account_view_state();
         let client = self.client.clone();
         self.rt.block_on(async {
             client.set_oauth_token(None).await;
@@ -321,8 +376,6 @@ impl MotlyApp {
 
     pub(super) fn logout(&mut self, ctx: &egui::Context) {
         let (prev_sid, prev_host) = self.clear_account_session_state();
-        self.token_input.clear();
-        self.token_input.shrink_to_fit();
         self.likes_filter.clear();
         self.likes_filter.shrink_to_fit();
         self.import_open = false;
@@ -333,13 +386,37 @@ impl MotlyApp {
         self.import_name.clear();
         self.import_name.shrink_to_fit();
         self.auth_error = None;
-        if let Some(sid) = prev_sid {
-            let http = self.client.no_redirect_http_client();
-            self.rt.spawn(async move {
-                SoundCloudClient::logout_remote_session(http, sid, prev_host).await;
-            });
-        }
+        self.revoke_remote_session_bg(prev_sid, prev_host);
         let msg = tr(self.config.language).toast_signed_out;
         self.show_toast(ctx, ToastKind::Info, msg);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_secret_text_edit_state_wipes_persisted_undoer_history() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::new(OAUTH_TOKEN_INPUT_ID);
+        let mut buf = "dummy-secret-token-for-undo-test".to_string();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.add(egui::TextEdit::singleline(&mut buf).id(id).password(true));
+            });
+        });
+        let mut st = egui::text_edit::TextEditState::load(&ctx, id).unwrap_or_default();
+        let mut undoer = st.undoer();
+        undoer.add_undo(&(egui::text::CCursorRange::default(), buf.clone()));
+        st.set_undoer(undoer);
+        st.store(&ctx, id);
+        assert!(egui::text_edit::TextEditState::load(&ctx, id)
+            .expect("state stored")
+            .undoer()
+            .has_undo(&(egui::text::CCursorRange::default(), String::new())));
+
+        clear_all_secret_text_edit_states(&ctx);
+        assert!(egui::text_edit::TextEditState::load(&ctx, id).is_none());
     }
 }

@@ -26,6 +26,68 @@ pub(crate) use single_instance::acquire_installed_app_mutex;
 pub use single_instance::{acquire_or_activate_with_key, ActivateSlot, InstanceOutcome};
 pub use tray::{TrayAction, TrayController, TrayWakeFn};
 
+/// Platform `O_NOFOLLOW` open flag without requiring a direct `libc` crate dependency.
+#[cfg(unix)]
+pub(crate) const fn unix_o_nofollow() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x100
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )
+    ))]
+    {
+        0x8000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        ))
+    ))]
+    {
+        0x20000
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        0
+    }
+}
+
+/// Returns the current process effective UID (`geteuid(2)`) on Unix targets.
+#[cfg(unix)]
+pub(crate) fn unix_effective_uid() -> u32 {
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: `geteuid` is an always-successful, thread-safe POSIX syscall with no preconditions.
+    unsafe { geteuid() }
+}
+
 /// Configures the OS heap allocator at startup before spawning background threads.
 /// On Linux glibc, caps malloc arenas to 2 to curb multi-core arena fragmentation
 /// while leaving dynamic mmap/trim thresholds at glibc defaults.

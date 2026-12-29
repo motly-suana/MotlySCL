@@ -74,7 +74,7 @@ async fn stream_existing_response(
     let mut body = resp.bytes_stream();
 
     while let Some(chunk) = body.next().await {
-        let chunk = chunk.map_err(|e| format!("Stream read error: {e}"))?;
+        let chunk = chunk.map_err(|e| format!("Stream read error: {}", e.without_url()))?;
         if chunk.is_empty() {
             continue;
         }

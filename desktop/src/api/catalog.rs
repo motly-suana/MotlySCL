@@ -1061,7 +1061,9 @@ impl SoundCloudClient {
                     .request(Method::HEAD, hop_url.as_str())
                     .send()
                     .await
-                    .map_err(|e| format!("Failed to expand short SoundCloud link: {e}"))?;
+                    .map_err(|e| {
+                        format!("Failed to expand short SoundCloud link: {}", e.without_url())
+                    })?;
                 if should_fallback_short_link_to_get(resp.status()) {
                     drop(resp);
                     resp = client
@@ -1069,7 +1071,9 @@ impl SoundCloudClient {
                         .header(RANGE, "bytes=0-0")
                         .send()
                         .await
-                        .map_err(|e| format!("Failed to expand short SoundCloud link: {e}"))?;
+                        .map_err(|e| {
+                            format!("Failed to expand short SoundCloud link: {}", e.without_url())
+                        })?;
                 }
                 let status = resp.status();
                 if status.is_redirection() {

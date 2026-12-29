@@ -239,7 +239,7 @@ async fn fetch_capped_bytes(
                 )
                 .send()
                 .await
-                .map_err(|e| format!("{cur_platform} request failed: {e}"))?;
+                .map_err(|e| format!("{cur_platform} request failed: {}", e.without_url()))?;
             if resp.status().is_redirection() {
                 let loc = resp
                     .headers()
@@ -276,7 +276,7 @@ async fn fetch_capped_bytes(
         while let Some(chunk) = resp
             .chunk()
             .await
-            .map_err(|e| format!("{cur_platform} read error: {e}"))?
+            .map_err(|e| format!("{cur_platform} read error: {}", e.without_url()))?
         {
             if buf.len().saturating_add(chunk.len()) > MAX_IMPORT_RESPONSE_BYTES {
                 return Err(format!("{cur_platform} response exceeded 2 MiB size limit."));

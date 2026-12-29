@@ -125,6 +125,15 @@ mod imp {
 
     use super::{decode_base64, encode_base64, is_protected_secret, DPAPI_PREFIX};
 
+    fn zeroize_slice(bytes: &mut [u8]) {
+        for byte in bytes {
+            unsafe {
+                std::ptr::write_volatile(byte, 0);
+            }
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+
     fn zeroize_and_free(ptr: *mut u8, len: usize) {
         if ptr.is_null() {
             return;
@@ -132,10 +141,7 @@ mod imp {
         if len > 0 {
             // Volatile writes prevent dead-store elimination of plaintext before LocalFree.
             unsafe {
-                let slice = std::slice::from_raw_parts_mut(ptr, len);
-                for byte in slice {
-                    std::ptr::write_volatile(byte, 0);
-                }
+                zeroize_slice(std::slice::from_raw_parts_mut(ptr, len));
             }
         }
         unsafe {
@@ -257,8 +263,12 @@ mod imp {
             Vec::new()
         };
 
-        String::from_utf8(plain_bytes)
-            .map_err(|e| format!("Decrypted DPAPI secret is not valid UTF-8: {e}"))
+        String::from_utf8(plain_bytes).map_err(|e| {
+            let err = e.utf8_error();
+            let mut raw = e.into_bytes();
+            zeroize_slice(&mut raw);
+            format!("Decrypted DPAPI secret is not valid UTF-8: {err}")
+        })
     }
 }
 
@@ -322,9 +332,8 @@ mod imp {
         }
         if mode == crate::paths::StorageMode::Portable {
             // Portable mode on Linux MUST stay 100% self-contained inside `<data_dir>/secrets.key`
-            // and never read/write the host OS Secret Service keyring (prevents leaking tokens
-            // to the host or colliding with an installed instance's keyring slots).
-            return local_keystore::protect_secret_at(slot, plaintext, cfg_dir);
+            // and never read/write the host OS Secret Service keyring or honor host key overrides.
+            return local_keystore::protect_secret_with_mode(slot, plaintext, cfg_dir, true);
         }
         match store(slot, plaintext) {
             Ok(()) => Ok(format!("{SECRET_SERVICE_PREFIX}{slot}")),
@@ -333,7 +342,7 @@ mod imp {
                 if plaintext == "2-secret-service-fail" {
                     return Err(err);
                 }
-                local_keystore::protect_secret_at(slot, plaintext, cfg_dir)
+                local_keystore::protect_secret_with_mode(slot, plaintext, cfg_dir, false)
                     .map_err(|local_err| format!("{err}; local keystore fallback failed: {local_err}"))
             }
         }
@@ -362,7 +371,11 @@ mod imp {
             return load(name);
         }
         if stored.starts_with(LOCAL_PREFIX) {
-            return local_keystore::unprotect_secret_at(stored, cfg_dir);
+            return local_keystore::unprotect_secret_with_mode(
+                stored,
+                cfg_dir,
+                mode == crate::paths::StorageMode::Portable,
+            );
         }
         if stored.starts_with(super::DPAPI_PREFIX) {
             return Err("Windows DPAPI secret cannot be decrypted on Linux".to_string());
@@ -460,15 +473,37 @@ mod local_keystore {
         compiler_fence(Ordering::SeqCst);
     }
 
-    /// `secrets.key` beside the active `config.json`; `MOTLY_SECRETS_KEY_PATH` overrides it.
-    fn resolve_key_path(cfg_dir: Option<&Path>) -> PathBuf {
-        if let Some(custom) = std::env::var_os("MOTLY_SECRETS_KEY_PATH").filter(|v| !v.is_empty()) {
-            return PathBuf::from(custom);
+    fn resolve_key_path_with(
+        cfg_dir: Option<&Path>,
+        portable: bool,
+        env_override: Option<&std::ffi::OsStr>,
+    ) -> PathBuf {
+        if !portable {
+            if let Some(custom) = env_override.filter(|v| !v.is_empty()) {
+                return PathBuf::from(custom);
+            }
         }
         if let Some(dir) = cfg_dir.filter(|p| !p.as_os_str().is_empty()) {
             return dir.join("secrets.key");
         }
         crate::config::secret_key_path()
+    }
+
+    /// `secrets.key` beside the active `config.json`.
+    /// Portable mode stays 100% self-contained inside `<cfg_dir>/secrets.key` and ignores
+    /// host-level `MOTLY_SECRETS_KEY_PATH`; Installed mode honors `MOTLY_SECRETS_KEY_PATH`.
+    pub(super) fn resolve_key_path(cfg_dir: Option<&Path>, portable: bool) -> PathBuf {
+        let env_override = std::env::var_os("MOTLY_SECRETS_KEY_PATH");
+        resolve_key_path_with(cfg_dir, portable, env_override.as_deref())
+    }
+
+    #[cfg(test)]
+    pub(super) fn resolve_key_path_for_test(
+        cfg_dir: Option<&Path>,
+        portable: bool,
+        env_override: Option<&std::ffi::OsStr>,
+    ) -> PathBuf {
+        resolve_key_path_with(cfg_dir, portable, env_override)
     }
 
     enum LoadKeyOutcome {
@@ -477,40 +512,75 @@ mod local_keystore {
     }
 
     fn try_load_key(path: &Path) -> Result<LoadKeyOutcome, String> {
-        let meta = match fs::symlink_metadata(path) {
+        use std::io::Read;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+        // Pre-open `symlink_metadata` rejects FIFOs/special files before `open()` can block,
+        // while `O_NOFOLLOW` + post-open `file.metadata()` eliminate symlink TOCTOU races.
+        let pre_meta = match fs::symlink_metadata(path) {
             Ok(m) => m,
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(LoadKeyOutcome::NotFound),
             Err(err) => {
                 return Err(format!(
                     "Credential key {} cannot be inspected: {err}",
                     path.display()
-                ))
+                ));
             }
         };
-        if meta.file_type().is_symlink() || !meta.is_file() {
+        if pre_meta.file_type().is_symlink() || !pre_meta.is_file() {
             return Err(format!(
                 "Credential key {} must be a regular non-symlink file",
                 path.display()
             ));
         }
-        match fs::read(path) {
-            Ok(mut bytes) => {
-                if bytes.len() != KEY_LEN {
-                    let len = bytes.len();
-                    zeroize_bytes(&mut bytes);
-                    return Err(format!(
-                        "Credential key {} is corrupt ({len} bytes)",
-                        path.display()
-                    ));
-                }
-                let mut key = [0u8; KEY_LEN];
-                key.copy_from_slice(&bytes);
-                zeroize_bytes(&mut bytes);
-                Ok(LoadKeyOutcome::Loaded(key))
+
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true)
+            .custom_flags(crate::platform::unix_o_nofollow());
+        let file = match opts.open(path) {
+            Ok(f) => f,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(LoadKeyOutcome::NotFound),
+            Err(err) => {
+                return Err(format!(
+                    "Credential key {} cannot be opened safely: {err}",
+                    path.display()
+                ));
             }
-            Err(err) if err.kind() == ErrorKind::NotFound => Ok(LoadKeyOutcome::NotFound),
-            Err(err) => Err(format!("Credential key {} cannot be read: {err}", path.display())),
+        };
+        let meta = file.metadata().map_err(|err| {
+            format!(
+                "Credential key {} cannot be inspected: {err}",
+                path.display()
+            )
+        })?;
+        if !meta.is_file() {
+            return Err(format!(
+                "Credential key {} must be a regular non-symlink file",
+                path.display()
+            ));
         }
+        if meta.mode() & 0o077 != 0 {
+            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+        }
+        let mut bytes = Vec::with_capacity(KEY_LEN + 1);
+        file.take((KEY_LEN + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|err| {
+                zeroize_bytes(&mut bytes);
+                format!("Credential key {} cannot be read: {err}", path.display())
+            })?;
+        if bytes.len() != KEY_LEN {
+            let len = bytes.len();
+            zeroize_bytes(&mut bytes);
+            return Err(format!(
+                "Credential key {} is corrupt ({len} bytes)",
+                path.display()
+            ));
+        }
+        let mut key = [0u8; KEY_LEN];
+        key.copy_from_slice(&bytes);
+        zeroize_bytes(&mut bytes);
+        Ok(LoadKeyOutcome::Loaded(key))
     }
 
     fn load_key(path: &Path) -> Result<[u8; KEY_LEN], String> {
@@ -671,15 +741,16 @@ mod local_keystore {
         res
     }
 
-    pub fn protect_secret_at(
+    pub fn protect_secret_with_mode(
         _slot: &str,
         plaintext: &str,
         cfg_dir: Option<&Path>,
+        portable: bool,
     ) -> Result<String, String> {
         if plaintext.is_empty() || super::is_protected_secret(plaintext) {
             return Ok(plaintext.to_string());
         }
-        let key_path = resolve_key_path(cfg_dir);
+        let key_path = resolve_key_path(cfg_dir, portable);
         let mut key = load_or_create_key(&key_path)?;
         let blob_res = seal(&key, plaintext.as_bytes());
         zeroize_bytes(&mut key);
@@ -687,10 +758,14 @@ mod local_keystore {
         Ok(format!("{LOCAL_PREFIX}{}", encode_base64(&blob)))
     }
 
-    pub fn unprotect_secret_at(stored: &str, cfg_dir: Option<&Path>) -> Result<String, String> {
+    pub fn unprotect_secret_with_mode(
+        stored: &str,
+        cfg_dir: Option<&Path>,
+        portable: bool,
+    ) -> Result<String, String> {
         if let Some(b64) = stored.strip_prefix(LOCAL_PREFIX) {
             let blob = decode_base64(b64)?;
-            let key_path = resolve_key_path(cfg_dir);
+            let key_path = resolve_key_path(cfg_dir, portable);
             let mut key = load_key(&key_path)?;
             let plain_res = open(&key, &blob);
             zeroize_bytes(&mut key);
@@ -712,7 +787,7 @@ mod local_keystore {
 
     #[cfg(all(test, target_os = "macos"))]
     pub fn unprotect_secret(stored: &str) -> Result<String, String> {
-        unprotect_secret_at(stored, None)
+        unprotect_secret_with_mode(stored, None, false)
     }
 }
 
@@ -816,8 +891,12 @@ pub fn protect_secret_for(
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = mode;
-        imp::protect_secret_at(slot, plaintext, cfg_dir)
+        imp::protect_secret_with_mode(
+            slot,
+            plaintext,
+            cfg_dir,
+            mode == crate::paths::StorageMode::Portable,
+        )
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -854,8 +933,11 @@ pub fn unprotect_secret_for(
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = mode;
-        imp::unprotect_secret_at(stored, cfg_dir)
+        imp::unprotect_secret_with_mode(
+            stored,
+            cfg_dir,
+            mode == crate::paths::StorageMode::Portable,
+        )
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -1106,6 +1188,22 @@ mod tests {
             local_keystore::KeyPublishOutcome::AlreadyExists
         );
         assert_eq!(std::fs::read(&key_path).unwrap(), key_a);
+
+        // Portable mode ignores host-level `MOTLY_SECRETS_KEY_PATH` override even when `cfg_dir`
+        // is absent, while Installed mode honors it.
+        let env_override = std::ffi::OsStr::new("/tmp/host-override-secrets.key");
+        assert_eq!(
+            local_keystore::resolve_key_path_for_test(Some(&dir), true, Some(env_override)),
+            dir.join("secrets.key")
+        );
+        assert_ne!(
+            local_keystore::resolve_key_path_for_test(None, true, Some(env_override)),
+            std::path::PathBuf::from(env_override)
+        );
+        assert_eq!(
+            local_keystore::resolve_key_path_for_test(Some(&dir), false, Some(env_override)),
+            std::path::PathBuf::from(env_override)
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

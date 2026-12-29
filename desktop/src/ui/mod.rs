@@ -5299,6 +5299,7 @@ impl MotlyApp {
         self.web_boost_error = None;
         self.web_boost_input.clear();
         self.web_boost_input.shrink_to_fit();
+        auth_actions::clear_all_secret_text_edit_states(ctx);
         self.eq_preset_name.clear();
         self.eq_preset_name.shrink_to_fit();
         self.discord_id_input.clear();
@@ -5427,9 +5428,17 @@ impl MotlyApp {
         set_active_theme(self.config.theme_preset);
         sync_egui_theme(ctx, self.config.theme_preset);
         let idle_pal = ArtworkPalette::idle();
+        self.backdrop.release_texture();
         self.backdrop.snap_to(idle_pal);
         self.dominant_tint = idle_pal.dominant;
         self.accent_color = resolve_accent(self.config.accent_mode, None);
+        self.output_devices.clear();
+        self.output_devices.shrink_to_fit();
+        icons::clear_icon_cache(ctx);
+        lyrics_view::clear_lyrics_cache(ctx);
+        display_text::clear_wrapped_text_cache(ctx);
+        track_anim::clear();
+        ctx.clear_animations();
         self.apply_ui_zoom(ctx, 1.0);
         if let Some(ref tray) = self.tray {
             tray.set_language(self.config.language);
@@ -5700,6 +5709,8 @@ fn compute_repaint_delay_for(
             } else {
                 Some(Duration::from_millis(1000))
             }
+        } else if p.toast_active {
+            Some(Duration::from_millis(66))
         } else {
             Some(Duration::from_millis(500))
         }

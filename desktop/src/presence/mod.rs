@@ -25,6 +25,7 @@ struct PresenceInner {
     enabled: bool,
     discord_tx: Option<mpsc::Sender<DiscordCmd>>,
     discord_client_id: String,
+    client_id_dirty: bool,
     latest_snapshot: PresenceSnapshot,
 }
 
@@ -48,6 +49,7 @@ fn ensure_worker_spawned(g: &mut PresenceInner) {
         let hidden = g.window_hidden.clone();
         g.rt.spawn(run_discord_worker(rx, client_id, init_snap, hidden));
         g.discord_tx = Some(tx);
+        g.client_id_dirty = false;
     }
 }
 
@@ -68,6 +70,7 @@ impl PresenceController {
             enabled: config.enable_discord_rpc,
             discord_tx: None,
             discord_client_id: normalize_client_id(config.discord_client_id.as_deref()),
+            client_id_dirty: false,
             latest_snapshot: PresenceSnapshot {
                 artwork_off: config.artwork_mode == ArtworkMode::Off,
                 ..PresenceSnapshot::default()
@@ -86,26 +89,35 @@ impl PresenceController {
         let artwork_changed = g.latest_snapshot.artwork_off != artwork_off;
         g.latest_snapshot.artwork_off = artwork_off;
 
+        let id_changed = next_client_id != g.discord_client_id;
+        g.discord_client_id = next_client_id;
+
         if !g.enabled {
-            g.discord_client_id = next_client_id;
+            g.client_id_dirty = false;
             if let Some(tx) = g.discord_tx.take() {
                 let _ = tx.try_send(DiscordCmd::Shutdown(None));
             }
             return;
         }
 
-        if g.discord_tx.as_ref().is_some_and(|tx| !tx.is_closed()) {
-            let tx = g.discord_tx.clone().expect("checked alive above");
-            if next_client_id != g.discord_client_id {
-                g.discord_client_id = next_client_id.clone();
-                let _ = tx.try_send(DiscordCmd::SetClientId(next_client_id));
+        if let Some(tx) = g.discord_tx.as_ref().filter(|tx| !tx.is_closed()).cloned() {
+            if id_changed || g.client_id_dirty {
+                match tx.try_send(DiscordCmd::SetClientId(g.discord_client_id.clone())) {
+                    Ok(()) => g.client_id_dirty = false,
+                    Err(TrySendError::Full(_)) => g.client_id_dirty = true,
+                    Err(TrySendError::Closed(_)) => {
+                        g.discord_tx = None;
+                        ensure_worker_spawned(&mut g);
+                        return;
+                    }
+                }
             }
             if artwork_changed {
                 let _ = tx.try_send(DiscordCmd::Update(g.latest_snapshot.clone()));
             }
         } else {
             g.discord_tx = None;
-            g.discord_client_id = next_client_id;
+            g.client_id_dirty = false;
             ensure_worker_spawned(&mut g);
         }
     }
@@ -142,6 +154,17 @@ impl PresenceController {
         }
 
         if let Some(tx) = g.discord_tx.as_ref().filter(|tx| !tx.is_closed()).cloned() {
+            if g.client_id_dirty {
+                match tx.try_send(DiscordCmd::SetClientId(g.discord_client_id.clone())) {
+                    Ok(()) => g.client_id_dirty = false,
+                    Err(TrySendError::Full(_)) => {}
+                    Err(TrySendError::Closed(_)) => {
+                        g.discord_tx = None;
+                        ensure_worker_spawned(&mut g);
+                        return;
+                    }
+                }
+            }
             if let Err(TrySendError::Closed(_)) = tx.try_send(DiscordCmd::Update(next)) {
                 g.discord_tx = None;
                 ensure_worker_spawned(&mut g);

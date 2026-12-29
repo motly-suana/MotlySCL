@@ -513,6 +513,7 @@ pub struct AudioEngine {
     time_pitch: Arc<TimePitchParams>,
     fx: MasterFxHandles,
     sleep_timer: Arc<Mutex<Option<SleepTimerState>>>,
+    sleep_timer_abort: Arc<Mutex<Option<tokio::task::AbortHandle>>>,
     ab_loop: Arc<Mutex<AbLoopRange>>,
     automix_badge: Arc<Mutex<Option<AutoMixBadge>>>,
     active: Arc<Mutex<Option<ActiveSource>>>,
@@ -883,6 +884,7 @@ impl AudioEngine {
             time_pitch,
             fx,
             sleep_timer,
+            sleep_timer_abort: Arc::new(Mutex::new(None)),
             ab_loop: Arc::new(Mutex::new(None)),
             automix_badge: Arc::new(Mutex::new(None)),
             active: Arc::new(Mutex::new(None)),
@@ -3156,7 +3158,14 @@ impl AudioEngine {
         self.fx.loudness.set_enabled(enabled);
     }
 
+    fn abort_cast_sleep_timer_task(&self) {
+        if let Some(handle) = lock_unpoisoned(&self.sleep_timer_abort).take() {
+            handle.abort();
+        }
+    }
+
     pub fn set_sleep_timer_mins(&self, mins: u32) {
+        self.abort_cast_sleep_timer_task();
         if mins == 0 {
             *lock_unpoisoned(&self.sleep_timer) = None;
         } else {
@@ -3165,7 +3174,7 @@ impl AudioEngine {
             *lock_unpoisoned(&self.sleep_timer) = Some(SleepTimerState::Deadline(dl));
             if self.cast.is_active() {
                 let eng = self.clone();
-                self.rt.spawn(async move {
+                let handle = self.rt.spawn(async move {
                     tokio::time::sleep(dur).await;
                     let matched = {
                         let mut st = lock_unpoisoned(&eng.sleep_timer);
@@ -3181,6 +3190,7 @@ impl AudioEngine {
                         eng.notify_sleep_timer_paused();
                     }
                 });
+                *lock_unpoisoned(&self.sleep_timer_abort) = Some(handle.abort_handle());
             } else {
                 self.wake_watcher();
             }
@@ -3188,12 +3198,14 @@ impl AudioEngine {
     }
 
     pub fn set_sleep_timer_end_of_track(&self) {
+        self.abort_cast_sleep_timer_task();
         *lock_unpoisoned(&self.sleep_timer) = Some(SleepTimerState::EndOfTrack);
         self.clear_prefetch();
         self.wake_watcher();
     }
 
     pub fn clear_sleep_timer(&self) {
+        self.abort_cast_sleep_timer_task();
         *lock_unpoisoned(&self.sleep_timer) = None;
     }
 
@@ -3252,7 +3264,7 @@ impl AudioEngine {
         let start_gen = self.load_gen.load(Ordering::Acquire);
         self.rt.spawn(async move {
             let base_vol = *lock_unpoisoned(&eng.volume);
-            let base_gain = perceptual_volume_gain(base_vol);
+            let mut user_paused = false;
             for step in 1..=48 {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 if eng.load_gen.load(Ordering::Acquire) != start_gen
@@ -3260,17 +3272,32 @@ impl AudioEngine {
                 {
                     return;
                 }
+                let cur_vol = *lock_unpoisoned(&eng.volume);
+                let crossfade_gain =
+                    f32::from_bits(eng.fade_in_gain_bits.load(Ordering::Acquire)).clamp(0.0, 1.0);
+                let cur_base_gain = (perceptual_volume_gain(cur_vol) * crossfade_gain).clamp(0.0, 1.0);
                 let g = (1.0 - step as f32 / 48.0).clamp(0.0, 1.0);
                 if let Some(ref p) = *lock_unpoisoned(&eng.player) {
                     if p.is_paused() {
+                        user_paused = true;
+                        p.set_smooth_gain(cur_base_gain);
                         break;
                     }
-                    p.set_smooth_gain((base_gain * g).clamp(0.0, 1.0));
+                    p.set_smooth_gain((cur_base_gain * g).clamp(0.0, 1.0));
                 }
+            }
+            if user_paused {
+                return;
             }
             if eng.load_gen.load(Ordering::Acquire) == start_gen {
                 eng.pause();
-                eng.set_volume(base_vol);
+                let cur_vol = *lock_unpoisoned(&eng.volume);
+                let restore_vol = if (cur_vol - base_vol).abs() < 1e-4 {
+                    base_vol
+                } else {
+                    cur_vol
+                };
+                eng.set_volume(restore_vol);
                 eng.notify_sleep_timer_paused();
             }
         });
@@ -3651,18 +3678,36 @@ impl AudioEngine {
                 return;
             }
 
-            let mut in_cached_path: Option<PathBuf> =
-                engine.cache.resolve_valid_cached(hint.track_id);
+            // Offload synchronous cache FS probes off the single-worker Tokio runtime.
+            let probe_cache = engine.cache.clone();
+            let probe_track_id = hint.track_id;
+            let probe_prefer_hq = hint.prefer_hq;
+            let Ok((mut in_cached_path, mut in_quality)) =
+                tokio::task::spawn_blocking(move || {
+                    let cached = probe_cache.resolve_valid_cached(probe_track_id);
+                    let quality = if cached.is_some() {
+                        probe_cache.read_quality(probe_track_id)
+                    } else if probe_prefer_hq {
+                        StreamQuality::Hq256
+                    } else {
+                        StreamQuality::Standard
+                    };
+                    (cached, quality)
+                })
+                .await
+            else {
+                engine.set_prefetch_failed_if_loading(&cancel, hint.track_id, hint.queue_index);
+                return;
+            };
+            if engine.clear_prefetch_if_cancelled(&cancel)
+                || engine.load_gen.load(Ordering::Acquire) != expected_load_gen
+            {
+                return;
+            }
+
             let mut in_part_path: Option<PathBuf> = None;
             let mut in_live: Option<Arc<LiveDownload>> = None;
             let mut in_dl_abort: Option<tokio::task::AbortHandle> = None;
-            let mut in_quality = if in_cached_path.is_some() {
-                engine.cache.read_quality(hint.track_id)
-            } else if hint.prefer_hq {
-                StreamQuality::Hq256
-            } else {
-                StreamQuality::Standard
-            };
             let mut in_dur_secs = fallback_in_dur;
 
             if in_cached_path.is_none() {
@@ -3677,13 +3722,26 @@ impl AudioEngine {
                 let final_path = engine.cache.track_path(hint.track_id);
                 let live_guard = register_live(hint.track_id, part_path.clone());
                 let live_ref = live_guard.live.clone();
-                let Ok(dl_sink) = DiskStreamSink::create(part_path.clone(), live_ref.clone())
+                let sink_part = part_path.clone();
+                let sink_live = live_ref.clone();
+                let Ok(Ok(dl_sink)) = tokio::task::spawn_blocking(move || {
+                    DiskStreamSink::create(sink_part, sink_live)
+                })
+                .await
                 else {
                     drop(live_guard);
                     engine.remove_part_file_with_retry(part_path);
                     engine.set_prefetch_failed_if_loading(&cancel, hint.track_id, hint.queue_index);
                     return;
                 };
+                if engine.clear_prefetch_if_cancelled(&cancel)
+                    || engine.load_gen.load(Ordering::Acquire) != expected_load_gen
+                {
+                    drop(dl_sink);
+                    drop(live_guard);
+                    engine.remove_part_file_with_retry(part_path);
+                    return;
+                }
                 let dl_sink = Arc::new(dl_sink);
 
                 let dl_client = hint.client.clone();

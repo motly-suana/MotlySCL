@@ -529,16 +529,62 @@ pub struct DiskStreamSink {
     sniff: Mutex<([u8; AUDIO_SNIFF_LEN], usize)>,
 }
 
+/// Hard safety cap on a single downloaded audio stream (`512 MiB` — accommodates
+/// multi-hour HQ DJ sets while preventing malformed/unbounded chunked streams from
+/// exhausting local disk space).
+pub const MAX_AUDIO_STREAM_BYTES: u64 = 512 * 1024 * 1024;
+
+fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+fn create_private_file(path: &Path) -> std::io::Result<File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .custom_flags(crate::platform::unix_o_nofollow())
+            .open(path)?;
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        File::create(path)
+    }
+}
+
+fn tighten_private_file_perms(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
 impl DiskStreamSink {
     pub fn create(part_path: PathBuf, live: Arc<LiveDownload>) -> Result<Self, String> {
         if let Some(parent) = part_path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("Failed to create cache dir: {e}"))?;
+            create_private_dir_all(parent)
+                .map_err(|e| format!("Failed to create cache dir: {e}"))?;
         }
-        // Hold shared read guard across `File::create` (after `register_live` already added
+        // Hold shared read guard across file creation (after `register_live` already added
         // `part_path` to `live_registry`) so `AudioCache::clear` cannot race check-then-unlink.
         let _part_guard = part_clear_lock().read().unwrap_or_else(|e| e.into_inner());
-        let file =
-            File::create(&part_path).map_err(|e| format!("Failed to create part file: {e}"))?;
+        let file = create_private_file(&part_path)
+            .map_err(|e| format!("Failed to create part file: {e}"))?;
         Ok(Self {
             part_path,
             writer: Mutex::new(Some((BufWriter::with_capacity(WRITE_BUF_CAPACITY, file), 0))),
@@ -626,11 +672,13 @@ impl DiskStreamSink {
                 let _ = fs::remove_file(&tmp);
                 return Err(format!("Failed to stage cached track: {e}"));
             }
+            tighten_private_file_perms(&tmp);
             if let Err(e) = fs::rename(&tmp, final_path) {
                 let _ = fs::remove_file(&tmp);
                 return Err(format!("Failed to commit staged cached track: {e}"));
             }
         }
+        tighten_private_file_perms(final_path);
         mark_used(final_path);
         Ok(fs::metadata(final_path).map(|m| m.len()).unwrap_or(size))
     }
@@ -650,6 +698,7 @@ impl DiskStreamSink {
             }
             let _ = fs::remove_file(&self.part_path);
         }
+        tighten_private_file_perms(final_path);
         mark_used(final_path);
         Ok(())
     }
@@ -690,7 +739,7 @@ impl StreamSink for DiskStreamSink {
         if let Some((old_writer, _)) = guard.take() {
             let (_old_file, _discarded_buf) = old_writer.into_parts();
         }
-        match File::create(&self.part_path) {
+        match create_private_file(&self.part_path) {
             Ok(file) => {
                 *guard = Some((BufWriter::with_capacity(WRITE_BUF_CAPACITY, file), 0));
             }
@@ -725,12 +774,20 @@ impl StreamSink for DiskStreamSink {
             let (writer, pending) = guard
                 .as_mut()
                 .ok_or_else(|| "Stream writer already closed".to_string())?;
+            let already_flushed = self.written_bytes.load(Ordering::Acquire);
+            let projected_total = already_flushed
+                .saturating_add(*pending as u64)
+                .saturating_add(bytes.len() as u64);
+            if projected_total > MAX_AUDIO_STREAM_BYTES {
+                return Err(format!(
+                    "Audio stream exceeded {MAX_AUDIO_STREAM_BYTES} byte safety limit"
+                ));
+            }
             writer
                 .write_all(bytes)
                 .map_err(|e| format!("Disk cache write failed: {e}"))?;
             *pending += bytes.len();
 
-            let already_flushed = self.written_bytes.load(Ordering::Acquire);
             let need_flush = already_flushed == 0
                 || (already_flushed < STARTUP_FLUSH_BYTES && *pending >= STARTUP_CHUNK_FLUSH_BYTES)
                 || *pending >= WRITE_BUF_CAPACITY
@@ -762,7 +819,7 @@ pub struct AudioCache {
 
 impl AudioCache {
     pub fn new(dir: PathBuf) -> Self {
-        let _ = fs::create_dir_all(&dir);
+        let _ = create_private_dir_all(&dir);
         let cache = Self {
             dir,
             estimated_bytes: Arc::new(AtomicU64::new(ESTIMATED_BYTES_UNKNOWN)),
@@ -802,7 +859,9 @@ impl AudioCache {
             StreamQuality::Standard => "sq",
             StreamQuality::Preview => "preview",
         };
-        let _ = fs::write(self.quality_path(track_id), label);
+        if let Ok(mut f) = create_private_file(&self.quality_path(track_id)) {
+            let _ = f.write_all(label.as_bytes());
+        }
         self.estimated_bytes
             .store(ESTIMATED_BYTES_UNKNOWN, Ordering::Release);
     }
@@ -1379,6 +1438,36 @@ mod tests {
         assert!(!stale_part.exists(), "orphaned stale .part must be pruned");
 
         drop(_live_guard);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disk_stream_sink_enforces_max_stream_size_cap_and_private_perms() {
+        let dir = temp_dir("stream_size_cap");
+        let cache = AudioCache::new(dir.clone());
+        let part = cache.part_path(777, 1);
+        let guard = register_live(777, part.clone());
+        let sink = DiskStreamSink::create(part.clone(), guard.live.clone()).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            let file_mode = fs::metadata(&part).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
+        }
+
+        sink.written_bytes
+            .store(MAX_AUDIO_STREAM_BYTES - 4, Ordering::Release);
+        assert!(sink.on_chunk(b"abcd").is_ok());
+        let err = sink
+            .on_chunk(b"x")
+            .expect_err("stream exceeding MAX_AUDIO_STREAM_BYTES must fail");
+        assert!(err.contains("safety limit"), "unexpected err: {err}");
+
+        drop(sink);
+        drop(guard);
         let _ = fs::remove_dir_all(&dir);
     }
 }

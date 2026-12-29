@@ -57,7 +57,7 @@ const IID_ITASKBAR_LIST3: GUID = GUID::from_u128(0xea1afb91_9e28_4b86_90e9_9e9f8
 struct ITaskbarList3Vtbl {
     // IUnknown (0..=2)
     _query_interface: usize,
-    _add_ref: usize,
+    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
     release: unsafe extern "system" fn(*mut c_void) -> u32,
     // ITaskbarList (3..=7)
     hr_init: unsafe extern "system" fn(*mut c_void) -> HRESULT,
@@ -129,9 +129,36 @@ impl TaskbarCom {
         }
     }
 
+    unsafe fn add_ref(&self) -> u32 {
+        match self.vtbl() {
+            Some(v) => (v.add_ref)(self.0.as_ptr().cast::<c_void>()),
+            None => 0,
+        }
+    }
+
     unsafe fn release(self) {
         if let Some(v) = self.vtbl() {
             (v.release)(self.0.as_ptr().cast::<c_void>());
+        }
+    }
+}
+
+/// Owned COM reference (`AddRef` on acquire, `Release` on drop) so invoking `ITaskbarList3`
+/// outside `TASKBAR_STATES` stays safe even if a nested STA message loop destroys the window.
+struct TaskbarComGuard(TaskbarCom);
+
+impl TaskbarComGuard {
+    /// SAFETY: Caller must hold a live `TaskbarCom` interface pointer on the owning STA thread.
+    unsafe fn retain(com: TaskbarCom) -> Self {
+        com.add_ref();
+        Self(com)
+    }
+}
+
+impl Drop for TaskbarComGuard {
+    fn drop(&mut self) {
+        unsafe {
+            self.0.release();
         }
     }
 }
@@ -255,7 +282,7 @@ impl TaskbarControls {
         }
 
         let key = hw as isize;
-        TASKBAR_STATES.with(|cell| {
+        let replaced = TASKBAR_STATES.with(|cell| {
             cell.borrow_mut().insert(
                 key,
                 HwndTaskbarState {
@@ -271,8 +298,11 @@ impl TaskbarControls {
                     window_hidden,
                     wake_ui,
                 },
-            );
+            )
         });
+        if let Some(mut old) = replaced {
+            old.release_resources();
+        }
 
         Some(Self { hwnd_key: key })
     }
@@ -365,56 +395,56 @@ pub(crate) fn on_window_destroy(hwnd: HWND) {
     }
 }
 
-fn ensure_com_and_icons(key: isize) -> Option<(TaskbarCom, HWND, [THUMBBUTTON; 3])> {
-    // Check whether COM / icons already exist without holding RefCell across CoCreateInstance.
+fn ensure_com_and_icons(key: isize) -> Option<(TaskbarComGuard, HWND, [THUMBBUTTON; 3])> {
+    // Retain an owned COM ref before releasing `RefCell` so nested STA messages cannot
+    // release `existing_com` underneath us.
     let (existing_com, existing_icons) = TASKBAR_STATES.with(|cell| {
         let map = cell.borrow();
         let st = map.get(&key)?;
-        Some((st.taskbar_com, st.icons))
+        let retained = st.taskbar_com.map(|com| unsafe { TaskbarComGuard::retain(com) });
+        Some((retained, st.icons))
     })?;
 
     let mut newly_init_com = false;
-    let taskbar_com = match existing_com {
-        Some(com) => com,
-        None => {
-            let hr_com =
-                unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
-            newly_init_com = hr_com >= 0;
-            let mut raw_slot = MaybeUninit::<*mut c_void>::zeroed();
-            let hr_create = unsafe {
-                CoCreateInstance(
-                    &CLSID_TASKBAR_LIST,
-                    std::ptr::null_mut(),
-                    CLSCTX_INPROC_SERVER,
-                    &IID_ITASKBAR_LIST3,
-                    raw_slot.as_mut_ptr(),
-                )
-            };
-            let created = if hr_create >= 0 {
-                NonNull::new(unsafe { raw_slot.assume_init() }.cast::<ITaskbarList3Raw>())
-                    .map(TaskbarCom)
-            } else {
-                None
-            };
-            let Some(com) = created else {
-                if newly_init_com {
-                    unsafe {
-                        CoUninitialize();
-                    }
-                }
-                return None;
-            };
-            if unsafe { com.hr_init() } < 0 {
+    let newly_created_com = if existing_com.is_some() {
+        None
+    } else {
+        let hr_com = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+        newly_init_com = hr_com >= 0;
+        let mut raw_slot = MaybeUninit::<*mut c_void>::zeroed();
+        let hr_create = unsafe {
+            CoCreateInstance(
+                &CLSID_TASKBAR_LIST,
+                std::ptr::null_mut(),
+                CLSCTX_INPROC_SERVER,
+                &IID_ITASKBAR_LIST3,
+                raw_slot.as_mut_ptr(),
+            )
+        };
+        let created = if hr_create >= 0 {
+            NonNull::new(unsafe { raw_slot.assume_init() }.cast::<ITaskbarList3Raw>())
+                .map(TaskbarCom)
+        } else {
+            None
+        };
+        let Some(com) = created else {
+            if newly_init_com {
                 unsafe {
-                    com.release();
-                    if newly_init_com {
-                        CoUninitialize();
-                    }
+                    CoUninitialize();
                 }
-                return None;
             }
-            com
+            return None;
+        };
+        if unsafe { com.hr_init() } < 0 {
+            unsafe {
+                com.release();
+                if newly_init_com {
+                    CoUninitialize();
+                }
+            }
+            return None;
         }
+        Some(com)
     };
 
     let icons = match existing_icons {
@@ -422,9 +452,9 @@ fn ensure_com_and_icons(key: isize) -> Option<(TaskbarCom, HWND, [THUMBBUTTON; 3
         None => match TaskbarIcons::load() {
             Some(ic) => ic,
             None => {
-                if existing_com.is_none() {
+                if let Some(com) = newly_created_com {
                     unsafe {
-                        taskbar_com.release();
+                        com.release();
                         if newly_init_com {
                             CoUninitialize();
                         }
@@ -437,39 +467,43 @@ fn ensure_com_and_icons(key: isize) -> Option<(TaskbarCom, HWND, [THUMBBUTTON; 3
 
     // Persist newly created resources back into thread-local state, cleaning up any
     // duplicate COM allocation if a nested COM message loop re-entered on the UI thread.
-    let mut leak_com = false;
+    let mut unused_new_com = None;
     let committed = TASKBAR_STATES.with(|cell| {
         let mut map = cell.borrow_mut();
-        let st = map.get_mut(&key)?;
-        if st.taskbar_com.is_none() {
-            st.taskbar_com = Some(taskbar_com);
-            st.com_initialized = newly_init_com;
-        } else if existing_com.is_none() {
-            leak_com = true;
+        let Some(st) = map.get_mut(&key) else {
+            unused_new_com = newly_created_com;
+            return None;
+        };
+        if let Some(com) = newly_created_com {
+            if st.taskbar_com.is_none() {
+                st.taskbar_com = Some(com);
+                st.com_initialized = newly_init_com;
+            } else {
+                unused_new_com = Some(com);
+            }
         }
         if st.icons.is_none() {
             st.icons = Some(icons);
         }
+        let active_com = unsafe { TaskbarComGuard::retain(st.taskbar_com?) };
         Some((
-            st.taskbar_com?,
+            active_com,
             st.icons?,
             st.hwnd,
             st.is_playing,
             st.language,
         ))
     });
-    if committed.is_none() {
-        leak_com = existing_com.is_none();
-    }
-    if leak_com {
+    if let Some(com) = unused_new_com {
         unsafe {
-            taskbar_com.release();
+            com.release();
             if newly_init_com {
                 CoUninitialize();
             }
         }
     }
     let (active_com, active_icons, active_hwnd, active_playing, active_lang) = committed?;
+    drop(existing_com);
     let buttons = build_thumb_buttons(active_icons, active_playing, active_lang);
     Some((active_com, active_hwnd, buttons))
 }
@@ -484,7 +518,7 @@ fn init_and_add_buttons(hwnd: HWND) {
     let Some((taskbar_com, hw, buttons)) = ensure_com_and_icons(key) else {
         return;
     };
-    let hr = unsafe { taskbar_com.thumb_bar_add_buttons(hw, &buttons) };
+    let hr = unsafe { taskbar_com.0.thumb_bar_add_buttons(hw, &buttons) };
     if hr >= 0 {
         TASKBAR_STATES.with(|cell| {
             if let Some(st) = cell.borrow_mut().get_mut(&key) {
@@ -501,7 +535,7 @@ fn update_buttons_for_key(key: isize) {
         if !st.buttons_added {
             return None;
         }
-        let com = st.taskbar_com?;
+        let com = unsafe { TaskbarComGuard::retain(st.taskbar_com?) };
         let icons = st.icons?;
         Some((
             com,
@@ -511,7 +545,7 @@ fn update_buttons_for_key(key: isize) {
     });
     if let Some((taskbar_com, hw, buttons)) = payload {
         unsafe {
-            let _ = taskbar_com.thumb_bar_update_buttons(hw, &buttons);
+            let _ = taskbar_com.0.thumb_bar_update_buttons(hw, &buttons);
         }
     }
 }
