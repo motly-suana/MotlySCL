@@ -2602,6 +2602,9 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
                 }
                 CloseDecision::Prompt => {
                     if st.minimized_sleep {
+                        if let Some(ref sess) = st.session {
+                            sess.gl_state.window.set_minimized(false);
+                        }
                         Self::wake_from_minimized(st, &self.window_hidden, event_loop, true);
                     } else {
                         if let Some(ref sess) = st.session {

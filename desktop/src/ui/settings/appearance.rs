@@ -374,11 +374,11 @@ pub fn render_appearance_tab(
             );
             ui.add_space(8.0);
             let cur = config.effective_close_behavior();
-            let labels = [
-                s.close_behavior_ask,
-                s.close_behavior_tray,
-                s.close_behavior_quit,
-            ];
+            let labels = CloseBehavior::ALL.map(|b| match b {
+                CloseBehavior::Ask => s.close_behavior_ask,
+                CloseBehavior::MinimizeToTray => s.close_behavior_tray,
+                CloseBehavior::Quit => s.close_behavior_quit,
+            });
             if let Some(picked) =
                 segmented_control(ui, "appearance_close_behavior", &labels, cur.index(), accent)
             {
