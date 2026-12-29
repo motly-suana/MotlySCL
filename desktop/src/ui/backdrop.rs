@@ -122,6 +122,7 @@ impl DynamicBackdrop {
         brightness: f32,
         now_playing_boost: f32,
         light_blend: f32,
+        overlay_alpha: f32,
     ) -> bool {
         if palette != self.last_target {
             self.last_target = palette;
@@ -191,11 +192,17 @@ impl DynamicBackdrop {
         }
 
         if let Some(ref tex) = self.tex {
+            let clamped_alpha = overlay_alpha.clamp(0.0, 1.0);
+            let tint = if clamped_alpha >= 0.999 {
+                Color32::WHITE
+            } else {
+                Color32::from_white_alpha((clamped_alpha * 255.0).round() as u8)
+            };
             painter.image(
                 tex.id(),
                 screen,
                 Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                Color32::WHITE,
+                tint,
             );
         }
 
@@ -371,6 +378,7 @@ mod tests {
                 1.0,
                 1.0,
                 0.0,
+                1.0,
             );
             // Switch palette and pause (`animated = false`) while keeping `frozen_phase`.
             let _ = bd.paint(
@@ -386,6 +394,7 @@ mod tests {
                 1.0,
                 1.0,
                 0.0,
+                1.0,
             );
         });
         let paused_pixels = bd.pixels.clone();

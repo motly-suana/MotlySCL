@@ -113,7 +113,7 @@ pub fn render_appearance_tab(
             action.trim_ram_now = !config.enable_liquid_glass_shader;
             action.config_changed = true;
         }
-        render_gpu_fallback_hint(ui, s.perf_liquid_glass_unsupported);
+        render_gpu_fallback_hint(ui, lang, s.perf_liquid_glass_unsupported);
     });
 
     // ── 2. Accent Color & Backdrop Surface ───────────────────────────────────

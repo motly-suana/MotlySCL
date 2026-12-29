@@ -172,6 +172,41 @@ impl TrackNotificationScope {
     }
 }
 
+/// Optional Linux window rendering backend (`OpenGL` default; `Software` opt-in for lower RAM).
+/// Ignored on Windows and macOS so portable configs roam cleanly across platforms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
+pub enum LinuxRenderer {
+    #[default]
+    #[serde(rename = "opengl")]
+    OpenGl,
+    #[serde(rename = "software")]
+    Software,
+}
+
+impl LinuxRenderer {
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::OpenGl)
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub fn is_software(self) -> bool {
+        matches!(self, Self::Software)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for LinuxRenderer {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = serde_json::Value::deserialize(deserializer).ok();
+        Ok(match raw.as_ref().and_then(|v| v.as_str()).map(str::trim) {
+            Some(s) if s.eq_ignore_ascii_case("software") => Self::Software,
+            _ => Self::OpenGl,
+        })
+    }
+}
+
 /// Controls cover-art download & GPU texture memory footprint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -976,6 +1011,10 @@ pub struct AppConfig {
     /// Include a transient 64×64 cover thumbnail in OS notifications, released immediately after display.
     #[serde(default = "default_true")]
     pub track_notification_artwork: bool,
+    /// Linux-only graphics backend choice (`opengl` default, `software` opt-in for lower RAM).
+    /// Requires restart to take effect; never counted in `PERF_FEATURE_COUNT`.
+    #[serde(default, skip_serializing_if = "LinuxRenderer::is_default")]
+    pub linux_renderer: LinuxRenderer,
 }
 
 pub const PERF_FEATURE_COUNT: usize = 20;
@@ -1208,6 +1247,7 @@ impl Default for AppConfig {
             enable_track_notifications: false,
             track_notification_scope: TrackNotificationScope::InBackground,
             track_notification_artwork: true,
+            linux_renderer: LinuxRenderer::OpenGl,
         }
     }
 }
@@ -3486,7 +3526,10 @@ mod tests {
         let raw = serde_json::to_string(&cfg).expect("serialize notification config");
         let back: AppConfig = serde_json::from_str(&raw).expect("deserialize notification config");
         assert!(back.enable_track_notifications);
-        assert_eq!(back.track_notification_scope, TrackNotificationScope::TrayOnly);
+        assert_eq!(
+            back.track_notification_scope,
+            TrackNotificationScope::TrayOnly
+        );
         assert!(!back.track_notification_artwork);
 
         // Ultra-Lite disables opt-in notifications; Restore All preserves opt-in state.
@@ -3510,11 +3553,16 @@ mod tests {
         assert_eq!(fresh.effective_close_behavior(), CloseBehavior::Ask);
 
         // Legacy config without `close_behavior` that kept the OS default prompts once (`Ask`).
-        let legacy_default: AppConfig =
-            serde_json::from_str(&format!(r#"{{"close_to_tray":{}}}"#, default_close_to_tray()))
-                .expect("deserialize legacy default close_to_tray");
+        let legacy_default: AppConfig = serde_json::from_str(&format!(
+            r#"{{"close_to_tray":{}}}"#,
+            default_close_to_tray()
+        ))
+        .expect("deserialize legacy default close_to_tray");
         assert_eq!(legacy_default.close_behavior, None);
-        assert_eq!(legacy_default.effective_close_behavior(), CloseBehavior::Ask);
+        assert_eq!(
+            legacy_default.effective_close_behavior(),
+            CloseBehavior::Ask
+        );
 
         // Legacy config where user explicitly flipped `close_to_tray` away from OS default
         // preserves that explicit preference (`Quit` on Windows, `MinimizeToTray` on Unix).
@@ -3542,13 +3590,46 @@ mod tests {
                 matches!(behavior, CloseBehavior::MinimizeToTray)
             );
             let raw = serde_json::to_string(&cfg).expect("serialize close_behavior");
-            let back: AppConfig =
-                serde_json::from_str(&raw).expect("deserialize close_behavior");
+            let back: AppConfig = serde_json::from_str(&raw).expect("deserialize close_behavior");
             assert_eq!(back.effective_close_behavior(), behavior);
-            assert_eq!(
-                CloseBehavior::from_index(behavior.index()),
-                behavior
-            );
+            assert_eq!(CloseBehavior::from_index(behavior.index()), behavior);
         }
+    }
+
+    #[test]
+    fn linux_renderer_defaults_roundtrip_and_tolerates_unknown_values() {
+        let def = AppConfig::default();
+        assert_eq!(def.linux_renderer, LinuxRenderer::OpenGl);
+        assert!(!def.linux_renderer.is_software());
+
+        // Default `OpenGl` is omitted from serialized JSON so configs stay compact across OSes.
+        let raw_default = serde_json::to_string(&def).expect("serialize default config");
+        assert!(!raw_default.contains("linux_renderer"));
+
+        // `Software` round-trips cleanly and does not affect `PERF_FEATURE_COUNT`.
+        let sw_cfg = AppConfig {
+            linux_renderer: LinuxRenderer::Software,
+            ..AppConfig::default()
+        };
+        let raw_sw = serde_json::to_string(&sw_cfg).expect("serialize software renderer");
+        assert!(raw_sw.contains(r#""linux_renderer":"software""#));
+        let back: AppConfig = serde_json::from_str(&raw_sw).expect("deserialize software renderer");
+        assert_eq!(back.linux_renderer, LinuxRenderer::Software);
+        assert!(back.linux_renderer.is_software());
+        assert_eq!(back.disabled_feature_count(), 0);
+
+        // Unknown / malformed enum string falls back gracefully to `OpenGl`.
+        let invalid: AppConfig = serde_json::from_str(r#"{"linux_renderer":"vulkan_future"}"#)
+            .expect("fallback on unknown linux_renderer");
+        assert_eq!(invalid.linux_renderer, LinuxRenderer::OpenGl);
+        let null_val: AppConfig = serde_json::from_str(r#"{"linux_renderer":null}"#)
+            .expect("fallback on null linux_renderer");
+        assert_eq!(null_val.linux_renderer, LinuxRenderer::OpenGl);
+        let num_val: AppConfig = serde_json::from_str(r#"{"linux_renderer":123}"#)
+            .expect("fallback on numeric linux_renderer");
+        assert_eq!(num_val.linux_renderer, LinuxRenderer::OpenGl);
+        let obj_val: AppConfig = serde_json::from_str(r#"{"linux_renderer":{"mode":"software"}}"#)
+            .expect("fallback on object linux_renderer");
+        assert_eq!(obj_val.linux_renderer, LinuxRenderer::OpenGl);
     }
 }

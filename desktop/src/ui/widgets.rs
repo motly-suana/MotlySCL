@@ -159,7 +159,7 @@ pub(crate) fn query_track_progress(track_id: u64) -> Option<(f32, bool)> {
 }
 
 pub fn soft_shadow(painter: &Painter, rect: Rect, radius: f32, blur: f32, alpha: f32) {
-    if alpha <= 0.005 {
+    if alpha <= 0.005 || crate::platform::render::is_software_renderer_active() {
         return;
     }
     let shadow = egui::epaint::Shadow {
@@ -362,7 +362,9 @@ pub fn paint_floating_glass_panel(
     let r = eff_radius as f32;
     let op = opacity_mul.clamp(0.0, 1.0);
 
-    let will_draw_shadow = effects
+    let software_renderer = crate::platform::render::is_software_renderer_active();
+    let will_draw_shadow = !software_renderer
+        && effects
         && draw_shadow
         && op > 0.01
         && !matches!(
@@ -418,7 +420,7 @@ pub fn paint_floating_glass_panel(
 
     painter.rect_filled(rect, cr, body_fill);
 
-    if draw_refraction && op > 0.05 {
+    if draw_refraction && !software_renderer && op > 0.05 {
         let mut ring = Vec::with_capacity(28);
         push_rounded_perimeter(rect.shrink(0.5), (r - 0.5).max(0.0), &mut ring);
         if ring.len() >= 3 {
@@ -522,7 +524,8 @@ pub fn fill_foreground_glass_slots(
         return;
     }
 
-    let will_draw_shadow = effects
+    let will_draw_shadow = !crate::platform::render::is_software_renderer_active()
+        && effects
         && !matches!(
             theme,
             crate::config::ThemePreset::OledBlack
@@ -687,7 +690,8 @@ pub fn paint_liquid_glass_card(
     let cr = CornerRadius::same(eff_radius);
     let light = crate::ui::theme::is_light_theme();
 
-    if effects
+    if !crate::platform::render::is_software_renderer_active()
+        && effects
         && !matches!(
             theme,
             crate::config::ThemePreset::OledBlack

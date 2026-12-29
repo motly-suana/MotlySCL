@@ -338,7 +338,10 @@ fn main() -> Result<(), String> {
         .expect("failed to build Tokio runtime");
     platform::secrets::register_tokio_handle(rt.handle().clone());
 
-    let cfg = if matches!(migration_outcome, migration::MigrationOutcome::Failed { .. }) {
+    let cfg = if matches!(
+        migration_outcome,
+        migration::MigrationOutcome::Failed { .. }
+    ) {
         // Keep failed-migration sessions strictly read-only on `paths.config_path` so defaults
         // or window geometry are never persisted over the destination before migration retries.
         let mut fallback = config::AppConfig::default();
@@ -361,6 +364,20 @@ fn main() -> Result<(), String> {
     };
     let initial_window_maximized = !demo_capture_active && cfg.window_maximized;
 
+    #[cfg(target_os = "linux")]
+    let render_mode = {
+        let env_renderer = std::env::var("MOTLY_RENDERER").ok();
+        let (mode, source) = platform::render::resolve_linux_render_mode(
+            std::env::args_os().skip(1),
+            env_renderer.as_deref(),
+            cfg.linux_renderer.is_software(),
+        );
+        platform::render::set_active_render_override_source(source);
+        mode
+    };
+    #[cfg(not(target_os = "linux"))]
+    let render_mode = platform::render::RenderMode::OpenGl;
+
     let win_cfg = platform::NativeWindowConfig {
         title: "MotlySCL".to_string(),
         inner_size: initial_window_size,
@@ -368,6 +385,7 @@ fn main() -> Result<(), String> {
         maximized: initial_window_maximized,
         decorations: !frameless_win,
         icon_rgba: load_window_icon(),
+        render_mode,
     };
 
     let rt_handle = rt.handle().clone();

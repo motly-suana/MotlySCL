@@ -10,8 +10,8 @@ use crate::config::AppConfig;
 use crate::i18n::{tr, update_channel_hint, wrapped_export_btn_label, Language};
 use crate::ui::icons::paint_brand_mark;
 use crate::ui::settings::primitives::{
-    about_kv_row, section_card, section_card_with_footer, setting_toggle_row, settings_button,
-    settings_button_enabled, RADIUS_GROUP,
+    about_kv_row, pick_lang, section_card, section_card_with_footer, setting_toggle_row,
+    settings_button, settings_button_enabled, RADIUS_GROUP,
 };
 use crate::ui::settings::SettingsAction;
 use crate::ui::theme::{bold, regular, ui_text_primary, ui_text_secondary, with_alpha};
@@ -70,7 +70,22 @@ pub fn render_about_tab(
         });
 
         card_divider(ui);
-        about_kv_row(ui, "Engine", s.about_engine, false);
+        let engine_text = if crate::platform::render::is_software_renderer_active() {
+            pick_lang(
+                lang,
+                [
+                    "Engine: winit + softbuffer + egui_software_backend (CPU) + rodio/symphonia + rustls (zero Electron, zero WebView2).",
+                    "Nhân xử lý: winit + softbuffer + egui_software_backend (CPU) + rodio/symphonia + rustls (không Electron, không WebView2).",
+                    "Engine: winit + softbuffer + egui_software_backend (CPU) + rodio/symphonia + rustls (ohne Electron, ohne WebView2).",
+                    "Движок: winit + softbuffer + egui_software_backend (CPU) + rodio/symphonia + rustls (без Electron и WebView2).",
+                    "Motor: winit + softbuffer + egui_software_backend (CPU) + rodio/symphonia + rustls (sin Electron, sin WebView2).",
+                    "引擎：winit + softbuffer + egui_software_backend (CPU) + rodio/symphonia + rustls（无 Electron / WebView2）。",
+                ],
+            )
+        } else {
+            s.about_engine
+        };
+        about_kv_row(ui, "Engine", engine_text, false);
         card_divider(ui);
         about_kv_row(ui, s.storage_mode_label, mode_lbl, false);
         card_divider(ui);

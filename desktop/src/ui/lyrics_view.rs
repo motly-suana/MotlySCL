@@ -347,6 +347,23 @@ pub fn clear_lyrics_layout_cache(ctx: &egui::Context) {
 /// slot-indexed row activation animations so returning from Cover -> Lyrics never replays
 /// stale fade-out/fade-in motion from previously visited slots.
 pub fn clear_lyrics_cache(ctx: &egui::Context) {
+    let has_any = ctx.data(|d| {
+        d.get_temp::<Arc<LyricsLayoutCache>>(Id::new(LAYOUT_CACHE_ID))
+            .is_some()
+            || d.get_temp::<Arc<PlainLyricsLayoutCache>>(Id::new(PLAIN_LAYOUT_CACHE_ID))
+                .is_some()
+            || d.get_temp::<usize>(Id::new(MAX_SLOT_COUNT_ID)).unwrap_or(0) > 0
+            || d.get_temp::<SmoothLyricsClock>(Id::new(PLL_CLOCK_ID))
+                .is_some()
+            || d.get_temp::<LyricsScrollMeta>(Id::new(SCROLL_META_ID))
+                .is_some()
+            || d.get_temp::<LyricsRowMotionCache>(Id::new(ROW_MOTION_ID))
+                .is_some()
+            || d.get_temp::<u64>(Id::new(PLAIN_TRACK_ID)).is_some()
+    });
+    if !has_any {
+        return;
+    }
     let layout_lines = ctx.data(|d| {
         d.get_temp::<Arc<LyricsLayoutCache>>(Id::new(LAYOUT_CACHE_ID))
             .map_or(0, |c| c.line_count)
@@ -1893,7 +1910,17 @@ fn render_synced_depth_lyrics(
 
     action.needs_smooth_pacing = needs_smooth;
     if needs_smooth {
-        let frame_ms = if props.is_playing && !focused { 33 } else { 13 };
+        let frame_ms = if crate::platform::render::is_software_renderer_active() {
+            if props.is_playing && !focused {
+                66
+            } else {
+                33
+            }
+        } else if props.is_playing && !focused {
+            33
+        } else {
+            13
+        };
         lyr_ui
             .ctx()
             .request_repaint_after(std::time::Duration::from_millis(frame_ms));

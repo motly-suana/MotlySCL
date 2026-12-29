@@ -11,6 +11,8 @@
 
 use egui::{vec2, Color32, Sense, Ui};
 
+#[cfg(target_os = "linux")]
+use crate::config::LinuxRenderer;
 use crate::config::{AppConfig, ArtworkMode, TrackNotificationScope};
 use crate::i18n::{perf_custom_status_label, tr, Language};
 use crate::ui::icons::{
@@ -22,6 +24,8 @@ use crate::ui::settings_view::{
     section_card, section_card_with_footer, segmented_control, setting_toggle_row_badged,
     settings_button, ClusterToggleState, SettingsAction,
 };
+#[cfg(target_os = "linux")]
+use crate::ui::settings_view::semantic_amber;
 use crate::ui::theme::{regular, semibold, ui_text_muted, ui_text_primary, ui_text_secondary};
 use crate::ui::widgets::card_divider;
 
@@ -483,7 +487,7 @@ pub fn render_performance_tab(
                     &mut config.enable_liquid_glass_shader,
                     accent,
                 );
-                render_gpu_fallback_hint(ui, s.perf_liquid_glass_unsupported);
+                render_gpu_fallback_hint(ui, lang, s.perf_liquid_glass_unsupported);
 
                 card_divider(ui);
                 feature_switch_row(
@@ -778,6 +782,219 @@ pub fn render_performance_tab(
     });
 
     render_notifications_card(ui, action, config, accent);
+    #[cfg(target_os = "linux")]
+    render_linux_renderer_card(ui, action, config, accent);
+}
+
+#[cfg(target_os = "linux")]
+fn render_linux_renderer_card(
+    ui: &mut Ui,
+    action: &mut SettingsAction,
+    config: &mut AppConfig,
+    accent: Color32,
+) {
+    use crate::platform::render::{
+        active_render_override_source, is_software_renderer_active, RenderOverrideSource,
+    };
+
+    let lang = config.language;
+    let title = pick_lang(
+        lang,
+        [
+            "Graphics Renderer (Linux)",
+            "Trình kết xuất đồ họa (Linux)",
+            "Grafik-Renderer (Linux)",
+            "Графический рендерер (Linux)",
+            "Renderizador gráfico (Linux)",
+            "图形渲染后端 (Linux)",
+        ],
+    );
+    let sub = pick_lang(
+        lang,
+        [
+            "Choose between hardware OpenGL (smooth shaders & animations) or CPU Software rendering (skips Mesa/OpenGL drivers to cut open-window RAM to ~25 MB).",
+            "Chọn giữa tăng tốc OpenGL (shader mượt, hiệu ứng đầy đủ) hoặc Software CPU (bỏ qua driver Mesa/OpenGL để giảm RAM cửa sổ mở xuống ~25 MB).",
+            "Wähle zwischen OpenGL (flüssige Shader & Animationen) oder CPU-Software-Rendering (überspringt Mesa/OpenGL-Treiber für ~25 MB RAM im offenen Fenster).",
+            "Выберите OpenGL (плавные шейдеры и анимации) или программный рендер на ЦП (без загрузки Mesa/OpenGL — снижает ОЗУ открытого окна до ~25 МБ).",
+            "Elige entre OpenGL por hardware (shaders y animaciones fluidas) o Software en CPU (omite drivers Mesa/OpenGL y reduce la RAM abierta a ~25 MB).",
+            "选择硬件 OpenGL（流畅着色器与动画）或 CPU 软件渲染（跳过 Mesa/OpenGL 驱动，将窗口打开内存降至约 25 MB）。",
+        ],
+    );
+    let footer = pick_lang(
+        lang,
+        [
+            "CLI / env overrides: `--software`, `--opengl`, or `MOTLY_RENDERER=software|opengl`. Software mode automatically freezes continuous backdrop drift and heavy shadows to keep CPU low.",
+            "Ghi đè nhanh qua CLI / biến môi trường: `--software`, `--opengl` hoặc `MOTLY_RENDERER=software|opengl`. Chế độ Software tự tắt nền trôi liên tục và bóng mờ nặng để giữ CPU thấp.",
+            "CLI-/Umgebungs-Overrides: `--software`, `--opengl` oder `MOTLY_RENDERER=software|opengl`. Der Software-Modus pausiert laufende Hintergrund-Drift und weiche Schatten für niedrige CPU-Last.",
+            "Переопределение через CLI / env: `--software`, `--opengl` или `MOTLY_RENDERER=software|opengl`. Программный режим автоматически отключает дрейф фона и тяжёлые тени для низкой нагрузки на ЦП.",
+            "Anulación por CLI / entorno: `--software`, `--opengl` o `MOTLY_RENDERER=software|opengl`. El modo Software congela el fondo animado y sombras pesadas para mantener bajo uso de CPU.",
+            "命令行 / 环境变量覆盖：`--software`、`--opengl` 或 `MOTLY_RENDERER=software|opengl`。软件渲染会自动关闭背景漂移与重型阴影以保持低 CPU 占用。",
+        ],
+    );
+    let labels = [
+        pick_lang(
+            lang,
+            [
+                "OpenGL (Default)",
+                "OpenGL (Mặc định)",
+                "OpenGL (Standard)",
+                "OpenGL (По умолчанию)",
+                "OpenGL (Predeterminado)",
+                "OpenGL（默认）",
+            ],
+        ),
+        pick_lang(
+            lang,
+            [
+                "Software (Low RAM)",
+                "Software (Nhẹ RAM)",
+                "Software (Wenig RAM)",
+                "Software (Мало ОЗУ)",
+                "Software (Baja RAM)",
+                "软件渲染（低内存）",
+            ],
+        ),
+    ];
+
+    section_card_with_footer(ui, title, sub, footer, |ui| {
+        let selected_idx = usize::from(config.linux_renderer.is_software());
+        if let Some(next) = segmented_control(
+            ui,
+            "motly_perf_linux_renderer_seg",
+            &labels,
+            selected_idx,
+            accent,
+        ) {
+            let next_renderer = if next == 1 {
+                LinuxRenderer::Software
+            } else {
+                LinuxRenderer::OpenGl
+            };
+            if config.linux_renderer != next_renderer {
+                config.linux_renderer = next_renderer;
+                action.config_changed = true;
+            }
+        }
+
+        let active_sw = is_software_renderer_active();
+        let source = active_render_override_source();
+        let pending_restart = config.linux_renderer.is_software() != active_sw;
+
+        ui.add_space(7.0);
+        if source == RenderOverrideSource::GlInitFallback {
+            let fb_msg = pick_lang(
+                lang,
+                [
+                    "Active this session: Software (automatic fallback because OpenGL initialization failed).",
+                    "Đang chạy phiên này: Software (tự động chuyển dự phòng vì khởi tạo OpenGL thất bại).",
+                    "In dieser Sitzung aktiv: Software (automatischer Fallback nach OpenGL-Fehler).",
+                    "Активно в этом сеансе: Software (автопереход из-за ошибки инициализации OpenGL).",
+                    "Activo en esta sesión: Software (respaldo automático al fallar la inicialización de OpenGL).",
+                    "本次会话运行中：软件渲染（因 OpenGL 初始化失败自动回退）。",
+                ],
+            );
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(fb_msg)
+                        .font(regular(11.5))
+                        .color(semantic_amber()),
+                )
+                .wrap(),
+            );
+        } else if matches!(
+            source,
+            RenderOverrideSource::CliFlag | RenderOverrideSource::EnvVar
+        ) {
+            let active_name = if active_sw { "Software" } else { "OpenGL" };
+            let via = if source == RenderOverrideSource::CliFlag {
+                "CLI"
+            } else {
+                "MOTLY_RENDERER"
+            };
+            let override_msg = match lang {
+                Language::Vietnamese => format!(
+                    "Phiên hiện tại đang bị ghi đè sang {active_name} qua {via}. Tuỳ chọn lưu trên sẽ áp dụng ở lần mở bình thường tiếp theo."
+                ),
+                Language::German => format!(
+                    "Aktuelle Sitzung nutzt {active_name} per {via}-Override. Die gespeicherte Auswahl gilt beim nächsten normalen Start."
+                ),
+                Language::Russian => format!(
+                    "Текущий сеанс принудительно использует {active_name} ({via}). Сохранённый выбор вступит в силу при следующем обычном запуске."
+                ),
+                Language::Spanish => format!(
+                    "Esta sesión usa {active_name} por anulación de {via}. La opción guardada se aplicará en el próximo inicio normal."
+                ),
+                Language::ChineseSimplified => format!(
+                    "当前会话已通过 {via} 强制使用 {active_name}。上方保存的设置将在下次常规启动时生效。"
+                ),
+                Language::English => format!(
+                    "This session is overridden to {active_name} via {via}. The saved choice above applies on the next normal launch."
+                ),
+            };
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(override_msg)
+                        .font(regular(11.5))
+                        .color(ui_text_secondary()),
+                )
+                .wrap(),
+            );
+        } else if pending_restart {
+            let restart_msg = pick_lang(
+                lang,
+                [
+                    "Restart MotlySCL to switch graphics renderer.",
+                    "Khởi động lại MotlySCL để áp dụng trình kết xuất mới.",
+                    "MotlySCL neu starten, um den Grafik-Renderer zu wechseln.",
+                    "Перезапустите MotlySCL, чтобы применить выбранный рендерер.",
+                    "Reinicia MotlySCL para cambiar el renderizador gráfico.",
+                    "请重启 MotlySCL 以切换图形渲染后端。",
+                ],
+            );
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(restart_msg)
+                        .font(regular(11.5))
+                        .color(semantic_amber()),
+                )
+                .wrap(),
+            );
+        } else {
+            let active_msg = if active_sw {
+                pick_lang(
+                    lang,
+                    [
+                        "Active: Software CPU renderer (softbuffer + egui_software_backend, zero OpenGL/Mesa drivers).",
+                        "Đang hoạt động: Software CPU renderer (softbuffer + egui_software_backend, không nạp driver OpenGL/Mesa).",
+                        "Aktiv: CPU-Software-Renderer (softbuffer + egui_software_backend, ohne OpenGL/Mesa-Treiber).",
+                        "Активен: программный рендерер ЦП (softbuffer + egui_software_backend, без драйверов OpenGL/Mesa).",
+                        "Activo: renderizador por CPU (softbuffer + egui_software_backend, sin drivers OpenGL/Mesa).",
+                        "当前运行：CPU 软件渲染（softbuffer + egui_software_backend，未加载 OpenGL/Mesa 驱动）。",
+                    ],
+                )
+            } else {
+                pick_lang(
+                    lang,
+                    [
+                        "Active: Hardware OpenGL renderer (egui_glow).",
+                        "Đang hoạt động: OpenGL phần cứng (egui_glow).",
+                        "Aktiv: Hardware-OpenGL-Renderer (egui_glow).",
+                        "Активен: аппаратный рендерер OpenGL (egui_glow).",
+                        "Activo: renderizador OpenGL por hardware (egui_glow).",
+                        "当前运行：硬件 OpenGL 渲染（egui_glow）。",
+                    ],
+                )
+            };
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(active_msg)
+                        .font(regular(11.5))
+                        .color(ui_text_secondary()),
+                )
+                .wrap(),
+            );
+        }
+    });
 }
 
 fn render_notifications_card(
