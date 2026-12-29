@@ -1,6 +1,6 @@
 [package]
 name = "motly-scl"
-version = "1.9.0"
+version = "1.9.1"
 edition = "2021"
 license = "GPL-3.0-only"
 repository = "https://github.com/motly-suana/MotlySCL"
@@ -163,7 +163,7 @@ assets = [
 
 [package.metadata.generate-rpm]
 name = "motly-scl"
-version = "1.9.0"
+version = "1.9.1"
 assets = [
     { source = "target/release/motly-scl", dest = "/usr/bin/motly-scl", mode = "755" },
     { source = "motly-scl.desktop", dest = "/usr/share/applications/motly-scl.desktop", mode = "644" },
