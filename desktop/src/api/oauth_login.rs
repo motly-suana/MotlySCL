@@ -104,7 +104,7 @@ pub async fn run_browser_oauth_flow(
                 last_err = format!("Login endpoint returned HTTP {}", resp.status());
             }
             Err(e) => {
-                last_err = format!("Login request failed: {e}");
+                last_err = format!("Login request failed: {}", e.without_url());
             }
         }
     }
@@ -244,7 +244,7 @@ pub(crate) async fn fetch_scnative_me(
         .timeout(Duration::from_secs(10))
         .send()
         .await
-        .map_err(|e| format!("Network error: {e}"))?;
+        .map_err(|e| format!("Network error: {}", e.without_url()))?;
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status()));
     }

@@ -45,55 +45,7 @@ fn load_window_icon() -> Option<(Vec<u8>, u32, u32)> {
 }
 
 #[cfg(unix)]
-const fn unix_o_nofollow() -> i32 {
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    {
-        0x100
-    }
-    #[cfg(all(
-        target_os = "linux",
-        any(
-            target_arch = "arm",
-            target_arch = "aarch64",
-            target_arch = "powerpc",
-            target_arch = "powerpc64",
-            target_arch = "m68k"
-        )
-    ))]
-    {
-        0x8000
-    }
-    #[cfg(all(
-        target_os = "linux",
-        not(any(
-            target_arch = "arm",
-            target_arch = "aarch64",
-            target_arch = "powerpc",
-            target_arch = "powerpc64",
-            target_arch = "m68k"
-        ))
-    ))]
-    {
-        0x20000
-    }
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    )))]
-    {
-        0
-    }
-}
+use crate::platform::unix_o_nofollow;
 
 #[cfg(unix)]
 fn open_private_append(path: &std::path::Path) -> std::io::Result<std::fs::File> {

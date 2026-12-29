@@ -401,14 +401,19 @@ fn unix_candidate_dirs() -> Vec<PathBuf> {
 
 #[cfg(unix)]
 async fn open_ipc_socket() -> Option<IpcStream> {
-    // Run the ~110 candidate `path.exists()` probes off the 1-worker Tokio runtime.
-    let existing = tokio::task::spawn_blocking(|| {
+    let current_uid = crate::platform::unix_effective_uid();
+    // Run the ~110 candidate socket probes off the 1-worker Tokio runtime and skip any
+    // socket not owned by the current effective UID (prevents `/tmp` multi-user spoofing).
+    let existing = tokio::task::spawn_blocking(move || {
+        use std::os::unix::fs::MetadataExt;
         let mut found = Vec::new();
         for dir in unix_candidate_dirs() {
             for slot in 0..10 {
                 let path = dir.join(format!("discord-ipc-{slot}"));
-                if path.exists() {
-                    found.push(path);
+                if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                    if !meta.file_type().is_symlink() && meta.uid() == current_uid {
+                        found.push(path);
+                    }
                 }
             }
         }
@@ -424,7 +429,9 @@ async fn open_ipc_socket() -> Option<IpcStream> {
         )
         .await
         {
-            return Some(stream);
+            if stream.peer_cred().is_ok_and(|c| c.uid() == current_uid) {
+                return Some(stream);
+            }
         }
     }
     None

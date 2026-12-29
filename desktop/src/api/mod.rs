@@ -504,7 +504,7 @@ impl SoundCloudClient {
         let resp = req
             .send()
             .await
-            .map_err(|e| (None, format!("Network error: {e}")))?;
+            .map_err(|e| (None, format!("Network error: {}", e.without_url())))?;
         let status = resp.status();
         if !status.is_success() {
             let body = read_truncated_text(resp, MAX_API_ERROR_BYTES).await;
@@ -541,7 +541,7 @@ impl SoundCloudClient {
         let resp = req
             .send()
             .await
-            .map_err(|e| (None, format!("Network error: {e}")))?;
+            .map_err(|e| (None, format!("Network error: {}", e.without_url())))?;
         let status = resp.status();
         if !status.is_success() {
             return Err((Some(status), format!("HTTP {status}")));
@@ -594,7 +594,7 @@ impl SoundCloudClient {
                 Ok((status, bytes))
             }
             Ok(resp) => Err(format!("HTTP {}", resp.status())),
-            Err(e) => Err(format!("Network error: {e}")),
+            Err(e) => Err(format!("Network error: {}", e.without_url())),
         }
     }
 
@@ -623,7 +623,7 @@ impl SoundCloudClient {
         {
             Ok(resp) if resp.status().is_success() => Ok(()),
             Ok(resp) => Err(format!("HTTP {}", resp.status())),
-            Err(e) => Err(format!("Network error: {e}")),
+            Err(e) => Err(format!("Network error: {}", e.without_url())),
         }
     }
 }
@@ -660,7 +660,7 @@ pub(crate) async fn read_bounded_bytes(
     while let Some(chunk) = resp
         .chunk()
         .await
-        .map_err(|e| format!("Network error reading response body: {e}"))?
+        .map_err(|e| format!("Network error reading response body: {}", e.without_url()))?
     {
         if buf.len().saturating_add(chunk.len()) > max_bytes {
             return Err(format!(

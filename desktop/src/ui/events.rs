@@ -133,12 +133,21 @@ impl MotlyApp {
                     flow_gen,
                 } => {
                     if flow_gen == self.oauth_flow_gen {
+                        let prev_sid = self.config.oauth_session_id.take();
+                        let prev_host = self.config.oauth_api_host.take();
+                        if prev_sid.as_deref() != Some(session_id.as_str()) {
+                            self.revoke_remote_session_bg(prev_sid, prev_host);
+                        }
                         self.auth_session_gen = self.auth_session_gen.wrapping_add(1);
                         self.web_boost_gen = self.web_boost_gen.wrapping_add(1);
                         self.auth_busy = false;
                         self.web_boost_busy = false;
                         self.web_boost_error = None;
+                        self.token_input.clear();
+                        self.token_input.shrink_to_fit();
                         self.web_boost_input.clear();
+                        self.web_boost_input.shrink_to_fit();
+                        auth_actions::clear_all_secret_text_edit_states(ctx);
                         self.oauth_waiting_url = None;
                         self.oauth_waiting_host = None;
                         self.auth_error = None;
@@ -193,6 +202,10 @@ impl MotlyApp {
                     self.web_boost_error = None;
                     self.web_boost_input.clear();
                     self.web_boost_input.shrink_to_fit();
+                    auth_actions::clear_secret_text_edit_state(
+                        ctx,
+                        auth_actions::WEB_BOOST_TOKEN_INPUT_ID,
+                    );
                     self.config.web_discover_token = Some(token.clone());
                     self.save_config();
                     let client = self.client.clone();
@@ -1508,25 +1521,8 @@ impl MotlyApp {
 
     fn complete_account_sign_in(&mut self, ctx: &egui::Context, user: User, welcome: String) {
         if self.user.as_ref().is_some_and(|prev| prev.id != user.id) {
-            self.likes_tracks = Arc::new(Vec::new());
-            self.likes_rev = self.likes_rev.wrapping_add(1);
-            self.likes_filtered_cache = None;
-            self.likes_next_href = None;
-            self.likes_last_append_href = None;
-            self.likes_empty_append_pages = 0;
-            self.likes_busy = false;
-            self.clear_feed_state();
-            self.playlists_busy = false;
-            self.playlists
-                .retain(|p| self.imported_playlist_ids.contains(&p.id));
-            self.playlists.shrink_to_fit();
-            if self
-                .selected_playlist_id
-                .is_some_and(|id| !self.playlists.iter().any(|p| p.id == id))
-            {
-                self.selected_playlist_id = None;
-            }
-            if !self.migration_failed_read_only {
+            self.reset_per_account_view_state();
+            if !self.is_config_read_only() {
                 clear_library_cache_at(&self.paths.library_cache_path, &self.paths.config_path);
             }
         }

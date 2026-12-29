@@ -656,14 +656,39 @@ impl CastManager {
                 return;
             }
             if live.written() == 0 {
-                if let Ok(Err(err)) = dl_handle.await {
+                if live.is_running() {
+                    // Startup wait timed out with 0 bytes downloaded: abort the stalled
+                    // download instead of awaiting `dl_handle` indefinitely.
+                    cancel.store(true, Ordering::Release);
+                    live.abort();
+                    dl_handle.abort();
+                    remove_part_with_retry(part_path).await;
                     if still_active() {
-                        lock_unpoisoned(&snap).loading_gen = 0;
+                        let mut st = lock_unpoisoned(&snap);
+                        if st.active_gen == gen {
+                            st.loading_gen = 0;
+                        }
+                        drop(st);
                         (emit_track)(AppEvent::TrackLoadFailed {
                             generation: gen,
-                            error: err,
+                            error: "Cast stream timed out waiting for audio data".to_string(),
                         });
                     }
+                } else {
+                    if let Ok(Err(err)) = dl_handle.await {
+                        if still_active() {
+                            let mut st = lock_unpoisoned(&snap);
+                            if st.active_gen == gen {
+                                st.loading_gen = 0;
+                            }
+                            drop(st);
+                            (emit_track)(AppEvent::TrackLoadFailed {
+                                generation: gen,
+                                error: err,
+                            });
+                        }
+                    }
+                    remove_part_with_retry(part_path).await;
                 }
                 let mut slot = lock_unpoisoned(&active_load);
                 if slot.as_ref().is_some_and(|cur| cur.gen == gen) {
@@ -1017,6 +1042,7 @@ fn clear_session_if_current(
             if let Some(prev) = lock_unpoisoned(&sess.active_load).take() {
                 prev.live.abort();
                 prev.abort_handle.abort();
+                let _ = std::fs::remove_file(&prev.live.part_path);
             }
         }
         sess.relay.shutdown();
@@ -1177,7 +1203,12 @@ async fn run_google_cast_session(
                                 disconnect_reason = Some("Speaker disconnected while loading".to_string());
                                 break;
                             }
-                            lock_unpoisoned(&snap).loading_gen = 0;
+                            {
+                                let mut st = lock_unpoisoned(&snap);
+                                if st.active_gen == gen {
+                                    st.loading_gen = 0;
+                                }
+                            }
                             (emit_track)(AppEvent::TrackBuffering {
                                 generation: gen,
                                 buffering: false,
@@ -1267,7 +1298,12 @@ async fn run_google_cast_session(
                             );
                             match GoogleCastTransport::send_json(&mut writer, &tid, NS_MEDIA, payload).await {
                                 Ok(()) => {
-                                    lock_unpoisoned(&snap).loading_gen = 0;
+                                    {
+                                        let mut st = lock_unpoisoned(&snap);
+                                        if st.active_gen == gen {
+                                            st.loading_gen = 0;
+                                        }
+                                    }
                                     (emit_track)(AppEvent::TrackBuffering {
                                         generation: gen,
                                         buffering: false,
@@ -1275,7 +1311,12 @@ async fn run_google_cast_session(
                                     firewall_deadline = Some(Instant::now() + FIREWALL_HINT_DELAY);
                                 }
                                 Err(err) => {
-                                    lock_unpoisoned(&snap).loading_gen = 0;
+                                    {
+                                        let mut st = lock_unpoisoned(&snap);
+                                        if st.active_gen == gen {
+                                            st.loading_gen = 0;
+                                        }
+                                    }
                                     (emit_track)(AppEvent::TrackBuffering {
                                         generation: gen,
                                         buffering: false,

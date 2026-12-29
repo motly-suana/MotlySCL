@@ -131,7 +131,7 @@ async fn post_browse_json(
             .body(payload)
             .send()
             .await
-            .map_err(|e| format!("{platform} request failed: {e}"))?;
+            .map_err(|e| format!("{platform} request failed: {}", e.without_url()))?;
 
         if !resp.status().is_success() {
             return Err(format!("{platform} returned HTTP {}", resp.status()));
@@ -149,7 +149,7 @@ async fn post_browse_json(
         while let Some(chunk) = resp
             .chunk()
             .await
-            .map_err(|e| format!("{platform} read error: {e}"))?
+            .map_err(|e| format!("{platform} read error: {}", e.without_url()))?
         {
             if buf.len().saturating_add(chunk.len()) > YT_MAX_RESPONSE_BYTES {
                 return Err(format!("{platform} response exceeded 2 MiB size limit."));

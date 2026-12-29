@@ -96,9 +96,10 @@ impl PresenceController {
 
         if g.discord_tx.as_ref().is_some_and(|tx| !tx.is_closed()) {
             let tx = g.discord_tx.clone().expect("checked alive above");
-            if next_client_id != g.discord_client_id {
-                g.discord_client_id = next_client_id.clone();
-                let _ = tx.try_send(DiscordCmd::SetClientId(next_client_id));
+            if next_client_id != g.discord_client_id
+                && tx.try_send(DiscordCmd::SetClientId(next_client_id.clone())).is_ok()
+            {
+                g.discord_client_id = next_client_id;
             }
             if artwork_changed {
                 let _ = tx.try_send(DiscordCmd::Update(g.latest_snapshot.clone()));
