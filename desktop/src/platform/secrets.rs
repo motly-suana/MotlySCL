@@ -478,13 +478,10 @@ mod local_keystore {
         portable: bool,
         env_override: Option<&std::ffi::OsStr>,
     ) -> PathBuf {
-        if portable {
-            if let Some(dir) = cfg_dir.filter(|p| !p.as_os_str().is_empty()) {
-                return dir.join("secrets.key");
+        if !portable {
+            if let Some(custom) = env_override.filter(|v| !v.is_empty()) {
+                return PathBuf::from(custom);
             }
-        }
-        if let Some(custom) = env_override.filter(|v| !v.is_empty()) {
-            return PathBuf::from(custom);
         }
         if let Some(dir) = cfg_dir.filter(|p| !p.as_os_str().is_empty()) {
             return dir.join("secrets.key");
@@ -517,6 +514,25 @@ mod local_keystore {
     fn try_load_key(path: &Path) -> Result<LoadKeyOutcome, String> {
         use std::io::Read;
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+        // Pre-open `symlink_metadata` rejects FIFOs/special files before `open()` can block,
+        // while `O_NOFOLLOW` + post-open `file.metadata()` eliminate symlink TOCTOU races.
+        let pre_meta = match fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(LoadKeyOutcome::NotFound),
+            Err(err) => {
+                return Err(format!(
+                    "Credential key {} cannot be inspected: {err}",
+                    path.display()
+                ));
+            }
+        };
+        if pre_meta.file_type().is_symlink() || !pre_meta.is_file() {
+            return Err(format!(
+                "Credential key {} must be a regular non-symlink file",
+                path.display()
+            ));
+        }
 
         let mut opts = fs::OpenOptions::new();
         opts.read(true)
@@ -1173,11 +1189,16 @@ mod tests {
         );
         assert_eq!(std::fs::read(&key_path).unwrap(), key_a);
 
-        // Portable mode ignores host-level `MOTLY_SECRETS_KEY_PATH` override, while Installed honors it.
+        // Portable mode ignores host-level `MOTLY_SECRETS_KEY_PATH` override even when `cfg_dir`
+        // is absent, while Installed mode honors it.
         let env_override = std::ffi::OsStr::new("/tmp/host-override-secrets.key");
         assert_eq!(
             local_keystore::resolve_key_path_for_test(Some(&dir), true, Some(env_override)),
             dir.join("secrets.key")
+        );
+        assert_ne!(
+            local_keystore::resolve_key_path_for_test(None, true, Some(env_override)),
+            std::path::PathBuf::from(env_override)
         );
         assert_eq!(
             local_keystore::resolve_key_path_for_test(Some(&dir), false, Some(env_override)),

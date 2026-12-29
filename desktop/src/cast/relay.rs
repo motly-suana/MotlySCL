@@ -191,6 +191,9 @@ fn cleanup_stale_relay_part(prev: Option<RelayEntry>, keep_path: Option<&std::pa
     if keep_path.is_some_and(|kp| kp == entry.path.as_path()) {
         return;
     }
+    if let Some(ref live) = entry.live {
+        live.abort();
+    }
     let part_path = entry.path;
     if let Ok(rt) = tokio::runtime::Handle::try_current() {
         rt.spawn(async move {

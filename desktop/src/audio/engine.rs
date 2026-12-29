@@ -3273,7 +3273,9 @@ impl AudioEngine {
                     return;
                 }
                 let cur_vol = *lock_unpoisoned(&eng.volume);
-                let cur_base_gain = perceptual_volume_gain(cur_vol);
+                let crossfade_gain =
+                    f32::from_bits(eng.fade_in_gain_bits.load(Ordering::Acquire)).clamp(0.0, 1.0);
+                let cur_base_gain = (perceptual_volume_gain(cur_vol) * crossfade_gain).clamp(0.0, 1.0);
                 let g = (1.0 - step as f32 / 48.0).clamp(0.0, 1.0);
                 if let Some(ref p) = *lock_unpoisoned(&eng.player) {
                     if p.is_paused() {
@@ -3694,6 +3696,7 @@ impl AudioEngine {
                 })
                 .await
             else {
+                engine.set_prefetch_failed_if_loading(&cancel, hint.track_id, hint.queue_index);
                 return;
             };
             if engine.clear_prefetch_if_cancelled(&cancel)

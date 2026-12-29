@@ -163,6 +163,7 @@ pub struct CastManager {
     rt: tokio::runtime::Handle,
     active: Arc<Mutex<Option<ActiveCastSession>>>,
     next_session_id: AtomicU64,
+    part_seq: Arc<AtomicU64>,
     load_gen: Arc<AtomicU64>,
     event_tx: CbSender<AppEvent>,
     repaint_notify: Arc<dyn Fn() + Send + Sync>,
@@ -188,6 +189,7 @@ impl CastManager {
             rt,
             active: Arc::new(Mutex::new(None)),
             next_session_id: AtomicU64::new(1),
+            part_seq: Arc::new(AtomicU64::new(1)),
             load_gen,
             event_tx,
             repaint_notify,
@@ -295,7 +297,7 @@ impl CastManager {
                 cmd_tx,
                 snap: snap.clone(),
                 load_gen: self.load_gen.clone(),
-                part_seq: Arc::new(AtomicU64::new(1)),
+                part_seq: self.part_seq.clone(),
                 download_cancel: Arc::new(Mutex::new(None)),
                 active_load: Arc::new(Mutex::new(None)),
                 shutdown_tx,
@@ -474,13 +476,13 @@ impl CastManager {
                 buffering: true,
             });
 
-            let still_active = || {
-                !cancel.load(Ordering::Acquire)
-                    && load_gen.load(Ordering::Acquire) == gen
+            let owns_load = || {
+                load_gen.load(Ordering::Acquire) == gen
                     && lock_unpoisoned(&active_ref)
                         .as_ref()
                         .is_some_and(|s| s.session_id == session_id)
             };
+            let still_active = || !cancel.load(Ordering::Acquire) && owns_load();
 
             let meta = CastTrackMeta {
                 title: req.title.clone(),
@@ -658,12 +660,14 @@ impl CastManager {
             if live.written() == 0 {
                 if live.is_running() {
                     // Startup wait timed out with 0 bytes downloaded: abort the stalled
-                    // download instead of awaiting `dl_handle` indefinitely.
+                    // download instead of awaiting `dl_handle` indefinitely. Check
+                    // `owns_load()` (independent of our own `cancel` flag) so UI loading
+                    // state still clears and reports the timeout when no newer load took over.
                     cancel.store(true, Ordering::Release);
                     live.abort();
                     dl_handle.abort();
                     remove_part_with_retry(part_path).await;
-                    if still_active() {
+                    if owns_load() {
                         let mut st = lock_unpoisoned(&snap);
                         if st.active_gen == gen {
                             st.loading_gen = 0;

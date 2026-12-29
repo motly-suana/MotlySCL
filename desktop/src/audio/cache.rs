@@ -553,6 +553,7 @@ fn create_private_file(path: &Path) -> std::io::Result<File> {
             .create(true)
             .truncate(true)
             .mode(0o600)
+            .custom_flags(crate::platform::unix_o_nofollow())
             .open(path)?;
         let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
         Ok(file)

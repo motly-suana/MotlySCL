@@ -406,47 +406,45 @@ fn ensure_com_and_icons(key: isize) -> Option<(TaskbarComGuard, HWND, [THUMBBUTT
     })?;
 
     let mut newly_init_com = false;
-    let newly_created_com = match existing_com {
-        Some(_) => None,
-        None => {
-            let hr_com =
-                unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
-            newly_init_com = hr_com >= 0;
-            let mut raw_slot = MaybeUninit::<*mut c_void>::zeroed();
-            let hr_create = unsafe {
-                CoCreateInstance(
-                    &CLSID_TASKBAR_LIST,
-                    std::ptr::null_mut(),
-                    CLSCTX_INPROC_SERVER,
-                    &IID_ITASKBAR_LIST3,
-                    raw_slot.as_mut_ptr(),
-                )
-            };
-            let created = if hr_create >= 0 {
-                NonNull::new(unsafe { raw_slot.assume_init() }.cast::<ITaskbarList3Raw>())
-                    .map(TaskbarCom)
-            } else {
-                None
-            };
-            let Some(com) = created else {
-                if newly_init_com {
-                    unsafe {
-                        CoUninitialize();
-                    }
-                }
-                return None;
-            };
-            if unsafe { com.hr_init() } < 0 {
+    let newly_created_com = if existing_com.is_some() {
+        None
+    } else {
+        let hr_com = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+        newly_init_com = hr_com >= 0;
+        let mut raw_slot = MaybeUninit::<*mut c_void>::zeroed();
+        let hr_create = unsafe {
+            CoCreateInstance(
+                &CLSID_TASKBAR_LIST,
+                std::ptr::null_mut(),
+                CLSCTX_INPROC_SERVER,
+                &IID_ITASKBAR_LIST3,
+                raw_slot.as_mut_ptr(),
+            )
+        };
+        let created = if hr_create >= 0 {
+            NonNull::new(unsafe { raw_slot.assume_init() }.cast::<ITaskbarList3Raw>())
+                .map(TaskbarCom)
+        } else {
+            None
+        };
+        let Some(com) = created else {
+            if newly_init_com {
                 unsafe {
-                    com.release();
-                    if newly_init_com {
-                        CoUninitialize();
-                    }
+                    CoUninitialize();
                 }
-                return None;
             }
-            Some(com)
+            return None;
+        };
+        if unsafe { com.hr_init() } < 0 {
+            unsafe {
+                com.release();
+                if newly_init_com {
+                    CoUninitialize();
+                }
+            }
+            return None;
         }
+        Some(com)
     };
 
     let icons = match existing_icons {
@@ -505,6 +503,7 @@ fn ensure_com_and_icons(key: isize) -> Option<(TaskbarComGuard, HWND, [THUMBBUTT
         }
     }
     let (active_com, active_icons, active_hwnd, active_playing, active_lang) = committed?;
+    drop(existing_com);
     let buttons = build_thumb_buttons(active_icons, active_playing, active_lang);
     Some((active_com, active_hwnd, buttons))
 }
