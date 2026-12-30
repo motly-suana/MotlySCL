@@ -24,12 +24,15 @@ use crate::ui::theme::{
     bold, glass, is_light_theme, regular, semibold, ui_text_muted, ui_text_primary,
     ui_text_secondary, with_alpha,
 };
-use crate::ui::widgets::{card_divider, pill_button};
+use crate::ui::widgets::{card_divider, layout_pill_button, pill_button_with_galley};
 
 const CLOSE_MODAL_MAX_W: f32 = 456.0;
 const CLOSE_MODAL_INITIAL_H: f32 = 286.0;
 const CLOSE_MODAL_MIN_H: f32 = 236.0;
 const CLOSE_MODAL_CHROME_PAD_Y: f32 = 38.0;
+const HEADER_ICON_SZ: f32 = 22.0;
+const HEADER_ICON_GAP: f32 = 4.0;
+const HEADER_CLOSE_BTN_SZ: f32 = 28.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloseModalAction {
@@ -76,30 +79,35 @@ pub fn render_close_confirm_modal(
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     let inner = ui.vertical(|ui| {
-                        // Header: Power glyph + direct title + dismiss button
+                        // Header: Power glyph + direct title + dismiss button.
+                        // Shape the wrapped title once with its final color so header_h matches
+                        // multi-line localized titles without a second per-frame layout pass.
                         let header_w = ui.available_width();
                         let item_gap = ui.spacing().item_spacing.x;
-                        let title_w = (header_w - 22.0 - 4.0 - 28.0 - item_gap * 3.0).max(80.0);
-                        let title_h = ui
-                            .painter()
-                            .layout(
-                                s.close_modal_title.to_string(),
-                                bold(16.0),
-                                Color32::PLACEHOLDER,
-                                title_w,
-                            )
-                            .size()
-                            .y;
-                        let header_h = title_h.max(28.0);
+                        let title_w = (header_w
+                            - HEADER_ICON_SZ
+                            - HEADER_ICON_GAP
+                            - HEADER_CLOSE_BTN_SZ
+                            - item_gap * 2.0)
+                            .max(80.0);
+                        let title_galley = ui.painter().layout(
+                            s.close_modal_title.to_string(),
+                            bold(16.0),
+                            ui_text_primary(),
+                            title_w,
+                        );
+                        let header_h = title_galley.size().y.max(HEADER_CLOSE_BTN_SZ);
                         ui.allocate_ui_with_layout(
                             vec2(header_w, header_h),
                             egui::Layout::left_to_right(egui::Align::Center),
                             |ui| {
-                                let (ir, _) =
-                                    ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+                                let (ir, _) = ui.allocate_exact_size(
+                                    Vec2::splat(HEADER_ICON_SZ),
+                                    Sense::hover(),
+                                );
                                 ui.painter().circle_filled(
                                     ir.center(),
-                                    11.0,
+                                    HEADER_ICON_SZ * 0.5,
                                     with_alpha(ink, if is_light_theme() { 0.14 } else { 0.18 }),
                                 );
                                 paint_lucide(
@@ -110,19 +118,12 @@ pub fn render_close_confirm_modal(
                                     12.5,
                                     ink,
                                 );
-                                ui.add_space(4.0);
+                                ui.add_space(HEADER_ICON_GAP);
                                 ui.allocate_ui_with_layout(
                                     vec2(title_w, header_h),
                                     egui::Layout::left_to_right(egui::Align::Center),
                                     |ui| {
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(s.close_modal_title)
-                                                    .font(bold(16.0))
-                                                    .color(ui_text_primary()),
-                                            )
-                                            .wrap(),
-                                        );
+                                        ui.add(egui::Label::new(title_galley));
                                     },
                                 );
                                 ui.with_layout(
@@ -130,7 +131,7 @@ pub fn render_close_confirm_modal(
                                     |ui| {
                                         if popover_circle_icon_btn(
                                             ui,
-                                            28.0,
+                                            HEADER_CLOSE_BTN_SZ,
                                             LUCIDE_X,
                                             14.0,
                                             ui_text_secondary(),
@@ -158,24 +159,14 @@ pub fn render_close_confirm_modal(
                         remember_checkbox_row(ui, s.close_modal_remember, remember, accent);
 
                         ui.add_space(16.0);
-                        let tray_btn_sz = ui
-                            .painter()
-                            .layout_no_wrap(
-                                s.close_modal_tray_btn.to_string(),
-                                semibold(13.0),
-                                Color32::PLACEHOLDER,
-                            )
-                            .size()
-                            + vec2(28.0, 14.0);
-                        let quit_btn_sz = ui
-                            .painter()
-                            .layout_no_wrap(
-                                s.close_modal_quit_btn.to_string(),
-                                semibold(13.0),
-                                Color32::PLACEHOLDER,
-                            )
-                            .size()
-                            + vec2(28.0, 14.0);
+                        let (tray_galley, tray_btn_sz, tray_fg) =
+                            layout_pill_button(ui, s.close_modal_tray_btn, true, accent);
+                        let (quit_galley, quit_btn_sz, quit_fg) = layout_pill_button(
+                            ui,
+                            s.close_modal_quit_btn,
+                            false,
+                            ui_text_secondary(),
+                        );
                         let btn_row_h = tray_btn_sz.y.max(quit_btn_sz.y);
                         if tray_btn_sz.x + quit_btn_sz.x + 10.0 <= ui.available_width() {
                             // Bound the right-aligned row strictly to `btn_row_h` so egui does not
@@ -186,14 +177,23 @@ pub fn render_close_confirm_modal(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     ui.spacing_mut().item_spacing.x = 10.0;
-                                    if pill_button(ui, s.close_modal_tray_btn, true, accent)
-                                        .clicked()
+                                    if pill_button_with_galley(
+                                        ui,
+                                        tray_galley,
+                                        tray_btn_sz,
+                                        tray_fg,
+                                        true,
+                                        accent,
+                                    )
+                                    .clicked()
                                     {
                                         act = CloseModalAction::MinimizeToTray;
                                     }
-                                    if pill_button(
+                                    if pill_button_with_galley(
                                         ui,
-                                        s.close_modal_quit_btn,
+                                        quit_galley,
+                                        quit_btn_sz,
+                                        quit_fg,
                                         false,
                                         ui_text_secondary(),
                                     )
@@ -208,12 +208,23 @@ pub fn render_close_confirm_modal(
                             // primary action on top, secondary below so localized labels never clip.
                             ui.vertical_centered(|ui| {
                                 ui.spacing_mut().item_spacing.y = 8.0;
-                                if pill_button(ui, s.close_modal_tray_btn, true, accent).clicked() {
+                                if pill_button_with_galley(
+                                    ui,
+                                    tray_galley,
+                                    tray_btn_sz,
+                                    tray_fg,
+                                    true,
+                                    accent,
+                                )
+                                .clicked()
+                                {
                                     act = CloseModalAction::MinimizeToTray;
                                 }
-                                if pill_button(
+                                if pill_button_with_galley(
                                     ui,
-                                    s.close_modal_quit_btn,
+                                    quit_galley,
+                                    quit_btn_sz,
+                                    quit_fg,
                                     false,
                                     ui_text_secondary(),
                                 )
@@ -357,17 +368,20 @@ fn remember_checkbox_row(ui: &mut Ui, label: &str, checked: &mut bool, accent: C
 mod tests {
     use super::*;
 
-    fn settle_close_modal_heights(screen: egui::Rect, lang: Language) -> Vec<f32> {
-        let ctx = egui::Context::default();
-        crate::ui::theme::apply_theme(&ctx);
+    fn settle_close_modal_heights_on(
+        ctx: &egui::Context,
+        screen: egui::Rect,
+        lang: Language,
+        frame_start: u32,
+    ) -> Vec<f32> {
         let height_id = Id::new(("motly_close_modal_h", lang as u8));
         let mut remember = false;
         let mut heights = Vec::with_capacity(10);
 
-        for frame in 0..10_u32 {
+        for offset in 0..10_u32 {
             let raw = egui::RawInput {
                 screen_rect: Some(screen),
-                time: Some(f64::from(frame) * 0.05),
+                time: Some(f64::from(frame_start + offset) * 0.05),
                 ..Default::default()
             };
             let _ = ctx.run(raw, |ctx| {
@@ -388,6 +402,12 @@ mod tests {
         }
 
         heights
+    }
+
+    fn settle_close_modal_heights(screen: egui::Rect, lang: Language) -> Vec<f32> {
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply_theme(&ctx);
+        settle_close_modal_heights_on(&ctx, screen, lang, 0)
     }
 
     #[test]
@@ -411,16 +431,44 @@ mod tests {
     #[test]
     fn close_modal_narrow_viewport_stacks_compactly_without_runaway() {
         let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 640.0));
-        let heights = settle_close_modal_heights(screen, Language::German);
-        let final_h = *heights.last().unwrap();
-        let prev_h = heights[heights.len() - 2];
+        for lang in Language::ALL {
+            let heights = settle_close_modal_heights(screen, lang);
+            let final_h = *heights.last().unwrap();
+            let prev_h = heights[heights.len() - 2];
+            assert!(
+                (CLOSE_MODAL_MIN_H..=480.0).contains(&final_h),
+                "narrow viewport lang={lang:?} height runaway: {heights:?}"
+            );
+            assert!(
+                (final_h - prev_h).abs() <= 1.0,
+                "narrow viewport lang={lang:?} height failed to settle: {heights:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn close_modal_resizes_and_switches_language_cleanly_on_same_context() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply_theme(&ctx);
+        let wide = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1919.0, 1028.0));
+        let narrow = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(348.0, 640.0));
+
+        let wide_en = settle_close_modal_heights_on(&ctx, wide, Language::English, 0);
+        let narrow_en = settle_close_modal_heights_on(&ctx, narrow, Language::English, 10);
+        let wide_en_again = settle_close_modal_heights_on(&ctx, wide, Language::English, 20);
+        let wide_es = settle_close_modal_heights_on(&ctx, wide, Language::Spanish, 30);
+
+        let h_wide1 = *wide_en.last().unwrap();
+        let h_narrow = *narrow_en.last().unwrap();
+        let h_wide2 = *wide_en_again.last().unwrap();
+        let h_es = *wide_es.last().unwrap();
+
+        assert!((CLOSE_MODAL_MIN_H..=420.0).contains(&h_wide1));
+        assert!((CLOSE_MODAL_MIN_H..=480.0).contains(&h_narrow));
         assert!(
-            (CLOSE_MODAL_MIN_H..=480.0).contains(&final_h),
-            "narrow viewport height runaway: {heights:?}"
+            (h_wide2 - h_wide1).abs() <= 2.0,
+            "widening back after narrow resize must shrink cached height cleanly: wide1={h_wide1}, narrow={h_narrow}, wide2={h_wide2}"
         );
-        assert!(
-            (final_h - prev_h).abs() <= 1.0,
-            "narrow viewport height failed to settle: {heights:?}"
-        );
+        assert!((CLOSE_MODAL_MIN_H..=420.0).contains(&h_es));
     }
 }

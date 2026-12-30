@@ -2231,9 +2231,12 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
                     } else {
                         if let Some(ref sess) = st.session {
                             sess.window.set_minimized(false);
-                            sess.window.focus_window();
+                            Self::raise_window_to_front(&sess.window);
                         }
-                        Self::schedule_immediate_redraw(st, event_loop);
+                        // Clear any stale occluded / foreground-covered flags (and restore
+                        // GPU resources if released while occluded) so the close-modal open
+                        // spring never stalls at ~3% opacity when triggered from the taskbar.
+                        Self::resume_visible_rendering(st, event_loop);
                     }
                 }
             }

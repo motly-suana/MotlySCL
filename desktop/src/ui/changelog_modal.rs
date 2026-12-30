@@ -325,9 +325,13 @@ pub fn render_changelog_modal(
                     act.config_changed = true;
                 }
                 ui.add_space(6.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    render_footer_buttons(ui, &mut act);
-                });
+                ui.allocate_ui_with_layout(
+                    vec2(inner_w, crate::ui::settings::primitives::SETTINGS_CTRL_H),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        render_footer_buttons(ui, &mut act);
+                    },
+                );
             } else {
                 let chk_max_w = (inner_w - 270.0).max(160.0);
                 ui.horizontal(|ui| {

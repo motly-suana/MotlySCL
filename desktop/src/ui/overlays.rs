@@ -37,8 +37,8 @@ use crate::ui::theme::{
 use crate::ui::titlebar::TITLEBAR_HEIGHT;
 use crate::ui::widgets::{
     card_divider, chip_toggle, effective_track_like, empty_state, fill_foreground_glass_slots,
-    paint_floating_glass_panel, paint_spinner, pill_button, reserve_foreground_glass_slots,
-    text_elided, track_row,
+    layout_pill_button, paint_floating_glass_panel, paint_spinner, pill_button,
+    pill_button_with_galley, reserve_foreground_glass_slots, text_elided, track_row,
 };
 
 #[derive(Default)]
@@ -1259,15 +1259,42 @@ pub fn render_reset_data_modal(
             );
 
             ui.add_space(14.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
-                if pill_button(ui, s.reset_modal_confirm_btn, true, ERROR_RED).clicked() {
-                    act = ResetDataModalAction::Confirm;
-                }
-                if pill_button(ui, s.reset_modal_cancel_btn, false, ui_text_secondary()).clicked() {
-                    act = ResetDataModalAction::Cancel;
-                }
-            });
+            let (confirm_galley, confirm_sz, confirm_fg) =
+                layout_pill_button(ui, s.reset_modal_confirm_btn, true, ERROR_RED);
+            let (cancel_galley, cancel_sz, cancel_fg) =
+                layout_pill_button(ui, s.reset_modal_cancel_btn, false, ui_text_secondary());
+            let btn_row_h = confirm_sz.y.max(cancel_sz.y);
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), btn_row_h),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    if pill_button_with_galley(
+                        ui,
+                        confirm_galley,
+                        confirm_sz,
+                        confirm_fg,
+                        true,
+                        ERROR_RED,
+                    )
+                    .clicked()
+                    {
+                        act = ResetDataModalAction::Confirm;
+                    }
+                    if pill_button_with_galley(
+                        ui,
+                        cancel_galley,
+                        cancel_sz,
+                        cancel_fg,
+                        false,
+                        ui_text_secondary(),
+                    )
+                    .clicked()
+                    {
+                        act = ResetDataModalAction::Cancel;
+                    }
+                },
+            );
         },
     );
 
@@ -2398,6 +2425,65 @@ mod tests {
         assert!(
             dismissed_outside,
             "clicking the dimmed scrim outside the modal must dismiss it"
+        );
+    }
+
+    #[test]
+    fn centered_glass_modal_allows_scroll_area_wheel_scrolling() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply_theme(&ctx);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let mut frame_idx = 0_u32;
+
+        let mut run_frame = |events: Vec<egui::Event>| -> (bool, f32) {
+            frame_idx += 1;
+            let mut dismissed = false;
+            let mut scroll_y = 0.0_f32;
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(f64::from(frame_idx) * 0.05),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                dismissed = render_centered_glass_modal(
+                    ctx,
+                    "test_scroll_modal_scrim",
+                    "test_scroll_modal",
+                    456.0,
+                    280.0,
+                    Color32::from_rgb(255, 85, 0),
+                    1.0,
+                    |ui| {
+                        let out = ScrollArea::vertical()
+                            .id_salt("test_modal_scroll_area")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.allocate_exact_size(vec2(380.0, 1800.0), Sense::hover());
+                            });
+                        scroll_y = out.state.offset.y;
+                    },
+                );
+            });
+            (dismissed, scroll_y)
+        };
+
+        let (dismissed1, y1) = run_frame(vec![egui::Event::PointerMoved(screen.center())]);
+        assert!(!dismissed1);
+        assert!(y1.abs() < 1.0);
+
+        let (dismissed2, y2) = run_frame(vec![
+            egui::Event::PointerMoved(screen.center()),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -140.0),
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        assert!(!dismissed2);
+        assert!(
+            y2 > 20.0,
+            "ScrollArea inside centered glass modal must scroll on MouseWheel, got offset y={y2}"
         );
     }
 }
