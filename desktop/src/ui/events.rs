@@ -1454,13 +1454,17 @@ impl MotlyApp {
                 AppEvent::LocalLibraryScanned { scan_gen, result } => {
                     self.apply_local_scan_result(scan_gen, result);
                 }
-                AppEvent::LocalFolderPicked { path } => {
-                    if let Some(p) = path {
-                        self.add_local_music_dir(ctx, &p);
+                AppEvent::LocalFolderPicked { input_gen, path } => {
+                    if input_gen == self.local_input_gen {
+                        if let Some(p) = path {
+                            self.add_local_music_dir(ctx, &p);
+                        }
                     }
                 }
-                AppEvent::LocalDroppedBatchReady { result } => {
-                    self.apply_dropped_batch_result(ctx, result);
+                AppEvent::LocalDroppedBatchReady { input_gen, result } => {
+                    if input_gen == self.local_input_gen {
+                        self.apply_dropped_batch_result(ctx, result);
+                    }
                 }
             }
         }

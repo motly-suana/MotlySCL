@@ -71,7 +71,8 @@ fn pick_folder_blocking(title: &str) -> Option<String> {
         COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
     };
     use windows_sys::Win32::UI::Shell::{
-        FileOpenDialog, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+        FileOpenDialog, FILEOPENDIALOGOPTIONS, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST,
+        FOS_PICKFOLDERS, SIGDN, SIGDN_FILESYSPATH,
     };
 
     const S_OK: HRESULT = 0;
@@ -94,8 +95,8 @@ fn pick_folder_blocking(title: &str) -> Option<String> {
         _get_file_type_index: usize,
         _advise: usize,
         _unadvise: usize,
-        set_options: unsafe extern "system" fn(*mut c_void, u32) -> HRESULT,
-        get_options: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
+        set_options: unsafe extern "system" fn(*mut c_void, FILEOPENDIALOGOPTIONS) -> HRESULT,
+        get_options: unsafe extern "system" fn(*mut c_void, *mut FILEOPENDIALOGOPTIONS) -> HRESULT,
         _set_default_folder: usize,
         _set_folder: usize,
         _get_folder: usize,
@@ -129,7 +130,7 @@ fn pick_folder_blocking(title: &str) -> Option<String> {
         // IShellItem (3..=7)
         _bind_to_handler: usize,
         _get_parent: usize,
-        get_display_name: unsafe extern "system" fn(*mut c_void, i32, *mut *mut u16) -> HRESULT,
+        get_display_name: unsafe extern "system" fn(*mut c_void, SIGDN, *mut *mut u16) -> HRESULT,
         _get_attributes: usize,
         _compare: usize,
     }
@@ -216,7 +217,7 @@ fn pick_folder_blocking(title: &str) -> Option<String> {
         let dlg_guard = DialogGuard(raw_dlg.cast::<IFileDialogRaw>());
         let vtbl = (*dlg_guard.0).vtbl.as_ref()?;
 
-        let mut opts: u32 = 0;
+        let mut opts: FILEOPENDIALOGOPTIONS = 0;
         if (vtbl.get_options)(raw_dlg, &mut opts) < 0 {
             return None;
         }

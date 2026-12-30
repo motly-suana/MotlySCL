@@ -1107,7 +1107,7 @@ fn render_queue_right_panel(
                 action.shuffle_queue = true;
             }
 
-            if props.enable_radio {
+            if props.enable_radio && !props.current_track.is_some_and(Track::is_local) {
                 ui.add_space(4.0);
                 if chip_toggle(ui, "Radio", false, props.accent).clicked() {
                     action.start_radio = true;

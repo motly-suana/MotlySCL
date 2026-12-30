@@ -678,7 +678,10 @@ impl MotlyApp {
     }
 
     pub(super) fn trigger_related_radio(&mut self, seed_track_id: u64) {
-        if !self.config.enable_radio {
+        if !self.config.enable_radio
+            || seed_track_id == 0
+            || crate::local::is_local_track_id(seed_track_id)
+        {
             return;
         }
         self.radio_busy = true;
@@ -968,7 +971,7 @@ impl MotlyApp {
                 self.lyrics_cache_epoch.load(Ordering::SeqCst),
             )),
             local_audio_path: track.local_path.as_ref().map(std::path::PathBuf::from),
-            skip_online_lookup: track.is_local() && !track.local_has_real_tags,
+            skip_online_lookup: track.is_local(),
         };
         let tx = self.event_tx.clone();
         let wake = self.wake_ui_closure();

@@ -24,6 +24,9 @@ const MAX_OPUS_TAGS_ART_BYTES: usize = 12 * 1024 * 1024;
 const MAX_MP4_MOOV_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ATOM_STEPS: usize = 512;
 const MAX_FLAC_BLOCKS: usize = 128;
+/// Bounds metadata strings read from untrusted tags so 10,000 tracks stay well below
+/// `local_library.json`'s 16 MiB cap and keep UI RAM minimal.
+const MAX_TAG_STR_CHARS: usize = 256;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ParsedAudioMeta {
@@ -118,16 +121,13 @@ pub fn extract_embedded_artwork(path: &Path) -> Option<Vec<u8>> {
 }
 
 fn open_regular_file(path: &Path) -> Result<File, TagParseError> {
-    let meta = fs::metadata(path).map_err(|_| TagParseError::Io)?;
-    if !meta.is_file() {
-        return Err(TagParseError::NotRegularFile);
-    }
-    let file = File::open(path).map_err(|_| TagParseError::Io)?;
-    let fmeta = file.metadata().map_err(|_| TagParseError::Io)?;
-    if !fmeta.is_file() {
-        return Err(TagParseError::NotRegularFile);
-    }
-    Ok(file)
+    crate::local::open_regular_file_safe(path, false).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::InvalidInput {
+            TagParseError::NotRegularFile
+        } else {
+            TagParseError::Io
+        }
+    })
 }
 
 const FOLDER_COVER_NAMES: &[&str] = &[
@@ -159,18 +159,15 @@ fn load_folder_cover_art(audio_path: &Path) -> Option<Vec<u8>> {
     let dir = audio_path.parent()?;
     for name in FOLDER_COVER_NAMES {
         let candidate = dir.join(name);
-        let Ok(meta) = fs::symlink_metadata(&candidate) else {
+        let Ok(file) = crate::local::open_regular_file_safe(&candidate, true) else {
             continue;
         };
-        if !meta.file_type().is_file()
-            || meta.len() == 0
-            || meta.len() > MAX_EMBEDDED_ART_BYTES as u64
-        {
+        let Ok(meta) = file.metadata() else {
+            continue;
+        };
+        if meta.len() == 0 || meta.len() > MAX_EMBEDDED_ART_BYTES as u64 {
             continue;
         }
-        let Ok(file) = File::open(&candidate) else {
-            continue;
-        };
         let mut buf = Vec::with_capacity((meta.len() as usize).min(256 * 1024));
         if file
             .take(MAX_EMBEDDED_ART_BYTES as u64 + 1)
@@ -196,10 +193,13 @@ struct RawTagFields {
 }
 
 fn clean_tag_str(raw: &str) -> Option<String> {
-    let trimmed = raw
-        .trim_matches(|c: char| c == '\0' || c.is_control() || c.is_whitespace())
-        .to_string();
-    (!trimmed.is_empty()).then_some(trimmed)
+    let trimmed = raw.trim_matches(|c: char| c == '\0' || c.is_control() || c.is_whitespace());
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bounded: String = trimmed.chars().take(MAX_TAG_STR_CHARS).collect();
+    let final_s = bounded.trim_end();
+    (!final_s.is_empty()).then(|| final_s.to_string())
 }
 
 /// Derives fallback `(artist, title)` strictly from `path.file_stem()` — never parent dirs.
@@ -435,7 +435,8 @@ fn parse_mp3_reader<R: Read + Seek>(
     }
 
     if !want_art {
-        fields.duration_ms = estimate_mp3_duration_ms(r, audio_start, file_len);
+        fields.duration_ms = estimate_mp3_duration_ms(r, audio_start, file_len)
+            .ok_or(TagParseError::UnsupportedCodec)?;
     }
 
     Ok((fields, art_bytes))
@@ -476,7 +477,13 @@ fn parse_id3v2_frames<R: Read + Seek>(
     if r.read_exact(&mut buf).is_err() {
         return;
     }
-    let body = if global_unsync { deunsync(&buf) } else { buf };
+    // In ID3v2.4, frame sizes reflect the unsynchronised byte length, so deunsync MUST run
+    // per-frame after splitting rather than across the entire tag body (unlike ID3v2.3).
+    let body = if global_unsync && ver != 4 {
+        deunsync(&buf)
+    } else {
+        buf
+    };
     let mut pos = 0usize;
 
     if has_ext_header && body.len() >= 4 {
@@ -630,7 +637,7 @@ fn handle_id3v2_frame(
         return;
     }
 
-    let frame_unsync = ver == 4 && !global_unsync && (f_flags & 0x0002) != 0;
+    let frame_unsync = ver == 4 && (global_unsync || (f_flags & 0x0002) != 0);
     let has_dli = ver == 4 && (f_flags & 0x0001) != 0;
 
     let decoded_owned;
@@ -729,16 +736,20 @@ fn looks_like_image(b: &[u8]) -> bool {
         || (b.len() >= 12 && &b[0..4] == b"RIFF" && &b[8..12] == b"WEBP")
 }
 
-fn estimate_mp3_duration_ms<R: Read + Seek>(r: &mut R, audio_start: u64, file_len: u64) -> u64 {
+fn estimate_mp3_duration_ms<R: Read + Seek>(
+    r: &mut R,
+    audio_start: u64,
+    file_len: u64,
+) -> Option<u64> {
     if audio_start >= file_len || r.seek(SeekFrom::Start(audio_start)).is_err() {
-        return 0;
+        return None;
     }
     let scan_len = (file_len - audio_start).min(16 * 1024) as usize;
     let mut buf = vec![0u8; scan_len];
     if r.read_exact(&mut buf).is_err() {
-        return 0;
+        return None;
     }
-    for i in 0..buf.len().saturating_sub(4) {
+    for i in 0..buf.len().saturating_sub(3) {
         if buf[i] != 0xFF || (buf[i + 1] & 0xE0) != 0xE0 {
             continue;
         }
@@ -789,10 +800,12 @@ fn estimate_mp3_duration_ms<R: Read + Seek>(r: &mut R, audio_start: u64, file_le
             if (xflags & 0x01) != 0 {
                 let frames = u64::from(read_be_u32(&buf[xing_off + 8..xing_off + 12]));
                 if frames > 0 {
-                    return frames
-                        .saturating_mul(samples_per_frame)
-                        .saturating_mul(1000)
-                        / sr;
+                    return Some(
+                        frames
+                            .saturating_mul(samples_per_frame)
+                            .saturating_mul(1000)
+                            / sr,
+                    );
                 }
             }
         }
@@ -801,20 +814,22 @@ fn estimate_mp3_duration_ms<R: Read + Seek>(r: &mut R, audio_start: u64, file_le
         if vbri_off + 18 <= buf.len() && &buf[vbri_off..vbri_off + 4] == b"VBRI" {
             let frames = u64::from(read_be_u32(&buf[vbri_off + 14..vbri_off + 18]));
             if frames > 0 {
-                return frames
-                    .saturating_mul(samples_per_frame)
-                    .saturating_mul(1000)
-                    / sr;
+                return Some(
+                    frames
+                        .saturating_mul(samples_per_frame)
+                        .saturating_mul(1000)
+                        / sr,
+                );
             }
         }
 
         // Fallback CBR estimate.
         let audio_bytes = file_len.saturating_sub(audio_start + i as u64);
         if kbps > 0 {
-            return audio_bytes.saturating_mul(8) / kbps;
+            return Some(audio_bytes.saturating_mul(8) / kbps);
         }
     }
-    0
+    None
 }
 
 // ── FLAC (supports leading ID3v2 wrapper, STREAMINFO, VORBIS_COMMENT, PICTURE) ─
@@ -1113,8 +1128,9 @@ fn parse_m4a_reader<R: Read + Seek>(
     if !saw_ftyp || !saw_moov {
         return Err(TagParseError::UnsupportedCodec);
     }
-    if saw_alac && !saw_aac {
-        // rodio `mp4` feature only decodes AAC (`mp4a`), not Apple Lossless (`alac`).
+    if (!want_art && !saw_aac) || (saw_alac && !saw_aac) {
+        // rodio `mp4` feature only decodes AAC (`mp4a`), not Apple Lossless (`alac`) or
+        // audio-less / video-only MP4 containers.
         return Err(TagParseError::UnsupportedCodec);
     }
     Ok((fields, art_bytes))
@@ -1396,9 +1412,10 @@ fn parse_ogg_opus_reader<R: Read + Seek>(
     // Compute exact duration from the final OggS page matching `serial`.
     if !want_art {
         let tail_start = file_len.saturating_sub(65_536);
+        let tail_cap = file_len.saturating_sub(tail_start).min(65_536);
         if r.seek(SeekFrom::Start(tail_start)).is_ok() {
-            let mut tail = Vec::with_capacity((file_len - tail_start) as usize);
-            if r.read_to_end(&mut tail).is_ok() {
+            let mut tail = Vec::with_capacity(tail_cap as usize);
+            if r.take(tail_cap).read_to_end(&mut tail).is_ok() {
                 let mut best_granule: Option<u64> = None;
                 let mut i = tail.len().saturating_sub(27);
                 loop {
@@ -1581,10 +1598,42 @@ mod tests {
         mp3_v24.extend_from_slice(&[4, 0, 0]);
         mp3_v24.extend_from_slice(&to_syncsafe(fr24.len() as u32));
         mp3_v24.extend_from_slice(&fr24);
+        mp3_v24.extend_from_slice(&[0xFF, 0xFB, 0x90, 0x00]); // Valid MPEG1 L3 frame
 
         let len24 = mp3_v24.len() as u64;
         let (f24, _) = parse_mp3_reader(&mut Cursor::new(mp3_v24), len24, false).unwrap();
         assert_eq!(f24.title.as_deref(), Some(long_title.as_str()));
+
+        // ID3v2.4 with global unsynchronisation flag (0x80) must split frames on encoded size
+        // before deunsyncing payloads so subsequent frames are preserved.
+        let mut unsync_fr = Vec::new();
+        let p_a = vec![0x00, 0xFF, 0x00, 0x41]; // unsynced payload with 0xFF 0x00
+        unsync_fr.extend_from_slice(b"COMM");
+        unsync_fr.extend_from_slice(&to_syncsafe(p_a.len() as u32));
+        unsync_fr.extend_from_slice(&[0, 0]);
+        unsync_fr.extend_from_slice(&p_a);
+        let p_t = b"\x03After Unsync";
+        unsync_fr.extend_from_slice(b"TIT2");
+        unsync_fr.extend_from_slice(&to_syncsafe(p_t.len() as u32));
+        unsync_fr.extend_from_slice(&[0, 0]);
+        unsync_fr.extend_from_slice(p_t);
+        let mut mp3_u = Vec::new();
+        mp3_u.extend_from_slice(b"ID3");
+        mp3_u.extend_from_slice(&[4, 0, 0x80]);
+        mp3_u.extend_from_slice(&to_syncsafe(unsync_fr.len() as u32));
+        mp3_u.extend_from_slice(&unsync_fr);
+        mp3_u.extend_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
+        let lenu = mp3_u.len() as u64;
+        let (fu, _) = parse_mp3_reader(&mut Cursor::new(mp3_u), lenu, false).unwrap();
+        assert_eq!(fu.title.as_deref(), Some("After Unsync"));
+
+        // Non-audio file masquerading as .mp3 must be rejected.
+        let bogus = b"NOT_AN_MP3_FILE_AT_ALL_0123456789".to_vec();
+        let blen = bogus.len() as u64;
+        assert_eq!(
+            parse_mp3_reader(&mut Cursor::new(bogus), blen, false).err(),
+            Some(TagParseError::UnsupportedCodec)
+        );
     }
 
     #[test]

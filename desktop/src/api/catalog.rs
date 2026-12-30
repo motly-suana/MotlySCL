@@ -1043,6 +1043,9 @@ impl SoundCloudClient {
         track_id: u64,
         limit: usize,
     ) -> Result<Vec<Track>, String> {
+        if track_id == 0 || crate::local::is_local_track_id(track_id) {
+            return Ok(Vec::new());
+        }
         let url = format!(
             "{SC_API_V2}/tracks/{track_id}/related?limit={}&access=playable,preview,blocked",
             limit.clamp(10, 40)

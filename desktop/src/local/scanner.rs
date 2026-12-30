@@ -27,15 +27,18 @@ pub const MAX_SCAN_DEPTH: usize = 16;
 #[derive(Debug, Clone, Default)]
 pub struct LocalScanResult {
     pub entries: Vec<LocalCachedTrack>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub skipped_unsupported: usize,
     pub hit_cap: bool,
+    /// Normalized root prefixes that failed to open or encountered directory-read I/O errors
+    /// (e.g. unplugged USB/NAS drive); cached tracks under these roots are preserved cleanly.
+    pub unreadable_roots: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct DroppedBatchResult {
     pub tracks: Vec<LocalCachedTrack>,
     pub added_dirs: Vec<String>,
-    pub skipped_count: usize,
 }
 
 fn file_mtime_secs(meta: &fs::Metadata) -> u64 {
@@ -56,7 +59,10 @@ fn build_cached_track(
     file_size: u64,
     mtime_secs: u64,
     dir_has_cover: bool,
+    standalone: bool,
 ) -> Option<LocalCachedTrack> {
+    // Reject non-UTF-8 Unix filenames rather than storing lossy replacement paths that fail to open.
+    let path_str = path.to_str()?;
     let parsed = parse_audio_file_metadata(path).ok()?;
     let id = canonical_local_track_id(path);
     let has_art = parsed.has_embedded_art || dir_has_cover;
@@ -83,17 +89,30 @@ fn build_cached_track(
         comment_count: 0,
         is_go_plus: false,
         liked: false,
-        local_path: Some(path.to_string_lossy().into_owned()),
+        local_path: Some(path_str.to_string()),
         local_has_real_tags: parsed.has_real_tags,
     };
     Some(LocalCachedTrack {
         norm_path,
         file_size,
         mtime_secs,
-        has_embedded_art: has_art,
-        has_real_tags: parsed.has_real_tags,
+        has_embedded_art: parsed.has_embedded_art,
+        standalone,
         track,
     })
+}
+
+fn path_is_under_root(norm_path: &str, root_key: &str) -> bool {
+    if norm_path == root_key {
+        return true;
+    }
+    if root_key == "/" {
+        return norm_path.starts_with('/');
+    }
+    if let Some(rest) = norm_path.strip_prefix(root_key) {
+        return rest.starts_with('/');
+    }
+    false
 }
 
 /// Incrementally scans `dirs`, skipping files whose `(norm_path, size, mtime_secs)` match
@@ -112,16 +131,37 @@ pub fn scan_local_directories(
         if cancel_gen.load(Ordering::Acquire) != my_gen {
             return None;
         }
+        let root_canon = canonical_or_owned(root);
+        let root_key = normalize_path_for_id(&root_canon);
+        let mut root_had_io_error = false;
         walk_dir(
-            root,
+            &root_canon,
             0,
             existing,
             &mut visited_dirs,
             &mut seen_tracks,
             cancel_gen,
             my_gen,
+            &mut root_had_io_error,
             &mut out,
         )?;
+        if root_had_io_error {
+            // Preserve previously cached tracks under an unreadable/disconnected root
+            // (e.g. unplugged USB/NAS drive) instead of wiping the user's library.
+            out.unreadable_roots.push(root_key.clone());
+            for cached in existing.values() {
+                if out.entries.len() >= MAX_LOCAL_TRACKS {
+                    out.hit_cap = true;
+                    break;
+                }
+                if !cached.standalone
+                    && path_is_under_root(&cached.norm_path, &root_key)
+                    && seen_tracks.insert(cached.track.id)
+                {
+                    out.entries.push(cached.clone());
+                }
+            }
+        }
         if out.hit_cap {
             break;
         }
@@ -153,6 +193,7 @@ fn walk_dir(
     seen_tracks: &mut HashSet<u64>,
     cancel_gen: &AtomicU64,
     my_gen: u64,
+    had_io_error: &mut bool,
     out: &mut LocalScanResult,
 ) -> Option<()> {
     if depth > MAX_SCAN_DEPTH {
@@ -170,11 +211,16 @@ fn walk_dir(
     }
 
     let Ok(read_dir) = fs::read_dir(&canon_dir) else {
+        *had_io_error = true;
         return Some(());
     };
     let dir_has_cover = dir_has_folder_cover(&canon_dir);
 
-    for entry in read_dir.flatten() {
+    for entry_res in read_dir {
+        let Ok(entry) = entry_res else {
+            *had_io_error = true;
+            continue;
+        };
         if cancel_gen.load(Ordering::Acquire) != my_gen {
             return None;
         }
@@ -185,6 +231,7 @@ fn walk_dir(
 
         let path = entry.path();
         let Ok(sym_meta) = fs::symlink_metadata(&path) else {
+            *had_io_error = true;
             continue;
         };
         let ftype = sym_meta.file_type();
@@ -198,6 +245,7 @@ fn walk_dir(
                 seen_tracks,
                 cancel_gen,
                 my_gen,
+                had_io_error,
                 out,
             )?;
             continue;
@@ -217,6 +265,7 @@ fn walk_dir(
                     seen_tracks,
                     cancel_gen,
                     my_gen,
+                    had_io_error,
                     out,
                 )?;
                 continue;
@@ -241,18 +290,19 @@ fn walk_dir(
         let mtime = file_mtime_secs(&meta);
 
         if let Some(cached) = existing.get(&norm_path) {
-            if cached.file_size == size
-                && cached.mtime_secs == mtime
-                && (cached.has_embedded_art || !dir_has_cover)
-            {
+            if cached.file_size == size && mtime != 0 && cached.mtime_secs == mtime {
                 if seen_tracks.insert(cached.track.id) {
-                    out.entries.push(cached.clone());
+                    let mut reused = cached.clone();
+                    reused.standalone = false;
+                    let has_art = reused.has_embedded_art || dir_has_cover;
+                    reused.track.artwork_url = has_art.then(|| local_art_key(reused.track.id));
+                    out.entries.push(reused);
                 }
                 continue;
             }
         }
 
-        match build_cached_track(&target_path, norm_path, size, mtime, dir_has_cover) {
+        match build_cached_track(&target_path, norm_path, size, mtime, dir_has_cover, false) {
             Some(built) => {
                 if seen_tracks.insert(built.track.id) {
                     out.entries.push(built);
@@ -275,19 +325,20 @@ pub fn scan_dropped_paths(paths: &[PathBuf]) -> DroppedBatchResult {
 
     for raw in paths {
         let Ok(meta) = fs::metadata(raw) else {
-            out.skipped_count += 1;
             continue;
         };
         let canon = canonical_or_owned(raw);
         if meta.is_dir() {
+            let Some(dir_str) = canon.to_str() else {
+                continue;
+            };
             let key = normalize_path_for_id(&canon);
             if seen_dirs.insert(key) {
-                out.added_dirs.push(canon.to_string_lossy().into_owned());
+                out.added_dirs.push(dir_str.to_string());
             }
             continue;
         }
         if !meta.is_file() || !is_supported_audio_extension(&canon) {
-            out.skipped_count += 1;
             continue;
         }
         if out.tracks.len() >= MAX_LOCAL_TRACKS {
@@ -297,13 +348,10 @@ pub fn scan_dropped_paths(paths: &[PathBuf]) -> DroppedBatchResult {
         let size = meta.len();
         let mtime = file_mtime_secs(&meta);
         let dir_has_cover = canon.parent().is_some_and(dir_has_folder_cover);
-        match build_cached_track(&canon, norm, size, mtime, dir_has_cover) {
-            Some(entry) => {
-                if seen_ids.insert(entry.track.id) {
-                    out.tracks.push(entry);
-                }
+        if let Some(entry) = build_cached_track(&canon, norm, size, mtime, dir_has_cover, true) {
+            if seen_ids.insert(entry.track.id) {
+                out.tracks.push(entry);
             }
-            None => out.skipped_count += 1,
         }
     }
 

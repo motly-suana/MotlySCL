@@ -572,9 +572,11 @@ pub enum AppEvent {
         result: crate::local::scanner::LocalScanResult,
     },
     LocalFolderPicked {
+        input_gen: u64,
         path: Option<String>,
     },
     LocalDroppedBatchReady {
+        input_gen: u64,
         result: crate::local::scanner::DroppedBatchResult,
     },
 }

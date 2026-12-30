@@ -466,6 +466,8 @@ pub struct MotlyApp {
     local_path_input: String,
     local_scan_busy: bool,
     local_scan_gen: Arc<AtomicU64>,
+    local_cache_io_lock: Arc<Mutex<()>>,
+    local_input_gen: u64,
     drop_hover_active: bool,
     pending_dropped_paths: Vec<PathBuf>,
     pending_drop_deadline: Option<Instant>,
@@ -1087,6 +1089,8 @@ impl MotlyApp {
             local_path_input: String::new(),
             local_scan_busy: false,
             local_scan_gen: Arc::new(AtomicU64::new(0)),
+            local_cache_io_lock: Arc::new(Mutex::new(())),
+            local_input_gen: 0,
             drop_hover_active: false,
             pending_dropped_paths: Vec::new(),
             pending_drop_deadline: None,
@@ -3827,7 +3831,6 @@ impl NativeApp for MotlyApp {
                 likes_has_more: self.likes_next_href.is_some(),
                 likes_busy: self.likes_busy,
                 likes_error: self.likes_error.as_deref(),
-                local_dirs: &self.config.local_music_dirs,
                 local_tracks: &self.local_tracks,
                 local_tracks_rev: self.local_tracks_rev,
                 local_filter: &mut self.local_filter,
@@ -4252,7 +4255,11 @@ impl NativeApp for MotlyApp {
             self.trigger_lyrics_with_options(main_action.now_playing.fetch_lyrics_force);
         }
         if main_action.now_playing.start_radio {
-            if let Some(tid) = self.current_track().map(|t| t.id) {
+            if let Some(tid) = self
+                .current_track()
+                .filter(|t| !t.is_local())
+                .map(|t| t.id)
+            {
                 if !self.radio_busy {
                     self.trigger_related_radio(tid);
                     let msg = tr(self.config.language).radio_loading;
@@ -5381,7 +5388,14 @@ impl MotlyApp {
         self.cast_scan_busy = false;
         self.cast_devices.clear();
         self.cast_devices.shrink_to_fit();
+        // Hold `local_cache_io_lock` across both generation bump and disk purge so an
+        // already-checked scan worker can never recreate `local_library.json` after reset.
+        let _local_cache_guard = self
+            .local_cache_io_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         self.local_scan_gen.fetch_add(1, Ordering::AcqRel);
+        self.local_input_gen = self.local_input_gen.wrapping_add(1);
         self.local_scan_busy = false;
         self.local_tracks.clear();
         self.local_tracks.shrink_to_fit();
@@ -5438,6 +5452,7 @@ impl MotlyApp {
         //    symlinks, preserves foreign files in `--data-dir`, writes `.migrated_v2` on
         //    Windows/macOS Setup, and drops `portable.flag` for legacy unmarked Portable).
         let report = crate::paths::purge_all_app_data(&self.paths);
+        drop(_local_cache_guard);
         self.audio.reset_cache_stats();
 
         // 6. Reset in-memory configuration & app state cleanly to factory defaults.

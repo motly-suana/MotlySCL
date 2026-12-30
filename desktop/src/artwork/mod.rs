@@ -81,6 +81,7 @@ struct LoadedArtwork {
     is_hero: bool,
     fetch_gen: u64,
     hero_gen: u64,
+    local_art_gen: u64,
     cancelled: bool,
     image: Option<ColorImage>,
     accent: Option<Color32>,
@@ -131,6 +132,7 @@ pub struct ArtworkCache {
     rt: tokio::runtime::Handle,
     window_hidden: Arc<AtomicBool>,
     local_paths: crate::local::LocalPathRegistry,
+    local_art_gen: Arc<AtomicU64>,
     mode: ArtworkMode,
     mode_atomic: Arc<AtomicU8>,
     fetch_gen: Arc<AtomicU64>,
@@ -164,6 +166,7 @@ impl ArtworkCache {
             rt,
             window_hidden,
             local_paths: crate::local::LocalPathRegistry::new(),
+            local_art_gen: Arc::new(AtomicU64::new(0)),
             mode: ArtworkMode::Full,
             mode_atomic: Arc::new(AtomicU8::new(ArtworkMode::Full.as_u8())),
             fetch_gen: Arc::new(AtomicU64::new(0)),
@@ -182,6 +185,7 @@ impl ArtworkCache {
     /// Drops cached `local-art://` thumbnails, color palettes, and failed entries (e.g. after
     /// removing a local folder, rescanning, or Factory Reset).
     pub fn clear_local_art_cache(&mut self) {
+        self.local_art_gen.fetch_add(1, Ordering::AcqRel);
         let local_keys: Vec<String> = self
             .textures
             .iter()
@@ -208,12 +212,28 @@ impl ArtworkCache {
             self.hero = None;
         }
         if self
+            .hero_inflight
+            .as_deref()
+            .is_some_and(|u| u.starts_with(crate::local::LOCAL_ART_PREFIX))
+        {
+            self.hero_inflight = None;
+        }
+        if self
             .active_ambient
             .as_ref()
             .is_some_and(|(u, _)| u.starts_with(crate::local::LOCAL_ART_PREFIX))
         {
             self.active_ambient = None;
         }
+        if self
+            .desired_ambient_compact
+            .as_deref()
+            .is_some_and(|u| u.starts_with(crate::local::LOCAL_ART_PREFIX))
+        {
+            self.desired_ambient_compact = None;
+        }
+        self.inflight
+            .retain(|k| !k.starts_with(crate::local::LOCAL_ART_PREFIX));
         self.failed
             .retain(|k, _| !k.starts_with(crate::local::LOCAL_ART_PREFIX));
     }
@@ -394,6 +414,11 @@ impl ArtworkCache {
     pub fn drain_ready(&mut self, ctx: &Context) -> usize {
         let mut uploaded = 0usize;
         while let Ok(item) = self.rx.try_recv() {
+            if item.url.starts_with(crate::local::LOCAL_ART_PREFIX)
+                && item.local_art_gen != self.local_art_gen.load(Ordering::Acquire)
+            {
+                continue;
+            }
             if item.is_hero {
                 let current_hero_gen = self.hero_gen.load(Ordering::Acquire);
                 if item.hero_gen != current_hero_gen {
@@ -759,11 +784,16 @@ impl ArtworkCache {
         let hero_gen = self.hero_gen.clone();
         let expected_hero_gen = hero_gen.load(Ordering::Acquire);
         let local_paths = self.local_paths.clone();
+        let local_art_gen = self.local_art_gen.clone();
+        let expected_local_gen = local_art_gen.load(Ordering::Acquire);
+        let is_local_url = url.starts_with(crate::local::LOCAL_ART_PREFIX);
 
         self.rt.spawn(async move {
             let is_stale = || {
                 (is_hero && hero_gen.load(Ordering::Acquire) != expected_hero_gen)
                     || (!is_hero && fetch_gen.load(Ordering::Acquire) != expected_gen)
+                    || (is_local_url
+                        && local_art_gen.load(Ordering::Acquire) != expected_local_gen)
                     || hidden.load(Ordering::Acquire)
                     || !mode_allows_fetch(mode_atomic.load(Ordering::Acquire), is_hero)
             };
@@ -773,6 +803,7 @@ impl ArtworkCache {
                     is_hero,
                     fetch_gen: expected_gen,
                     hero_gen: expected_hero_gen,
+                    local_art_gen: expected_local_gen,
                     cancelled: true,
                     image: None,
                     accent: None,
@@ -790,6 +821,7 @@ impl ArtworkCache {
                     is_hero,
                     fetch_gen: expected_gen,
                     hero_gen: expected_hero_gen,
+                    local_art_gen: expected_local_gen,
                     cancelled: false,
                     image: None,
                     accent: None,
@@ -831,12 +863,16 @@ impl ArtworkCache {
                     is_hero,
                     fetch_gen: expected_gen,
                     hero_gen: expected_hero_gen,
+                    local_art_gen: expected_local_gen,
                     cancelled: false,
                     image,
                     accent,
                     palette,
                     ambient_64,
                 });
+                if !hidden.load(Ordering::Acquire) {
+                    ctx.request_repaint();
+                }
                 return;
             }
 
@@ -920,6 +956,7 @@ impl ArtworkCache {
                 is_hero,
                 fetch_gen: expected_gen,
                 hero_gen: expected_hero_gen,
+                local_art_gen: expected_local_gen,
                 cancelled: false,
                 image,
                 accent,
@@ -1263,6 +1300,7 @@ mod tests {
             is_hero: false,
             fetch_gen: 0,
             hero_gen: 0,
+            local_art_gen: 0,
             cancelled: false,
             image: Some(ColorImage::new([4, 4], vec![Color32::RED; 16])),
             accent: Some(Color32::RED),
@@ -1284,6 +1322,7 @@ mod tests {
             is_hero: true,
             fetch_gen: 0,
             hero_gen: 0,
+            local_art_gen: 0,
             cancelled: false,
             image: Some(ColorImage::new([4, 4], vec![Color32::BLUE; 16])),
             accent: None,
@@ -1533,6 +1572,7 @@ mod tests {
             is_hero: false,
             fetch_gen: cache.fetch_gen.load(Ordering::Acquire),
             hero_gen: 0,
+            local_art_gen: 0,
             cancelled: false,
             image: Some(ColorImage::new([2, 2], vec![Color32::WHITE; 4])),
             accent: None,
@@ -1666,6 +1706,7 @@ mod tests {
             is_hero: false,
             fetch_gen: old_gen,
             hero_gen: 0,
+            local_art_gen: 0,
             cancelled: false,
             image: Some(ColorImage::new([4, 4], vec![Color32::GREEN; 16])),
             accent: Some(Color32::GREEN),

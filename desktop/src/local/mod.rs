@@ -8,12 +8,13 @@ pub mod scanner;
 pub mod tags;
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Serialize};
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 use unicode_normalization::UnicodeNormalization;
 
 use crate::config::write_atomic_private_opts;
@@ -38,37 +39,50 @@ pub const fn is_local_track_id(id: u64) -> bool {
     (id & LOCAL_TRACK_ID_BIT) != 0
 }
 
-/// Normalizes a filesystem path into a canonical cross-source key before hashing so
-/// scanner paths (`canonicalize` with `\\?\` on Windows or NFD on macOS APFS),
-/// Win32 `IFileOpenDialog`, and `winit::DroppedFile` always hash to the exact same ID.
+/// Normalizes a filesystem path into a canonical OS-accurate key before hashing so
+/// scanner paths, native pickers, and drag-and-drop always hash to the exact same ID
+/// without collapsing genuinely distinct files on case-sensitive Unix/macOS volumes.
 pub fn normalize_path_for_id(path: &Path) -> String {
     let raw = path.to_string_lossy();
-    let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{unc}")
-    } else if let Some(win) = raw.strip_prefix(r"\\?\") {
-        win.to_string()
-    } else {
-        raw.into_owned()
-    };
 
-    let nfc: String = stripped.nfc().collect();
-    let mut norm = nfc.replace('\\', "/");
-
-    // Preserve root `/` or Windows drive root `C:/`, trim trailing slashes elsewhere.
-    while norm.len() > 1 && norm.ends_with('/') {
-        let bytes = norm.as_bytes();
-        if bytes.len() == 3 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
-            break;
-        }
-        norm.pop();
-    }
-
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[cfg(target_os = "windows")]
     {
-        norm = norm.to_lowercase();
+        let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{unc}")
+        } else if let Some(win) = raw.strip_prefix(r"\\?\") {
+            win.to_string()
+        } else {
+            raw.into_owned()
+        };
+        let nfc: String = stripped.nfc().collect();
+        let mut norm = nfc.replace('\\', "/");
+        while norm.len() > 1 && norm.ends_with('/') {
+            let bytes = norm.as_bytes();
+            if bytes.len() == 3 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+                break;
+            }
+            norm.pop();
+        }
+        norm.to_lowercase()
     }
 
-    norm
+    #[cfg(target_os = "macos")]
+    {
+        let mut norm: String = raw.nfc().collect();
+        while norm.len() > 1 && norm.ends_with('/') {
+            norm.pop();
+        }
+        norm
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let mut norm = raw.into_owned();
+        while norm.len() > 1 && norm.ends_with('/') {
+            norm.pop();
+        }
+        norm
+    }
 }
 
 /// Deterministic 64-bit FNV-1a hash with `LOCAL_TRACK_ID_BIT` set.
@@ -146,10 +160,48 @@ pub fn stream_quality_for_local_path(path: &Path) -> StreamQuality {
     }
 }
 
+/// Opens a local file safely without blocking on swapped Unix FIFOs (`O_NONBLOCK`) and
+/// optionally refusing final-component symlinks (`O_NOFOLLOW` for companion `.lrc`/cover files),
+/// then verifies `file.metadata()?.is_file()` on the opened descriptor to prevent TOCTOU races.
+pub fn open_regular_file_safe(path: &Path, no_follow: bool) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut flags = crate::platform::unix_o_nonblock();
+        if no_follow {
+            flags |= crate::platform::unix_o_nofollow();
+        }
+        if flags != 0 {
+            opts.custom_flags(flags);
+        }
+    }
+    #[cfg(not(unix))]
+    if no_follow {
+        let meta = fs::symlink_metadata(path)?;
+        if !meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Refusing to open non-regular or symlink companion path",
+            ));
+        }
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Refusing to open non-regular file",
+        ));
+    }
+    Ok(file)
+}
+
 /// Checks that `path` exists as a regular filesystem file (never a FIFO, socket, or device
 /// node that could block indefinitely on `read`).
 pub fn is_safe_regular_audio_file(path: &Path) -> bool {
-    fs::metadata(path).map(|m| m.is_file()).unwrap_or(false)
+    open_regular_file_safe(path, false).is_ok()
 }
 
 /// Thread-safe in-RAM lookup table mapping `local track_id -> PathBuf`.
@@ -164,17 +216,6 @@ pub struct LocalPathRegistry {
 impl LocalPathRegistry {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    pub fn insert(&self, track_id: u64, path: PathBuf) {
-        if !is_local_track_id(track_id) {
-            return;
-        }
-        if let Ok(mut guard) = self.inner.write() {
-            if guard.len() < MAX_LOCAL_TRACKS || guard.contains_key(&track_id) {
-                guard.insert(track_id, path);
-            }
-        }
     }
 
     pub fn register_tracks(&self, tracks: &[Track]) {
@@ -194,11 +235,13 @@ impl LocalPathRegistry {
     pub fn replace_all(&self, tracks: &[Track]) {
         if let Ok(mut guard) = self.inner.write() {
             guard.clear();
-            for t in tracks.iter().take(MAX_LOCAL_TRACKS) {
-                if is_local_track_id(t.id) {
-                    if let Some(ref p) = t.local_path {
-                        guard.insert(t.id, PathBuf::from(p));
-                    }
+            for t in tracks
+                .iter()
+                .filter(|t| is_local_track_id(t.id) && t.local_path.is_some())
+                .take(MAX_LOCAL_TRACKS)
+            {
+                if let Some(ref p) = t.local_path {
+                    guard.insert(t.id, PathBuf::from(p));
                 }
             }
             guard.shrink_to_fit();
@@ -232,8 +275,10 @@ pub struct LocalCachedTrack {
     pub mtime_secs: u64,
     #[serde(default)]
     pub has_embedded_art: bool,
+    /// `true` for individually drag-and-dropped tracks outside configured `local_music_dirs`
+    /// so folder rescans preserve them instead of discarding them.
     #[serde(default)]
-    pub has_real_tags: bool,
+    pub standalone: bool,
     pub track: Track,
 }
 
@@ -278,6 +323,8 @@ pub fn load_local_library_cache(path: &Path) -> Vec<LocalCachedTrack> {
 }
 
 /// Persists rebuildable `local_library.json` via atomic `0o600` non-blocking write.
+/// Enforces the same byte ceiling as `load_local_library_cache` so a saved cache is always
+/// guaranteed to be loadable on restart.
 pub fn save_local_library_cache(path: &Path, entries: &[LocalCachedTrack]) -> Result<(), String> {
     let payload = LocalLibraryFile {
         version: LOCAL_LIBRARY_CACHE_VERSION,
@@ -285,6 +332,13 @@ pub fn save_local_library_cache(path: &Path, entries: &[LocalCachedTrack]) -> Re
     };
     let json = serde_json::to_string(&payload)
         .map_err(|e| format!("Failed to serialize local library cache: {e}"))?;
+    if json.len() > MAX_LOCAL_CACHE_READ_BYTES {
+        return Err(format!(
+            "Local library cache exceeds {} MiB safety cap ({} bytes)",
+            MAX_LOCAL_CACHE_READ_BYTES / (1024 * 1024),
+            json.len()
+        ));
+    }
     write_atomic_private_opts(path, json.as_bytes(), false, false)
         .map_err(|e| format!("Failed to save local library cache: {e}"))
 }
@@ -305,24 +359,49 @@ mod tests {
     }
 
     #[test]
-    fn normalize_path_strips_win_verbatim_and_normalizes_nfc() {
-        // NFD "e\u{0301}" vs NFC "\u{00e9}" must hash identically
-        let nfd = Path::new("/music/Cafe\u{0301}.mp3");
-        let nfc = Path::new("/music/Caf\u{00e9}.mp3");
-        assert_eq!(normalize_path_for_id(nfd), normalize_path_for_id(nfc));
-        assert_eq!(canonical_local_track_id(nfd), canonical_local_track_id(nfc));
-
-        // Windows verbatim prefixes
-        let raw = Path::new(r"\\?\C:\Users\Test\song.mp3");
-        let plain = Path::new(r"C:\Users\Test\song.mp3");
-        assert_eq!(normalize_path_for_id(raw), normalize_path_for_id(plain));
-
-        let unc_verbatim = Path::new(r"\\?\UNC\nas\music\a.flac");
-        let unc_plain = Path::new(r"\\nas\music\a.flac");
+    fn normalize_path_respects_platform_semantics() {
         assert_eq!(
-            normalize_path_for_id(unc_verbatim),
-            normalize_path_for_id(unc_plain)
+            normalize_path_for_id(Path::new("/music/rock/")),
+            "/music/rock"
         );
+        assert_eq!(normalize_path_for_id(Path::new("/")), "/");
+
+        #[cfg(target_os = "windows")]
+        {
+            let raw = Path::new(r"\\?\C:\Users\Test\song.mp3");
+            let plain = Path::new(r"C:\Users\Test\Song.mp3");
+            assert_eq!(normalize_path_for_id(raw), normalize_path_for_id(plain));
+
+            let unc_verbatim = Path::new(r"\\?\UNC\nas\music\a.flac");
+            let unc_plain = Path::new(r"\\nas\music\a.flac");
+            assert_eq!(
+                normalize_path_for_id(unc_verbatim),
+                normalize_path_for_id(unc_plain)
+            );
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let nfd = Path::new("/music/Cafe\u{0301}.mp3");
+            let nfc = Path::new("/music/Caf\u{00e9}.mp3");
+            assert_eq!(normalize_path_for_id(nfd), normalize_path_for_id(nfc));
+            assert_ne!(
+                normalize_path_for_id(Path::new("/music/A.mp3")),
+                normalize_path_for_id(Path::new("/music/a.mp3"))
+            );
+        }
+
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            assert_ne!(
+                normalize_path_for_id(Path::new("/music/A.mp3")),
+                normalize_path_for_id(Path::new("/music/a.mp3"))
+            );
+            assert_ne!(
+                normalize_path_for_id(Path::new(r"/music/a\b.mp3")),
+                normalize_path_for_id(Path::new("/music/a/b.mp3"))
+            );
+        }
     }
 
     #[test]
@@ -360,7 +439,7 @@ mod tests {
             file_size: 42_000,
             mtime_secs: 1_700_000_000,
             has_embedded_art: true,
-            has_real_tags: true,
+            standalone: true,
             track: Track {
                 id,
                 urn: format!("local:tracks:{id}"),
@@ -379,6 +458,7 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].track.id, id);
         assert!(loaded[0].has_embedded_art);
-        assert!(loaded[0].has_real_tags);
+        assert!(loaded[0].standalone);
+        assert!(loaded[0].track.local_has_real_tags);
     }
 }

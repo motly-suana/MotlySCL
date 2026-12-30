@@ -246,7 +246,7 @@ pub fn render_local_view(ui: &mut Ui, props: LocalViewProps<'_>) -> LocalViewAct
 
         // Filter box (when tracks exist)
         if !props.tracks.is_empty() {
-            let filter_w = ui.available_width().clamp(160.0, 260.0);
+            let filter_w = ui.available_width().clamp(0.0, 260.0);
             let (fr, fclick) = ui.allocate_exact_size(vec2(filter_w, 32.0), Sense::click());
             let fclick = fclick.on_hover_cursor(CursorIcon::Text);
             let fid = Id::new("motly_local_filter_input");
@@ -304,7 +304,7 @@ pub fn render_local_view(ui: &mut Ui, props: LocalViewProps<'_>) -> LocalViewAct
         }
 
         // Manual folder path fallback input + Add button
-        let path_w = ui.available_width().clamp(160.0, 260.0);
+        let path_w = ui.available_width().clamp(0.0, 260.0);
         let (pr, pclick) = ui.allocate_exact_size(vec2(path_w, 32.0), Sense::click());
         let pclick = pclick.on_hover_cursor(CursorIcon::Text);
         let pid = Id::new("motly_local_path_input");

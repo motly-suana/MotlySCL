@@ -348,19 +348,13 @@ pub(crate) fn load_local_sidecar_lrc(
         audio_path.with_extension("LRC"),
     ];
     for lrc_path in candidates {
-        let Ok(meta) = std::fs::symlink_metadata(&lrc_path) else {
+        let Ok(file) = crate::local::open_regular_file_safe(&lrc_path, true) else {
             continue;
         };
-        if !meta.file_type().is_file()
-            || meta.len() == 0
-            || meta.len() > super::MAX_LYRICS_BYTES as u64
-        {
-            continue;
-        }
-        let Ok(file) = std::fs::File::open(&lrc_path) else {
+        let Ok(meta) = file.metadata() else {
             continue;
         };
-        if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+        if meta.len() == 0 || meta.len() > super::MAX_LYRICS_BYTES as u64 {
             continue;
         }
         let mut buf = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
@@ -391,7 +385,24 @@ pub(crate) fn load_local_sidecar_lrc(
                 },
             });
         }
-        let plain_trimmed = clean.trim();
+        // Strip LRC metadata-only header lines (`[ar:...]`, `[ti:...]`, `[offset:...]`) before
+        // accepting a plain-lyrics fallback so tag-only `.lrc` files return `None`.
+        let plain_lines: Vec<&str> = clean
+            .lines()
+            .filter(|line| {
+                let t = line.trim();
+                !(t.starts_with('[')
+                    && t.ends_with(']')
+                    && t[1..t.len() - 1]
+                        .split_once(':')
+                        .is_some_and(|(k, _)| {
+                            let key = k.trim();
+                            !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphabetic())
+                        }))
+            })
+            .collect();
+        let plain_joined = plain_lines.join("\n");
+        let plain_trimmed = plain_joined.trim();
         if !plain_trimmed.is_empty() {
             return Some(TrackLyrics {
                 track_id,
@@ -690,8 +701,12 @@ mod tests {
         assert_eq!(parsed.synced[0].text, "Hello");
         assert_eq!(parsed.synced[1].text, "World");
 
+        // Metadata-only `.lrc` header tags must not render as plain lyrics.
+        std::fs::write(&lrc, "[ar:Artist]\r\n[ti:Title]\r\n[offset:0]\r\n").unwrap();
+        assert!(load_local_sidecar_lrc(&audio, local_id).is_none());
+
         // Oversized (> 512 KiB) sidecar must be rejected cleanly.
-        let big = vec![b'a'; super::MAX_LYRICS_BYTES + 16];
+        let big = vec![b'a'; crate::api::lyrics::MAX_LYRICS_BYTES + 16];
         std::fs::write(&lrc, big).unwrap();
         assert!(load_local_sidecar_lrc(&audio, local_id).is_none());
 

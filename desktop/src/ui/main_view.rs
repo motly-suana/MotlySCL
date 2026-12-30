@@ -165,7 +165,6 @@ pub struct MainViewProps<'a> {
     pub likes_has_more: bool,
     pub likes_busy: bool,
     pub likes_error: Option<&'a str>,
-    pub local_dirs: &'a [String],
     pub local_tracks: &'a [Track],
     pub local_tracks_rev: u64,
     pub local_filter: &'a mut String,
@@ -662,7 +661,7 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                     let mut la = render_local_view(
                         &mut body,
                         LocalViewProps {
-                            dirs: props.local_dirs,
+                            dirs: &props.config.local_music_dirs,
                             tracks: props.local_tracks,
                             tracks_rev: props.local_tracks_rev,
                             filter: props.local_filter,

@@ -28,6 +28,69 @@ const LIVE_STALL_TIMEOUT: Duration = Duration::from_secs(25);
 const STREAM_CHUNK_BYTES: usize = 32 * 1024;
 const MAX_CONCURRENT_CONNS: usize = 4;
 
+/// Cross-platform read-only pinned file handle for local Cast streaming.
+/// Binds every LAN HTTP Range/GET response strictly to the verified file descriptor opened
+/// when the local load was registered (eliminating CWE-367 path-swap TOCTOU while keeping
+/// concurrent Range requests at independent byte offsets).
+#[derive(Clone)]
+pub struct PinnedLocalFile {
+    #[cfg(unix)]
+    file: Arc<std::fs::File>,
+    #[cfg(not(unix))]
+    file: Arc<std::sync::Mutex<std::fs::File>>,
+}
+
+impl PinnedLocalFile {
+    pub fn new(file: std::fs::File) -> Self {
+        #[cfg(unix)]
+        {
+            Self {
+                file: Arc::new(file),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                file: Arc::new(std::sync::Mutex::new(file)),
+            }
+        }
+    }
+
+    pub fn file_len(&self) -> Option<u64> {
+        #[cfg(unix)]
+        {
+            self.file.metadata().ok().map(|m| m.len())
+        }
+        #[cfg(not(unix))]
+        {
+            self.file
+                .lock()
+                .ok()
+                .and_then(|f| f.metadata().ok().map(|m| m.len()))
+        }
+    }
+
+    fn read_at_blocking(&self, offset: u64, max_len: usize) -> std::io::Result<Vec<u8>> {
+        let mut buf = vec![0u8; max_len];
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt as _;
+            let n = self.file.read_at(&mut buf, offset)?;
+            buf.truncate(n);
+            Ok(buf)
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::{Read as _, Seek as _};
+            let mut guard = self.file.lock().unwrap_or_else(|e| e.into_inner());
+            guard.seek(SeekFrom::Start(offset))?;
+            let n = guard.read(&mut buf)?;
+            buf.truncate(n);
+            Ok(buf)
+        }
+    }
+}
+
 /// Active track file/stream registered for LAN speaker HTTP fetching.
 #[derive(Clone)]
 pub struct RelayEntry {
@@ -40,6 +103,9 @@ pub struct RelayEntry {
     /// Strictly `true` ONLY for relay-owned transient `.part` downloads — never `true`
     /// for finalized cache files or user local audio files.
     pub owns_part: bool,
+    /// When set (local filesystem playback), all HEAD/GET/Range reads come exclusively from
+    /// this verified descriptor rather than re-opening `path`.
+    pub pinned_file: Option<PinnedLocalFile>,
 }
 
 struct RelayState {
@@ -451,7 +517,7 @@ async fn handle_connection(
 
     // If `.part` was promoted to its finalized cache file right as this request arrived,
     // refresh `entry` before probing file metadata or writing response headers.
-    if tokio::fs::metadata(&entry.path).await.is_err() {
+    if entry.pinned_file.is_none() && tokio::fs::metadata(&entry.path).await.is_err() {
         if let Some(promoted) = state
             .current
             .read()
@@ -468,7 +534,9 @@ async fn handle_connection(
     let is_live_active = live_ref.is_some_and(|l| l.is_running());
 
     // Determine authoritative total byte length when known.
-    let known_total: Option<u64> = if let Some(live) = live_ref {
+    let known_total: Option<u64> = if let Some(ref pinned) = entry.pinned_file {
+        pinned.file_len().or(entry.known_len)
+    } else if let Some(live) = live_ref {
         if live.is_done() {
             tokio::fs::metadata(&entry.path)
                 .await
@@ -547,6 +615,58 @@ Connection: close\r\n",
         return Ok(());
     }
     if method == "HEAD" {
+        let _ = stream.flush().await;
+        return Ok(());
+    }
+
+    // Pinned local-file streaming path: reads strictly from the verified descriptor at
+    // per-request byte offsets without ever re-opening `entry.path` (zero TOCTOU).
+    if let Some(pinned) = entry.pinned_file.clone() {
+        let mut pos = start_offset;
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            let still_current = state
+                .current
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|cur| cur.gen == entry.gen);
+            if !still_current {
+                break;
+            }
+            let max_read = if let Some(end) = end_inclusive {
+                if pos > end {
+                    break;
+                }
+                ((end - pos) + 1).min(STREAM_CHUNK_BYTES as u64) as usize
+            } else {
+                STREAM_CHUNK_BYTES
+            };
+            let pinned_clone = pinned.clone();
+            let chunk = match tokio::task::spawn_blocking(move || {
+                pinned_clone.read_at_blocking(pos, max_read)
+            })
+            .await
+            {
+                Ok(Ok(bytes)) => bytes,
+                _ => break,
+            };
+            if chunk.is_empty() {
+                break;
+            }
+            let write_ok = tokio::select! {
+                _ = shutdown_rx.changed() => false,
+                res = tokio::time::timeout(Duration::from_secs(15), stream.write_all(&chunk)) => {
+                    matches!(res, Ok(Ok(())))
+                }
+            };
+            if !write_ok {
+                break;
+            }
+            pos += chunk.len() as u64;
+        }
         let _ = stream.flush().await;
         return Ok(());
     }
@@ -718,6 +838,7 @@ mod tests {
             format: sniff_audio_format(&payload),
             known_len: Some(payload.len() as u64),
             owns_part: false,
+            pinned_file: None,
         });
         assert!(!server.first_fetch_seen());
 
@@ -818,6 +939,7 @@ mod tests {
             format: sniff_audio_format(&initial),
             known_len: None,
             owns_part: true,
+            pinned_file: None,
         });
 
         let writer_handle = tokio::spawn(async move {
@@ -905,6 +1027,7 @@ mod tests {
             format: sniff_audio_format(&payload),
             known_len: Some(payload.len() as u64),
             owns_part: true,
+            pinned_file: None,
         });
 
         // 1. Publish completed audio to `final_path` while keeping `.part` readable.
@@ -969,6 +1092,7 @@ mod tests {
             format: sniff_audio_format(b"ID3preview"),
             known_len: Some(10),
             owns_part: true,
+            pinned_file: None,
         });
         assert!(part_a.exists());
 
@@ -981,6 +1105,7 @@ mod tests {
             format: sniff_audio_format(b"ID3cached"),
             known_len: Some(9),
             owns_part: false,
+            pinned_file: None,
         });
         for _ in 0..20 {
             if !part_a.exists() {

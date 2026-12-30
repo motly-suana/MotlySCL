@@ -91,7 +91,12 @@ pub fn sniff_audio_format(prefix: &[u8]) -> CastAudioFormat {
             | (((prefix[7] & 0x7F) as usize) << 14)
             | (((prefix[8] & 0x7F) as usize) << 7)
             | ((prefix[9] & 0x7F) as usize);
-        let after_id3 = 10usize.saturating_add(tag_sz);
+        let footer = if prefix[3] == 4 && (prefix[5] & 0x10) != 0 {
+            10usize
+        } else {
+            0usize
+        };
+        let after_id3 = 10usize.saturating_add(tag_sz).saturating_add(footer);
         if prefix.get(after_id3..after_id3 + 4) == Some(b"fLaC") {
             return CastAudioFormat {
                 content_type: "audio/flac",

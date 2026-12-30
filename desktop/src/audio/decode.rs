@@ -66,7 +66,9 @@ impl<R: Seek> Seek for IoErrorTracker<R> {
             Err(e) => {
                 if !matches!(
                     e.kind(),
-                    std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::Interrupted
+                    std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::Interrupted
+                        | std::io::ErrorKind::InvalidInput
                 ) {
                     self.faulted.store(true, Ordering::Release);
                 }
