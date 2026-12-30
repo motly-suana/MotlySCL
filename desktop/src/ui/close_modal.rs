@@ -77,54 +77,59 @@ pub fn render_close_confirm_modal(
                 .show(ui, |ui| {
                     let inner = ui.vertical(|ui| {
                         // Header: Power glyph + direct title + dismiss button
-                        ui.horizontal(|ui| {
-                            let (ir, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
-                            ui.painter().circle_filled(
-                                ir.center(),
-                                11.0,
-                                with_alpha(ink, if is_light_theme() { 0.14 } else { 0.18 }),
-                            );
-                            paint_lucide(
-                                ui.ctx(),
-                                ui.painter(),
-                                LUCIDE_POWER,
-                                ir.center(),
-                                12.5,
-                                ink,
-                            );
-                            ui.add_space(4.0);
-                            let title_w = (ui.available_width() - 36.0).max(80.0);
-                            ui.allocate_ui_with_layout(
-                                vec2(title_w, 0.0),
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(s.close_modal_title)
-                                                .font(bold(16.0))
-                                                .color(ui_text_primary()),
-                                        )
-                                        .wrap(),
-                                    );
-                                },
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if popover_circle_icon_btn(
-                                        ui,
-                                        28.0,
-                                        LUCIDE_X,
-                                        14.0,
-                                        ui_text_secondary(),
-                                        0.14,
-                                        None,
-                                    ) {
-                                        act = CloseModalAction::Cancel;
-                                    }
-                                },
-                            );
-                        });
+                        ui.allocate_ui_with_layout(
+                            vec2(ui.available_width(), 28.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                let (ir, _) =
+                                    ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+                                ui.painter().circle_filled(
+                                    ir.center(),
+                                    11.0,
+                                    with_alpha(ink, if is_light_theme() { 0.14 } else { 0.18 }),
+                                );
+                                paint_lucide(
+                                    ui.ctx(),
+                                    ui.painter(),
+                                    LUCIDE_POWER,
+                                    ir.center(),
+                                    12.5,
+                                    ink,
+                                );
+                                ui.add_space(4.0);
+                                let title_w = (ui.available_width() - 36.0).max(80.0);
+                                ui.allocate_ui_with_layout(
+                                    vec2(title_w, 28.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(s.close_modal_title)
+                                                    .font(bold(16.0))
+                                                    .color(ui_text_primary()),
+                                            )
+                                            .wrap(),
+                                        );
+                                    },
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if popover_circle_icon_btn(
+                                            ui,
+                                            28.0,
+                                            LUCIDE_X,
+                                            14.0,
+                                            ui_text_secondary(),
+                                            0.14,
+                                            None,
+                                        ) {
+                                            act = CloseModalAction::Cancel;
+                                        }
+                                    },
+                                );
+                            },
+                        );
 
                         ui.add_space(10.0);
                         ui.add(
@@ -140,7 +145,7 @@ pub fn render_close_confirm_modal(
                         remember_checkbox_row(ui, s.close_modal_remember, remember, accent);
 
                         ui.add_space(16.0);
-                        let tray_btn_w = ui
+                        let tray_btn_sz = ui
                             .painter()
                             .layout_no_wrap(
                                 s.close_modal_tray_btn.to_string(),
@@ -148,9 +153,8 @@ pub fn render_close_confirm_modal(
                                 Color32::PLACEHOLDER,
                             )
                             .size()
-                            .x
-                            + 28.0;
-                        let quit_btn_w = ui
+                            + vec2(28.0, 14.0);
+                        let quit_btn_sz = ui
                             .painter()
                             .layout_no_wrap(
                                 s.close_modal_quit_btn.to_string(),
@@ -158,10 +162,14 @@ pub fn render_close_confirm_modal(
                                 Color32::PLACEHOLDER,
                             )
                             .size()
-                            .x
-                            + 28.0;
-                        if tray_btn_w + quit_btn_w + 10.0 <= ui.available_width() {
-                            ui.with_layout(
+                            + vec2(28.0, 14.0);
+                        let btn_row_h = tray_btn_sz.y.max(quit_btn_sz.y);
+                        if tray_btn_sz.x + quit_btn_sz.x + 10.0 <= ui.available_width() {
+                            // Bound the right-aligned row strictly to `btn_row_h` so egui does not
+                            // stretch `Layout::right_to_left(Align::Center)` to consume all
+                            // remaining modal height (which caused a runaway height feedback loop).
+                            ui.allocate_ui_with_layout(
+                                vec2(ui.available_width(), btn_row_h),
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     ui.spacing_mut().item_spacing.x = 10.0;
@@ -330,4 +338,76 @@ fn remember_checkbox_row(ui: &mut Ui, label: &str, checked: &mut bool, accent: C
             *checked = !*checked;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settle_close_modal_heights(screen: egui::Rect, lang: Language) -> Vec<f32> {
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply_theme(&ctx);
+        let height_id = Id::new(("motly_close_modal_h", lang as u8));
+        let mut remember = false;
+        let mut heights = Vec::with_capacity(10);
+
+        for frame in 0..10_u32 {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(f64::from(frame) * 0.05),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                let act = render_close_confirm_modal(
+                    ctx,
+                    Color32::from_rgb(255, 85, 0),
+                    Color32::from_rgb(32, 32, 48),
+                    lang,
+                    &mut remember,
+                    1.0,
+                );
+                assert_eq!(act, CloseModalAction::None);
+            });
+            let h = ctx
+                .data(|d| d.get_temp::<f32>(height_id))
+                .unwrap_or(CLOSE_MODAL_INITIAL_H);
+            heights.push(h);
+        }
+
+        heights
+    }
+
+    #[test]
+    fn close_modal_height_converges_compactly_across_frames_and_languages() {
+        let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1919.0, 1028.0));
+        for lang in [Language::En, Language::Es, Language::De, Language::Ru] {
+            let heights = settle_close_modal_heights(screen, lang);
+            let final_h = *heights.last().unwrap();
+            let prev_h = heights[heights.len() - 2];
+            assert!(
+                (CLOSE_MODAL_MIN_H..=420.0).contains(&final_h),
+                "lang={lang:?} height runaway: {heights:?}"
+            );
+            assert!(
+                (final_h - prev_h).abs() <= 1.0,
+                "lang={lang:?} height failed to settle: {heights:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn close_modal_narrow_viewport_stacks_compactly_without_runaway() {
+        let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 640.0));
+        let heights = settle_close_modal_heights(screen, Language::De);
+        let final_h = *heights.last().unwrap();
+        let prev_h = heights[heights.len() - 2];
+        assert!(
+            (CLOSE_MODAL_MIN_H..=480.0).contains(&final_h),
+            "narrow viewport height runaway: {heights:?}"
+        );
+        assert!(
+            (final_h - prev_h).abs() <= 1.0,
+            "narrow viewport height failed to settle: {heights:?}"
+        );
+    }
 }
