@@ -37,8 +37,8 @@ use crate::ui::theme::{
 use crate::ui::titlebar::TITLEBAR_HEIGHT;
 use crate::ui::widgets::{
     card_divider, chip_toggle, effective_track_like, empty_state, fill_foreground_glass_slots,
-    paint_floating_glass_panel, paint_spinner, pill_button, reserve_foreground_glass_slots,
-    text_elided, track_row,
+    layout_pill_button, paint_floating_glass_panel, paint_spinner, pill_button,
+    pill_button_with_galley, reserve_foreground_glass_slots, text_elided, track_row,
 };
 
 #[derive(Default)]
@@ -867,7 +867,7 @@ pub fn render_queue_drawer(ctx: &egui::Context, props: QueueDrawerProps<'_>) -> 
 }
 
 /// Shared centered Liquid Glass modal shell (dimmed scrim + animated glass panel)
-/// reused by the Shortcuts, Reset All Data, and Changelog modals.
+/// reused by the Close Confirm, Shortcuts, Reset All Data, and Changelog modals.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_centered_glass_modal(
     ctx: &egui::Context,
@@ -891,19 +891,51 @@ pub(crate) fn render_centered_glass_modal(
         screen.center() + vec2(0.0, (1.0 - t) * 14.0),
         vec2(mw, clamped_h),
     );
+    let content_rect = Rect::from_min_size(
+        mrect.min + vec2(20.0, 18.0),
+        vec2((mw - 40.0).max(1.0), (clamped_h - 36.0).max(160.0)),
+    );
 
-    Area::new(Id::new(scrim_id))
+    // Keep the dimmed backdrop, Liquid Glass surface, and interactive modal contents inside ONE
+    // `Order::Foreground` `Area` (mirroring `egui::Modal`). Splitting scrim and contents into two
+    // sibling `Order::Foreground` areas lets a click on empty interior space hit the scrim and
+    // promote it above the content layer in `egui`'s `Memory::areas`, hiding text behind the panel.
+    Area::new(Id::new(modal_id))
         .order(Order::Foreground)
+        .sense(Sense::hover())
         .movable(false)
         .fade_in(false)
         .interactable(t > 0.5)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
-            let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-            ui.painter()
-                .rect_filled(rect, 0.0, Color32::from_black_alpha((140.0 * t).round() as u8));
+            // 1. Full-screen dimmed scrim: blocks input to underlying views and dismisses when
+            //    clicked outside `mrect`.
+            let backdrop_resp = ui
+                .scope_builder(
+                    egui::UiBuilder::new()
+                        .id_salt(scrim_id)
+                        .sense(Sense::CLICK | Sense::DRAG)
+                        .max_rect(screen),
+                    |ui| {
+                        ui.set_min_size(screen.size());
+                        ui.painter().rect_filled(
+                            screen,
+                            0.0,
+                            Color32::from_black_alpha((140.0 * t).round() as u8),
+                        );
+                    },
+                )
+                .response;
+            if t > 0.5
+                && backdrop_resp.clicked()
+                && !ctx.input(|i| i.pointer.interact_pos().is_some_and(|p| mrect.contains(p)))
+            {
+                dismissed_outside = true;
+            }
+
+            // 2. Liquid Glass panel surface painted strictly after the scrim and before contents.
             paint_floating_glass_panel(
-                ui.painter(),
+                &ui.painter().with_clip_rect(screen),
                 mrect,
                 22,
                 232,
@@ -913,28 +945,32 @@ pub(crate) fn render_centered_glass_modal(
                 crate::ui::glass_gl::GlassPass::Foreground,
                 t,
             );
-            if t > 0.5
-                && resp.clicked()
-                && !ctx.input(|i| i.pointer.interact_pos().is_some_and(|p| mrect.contains(p)))
-            {
-                dismissed_outside = true;
-            }
-        });
 
-    Area::new(Id::new(modal_id))
-        .order(Order::Foreground)
-        .movable(false)
-        .fade_in(false)
-        .interactable(t > 0.5)
-        .fixed_pos(mrect.min + vec2(20.0, 18.0))
-        .show(ctx, |ui| {
-            if t < 0.995 {
-                ui.multiply_opacity(t);
-            }
-            ui.set_clip_rect(ui.clip_rect().intersect(mrect.shrink(4.0)));
-            ui.set_width(mw - 40.0);
-            ui.set_max_height((clamped_h - 36.0).max(160.0));
-            add_contents(ui);
+            // 3. Modal panel input barrier + padded contents on the same layer: clicks on empty
+            //    interior space are absorbed by the panel barrier instead of leaking to `backdrop`.
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .id_salt((modal_id, "panel"))
+                    .sense(Sense::CLICK | Sense::DRAG)
+                    .max_rect(mrect),
+                |ui| {
+                    ui.set_min_size(mrect.size());
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .id_salt((modal_id, "content"))
+                            .max_rect(content_rect),
+                        |ui| {
+                            if t < 0.995 {
+                                ui.multiply_opacity(t);
+                            }
+                            ui.set_clip_rect(ui.clip_rect().intersect(mrect.shrink(4.0)));
+                            ui.set_width(content_rect.width());
+                            ui.set_max_height(content_rect.height());
+                            add_contents(ui);
+                        },
+                    );
+                },
+            );
         });
 
     dismissed_outside
@@ -1223,15 +1259,42 @@ pub fn render_reset_data_modal(
             );
 
             ui.add_space(14.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
-                if pill_button(ui, s.reset_modal_confirm_btn, true, ERROR_RED).clicked() {
-                    act = ResetDataModalAction::Confirm;
-                }
-                if pill_button(ui, s.reset_modal_cancel_btn, false, ui_text_secondary()).clicked() {
-                    act = ResetDataModalAction::Cancel;
-                }
-            });
+            let (confirm_galley, confirm_sz, confirm_fg) =
+                layout_pill_button(ui, s.reset_modal_confirm_btn, true, ERROR_RED);
+            let (cancel_galley, cancel_sz, cancel_fg) =
+                layout_pill_button(ui, s.reset_modal_cancel_btn, false, ui_text_secondary());
+            let btn_row_h = confirm_sz.y.max(cancel_sz.y);
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), btn_row_h),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    if pill_button_with_galley(
+                        ui,
+                        confirm_galley,
+                        confirm_sz,
+                        confirm_fg,
+                        true,
+                        ERROR_RED,
+                    )
+                    .clicked()
+                    {
+                        act = ResetDataModalAction::Confirm;
+                    }
+                    if pill_button_with_galley(
+                        ui,
+                        cancel_galley,
+                        cancel_sz,
+                        cancel_fg,
+                        false,
+                        ui_text_secondary(),
+                    )
+                    .clicked()
+                    {
+                        act = ResetDataModalAction::Cancel;
+                    }
+                },
+            );
         },
     );
 
@@ -2265,5 +2328,162 @@ mod tests {
         assert!(!st.paste_mode);
         assert_eq!(st.editing_time_ms, None);
         assert!(st.edit_buf.is_empty());
+    }
+
+    #[test]
+    fn centered_glass_modal_keeps_content_above_scrim_and_interactive_after_interior_click() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply_theme(&ctx);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let mut frame_idx = 0_u32;
+
+        let mut run_frame = |events: Vec<egui::Event>| -> (egui::FullOutput, bool, bool, Rect) {
+            frame_idx += 1;
+            let mut btn_clicked = false;
+            let mut dismissed = false;
+            let mut btn_rect = Rect::NOTHING;
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(f64::from(frame_idx) * 0.05),
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run(raw, |ctx| {
+                dismissed = render_centered_glass_modal(
+                    ctx,
+                    "test_centered_scrim",
+                    "test_centered_modal",
+                    456.0,
+                    280.0,
+                    Color32::from_rgb(255, 85, 0),
+                    1.0,
+                    |ui| {
+                        let resp = ui.button("Confirm");
+                        btn_rect = resp.rect;
+                        if resp.clicked() {
+                            btn_clicked = true;
+                        }
+                    },
+                );
+            });
+            (output, dismissed, btn_clicked, btn_rect)
+        };
+
+        let pointer_ev = |pos: egui::Pos2, pressed: bool| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+
+        // Frame 1: open modal and verify a single Foreground Area owns both scrim and content.
+        let (out1, dismissed1, clicked1, btn_rect) = run_frame(Vec::new());
+        assert!(!dismissed1);
+        assert!(!clicked1);
+        assert!(btn_rect.width() > 0.0 && btn_rect.height() > 0.0);
+        assert!(!out1.shapes.is_empty());
+        let fg_layers: Vec<egui::LayerId> = ctx.memory(|m| {
+            m.areas()
+                .visible_layer_ids()
+                .into_iter()
+                .filter(|l| l.order == Order::Foreground)
+                .collect()
+        });
+        assert_eq!(fg_layers.len(), 1);
+        assert_eq!(fg_layers[0].id, Id::new("test_centered_modal"));
+
+        // Frame 2-3: click empty space inside the modal panel (away from the button).
+        // With two sibling Foreground Areas, this promoted the scrim above the content layer.
+        let interior_empty = pos2(screen.center().x, screen.center().y + 100.0);
+        let (_, dismissed_down, _, _) = run_frame(pointer_ev(interior_empty, true));
+        assert!(!dismissed_down);
+        let (_, dismissed_up, _, _) = run_frame(pointer_ev(interior_empty, false));
+        assert!(
+            !dismissed_up,
+            "clicking empty interior space must not dismiss the modal"
+        );
+
+        // Frame 4-5: modal button must remain clickable after an interior background click.
+        let btn_center = btn_rect.center();
+        let _ = run_frame(pointer_ev(btn_center, true));
+        let (_, dismissed_btn, clicked_btn, _) = run_frame(pointer_ev(btn_center, false));
+        assert!(
+            clicked_btn,
+            "modal button must stay clickable after clicking empty interior space"
+        );
+        assert!(!dismissed_btn);
+
+        // Frame 6-7: clicking outside `mrect` on the dimmed scrim must dismiss the modal.
+        let outside = pos2(24.0, 24.0);
+        let _ = run_frame(pointer_ev(outside, true));
+        let (_, dismissed_outside, _, _) = run_frame(pointer_ev(outside, false));
+        assert!(
+            dismissed_outside,
+            "clicking the dimmed scrim outside the modal must dismiss it"
+        );
+    }
+
+    #[test]
+    fn centered_glass_modal_allows_scroll_area_wheel_scrolling() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply_theme(&ctx);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let mut frame_idx = 0_u32;
+
+        let mut run_frame = |events: Vec<egui::Event>| -> (bool, f32) {
+            frame_idx += 1;
+            let mut dismissed = false;
+            let mut scroll_y = 0.0_f32;
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(f64::from(frame_idx) * 0.05),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                dismissed = render_centered_glass_modal(
+                    ctx,
+                    "test_scroll_modal_scrim",
+                    "test_scroll_modal",
+                    456.0,
+                    280.0,
+                    Color32::from_rgb(255, 85, 0),
+                    1.0,
+                    |ui| {
+                        let out = ScrollArea::vertical()
+                            .id_salt("test_modal_scroll_area")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.allocate_exact_size(vec2(380.0, 1800.0), Sense::hover());
+                            });
+                        scroll_y = out.state.offset.y;
+                    },
+                );
+            });
+            (dismissed, scroll_y)
+        };
+
+        let (dismissed1, y1) = run_frame(vec![egui::Event::PointerMoved(screen.center())]);
+        assert!(!dismissed1);
+        assert!(y1.abs() < 1.0);
+
+        let (dismissed2, y2) = run_frame(vec![
+            egui::Event::PointerMoved(screen.center()),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -140.0),
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        assert!(!dismissed2);
+        assert!(
+            y2 > 20.0,
+            "ScrollArea inside centered glass modal must scroll on MouseWheel, got offset y={y2}"
+        );
     }
 }

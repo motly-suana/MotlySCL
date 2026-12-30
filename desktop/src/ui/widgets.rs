@@ -989,15 +989,36 @@ pub fn text_elided(
     paint_text_elided_on(ui.ctx(), ui.painter(), pos, text, font, color, max_width)
 }
 
-pub fn pill_button(ui: &mut Ui, label: &str, primary: bool, accent: Color32) -> Response {
-    let font = semibold(13.0);
+/// Pre-shapes a pill button label once so callers that measure widths/heights before laying
+/// out a row can pass the resulting `(galley, size, fg)` straight to [`pill_button_with_galley`]
+/// without allocating or shaping the label twice per frame.
+pub fn layout_pill_button(
+    ui: &Ui,
+    label: &str,
+    primary: bool,
+    accent: Color32,
+) -> (std::sync::Arc<egui::Galley>, Vec2, Color32) {
     let fg = if primary {
         crate::ui::settings::primitives::contrasting_fg(accent)
     } else {
         ui_text_primary()
     };
-    let galley = ui.painter().layout_no_wrap(label.to_string(), font, fg);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), semibold(13.0), fg);
     let size = galley.size() + vec2(28.0, 14.0);
+    (galley, size, fg)
+}
+
+/// Renders a pill button from a pre-shaped [`layout_pill_button`] result.
+pub fn pill_button_with_galley(
+    ui: &mut Ui,
+    galley: std::sync::Arc<egui::Galley>,
+    size: Vec2,
+    fg: Color32,
+    primary: bool,
+    accent: Color32,
+) -> Response {
     let (base_rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     let h = ease_out_cubic(anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.14));
@@ -1036,6 +1057,11 @@ pub fn pill_button(ui: &mut Ui, label: &str, primary: bool, accent: Color32) -> 
     ui.painter()
         .galley(rect.center() - galley.size() * 0.5, galley, fg);
     resp
+}
+
+pub fn pill_button(ui: &mut Ui, label: &str, primary: bool, accent: Color32) -> Response {
+    let (galley, size, fg) = layout_pill_button(ui, label, primary, accent);
+    pill_button_with_galley(ui, galley, size, fg, primary, accent)
 }
 
 pub fn chip_toggle(ui: &mut Ui, label: &str, selected: bool, accent: Color32) -> Response {

@@ -93,6 +93,7 @@ pub fn render_window_controls(
     now_playing_open: bool,
     enable_miniplayer: bool,
     lang: Language,
+    blocked_by_modal: bool,
 ) -> bool {
     if !frameless {
         return false;
@@ -114,7 +115,12 @@ pub fn render_window_controls(
     let light = is_light_theme() && !now_playing_open;
 
     egui::Area::new(Id::new("motly_window_controls"))
-        .order(egui::Order::Foreground)
+        .order(if blocked_by_modal {
+            egui::Order::Middle
+        } else {
+            egui::Order::Foreground
+        })
+        .interactable(!blocked_by_modal)
         .fixed_pos(notch_rect.min)
         .movable(false)
         .fade_in(false)
@@ -290,7 +296,7 @@ pub fn render_window_controls(
             }
         });
 
-    toggle_miniplayer
+    !blocked_by_modal && toggle_miniplayer
 }
 
 /// Invisible 8-way resize hit borders around a frameless window (disabled when maximized).

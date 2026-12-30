@@ -2634,6 +2634,11 @@ impl NativeApp for MotlyApp {
                 if !self.close_modal_open {
                     self.close_modal_open = true;
                     self.close_modal_remember = false;
+                    self.egui_ctx.memory_mut(|m| {
+                        if let Some(id) = m.focused() {
+                            m.surrender_focus(id);
+                        }
+                    });
                 }
                 self.egui_ctx.request_repaint();
                 CloseDecision::Prompt
@@ -3003,13 +3008,20 @@ impl NativeApp for MotlyApp {
                     true
                 }
         };
-        if !ctx.wants_keyboard_input() {
-            if (self.config.enable_miniplayer
-                && ctx.input(|i| miniplayer_chord(&i.modifiers) && i.key_pressed(egui::Key::M)))
-                || (self.miniplayer_mode && ctx.input(|i| i.key_pressed(egui::Key::Escape)))
-            {
-                self.toggle_miniplayer(ctx, window);
-            } else if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        let any_centered_modal_open = !self.miniplayer_mode
+            && (self.close_modal_open
+                || self.reset_modal_open
+                || self.changelog_open
+                || self.shortcuts_open);
+        if any_centered_modal_open {
+            // Centered modals have no text inputs: always honor Esc (even if a background search
+            // field still held focus) and block underlying global shortcuts/paste behind the scrim.
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                ctx.memory_mut(|m| {
+                    if let Some(id) = m.focused() {
+                        m.surrender_focus(id);
+                    }
+                });
                 if self.close_modal_open {
                     self.close_modal_open = false;
                 } else if self.reset_modal_open {
@@ -3018,7 +3030,26 @@ impl NativeApp for MotlyApp {
                     self.dismiss_changelog_modal();
                 } else if self.shortcuts_open {
                     self.shortcuts_open = false;
-                } else if self.bookmarks_open {
+                }
+            } else if self.shortcuts_open
+                && !self.close_modal_open
+                && !self.reset_modal_open
+                && !self.changelog_open
+                && ctx.input(|i| {
+                    i.key_pressed(egui::Key::Questionmark)
+                        || (i.modifiers.command && i.key_pressed(egui::Key::Slash))
+                })
+            {
+                self.shortcuts_open = false;
+            }
+        } else if !ctx.wants_keyboard_input() {
+            if (self.config.enable_miniplayer
+                && ctx.input(|i| miniplayer_chord(&i.modifiers) && i.key_pressed(egui::Key::M)))
+                || (self.miniplayer_mode && ctx.input(|i| i.key_pressed(egui::Key::Escape)))
+            {
+                self.toggle_miniplayer(ctx, window);
+            } else if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                if self.bookmarks_open {
                     if self.bookmarks_ui.editing_time_ms.is_some() {
                         self.bookmarks_ui.editing_time_ms = None;
                         self.bookmarks_ui.edit_buf.clear();
@@ -4917,12 +4948,22 @@ impl NativeApp for MotlyApp {
         }
 
         // ── 5. Frameless Window Controls + Toast Overlay ─────────────────────
+        let centered_modal_blocking = !self.miniplayer_mode
+            && (self.close_modal_open
+                || close_modal_t > 0.01
+                || self.reset_modal_open
+                || reset_t > 0.01
+                || self.changelog_open
+                || changelog_t > 0.01
+                || self.shortcuts_open
+                || shortcuts_t > 0.01);
         if render_window_controls(
             ctx,
             self.frameless,
             self.now_playing_open,
             self.config.enable_miniplayer,
             self.config.language,
+            centered_modal_blocking,
         ) {
             self.toggle_miniplayer(ctx, window);
         }
