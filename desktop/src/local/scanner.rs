@@ -132,8 +132,7 @@ pub fn scan_local_directories(
             return None;
         }
         let root_canon = canonical_or_owned(root);
-        let root_key = normalize_path_for_id(&root_canon);
-        let mut root_had_io_error = false;
+        let mut failed_dirs: Vec<String> = Vec::new();
         walk_dir(
             &root_canon,
             0,
@@ -142,20 +141,25 @@ pub fn scan_local_directories(
             &mut seen_tracks,
             cancel_gen,
             my_gen,
-            &mut root_had_io_error,
+            &mut failed_dirs,
             &mut out,
         )?;
-        if root_had_io_error {
-            // Preserve previously cached tracks under an unreadable/disconnected root
-            // (e.g. unplugged USB/NAS drive) instead of wiping the user's library.
-            out.unreadable_roots.push(root_key.clone());
+        if !failed_dirs.is_empty() {
+            // Preserve previously cached tracks ONLY beneath specific directories that
+            // failed to open/read (e.g. unplugged USB root or unreadable subfolder), never
+            // resurrecting intentionally deleted tracks from readable sibling directories.
+            for dir_key in &failed_dirs {
+                out.unreadable_roots.push(dir_key.clone());
+            }
             for cached in existing.values() {
                 if out.entries.len() >= MAX_LOCAL_TRACKS {
                     out.hit_cap = true;
                     break;
                 }
                 if !cached.standalone
-                    && path_is_under_root(&cached.norm_path, &root_key)
+                    && failed_dirs
+                        .iter()
+                        .any(|d| path_is_under_root(&cached.norm_path, d))
                     && seen_tracks.insert(cached.track.id)
                 {
                     out.entries.push(cached.clone());
@@ -193,7 +197,7 @@ fn walk_dir(
     seen_tracks: &mut HashSet<u64>,
     cancel_gen: &AtomicU64,
     my_gen: u64,
-    had_io_error: &mut bool,
+    failed_dirs: &mut Vec<String>,
     out: &mut LocalScanResult,
 ) -> Option<()> {
     if depth > MAX_SCAN_DEPTH {
@@ -205,20 +209,21 @@ fn walk_dir(
 
     let canon_dir = canonical_or_owned(dir);
     let dir_key = normalize_path_for_id(&canon_dir);
-    if !visited_dirs.insert(dir_key) {
+    if !visited_dirs.insert(dir_key.clone()) {
         // Symlink loop or overlapping user folder — skip cleanly.
         return Some(());
     }
 
     let Ok(read_dir) = fs::read_dir(&canon_dir) else {
-        *had_io_error = true;
+        failed_dirs.push(dir_key);
         return Some(());
     };
     let dir_has_cover = dir_has_folder_cover(&canon_dir);
+    let mut dir_entry_error = false;
 
     for entry_res in read_dir {
         let Ok(entry) = entry_res else {
-            *had_io_error = true;
+            dir_entry_error = true;
             continue;
         };
         if cancel_gen.load(Ordering::Acquire) != my_gen {
@@ -231,7 +236,7 @@ fn walk_dir(
 
         let path = entry.path();
         let Ok(sym_meta) = fs::symlink_metadata(&path) else {
-            *had_io_error = true;
+            dir_entry_error = true;
             continue;
         };
         let ftype = sym_meta.file_type();
@@ -245,7 +250,7 @@ fn walk_dir(
                 seen_tracks,
                 cancel_gen,
                 my_gen,
-                had_io_error,
+                failed_dirs,
                 out,
             )?;
             continue;
@@ -265,7 +270,7 @@ fn walk_dir(
                     seen_tracks,
                     cancel_gen,
                     my_gen,
-                    had_io_error,
+                    failed_dirs,
                     out,
                 )?;
                 continue;
@@ -312,6 +317,10 @@ fn walk_dir(
                 out.skipped_unsupported += 1;
             }
         }
+    }
+
+    if dir_entry_error {
+        failed_dirs.push(dir_key);
     }
 
     Some(())
@@ -393,7 +402,8 @@ mod tests {
         .unwrap();
 
         let gen = AtomicU64::new(1);
-        let res1 = scan_local_directories(&[root.clone()], &HashMap::new(), &gen, 1).unwrap();
+        let res1 =
+            scan_local_directories(std::slice::from_ref(&root), &HashMap::new(), &gen, 1).unwrap();
         assert_eq!(res1.entries.len(), 1);
         assert_eq!(res1.entries[0].track.artist, "Artist");
         assert_eq!(res1.entries[0].track.title, "Track");
@@ -406,7 +416,7 @@ mod tests {
             .iter()
             .map(|e| (e.norm_path.clone(), e.clone()))
             .collect();
-        let res2 = scan_local_directories(&[root.clone()], &existing, &gen, 1).unwrap();
+        let res2 = scan_local_directories(std::slice::from_ref(&root), &existing, &gen, 1).unwrap();
         assert_eq!(res2.entries.len(), 1);
         assert_eq!(res2.entries[0].track.id, res1.entries[0].track.id);
 

@@ -283,7 +283,7 @@ impl MotlyApp {
         }
 
         let media_art = (!track.is_local())
-            .then(|| track.artwork_url.as_deref())
+            .then_some(track.artwork_url.as_deref())
             .flatten();
         self.media.set_metadata(
             &track.title,

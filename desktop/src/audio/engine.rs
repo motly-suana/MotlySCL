@@ -1279,17 +1279,31 @@ impl AudioEngine {
                             && !engine.ended_notified.swap(true, Ordering::Relaxed)
                         {
                             if io_faulted {
-                                let gen = engine.active_load_gen.load(Ordering::Acquire);
-                                // Detach the drained faulted player and clear `ended_notified`
-                                // so pressing Play after reconnecting the drive triggers
-                                // `recover_unattached_playback()` and reopens from `position_clock`.
-                                let old_player = lock_unpoisoned(&engine.player).take();
-                                drop(old_player);
-                                engine.ended_notified.store(false, Ordering::Release);
-                                engine.emit_track_load_event(AppEvent::TrackLoadFailed {
-                                    generation: gen,
-                                    error: "Local audio file could not be read (moved or drive disconnected)".to_string(),
-                                });
+                                // Re-verify under strict `active -> player` lock order that the
+                                // current player is still empty & faulted before detaching so a
+                                // concurrent healthy seek/reload replacement is never dropped.
+                                let fault_gen = {
+                                    let _active_guard = lock_unpoisoned(&engine.active);
+                                    let mut player_guard = lock_unpoisoned(&engine.player);
+                                    let still_faulted = player_guard
+                                        .as_ref()
+                                        .is_some_and(|p| p.empty() && p.io_faulted());
+                                    if still_faulted {
+                                        let gen = engine.active_load_gen.load(Ordering::Acquire);
+                                        let old_player = player_guard.take();
+                                        engine.ended_notified.store(false, Ordering::Release);
+                                        Some((gen, old_player))
+                                    } else {
+                                        None
+                                    }
+                                };
+                                if let Some((gen, old_player)) = fault_gen {
+                                    drop(old_player);
+                                    engine.emit_track_load_event(AppEvent::TrackLoadFailed {
+                                        generation: gen,
+                                        error: "Local audio file could not be read (moved or drive disconnected)".to_string(),
+                                    });
+                                }
                             } else if end_on_sleep {
                                 *lock_unpoisoned(&engine.sleep_timer) = None;
                                 engine.pause();
@@ -1660,29 +1674,32 @@ impl AudioEngine {
         }
 
         if src_snapshot.is_local_file || crate::local::is_local_track_id(src_snapshot.track_id) {
-            // Detach the superseded player and sync `player_mixer_gen` to the live mixer so
-            // the watcher stops treating this failed reload as stale (preventing endless retry
-            // toasts and allowing idle suspend), while keeping `active` intact so pressing Play
-            // later recovers cleanly via `recover_unattached_playback()`.
-            let old_player = {
+            // Re-validate load_gen, active_load_gen, and seek_gen under `active -> player` so a
+            // stale reload failure never detaches a newer seek/track replacement.
+            let detached = {
                 let _active_guard = lock_unpoisoned(&self.active);
                 let mut player_guard = lock_unpoisoned(&self.player);
                 let live_mgen = self.mixer_gen.load(Ordering::Acquire);
-                if self.load_gen.load(Ordering::Acquire) == expected_load_gen {
+                let still_current = self.load_gen.load(Ordering::Acquire) == expected_load_gen
+                    && self.active_load_gen.load(Ordering::Acquire) == expected_load_gen
+                    && self.seek_gen.load(Ordering::Acquire) == expected_seek_gen;
+                if still_current {
                     self.player_mixer_gen.store(live_mgen, Ordering::Release);
                     self.ended_notified.store(false, Ordering::Release);
-                    player_guard.take()
+                    Some(player_guard.take())
                 } else {
                     None
                 }
             };
-            if let Some(old) = old_player {
-                old.stop();
+            if let Some(old_player) = detached {
+                if let Some(old) = old_player {
+                    old.stop();
+                }
+                self.emit_track_load_event(AppEvent::TrackLoadFailed {
+                    generation: expected_load_gen,
+                    error: "Local audio file could not be reopened on output device".to_string(),
+                });
             }
-            self.emit_track_load_event(AppEvent::TrackLoadFailed {
-                generation: expected_load_gen,
-                error: "Local audio file could not be reopened on output device".to_string(),
-            });
             return;
         }
 

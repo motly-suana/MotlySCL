@@ -458,12 +458,14 @@ fn parse_id3v2_frames<R: Read + Seek>(
 
     // Stream frame-by-frame via Seek when tag_size exceeds max_cap (common when a 2 MB APIC
     // sits inside a text-only scan where max_cap = 512 KiB!) so text frames AFTER APIC are
-    // still read and APIC presence is still detected with bounded memory!
-    if !global_unsync && tag_size > max_cap {
+    // still read and APIC presence is still detected with bounded memory. ID3v2.4 supports
+    // streaming even with global unsync since frame sizes reflect unsynchronised lengths.
+    if (ver == 4 || !global_unsync) && tag_size > max_cap {
         parse_id3v2_frames_streaming(
             r,
             ver,
             has_ext_header,
+            global_unsync,
             tag_size as u64,
             want_art,
             fields,
@@ -536,10 +538,12 @@ fn parse_id3v2_frames<R: Read + Seek>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_id3v2_frames_streaming<R: Read + Seek>(
     r: &mut R,
     ver: u8,
     has_ext_header: bool,
+    global_unsync: bool,
     tag_size: u64,
     want_art: bool,
     fields: &mut RawTagFields,
@@ -604,7 +608,14 @@ fn parse_id3v2_frames_streaming<R: Read + Seek>(
             let mut payload = vec![0u8; raw_size as usize];
             if r.read_exact(&mut payload).is_ok() {
                 handle_id3v2_frame(
-                    fid, ver, f_flags, false, &payload, want_art, fields, art_bytes,
+                    fid,
+                    ver,
+                    f_flags,
+                    global_unsync,
+                    &payload,
+                    want_art,
+                    fields,
+                    art_bytes,
                 );
             }
         }
@@ -825,8 +836,8 @@ fn estimate_mp3_duration_ms<R: Read + Seek>(
 
         // Fallback CBR estimate.
         let audio_bytes = file_len.saturating_sub(audio_start + i as u64);
-        if kbps > 0 {
-            return Some(audio_bytes.saturating_mul(8) / kbps);
+        if let Some(dur) = audio_bytes.saturating_mul(8).checked_div(kbps) {
+            return Some(dur);
         }
     }
     None

@@ -113,16 +113,31 @@ impl MotlyApp {
                     return;
                 };
                 if !standalone_keep.is_empty() {
-                    let mut seen: HashSet<u64> =
-                        result.entries.iter().map(|e| e.track.id).collect();
+                    let mut merged = Vec::with_capacity(
+                        (standalone_keep.len() + result.entries.len()).min(MAX_LOCAL_TRACKS),
+                    );
+                    let mut seen: HashSet<u64> = HashSet::new();
+                    let dir_ids: HashSet<u64> = result.entries.iter().map(|e| e.track.id).collect();
+                    // Reserve headroom for standalone imports not covered by configured folders
+                    // so a 10,000-track folder scan never silently evicts user-dropped files.
                     for st in standalone_keep {
-                        if result.entries.len() >= MAX_LOCAL_TRACKS {
-                            break;
-                        }
-                        if seen.insert(st.track.id) {
-                            result.entries.push(st);
+                        if !dir_ids.contains(&st.track.id)
+                            && merged.len() < MAX_LOCAL_TRACKS
+                            && seen.insert(st.track.id)
+                        {
+                            merged.push(st);
                         }
                     }
+                    for dir_entry in result.entries {
+                        if merged.len() >= MAX_LOCAL_TRACKS {
+                            result.hit_cap = true;
+                            break;
+                        }
+                        if seen.insert(dir_entry.track.id) {
+                            merged.push(dir_entry);
+                        }
+                    }
+                    result.entries = merged;
                 }
                 if can_persist {
                     // Hold `local_cache_io_lock` across both generation check and atomic file
@@ -414,6 +429,7 @@ impl MotlyApp {
                 }
             }
             if added_tracks {
+                self.data_purged_clean = false;
                 self.local_tracks_rev = self.local_tracks_rev.wrapping_add(1);
                 self.local_filter_cache = None;
                 self.persist_local_library_cache_now();

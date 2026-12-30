@@ -535,7 +535,12 @@ async fn handle_connection(
 
     // Determine authoritative total byte length when known.
     let known_total: Option<u64> = if let Some(ref pinned) = entry.pinned_file {
-        pinned.file_len().or(entry.known_len)
+        let pinned_clone = pinned.clone();
+        tokio::task::spawn_blocking(move || pinned_clone.file_len())
+            .await
+            .ok()
+            .flatten()
+            .or(entry.known_len)
     } else if let Some(live) = live_ref {
         if live.is_done() {
             tokio::fs::metadata(&entry.path)

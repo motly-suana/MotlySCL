@@ -775,7 +775,7 @@ pub fn render_queue_drawer(ctx: &egui::Context, props: QueueDrawerProps<'_>) -> 
                                 if r.copy_link && !t.is_local() {
                                     act.copy_link = t.permalink_url.clone();
                                 }
-                                if let Some(aid) = r.open_artist {
+                                if let Some(aid) = r.open_artist.filter(|_| !t.is_local()) {
                                     act.open_artist = Some(aid);
                                 }
                             }
@@ -851,7 +851,7 @@ pub fn render_queue_drawer(ctx: &egui::Context, props: QueueDrawerProps<'_>) -> 
                             if r.copy_link && !t.is_local() {
                                 act.copy_link = t.permalink_url.clone();
                             }
-                            if let Some(aid) = r.open_artist {
+                            if let Some(aid) = r.open_artist.filter(|_| !t.is_local()) {
                                 act.open_artist = Some(aid);
                             }
                         }

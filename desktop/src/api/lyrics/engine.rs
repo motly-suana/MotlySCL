@@ -385,20 +385,40 @@ pub(crate) fn load_local_sidecar_lrc(
                 },
             });
         }
-        // Strip LRC metadata-only header lines (`[ar:...]`, `[ti:...]`, `[offset:...]`) before
-        // accepting a plain-lyrics fallback so tag-only `.lrc` files return `None`.
+        // Strip LRC metadata-only header tags (`[ar:...]`, `[ti:...]`, `[offset:...]`) and
+        // empty timestamp lines (`[00:12.00]`) before accepting a plain-lyrics fallback so
+        // tag-only or instrumental-marker `.lrc` files return `None` while keeping `[Verse: 1]`.
         let plain_lines: Vec<&str> = clean
             .lines()
             .filter(|line| {
                 let t = line.trim();
-                !(t.starts_with('[')
-                    && t.ends_with(']')
-                    && t[1..t.len() - 1]
-                        .split_once(':')
-                        .is_some_and(|(k, _)| {
-                            let key = k.trim();
-                            !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphabetic())
-                        }))
+                if t.starts_with('[') && t.ends_with(']') && t.len() >= 4 {
+                    let inner = &t[1..t.len() - 1];
+                    if inner.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                        && super::parsers::parse_lrc(t).is_empty()
+                    {
+                        return false;
+                    }
+                    if let Some((k, _)) = inner.split_once(':') {
+                        let key = k.trim();
+                        if matches!(
+                            key.to_ascii_lowercase().as_str(),
+                            "ar" | "ti"
+                                | "al"
+                                | "by"
+                                | "offset"
+                                | "re"
+                                | "ve"
+                                | "length"
+                                | "au"
+                                | "lr"
+                                | "tool"
+                        ) {
+                            return false;
+                        }
+                    }
+                }
+                true
             })
             .collect();
         let plain_joined = plain_lines.join("\n");

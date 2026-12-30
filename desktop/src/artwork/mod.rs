@@ -1017,11 +1017,14 @@ impl ArtworkCache {
     }
 }
 
-fn decode_artwork_bytes(
-    bytes: Vec<u8>,
-    size_px: u32,
-    build_ambient: bool,
-) -> Option<(ColorImage, Option<Color32>, ArtworkPalette, Option<Arc<AmbientCover64>>)> {
+type DecodedArtwork = (
+    ColorImage,
+    Option<Color32>,
+    ArtworkPalette,
+    Option<Arc<AmbientCover64>>,
+);
+
+fn decode_artwork_bytes(bytes: Vec<u8>, size_px: u32, build_ambient: bool) -> Option<DecodedArtwork> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
         .with_guessed_format()
         .ok()?;
