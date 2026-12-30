@@ -335,6 +335,26 @@ fn should_persist_cache_entry(resolved: &Option<TrackLyrics>, had_transient_erro
     resolved.is_some() || !had_transient_error
 }
 
+/// Returns `true` only when the entire trimmed line consists of one or more valid LRC
+/// timestamp tags (`[mm:ss]`, `[mm:ss.xx]`, `[mm:ss.xxx]`) with no lyric text following.
+/// Preserves digit-prefixed plain text lines such as `[2x Chorus]` or `[99 Luftballons]`.
+fn is_empty_lrc_timestamp_line(trimmed: &str) -> bool {
+    let mut rest = trimmed;
+    let mut saw_timestamp = false;
+    while rest.starts_with('[') {
+        let Some(end) = rest.find(']') else {
+            return false;
+        };
+        let tag_with_probe = format!("{} x", &rest[..=end]);
+        if super::parsers::parse_lrc(&tag_with_probe).is_empty() {
+            return false;
+        }
+        saw_timestamp = true;
+        rest = rest[end + 1..].trim_start();
+    }
+    saw_timestamp && rest.is_empty()
+}
+
 /// Loads an offline sidecar `.lrc` file beside a local audio file (`song.lrc` / `song.LRC`),
 /// validating regular-file metadata (no symlinks/FIFOs), enforcing `<= 512 KiB` size cap,
 /// and normalizing UTF-8 BOM (`\u{FEFF}`) and CRLF (`\r\n`).
@@ -386,19 +406,17 @@ pub(crate) fn load_local_sidecar_lrc(
             });
         }
         // Strip LRC metadata-only header tags (`[ar:...]`, `[ti:...]`, `[offset:...]`) and
-        // empty timestamp lines (`[00:12.00]`) before accepting a plain-lyrics fallback so
-        // tag-only or instrumental-marker `.lrc` files return `None` while keeping `[Verse: 1]`.
+        // validated empty timestamp lines (`[00:12.00]`) before accepting a plain-lyrics fallback
+        // while preserving bracketed section/lyric lines such as `[Verse: 1]` or `[2x Chorus]`.
         let plain_lines: Vec<&str> = clean
             .lines()
             .filter(|line| {
                 let t = line.trim();
+                if is_empty_lrc_timestamp_line(t) {
+                    return false;
+                }
                 if t.starts_with('[') && t.ends_with(']') && t.len() >= 4 {
                     let inner = &t[1..t.len() - 1];
-                    if inner.as_bytes().first().is_some_and(u8::is_ascii_digit)
-                        && super::parsers::parse_lrc(t).is_empty()
-                    {
-                        return false;
-                    }
                     if let Some((k, _)) = inner.split_once(':') {
                         let key = k.trim();
                         if matches!(
@@ -721,9 +739,18 @@ mod tests {
         assert_eq!(parsed.synced[0].text, "Hello");
         assert_eq!(parsed.synced[1].text, "World");
 
-        // Metadata-only `.lrc` header tags must not render as plain lyrics.
-        std::fs::write(&lrc, "[ar:Artist]\r\n[ti:Title]\r\n[offset:0]\r\n").unwrap();
+        // Metadata-only & empty-timestamp `.lrc` files must not render tags as plain lyrics.
+        std::fs::write(
+            &lrc,
+            "[ar:Artist]\r\n[ti:Title]\r\n[00:12.00]\r\n[offset:0]\r\n",
+        )
+        .unwrap();
         assert!(load_local_sidecar_lrc(&audio, local_id).is_none());
+
+        // Digit-prefixed plain text lines such as `[2x Chorus]` must be preserved.
+        std::fs::write(&lrc, "[ar:Artist]\r\n[2x Chorus]\r\nLine one\r\n").unwrap();
+        let plain = load_local_sidecar_lrc(&audio, local_id).expect("plain lrc");
+        assert_eq!(plain.plain.as_deref(), Some("[2x Chorus]\nLine one"));
 
         // Oversized (> 512 KiB) sidecar must be rejected cleanly.
         let big = vec![b'a'; crate::api::lyrics::MAX_LYRICS_BYTES + 16];

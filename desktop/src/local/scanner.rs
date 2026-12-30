@@ -30,9 +30,10 @@ pub struct LocalScanResult {
     #[cfg_attr(not(test), allow(dead_code))]
     pub skipped_unsupported: usize,
     pub hit_cap: bool,
-    /// Normalized root prefixes that failed to open or encountered directory-read I/O errors
-    /// (e.g. unplugged USB/NAS drive); cached tracks under these roots are preserved cleanly.
-    pub unreadable_roots: Vec<String>,
+    /// Normalized directory prefixes that failed to open or encountered non-transient read
+    /// errors (e.g. unplugged USB/NAS root or unreadable subfolder); cached tracks beneath
+    /// these directories are preserved cleanly.
+    pub unreadable_dirs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -149,7 +150,7 @@ pub fn scan_local_directories(
             // failed to open/read (e.g. unplugged USB root or unreadable subfolder), never
             // resurrecting intentionally deleted tracks from readable sibling directories.
             for dir_key in &failed_dirs {
-                out.unreadable_roots.push(dir_key.clone());
+                out.unreadable_dirs.push(dir_key.clone());
             }
             for cached in existing.values() {
                 if out.entries.len() >= MAX_LOCAL_TRACKS {
@@ -235,9 +236,16 @@ fn walk_dir(
         }
 
         let path = entry.path();
-        let Ok(sym_meta) = fs::symlink_metadata(&path) else {
-            dir_entry_error = true;
-            continue;
+        let sym_meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(err) => {
+                // Ignore transient NotFound (file removed between read_dir and stat) so a
+                // deleted file does not mark the directory unreadable and resurrect deletions.
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    dir_entry_error = true;
+                }
+                continue;
+            }
         };
         let ftype = sym_meta.file_type();
 

@@ -1276,12 +1276,11 @@ impl AudioEngine {
                             && !engine.device_error.load(Ordering::Acquire)
                             && !engine.device_suspended.load(Ordering::Acquire)
                             && !suppressed
-                            && !engine.ended_notified.swap(true, Ordering::Relaxed)
                         {
                             if io_faulted {
-                                // Re-verify under strict `active -> player` lock order that the
-                                // current player is still empty & faulted before detaching so a
-                                // concurrent healthy seek/reload replacement is never dropped.
+                                // Re-verify under strict `active -> player` lock order BEFORE
+                                // touching `ended_notified` so a concurrent healthy seek/reload
+                                // replacement is never detached and still delivers its natural end.
                                 let fault_gen = {
                                     let _active_guard = lock_unpoisoned(&engine.active);
                                     let mut player_guard = lock_unpoisoned(&engine.player);
@@ -1304,17 +1303,19 @@ impl AudioEngine {
                                         error: "Local audio file could not be read (moved or drive disconnected)".to_string(),
                                     });
                                 }
-                            } else if end_on_sleep {
-                                *lock_unpoisoned(&engine.sleep_timer) = None;
-                                engine.pause();
-                                engine.notify_sleep_timer_paused();
-                            } else if engine.window_hidden.load(Ordering::Acquire) {
-                                if let Some(ref tx) = *lock_unpoisoned(&engine.bg_tx) {
-                                    let _ = tx.send(BgAction::AudioEnded);
+                            } else if !engine.ended_notified.swap(true, Ordering::Relaxed) {
+                                if end_on_sleep {
+                                    *lock_unpoisoned(&engine.sleep_timer) = None;
+                                    engine.pause();
+                                    engine.notify_sleep_timer_paused();
+                                } else if engine.window_hidden.load(Ordering::Acquire) {
+                                    if let Some(ref tx) = *lock_unpoisoned(&engine.bg_tx) {
+                                        let _ = tx.send(BgAction::AudioEnded);
+                                    }
+                                } else {
+                                    let _ = engine.event_tx.send(AppEvent::AudioEnded);
+                                    (engine.repaint_notify)();
                                 }
-                            } else {
-                                let _ = engine.event_tx.send(AppEvent::AudioEnded);
-                                (engine.repaint_notify)();
                             }
                         }
                         continue;

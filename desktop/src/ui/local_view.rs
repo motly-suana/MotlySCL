@@ -246,7 +246,8 @@ pub fn render_local_view(ui: &mut Ui, props: LocalViewProps<'_>) -> LocalViewAct
 
         // Filter box (when tracks exist)
         if !props.tracks.is_empty() {
-            let filter_w = ui.available_width().clamp(80.0, 260.0);
+            let avail = ui.available_width().max(0.0);
+            let filter_w = avail.clamp(avail.min(80.0), 260.0);
             let (fr, fclick) = ui.allocate_exact_size(vec2(filter_w, 32.0), Sense::click());
             let fclick = fclick.on_hover_cursor(CursorIcon::Text);
             let fid = Id::new("motly_local_filter_input");
@@ -281,9 +282,10 @@ pub fn render_local_view(ui: &mut Ui, props: LocalViewProps<'_>) -> LocalViewAct
                     ui_text_secondary()
                 },
             );
+            let f_inner_left = fr.left() + 32.0;
             let f_inner = Rect::from_min_max(
-                pos2(fr.left() + 32.0, fr.top() + 4.0),
-                pos2(fr.right() - 12.0, fr.bottom() - 4.0),
+                pos2(f_inner_left, fr.top() + 4.0),
+                pos2((fr.right() - 12.0).max(f_inner_left), fr.bottom() - 4.0),
             );
             let f_edit = ui.put(
                 f_inner,
@@ -304,7 +306,8 @@ pub fn render_local_view(ui: &mut Ui, props: LocalViewProps<'_>) -> LocalViewAct
         }
 
         // Manual folder path fallback input + Add button
-        let path_w = ui.available_width().clamp(80.0, 260.0);
+        let path_avail = ui.available_width().max(0.0);
+        let path_w = path_avail.clamp(path_avail.min(80.0), 260.0);
         let (pr, pclick) = ui.allocate_exact_size(vec2(path_w, 32.0), Sense::click());
         let pclick = pclick.on_hover_cursor(CursorIcon::Text);
         let pid = Id::new("motly_local_path_input");
@@ -339,9 +342,10 @@ pub fn render_local_view(ui: &mut Ui, props: LocalViewProps<'_>) -> LocalViewAct
                 ui_text_secondary()
             },
         );
+        let p_inner_left = pr.left() + 32.0;
         let p_inner = Rect::from_min_max(
-            pos2(pr.left() + 32.0, pr.top() + 4.0),
-            pos2(pr.right() - 12.0, pr.bottom() - 4.0),
+            pos2(p_inner_left, pr.top() + 4.0),
+            pos2((pr.right() - 12.0).max(p_inner_left), pr.bottom() - 4.0),
         );
         let p_edit = ui.put(
             p_inner,
