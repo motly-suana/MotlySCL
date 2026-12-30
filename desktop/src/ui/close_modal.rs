@@ -77,8 +77,22 @@ pub fn render_close_confirm_modal(
                 .show(ui, |ui| {
                     let inner = ui.vertical(|ui| {
                         // Header: Power glyph + direct title + dismiss button
+                        let header_w = ui.available_width();
+                        let item_gap = ui.spacing().item_spacing.x;
+                        let title_w = (header_w - 22.0 - 4.0 - 28.0 - item_gap * 3.0).max(80.0);
+                        let title_h = ui
+                            .painter()
+                            .layout(
+                                s.close_modal_title.to_string(),
+                                bold(16.0),
+                                Color32::PLACEHOLDER,
+                                title_w,
+                            )
+                            .size()
+                            .y;
+                        let header_h = title_h.max(28.0);
                         ui.allocate_ui_with_layout(
-                            vec2(ui.available_width(), 28.0),
+                            vec2(header_w, header_h),
                             egui::Layout::left_to_right(egui::Align::Center),
                             |ui| {
                                 let (ir, _) =
@@ -97,9 +111,8 @@ pub fn render_close_confirm_modal(
                                     ink,
                                 );
                                 ui.add_space(4.0);
-                                let title_w = (ui.available_width() - 36.0).max(80.0);
                                 ui.allocate_ui_with_layout(
-                                    vec2(title_w, 28.0),
+                                    vec2(title_w, header_h),
                                     egui::Layout::left_to_right(egui::Align::Center),
                                     |ui| {
                                         ui.add(
@@ -380,7 +393,7 @@ mod tests {
     #[test]
     fn close_modal_height_converges_compactly_across_frames_and_languages() {
         let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1919.0, 1028.0));
-        for lang in [Language::En, Language::Es, Language::De, Language::Ru] {
+        for lang in Language::ALL {
             let heights = settle_close_modal_heights(screen, lang);
             let final_h = *heights.last().unwrap();
             let prev_h = heights[heights.len() - 2];
@@ -398,7 +411,7 @@ mod tests {
     #[test]
     fn close_modal_narrow_viewport_stacks_compactly_without_runaway() {
         let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 640.0));
-        let heights = settle_close_modal_heights(screen, Language::De);
+        let heights = settle_close_modal_heights(screen, Language::German);
         let final_h = *heights.last().unwrap();
         let prev_h = heights[heights.len() - 2];
         assert!(
