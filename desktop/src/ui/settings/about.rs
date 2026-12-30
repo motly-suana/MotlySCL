@@ -4,17 +4,17 @@
 //! Settings -> About tab: app info & diagnostics paths, Privacy & Diagnostics opt-out
 //! toggles (`sync_play_history`, `enable_crash_log`), and one-shot update checker.
 
-use egui::{vec2, Color32, CornerRadius, Sense, Ui};
+use egui::{vec2, Color32, Sense, Ui};
 
 use crate::config::AppConfig;
 use crate::i18n::{tr, update_channel_hint, wrapped_export_btn_label, Language};
-use crate::ui::icons::paint_brand_mark;
+use crate::ui::icons::paint_app_icon;
 use crate::ui::settings::primitives::{
     about_kv_row, pick_lang, section_card, section_card_with_footer, setting_toggle_row,
-    settings_button, settings_button_enabled, RADIUS_GROUP,
+    settings_button, settings_button_enabled,
 };
 use crate::ui::settings::SettingsAction;
-use crate::ui::theme::{bold, regular, ui_text_primary, ui_text_secondary, with_alpha};
+use crate::ui::theme::{bold, regular, ui_text_primary, ui_text_secondary};
 use crate::ui::widgets::card_divider;
 use crate::updater::{InstallChannel, UpdateInfo};
 
@@ -44,12 +44,7 @@ pub fn render_about_tab(
     section_card(ui, "", "", |ui| {
         ui.horizontal(|ui| {
             let (mr, _) = ui.allocate_exact_size(vec2(48.0, 48.0), Sense::hover());
-            ui.painter().rect_filled(
-                mr,
-                CornerRadius::same(RADIUS_GROUP),
-                with_alpha(accent, 0.14),
-            );
-            paint_brand_mark(ui.painter(), mr.center(), 15.0, accent);
+            paint_app_icon(ui.ctx(), ui.painter(), mr, 1.0);
             ui.add_space(12.0);
             ui.vertical(|ui| {
                 ui.label(

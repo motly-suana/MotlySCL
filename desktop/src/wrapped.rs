@@ -380,14 +380,20 @@ pub fn render_wrapped_png(summary: &WrappedSummary) -> Result<Vec<u8>, String> {
     let card_border = Rgba([42, 42, 48, 255]);
     let track_bg = Rgba([28, 28, 34, 255]);
 
-    // Header brand badge (5-bar waveform mark)
-    fill_rounded_rect(&mut img, 64, 58, 56, 56, 14, Rgba([24, 24, 29, 255]));
-    stroke_rounded_rect(&mut img, 64, 58, 56, 56, 14, card_border);
-    let bar_heights = [14u32, 28, 38, 24, 16];
-    for (i, &bh) in bar_heights.iter().enumerate() {
-        let bx = 74 + (i as u32) * 8;
-        let by = 58 + (56 - bh) / 2;
-        fill_rounded_rect(&mut img, bx, by, 5, bh, 2, orange);
+    // Header brand badge (bundled MotlySCL app icon)
+    if let Ok(decoded) = image::load_from_memory(crate::APP_ICON_PNG) {
+        let icon = image::imageops::resize(
+            &decoded.to_rgba8(),
+            56,
+            56,
+            image::imageops::FilterType::Lanczos3,
+        );
+        for (ix, iy, px) in icon.enumerate_pixels() {
+            blend_pixel(&mut img, 64 + ix, 58 + iy, *px);
+        }
+    } else {
+        fill_rounded_rect(&mut img, 64, 58, 56, 56, 14, Rgba([24, 24, 29, 255]));
+        stroke_rounded_rect(&mut img, 64, 58, 56, 56, 14, card_border);
     }
     draw_text(&mut img, 138, 68, "MOTLYSCL", 4, white);
     draw_text(&mut img, 138, 102, "SOUNDCLOUD LISTENING RECEIPT", 2, muted);
