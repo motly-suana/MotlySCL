@@ -936,16 +936,16 @@ fn parse_flac_reader<R: Read + Seek>(
                                 if r.read_exact(&mut buf[carry..carry + to_read]).is_err() {
                                     break;
                                 }
-                                let window = &buf[..carry + to_read];
-                                if window
+                                let window_len = carry + to_read;
+                                if buf[..window_len]
                                     .windows(NEEDLE.len())
                                     .any(|w| w.eq_ignore_ascii_case(NEEDLE))
                                 {
                                     fields.has_embedded_art = true;
                                     break;
                                 }
-                                carry = NEEDLE.len().saturating_sub(1).min(window.len());
-                                buf.copy_within(window.len() - carry..window.len(), 0);
+                                carry = NEEDLE.len().saturating_sub(1).min(window_len);
+                                buf.copy_within(window_len - carry..window_len, 0);
                                 rem -= to_read as u64;
                             }
                         }

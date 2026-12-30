@@ -113,6 +113,8 @@ struct RelayState {
     allowed_peer: Option<Ipv4Addr>,
     current: RwLock<Option<RelayEntry>>,
     first_fetch_seen: AtomicBool,
+    /// Generation of the pinned local entry that hit a mid-stream OS read error (0 = none).
+    read_faulted_gen: std::sync::atomic::AtomicU64,
     conn_limit: Arc<Semaphore>,
 }
 
@@ -167,6 +169,7 @@ impl CastRelayServer {
             allowed_peer,
             current: RwLock::new(None),
             first_fetch_seen: AtomicBool::new(false),
+            read_faulted_gen: std::sync::atomic::AtomicU64::new(0),
             conn_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS)),
         });
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -195,6 +198,7 @@ impl CastRelayServer {
         );
         let next_path = entry.path.clone();
         self.state.first_fetch_seen.store(false, Ordering::Release);
+        self.state.read_faulted_gen.store(0, Ordering::Release);
         let prev = self
             .state
             .current
@@ -206,6 +210,7 @@ impl CastRelayServer {
     }
 
     pub fn clear_entry(&self) {
+        self.state.read_faulted_gen.store(0, Ordering::Release);
         let prev = self
             .state
             .current
@@ -235,6 +240,10 @@ impl CastRelayServer {
 
     pub fn first_fetch_seen(&self) -> bool {
         self.state.first_fetch_seen.load(Ordering::Acquire)
+    }
+
+    pub fn read_faulted_for(&self, gen: u64) -> bool {
+        gen != 0 && self.state.read_faulted_gen.load(Ordering::Acquire) == gen
     }
 
     pub fn shutdown(&self) {
@@ -656,7 +665,10 @@ Connection: close\r\n",
             .await
             {
                 Ok(Ok(bytes)) => bytes,
-                _ => break,
+                _ => {
+                    state.read_faulted_gen.store(entry.gen, Ordering::Release);
+                    break;
+                }
             };
             if chunk.is_empty() {
                 break;

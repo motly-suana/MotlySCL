@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use std::collections::VecDeque;
-use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::num::NonZero;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -850,7 +849,7 @@ pub fn open_analysis_source(
     path: &Path,
     seek_secs: f64,
 ) -> Option<Box<dyn Source<Item = f32> + Send>> {
-    let mut file = File::open(path).ok()?;
+    let mut file = crate::local::open_regular_file_safe(path, false).ok()?;
     let byte_len = file.metadata().ok()?.len();
     let mut head = [0u8; 64];
     let n = file.read(&mut head).ok()?;

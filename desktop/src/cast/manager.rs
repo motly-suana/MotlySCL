@@ -551,6 +551,9 @@ impl CastManager {
                         let mut st = lock_unpoisoned(&snap);
                         if st.active_gen == gen {
                             st.loading_gen = 0;
+                            st.has_track = false;
+                            st.is_playing = false;
+                            st.has_ever_played = false;
                         }
                     }
                     (emit_track)(AppEvent::TrackLoadFailed {
@@ -566,6 +569,9 @@ impl CastManager {
                     let mut st = lock_unpoisoned(&snap);
                     if st.active_gen == gen {
                         st.loading_gen = 0;
+                        st.has_track = false;
+                        st.is_playing = false;
+                        st.has_ever_played = false;
                     }
                 }
                 (emit_track)(AppEvent::TrackLoadFailed {
@@ -1463,6 +1469,7 @@ async fn run_google_cast_session(
                         media_session_id = Some(msid);
                     }
                     let mut emit_ended = false;
+                    let mut emit_read_fault_gen: Option<u64> = None;
                     let mut deferred_ready: Option<(u64, StreamQuality)> = None;
                     {
                         let mut st = lock_unpoisoned(&snap);
@@ -1489,13 +1496,20 @@ async fn run_google_cast_session(
                             Some(CastPlayerState::Idle) => {
                                 st.is_playing = false;
                                 st.last_sync = now;
-                                if upd.idle_reason.as_deref() == Some("FINISHED")
+                                let is_finished = upd.idle_reason.as_deref() == Some("FINISHED");
+                                let is_fault = relay.read_faulted_for(st.active_gen);
+                                if (is_finished || is_fault)
                                     && st.has_track
                                     && st.has_ever_played
                                     && st.ended_emitted_for_gen != st.active_gen
                                 {
                                     st.ended_emitted_for_gen = st.active_gen;
-                                    emit_ended = true;
+                                    if is_fault {
+                                        st.has_track = false;
+                                        emit_read_fault_gen = Some(st.active_gen);
+                                    } else {
+                                        emit_ended = true;
+                                    }
                                 }
                             }
                             None => {}
@@ -1507,7 +1521,12 @@ async fn run_google_cast_session(
                             quality,
                         });
                     }
-                    if emit_ended {
+                    if let Some(fault_gen) = emit_read_fault_gen {
+                        (emit_track)(AppEvent::TrackLoadFailed {
+                            generation: fault_gen,
+                            error: "Local audio file read interrupted".to_string(),
+                        });
+                    } else if emit_ended {
                         (on_ended)();
                     }
                 }
@@ -1730,6 +1749,7 @@ async fn run_dlna_session(
 
                     let mut deferred_ready: Option<(u64, StreamQuality)> = None;
                     let mut emit_ended = false;
+                    let mut emit_read_fault_gen: Option<u64> = None;
                     {
                         let mut st = lock_unpoisoned(&snap);
                         let now = Instant::now();
@@ -1763,7 +1783,12 @@ async fn run_dlna_session(
                                     && st.ended_emitted_for_gen != st.active_gen
                                 {
                                     st.ended_emitted_for_gen = st.active_gen;
-                                    emit_ended = true;
+                                    if relay.read_faulted_for(st.active_gen) {
+                                        st.has_track = false;
+                                        emit_read_fault_gen = Some(st.active_gen);
+                                    } else {
+                                        emit_ended = true;
+                                    }
                                 }
                             }
                             DlnaTransportState::Transitioning | DlnaTransportState::Unknown => {}
@@ -1775,7 +1800,12 @@ async fn run_dlna_session(
                             quality,
                         });
                     }
-                    if emit_ended {
+                    if let Some(fault_gen) = emit_read_fault_gen {
+                        (emit_track)(AppEvent::TrackLoadFailed {
+                            generation: fault_gen,
+                            error: "Local audio file read interrupted".to_string(),
+                        });
+                    } else if emit_ended {
                         (on_ended)();
                     }
             }

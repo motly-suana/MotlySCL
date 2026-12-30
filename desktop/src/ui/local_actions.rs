@@ -71,20 +71,22 @@ impl MotlyApp {
             self.local_tracks = tracks;
             self.local_meta = meta;
             self.local_tracks_rev = self.local_tracks_rev.wrapping_add(1);
+            self.local_cache_saved_rev = Some(self.local_tracks_rev);
             self.local_initial_scan_done = true;
         }
         self.sync_local_path_registry();
     }
 
-    /// Releases local library lists from RAM while parked in System Tray (only when the cache
-    /// file exists safely on disk, persistence is active, and no scan is in flight) so Tray RSS
-    /// stays within 2–8 MB even with 10,000 indexed tracks; active `queue`/`recent_history`
-    /// paths remain in `LocalPathRegistry`.
+    /// Releases local library lists from RAM while parked in System Tray (only when the current
+    /// library revision is confirmed saved on disk and no scan is in flight) so Tray RSS stays
+    /// within 2–8 MB even with 10,000 indexed tracks; active `queue`/`recent_history` paths
+    /// remain in `LocalPathRegistry`.
     pub(super) fn evict_local_library_for_tray(&mut self) {
         if !self.local_scan_busy
             && !self.migration_failed_read_only
             && !self.data_purged_clean
             && !self.local_tracks.is_empty()
+            && self.local_cache_saved_rev == Some(self.local_tracks_rev)
             && self.paths.local_library_path.is_file()
         {
             self.local_tracks.clear();
@@ -110,7 +112,10 @@ impl MotlyApp {
     pub(super) fn trigger_local_rescan(&mut self) {
         self.ensure_local_library_hydrated();
         self.local_initial_scan_done = true;
-        self.local_removed_ids.clear();
+        self.local_removed_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
 
         if self.config.local_music_dirs.is_empty() {
             self.local_scan_gen.fetch_add(1, Ordering::AcqRel);
@@ -137,6 +142,7 @@ impl MotlyApp {
         let my_gen = self.local_scan_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let cancel_gen = self.local_scan_gen.clone();
         let io_lock = self.local_cache_io_lock.clone();
+        let removed_ids = self.local_removed_ids.clone();
         self.local_scan_busy = true;
 
         let dirs: Vec<PathBuf> = self
@@ -164,11 +170,7 @@ impl MotlyApp {
             .name("motly-local-scan".into())
             .spawn(move || {
                 let outcome = catch_unwind(AssertUnwindSafe(|| {
-                    let Some(mut result) =
-                        scan_local_directories(&dirs, &existing, &cancel_gen, my_gen)
-                    else {
-                        return None;
-                    };
+                    let mut result = scan_local_directories(&dirs, &existing, &cancel_gen, my_gen)?;
                     if !standalone_keep.is_empty() {
                         let mut merged = Vec::with_capacity(
                             (standalone_keep.len() + result.entries.len()).min(MAX_LOCAL_TRACKS),
@@ -205,14 +207,24 @@ impl MotlyApp {
                         }
                         result.entries = merged;
                     }
-                    if can_persist {
-                        // Hold `local_cache_io_lock` across both generation check and atomic file
-                        // write so Factory Reset / newer scans can never race with disk persistence.
+                    // Hold `local_cache_io_lock` across removal reconciliation, generation check,
+                    // and atomic file write so Factory Reset / concurrent removals never race with
+                    // disk persistence (strict lock order: `local_cache_io_lock` -> `removed_ids`).
+                    let mut worker_saved = false;
+                    {
                         let _guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
-                        if cancel_gen.load(Ordering::Acquire) == my_gen {
-                            let _ = save_local_library_cache(&cache_path, &result.entries);
+                        {
+                            let removed = removed_ids.lock().unwrap_or_else(|e| e.into_inner());
+                            if !removed.is_empty() {
+                                result.entries.retain(|e| !removed.contains(&e.track.id));
+                            }
+                        }
+                        if can_persist && cancel_gen.load(Ordering::Acquire) == my_gen {
+                            worker_saved =
+                                save_local_library_cache(&cache_path, &result.entries).is_ok();
                         }
                     }
+                    result.cache_saved = worker_saved;
                     Some(result)
                 }));
 
@@ -329,10 +341,13 @@ impl MotlyApp {
         }
         self.local_tracks.shrink_to_fit();
         self.local_meta.shrink_to_fit();
-        // Record removed ID so an in-flight folder scan filters it out cleanly without
-        // aborting indexing of other configured folders.
+        // Record removed ID before persisting so an in-flight folder scan filters it out
+        // before committing `local_library.json` (zero resurrection on hidden-window quit).
         if self.local_scan_busy {
-            self.local_removed_ids.insert(removed.id);
+            self.local_removed_ids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(removed.id);
         }
         self.local_tracks_rev = self.local_tracks_rev.wrapping_add(1);
         self.local_filter_cache = None;
@@ -340,16 +355,22 @@ impl MotlyApp {
         let _ = self.persist_local_library_cache_now();
     }
 
-    fn persist_local_library_cache_now(&self) -> Result<(), String> {
+    fn persist_local_library_cache_now(&mut self) -> Result<(), String> {
         if self.migration_failed_read_only || self.data_purged_clean {
             return Ok(());
         }
         let entries = build_cached_entries(&self.local_tracks, &self.local_meta);
-        let _guard = self
-            .local_cache_io_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        save_local_library_cache(&self.paths.local_library_path, &entries)
+        let res = {
+            let _guard = self
+                .local_cache_io_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            save_local_library_cache(&self.paths.local_library_path, &entries)
+        };
+        if res.is_ok() {
+            self.local_cache_saved_rev = Some(self.local_tracks_rev);
+        }
+        res
     }
 
     pub(super) fn apply_local_scan_result(&mut self, scan_gen: u64, mut result: LocalScanResult) {
@@ -359,12 +380,21 @@ impl MotlyApp {
         self.local_scan_busy = false;
         self.local_tracks_evicted_for_tray = false;
         if result.aborted {
+            self.local_removed_ids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
             return;
         }
 
         let mut needs_repersist = false;
-        if !self.local_removed_ids.is_empty() {
-            let removed_ids = std::mem::take(&mut self.local_removed_ids);
+        let removed_ids = std::mem::take(
+            &mut *self
+                .local_removed_ids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        if !removed_ids.is_empty() {
             let before = result.entries.len();
             result
                 .entries
@@ -392,9 +422,15 @@ impl MotlyApp {
         }
         if !new_standalone.is_empty() {
             needs_repersist = true;
-            let keep_dir_slots = MAX_LOCAL_TRACKS.saturating_sub(new_standalone.len());
-            if result.entries.len() > keep_dir_slots {
-                result.entries.truncate(keep_dir_slots);
+            // `result.entries` places previously-kept standalone entries before folder entries,
+            // so budget `new_standalone` against `MAX_LOCAL_TRACKS - existing_standalone` and
+            // only truncate the trailing directory-entry portion.
+            let existing_standalone = result.entries.iter().filter(|e| e.standalone).count();
+            let add_budget = MAX_LOCAL_TRACKS.saturating_sub(existing_standalone);
+            new_standalone.truncate(add_budget);
+            let keep_total = MAX_LOCAL_TRACKS.saturating_sub(new_standalone.len());
+            if result.entries.len() > keep_total {
+                result.entries.truncate(keep_total);
             }
             result.entries.extend(new_standalone);
         }
@@ -418,6 +454,11 @@ impl MotlyApp {
         self.local_tracks = tracks;
         self.local_meta = meta;
         self.local_tracks_rev = self.local_tracks_rev.wrapping_add(1);
+        self.local_cache_saved_rev = if result.cache_saved && !needs_repersist {
+            Some(self.local_tracks_rev)
+        } else {
+            None
+        };
         self.local_filter_cache = None;
         self.sync_local_path_registry();
         if needs_repersist {
@@ -548,7 +589,10 @@ impl MotlyApp {
                     break;
                 }
                 if existing_ids.insert(entry.track.id) {
-                    self.local_removed_ids.remove(&entry.track.id);
+                    self.local_removed_ids
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&entry.track.id);
                     self.local_meta.push(LocalTrackMeta {
                         norm_path: entry.norm_path,
                         file_size: entry.file_size,

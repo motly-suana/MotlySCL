@@ -2545,14 +2545,18 @@ impl AudioEngine {
                     Err(err) => {
                         if is_local_seek {
                             // Never delete a user local file or fall through to SoundCloud HTTP.
-                            {
+                            let report_failure = {
                                 let _active_guard = lock_unpoisoned(&engine.active);
-                                if engine.seek_still_valid(sgen, expected_load_gen) {
+                                let still_valid = engine.seek_still_valid(sgen, expected_load_gen);
+                                if still_valid {
                                     *lock_unpoisoned(&engine.position_clock) = committed_clock;
                                 }
-                            }
+                                // Strict global lock order: `active` -> `player`.
+                                // No attached player means no watcher can report this failure later.
+                                still_valid && lock_unpoisoned(&engine.player).is_none()
+                            };
                             engine.clear_pending_seek(sgen);
-                            if matches!(err, CachedOpenError::NotFound(_)) {
+                            if matches!(err, CachedOpenError::NotFound(_)) || report_failure {
                                 engine.emit_track_load_event(AppEvent::TrackLoadFailed {
                                     generation: expected_load_gen,
                                     error: err.into_message(),

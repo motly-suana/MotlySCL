@@ -468,7 +468,8 @@ pub struct MotlyApp {
     local_scan_gen: Arc<AtomicU64>,
     local_cache_io_lock: Arc<Mutex<()>>,
     local_input_gen: u64,
-    local_removed_ids: HashSet<u64>,
+    local_removed_ids: Arc<Mutex<HashSet<u64>>>,
+    local_cache_saved_rev: Option<u64>,
     local_initial_scan_done: bool,
     local_tracks_evicted_for_tray: bool,
     drop_hover_active: bool,
@@ -1095,7 +1096,8 @@ impl MotlyApp {
             local_scan_gen: Arc::new(AtomicU64::new(0)),
             local_cache_io_lock: Arc::new(Mutex::new(())),
             local_input_gen: 0,
-            local_removed_ids: HashSet::new(),
+            local_removed_ids: Arc::new(Mutex::new(HashSet::new())),
+            local_cache_saved_rev: None,
             local_initial_scan_done: false,
             local_tracks_evicted_for_tray: false,
             drop_hover_active: false,
@@ -5415,8 +5417,15 @@ impl MotlyApp {
         self.local_tracks.shrink_to_fit();
         self.local_meta.clear();
         self.local_meta.shrink_to_fit();
-        self.local_removed_ids.clear();
-        self.local_removed_ids.shrink_to_fit();
+        {
+            let mut removed = self
+                .local_removed_ids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            removed.clear();
+            removed.shrink_to_fit();
+        }
+        self.local_cache_saved_rev = None;
         self.local_initial_scan_done = false;
         self.local_tracks_evicted_for_tray = false;
         self.local_tracks_rev = self.local_tracks_rev.wrapping_add(1);
