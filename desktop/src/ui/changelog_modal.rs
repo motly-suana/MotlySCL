@@ -16,7 +16,7 @@ use egui::{
 
 use crate::i18n::Language;
 use crate::ui::icons::{
-    paint_brand_mark, paint_lucide, LUCIDE_ARROW_RIGHT, LUCIDE_CHECK, LUCIDE_CHEVRON_DOWN,
+    paint_app_icon, paint_lucide, LUCIDE_ARROW_RIGHT, LUCIDE_CHECK, LUCIDE_CHEVRON_DOWN,
     LUCIDE_CHEVRON_RIGHT, LUCIDE_X,
 };
 use crate::ui::overlays::{popover_circle_icon_btn, render_centered_glass_modal};
@@ -72,12 +72,7 @@ pub fn render_changelog_modal(
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 let (mr, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
-                ui.painter().rect_filled(
-                    mr,
-                    CornerRadius::same(RADIUS_CTRL),
-                    with_alpha(props.accent, 0.14),
-                );
-                paint_brand_mark(ui.painter(), mr.center(), 11.0, accent_ink(props.accent));
+                paint_app_icon(ctx, ui.painter(), mr, 1.0);
 
                 let head_text_w = (inner_w - 86.0).max(120.0);
                 ui.allocate_ui_with_layout(

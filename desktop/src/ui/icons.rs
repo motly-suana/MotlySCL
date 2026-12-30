@@ -606,17 +606,44 @@ pub fn paint_pause(painter: &Painter, center: Pos2, radius: f32, color: Color32)
     );
 }
 
-pub fn paint_brand_mark(painter: &Painter, center: Pos2, radius: f32, accent: Color32) {
-    let heights = [0.42f32, 0.72, 1.0, 0.72, 0.42];
-    let bar_w = (radius * 0.26).max(2.4);
-    let step = radius * 0.38;
-    let start_x = center.x - step * 2.0;
-    let cr = egui::CornerRadius::same((bar_w * 0.5).ceil() as u8);
-    for (i, h) in heights.iter().enumerate() {
-        let bh = radius * 1.55 * h;
-        let rect =
-            Rect::from_center_size(pos2(start_x + i as f32 * step, center.y), vec2(bar_w, bh));
-        painter.rect_filled(rect, cr, accent);
+/// Paints the bundled MotlySCL app icon (`APP_ICON_PNG`) into `rect`, caching a DPI-matched
+/// Lanczos3-scaled texture in egui's icon cache so hide-to-tray & DPI changes evict it cleanly.
+pub fn paint_app_icon(ctx: &egui::Context, painter: &Painter, rect: Rect, alpha: f32) {
+    if alpha <= 0.004 || rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+    let ppp = ctx.pixels_per_point();
+    ensure_icon_cache_dpi(ctx, ppp);
+    let px = (((rect.width().max(rect.height()) * ppp).round() as usize + 1) & !1).clamp(16, 256);
+    let key = Id::new(("motly_app_icon", px));
+    let tex = ctx
+        .data(|data| data.get_temp::<TextureHandle>(key))
+        .or_else(|| {
+            let decoded = image::load_from_memory(crate::APP_ICON_PNG).ok()?;
+            let rgba = if decoded.width() == px as u32 && decoded.height() == px as u32 {
+                decoded.to_rgba8()
+            } else {
+                image::imageops::resize(
+                    &decoded.to_rgba8(),
+                    px as u32,
+                    px as u32,
+                    image::imageops::FilterType::Lanczos3,
+                )
+            };
+            let img = ColorImage::from_rgba_unmultiplied([px, px], rgba.as_raw());
+            let t = ctx.load_texture(format!("motly-app-icon-{px}"), img, TextureOptions::LINEAR);
+            ctx.data_mut(|data| data.insert_temp(key, t.clone()));
+            record_icon_key(ctx, key);
+            Some(t)
+        });
+    if let Some(tex) = tex {
+        let tint = Color32::from_white_alpha((alpha.clamp(0.0, 1.0) * 255.0).round() as u8);
+        painter.image(
+            tex.id(),
+            rect,
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            tint,
+        );
     }
 }
 
@@ -759,5 +786,21 @@ mod tests {
         // Moving to a 150% DPI display evicts stale 100% textures immediately.
         ensure_icon_cache_dpi(&ctx, 1.5);
         assert!(ctx.data(|d| d.get_temp::<TextureHandle>(key_1x)).is_none());
+    }
+
+    #[test]
+    fn app_icon_decodes_caches_and_evicts_with_icon_cache() {
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(24.0, 24.0));
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                paint_app_icon(ctx, ui.painter(), rect, 1.0);
+            });
+        });
+        let key = Id::new(("motly_app_icon", 24usize));
+        assert!(ctx.data(|d| d.get_temp::<TextureHandle>(key)).is_some());
+
+        clear_icon_cache(&ctx);
+        assert!(ctx.data(|d| d.get_temp::<TextureHandle>(key)).is_none());
     }
 }

@@ -15,7 +15,7 @@ use crate::i18n::{tr, tracks_count, update_available_label, Language};
 use crate::models::{NavTab, Playlist, User};
 use crate::ui::display_text::display_tooltip;
 use crate::ui::icons::{
-    paint_brand_mark, paint_heart, paint_lucide, LUCIDE_COMPASS, LUCIDE_MENU, LUCIDE_PLAYLISTS,
+    paint_app_icon, paint_heart, paint_lucide, LUCIDE_COMPASS, LUCIDE_MENU, LUCIDE_PLAYLISTS,
     LUCIDE_QUEUE, LUCIDE_RSS, LUCIDE_SEARCH, LUCIDE_SETTINGS, LUCIDE_USER, LUCIDE_X,
 };
 use crate::ui::theme::{
@@ -381,17 +381,7 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
                     head_rect.center().y,
                 );
                 let badge_r = Rect::from_center_size(logo_c, Vec2::splat(24.0));
-                brand_painter.rect_filled(
-                    badge_r,
-                    CornerRadius::same(7),
-                    with_alpha(props.accent, label_alpha),
-                );
-                paint_brand_mark(
-                    &brand_painter,
-                    logo_c,
-                    8.0,
-                    with_alpha(Color32::WHITE, label_alpha),
-                );
+                paint_app_icon(ctx, &brand_painter, badge_r, label_alpha);
                 paint_text_cached(
                     ctx,
                     &brand_painter,
