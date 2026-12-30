@@ -13094,16 +13094,53 @@ THE SOFTWARE.
 
 ---
 
+#### MIT License
+
+Used by:
+- [extended 0.1.0](https://github.com/depp/extended-rs)
+
+<details>
+<summary>Show full license text for MIT License</summary>
+
+````text
+Copyright 2022 Dietrich Epp
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
+of the Software, and to permit persons to whom the Software is furnished to do
+so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+````
+
+</details>
+
+---
+
 #### Mozilla Public License 2.0
 
 Used by:
 - [option-ext 0.2.0](https://github.com/soc/option-ext.git)
+- [symphonia-bundle-flac 0.5.5](https://github.com/pdeljanov/Symphonia)
 - [symphonia-bundle-mp3 0.5.5](https://github.com/pdeljanov/Symphonia)
 - [symphonia-codec-aac 0.5.5](https://github.com/pdeljanov/Symphonia)
+- [symphonia-codec-pcm 0.5.5](https://github.com/pdeljanov/Symphonia)
 - [symphonia-codec-vorbis 0.5.5](https://github.com/pdeljanov/Symphonia)
 - [symphonia-core 0.5.5](https://github.com/pdeljanov/Symphonia)
 - [symphonia-format-isomp4 0.5.5](https://github.com/pdeljanov/Symphonia)
 - [symphonia-format-ogg 0.5.5](https://github.com/pdeljanov/Symphonia)
+- [symphonia-format-riff 0.5.5](https://github.com/pdeljanov/Symphonia)
 - [symphonia-metadata 0.5.5](https://github.com/pdeljanov/Symphonia)
 - [symphonia-utils-xiph 0.5.5](https://github.com/pdeljanov/Symphonia)
 - [symphonia 0.5.5](https://github.com/pdeljanov/Symphonia)

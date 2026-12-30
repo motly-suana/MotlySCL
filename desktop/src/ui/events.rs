@@ -832,11 +832,14 @@ impl MotlyApp {
                         if let Some(track) = self.current_track().cloned() {
                             let snap = self.audio.snapshot();
                             if entered_preview {
+                                let media_art = (!track.is_local())
+                                    .then_some(track.artwork_url.as_deref())
+                                    .flatten();
                                 self.media.set_metadata(
                                     &track.title,
                                     &track.artist,
                                     snap.duration_secs,
-                                    track.artwork_url.as_deref(),
+                                    media_art,
                                 );
                                 self.media.set_playback(snap.is_playing, snap.position_secs);
                                 self.show_toast(
@@ -1255,11 +1258,14 @@ impl MotlyApp {
                             }
                         }
 
+                        let media_art = (!track.is_local())
+                            .then_some(track.artwork_url.as_deref())
+                            .flatten();
                         self.media.set_metadata(
                             &track.title,
                             &track.artist,
                             track.duration_ms as f64 / 1000.0,
-                            track.artwork_url.as_deref(),
+                            media_art,
                         );
                         self.media.set_playback(true, 0.0);
 
@@ -1444,6 +1450,17 @@ impl MotlyApp {
                 }
                 AppEvent::AudioEnded => {
                     self.play_next(true);
+                }
+                AppEvent::LocalLibraryScanned { scan_gen, result } => {
+                    self.apply_local_scan_result(scan_gen, result);
+                }
+                AppEvent::LocalFolderPicked { path } => {
+                    if let Some(p) = path {
+                        self.add_local_music_dir(ctx, &p);
+                    }
+                }
+                AppEvent::LocalDroppedBatchReady { result } => {
+                    self.apply_dropped_batch_result(ctx, result);
                 }
             }
         }

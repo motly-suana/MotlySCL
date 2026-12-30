@@ -126,7 +126,7 @@ impl SoundCloudClient {
     /// signal strictly for direct manual `oauth_token` sessions (because api-v2 CDN streams do not
     /// auto-record SoundCloud Listening History the way Official OAuth API streams do).
     pub async fn report_direct_token_play(&self, track_id: u64) {
-        if track_id == 0 {
+        if track_id == 0 || crate::local::is_local_track_id(track_id) {
             return;
         }
         let Some(tok) = self.oauth_token_value().await else {
@@ -158,7 +158,7 @@ impl SoundCloudClient {
     /// Sends one ultra-lightweight (~300 byte, 0 audio bytes) play signal for a track played
     /// from local disk cache so repeated listens still sync to SoundCloud Listening History.
     pub async fn report_cached_play(&self, track_id: u64) {
-        if track_id == 0 {
+        if track_id == 0 || crate::local::is_local_track_id(track_id) {
             return;
         }
 

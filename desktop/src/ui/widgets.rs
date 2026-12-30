@@ -1206,6 +1206,7 @@ pub enum RemoveTrackTarget {
     ProfileReposts(usize),
     ProfileLikes(usize),
     ProfilePlaylist(usize),
+    Local(usize),
 }
 
 #[derive(Default)]
@@ -1278,7 +1279,7 @@ impl TrackListActions {
         } else if r.play {
             self.play_track_in_list = Some(make_queue());
         }
-        if r.toggle_like {
+        if r.toggle_like && !track.is_local() {
             let (liked, _) = effective_track_like(track);
             self.toggle_like = Some((track.id, !liked));
         }
@@ -1292,7 +1293,9 @@ impl TrackListActions {
             self.copy_track_link = track.permalink_url.clone();
         }
         if let Some(aid) = r.open_artist {
-            self.open_artist = Some(aid);
+            if !track.is_local() {
+                self.open_artist = Some(aid);
+            }
         }
     }
 }
@@ -1374,44 +1377,46 @@ pub(crate) fn render_track_context_menu_items(
             ui.close();
         }
     }
-    ui.separator();
-    let (liked, _) = effective_track_like(track);
-    let like_lbl = if liked {
-        s.unlike_track_tip
-    } else {
-        s.like_track_tip
-    };
-    if ui.button(like_lbl).clicked() {
-        act.toggle_like = true;
-        ui.close();
-    }
-    let segments = parse_artist_segments(&track.artist, track.uploader_name.as_deref());
-    let mut emitted_artist = false;
-    if segments.len() > 1 {
-        for seg in segments.iter().take(6) {
-            if let Some(target) = resolve_segment_target(track, seg.name, segments.len()) {
-                emitted_artist = true;
-                let lbl = display_text(&view_artist_profile_tip(lang, seg.name)).into_owned();
-                if ui.button(lbl).clicked() {
-                    act.open_artist = Some(target);
+    if !track.is_local() {
+        ui.separator();
+        let (liked, _) = effective_track_like(track);
+        let like_lbl = if liked {
+            s.unlike_track_tip
+        } else {
+            s.like_track_tip
+        };
+        if ui.button(like_lbl).clicked() {
+            act.toggle_like = true;
+            ui.close();
+        }
+        let segments = parse_artist_segments(&track.artist, track.uploader_name.as_deref());
+        let mut emitted_artist = false;
+        if segments.len() > 1 {
+            for seg in segments.iter().take(6) {
+                if let Some(target) = resolve_segment_target(track, seg.name, segments.len()) {
+                    emitted_artist = true;
+                    let lbl = display_text(&view_artist_profile_tip(lang, seg.name)).into_owned();
+                    if ui.button(lbl).clicked() {
+                        act.open_artist = Some(target);
+                        ui.close();
+                    }
+                }
+            }
+        }
+        if !emitted_artist {
+            if let Some(aid) = track.artist_id.filter(|&id| id > 0) {
+                if ui.button(s.ctx_view_artist).clicked() {
+                    act.open_artist = Some(ArtistTarget::ById(aid));
                     ui.close();
                 }
             }
         }
-    }
-    if !emitted_artist {
-        if let Some(aid) = track.artist_id.filter(|&id| id > 0) {
-            if ui.button(s.ctx_view_artist).clicked() {
-                act.open_artist = Some(ArtistTarget::ById(aid));
-                ui.close();
-            }
+        if track.permalink_url.as_deref().is_some_and(|u| !u.is_empty())
+            && ui.button(s.ctx_copy_link).clicked()
+        {
+            act.copy_link = true;
+            ui.close();
         }
-    }
-    if track.permalink_url.as_deref().is_some_and(|u| !u.is_empty())
-        && ui.button(s.ctx_copy_link).clicked()
-    {
-        act.copy_link = true;
-        ui.close();
     }
 }
 
@@ -1585,54 +1590,57 @@ pub fn track_row_with_repost(
         ui_text_muted(),
     );
 
-    let (liked, likes_count) = effective_track_like(track);
     let like_center = pos2(dur_right - 72.0, rect.center().y);
-    let like_rect = Rect::from_center_size(like_center, vec2(30.0, 30.0));
-    let like_resp = attach_like_hover(
-        ui.interact(like_rect, id.with("like"), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand),
-        likes_count,
-        if liked { s.unlike_tip } else { s.like_tip },
-    );
-    let lh = ease_out_cubic(crate::ui::track_anim::anim_bool(
-        ui.ctx(),
-        id,
-        crate::ui::track_anim::SLOT_ROW_LIKE,
-        like_resp.hovered(),
-        0.12,
-    ));
-    if lh > 0.01 {
-        ui.painter()
-            .circle_filled(like_center, 14.0, glass(0.11 * lh));
-    }
-    if liked || pointer_in_row || like_resp.hovered() {
-        let heart_col = if liked {
-            accent
-        } else {
-            lerp_color(ui_text_muted(), ui_text_primary(), lh.max(h * 0.7))
-        };
-        let heart_sz = if like_resp.is_pointer_button_down_on() {
-            12.5
-        } else {
-            14.0 + 1.5 * lh
-        };
-        paint_heart_scaled(
-            ui.ctx(),
-            ui.painter(),
-            like_center,
-            15.0,
-            heart_sz,
-            liked,
-            heart_col,
+    let mut consumed_click = false;
+    if !track.is_local() {
+        let (liked, likes_count) = effective_track_like(track);
+        let like_rect = Rect::from_center_size(like_center, vec2(30.0, 30.0));
+        let like_resp = attach_like_hover(
+            ui.interact(like_rect, id.with("like"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand),
+            likes_count,
+            if liked { s.unlike_tip } else { s.like_tip },
         );
-    }
-    if like_resp.clicked() {
-        act.toggle_like = true;
+        let lh = ease_out_cubic(crate::ui::track_anim::anim_bool(
+            ui.ctx(),
+            id,
+            crate::ui::track_anim::SLOT_ROW_LIKE,
+            like_resp.hovered(),
+            0.12,
+        ));
+        if lh > 0.01 {
+            ui.painter()
+                .circle_filled(like_center, 14.0, glass(0.11 * lh));
+        }
+        if liked || pointer_in_row || like_resp.hovered() {
+            let heart_col = if liked {
+                accent
+            } else {
+                lerp_color(ui_text_muted(), ui_text_primary(), lh.max(h * 0.7))
+            };
+            let heart_sz = if like_resp.is_pointer_button_down_on() {
+                12.5
+            } else {
+                14.0 + 1.5 * lh
+            };
+            paint_heart_scaled(
+                ui.ctx(),
+                ui.painter(),
+                like_center,
+                15.0,
+                heart_sz,
+                liked,
+                heart_col,
+            );
+        }
+        if like_resp.clicked() {
+            act.toggle_like = true;
+            consumed_click = true;
+        }
     }
 
     let extra_center = pos2(like_center.x - 32.0, rect.center().y);
     let extra_rect = Rect::from_center_size(extra_center, vec2(28.0, 28.0));
-    let mut consumed_click = like_resp.clicked();
     if pointer_in_row || ui.rect_contains_pointer(extra_rect) {
         let tip = if show_remove {
             s.remove_from_queue_tip
@@ -2115,28 +2123,32 @@ pub fn track_grid_card(
     paint_cover_resume_bar(ui.painter(), art_r, track.id, accent);
     paint_cover_repost_badge(ui.painter(), art_r, repost_badge);
 
-    // Floating heart button in top-right corner of cover (visible on hover or when liked)
-    let (liked, likes_count) = effective_track_like(track);
-    let heart_c = pos2(art_r.right() - 16.0, art_r.top() + 16.0);
-    let heart_r = Rect::from_center_size(heart_c, Vec2::splat(26.0));
-    let heart_resp = attach_like_hover(
-        ui.interact(heart_r, id.with("glike"), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand),
-        likes_count,
-        if liked { s.unlike_tip } else { s.like_tip },
-    );
-    if liked || h > 0.05 || heart_resp.hovered() {
-        let a = if liked { 0.72 } else { 0.58 * h.max(if heart_resp.hovered() { 1.0 } else { 0.0 }) };
-        ui.painter().circle_filled(heart_c, 12.0, shade(a));
-        let hcol = if liked {
-            accent
-        } else {
-            Color32::WHITE
-        };
-        paint_heart(ui.ctx(), ui.painter(), heart_c, 13.0, liked, hcol);
-    }
-    if heart_resp.clicked() {
-        act.toggle_like = true;
+    // Floating heart button in top-right corner of cover (SoundCloud tracks only)
+    let mut heart_clicked = false;
+    if !track.is_local() {
+        let (liked, likes_count) = effective_track_like(track);
+        let heart_c = pos2(art_r.right() - 16.0, art_r.top() + 16.0);
+        let heart_r = Rect::from_center_size(heart_c, Vec2::splat(26.0));
+        let heart_resp = attach_like_hover(
+            ui.interact(heart_r, id.with("glike"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand),
+            likes_count,
+            if liked { s.unlike_tip } else { s.like_tip },
+        );
+        if liked || h > 0.05 || heart_resp.hovered() {
+            let a = if liked {
+                0.72
+            } else {
+                0.58 * h.max(if heart_resp.hovered() { 1.0 } else { 0.0 })
+            };
+            ui.painter().circle_filled(heart_c, 12.0, shade(a));
+            let hcol = if liked { accent } else { Color32::WHITE };
+            paint_heart(ui.ctx(), ui.painter(), heart_c, 13.0, liked, hcol);
+        }
+        if heart_resp.clicked() {
+            act.toggle_like = true;
+            heart_clicked = true;
+        }
     }
 
     // Floating circular Play/Pause overlay in bottom-right of cover
@@ -2245,7 +2257,7 @@ pub fn track_grid_card(
     render_track_context_menu(&card_resp, track, false, lang, &mut act);
 
     if card_resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
-        && !heart_resp.clicked()
+        && !heart_clicked
         && !artist_clicked
     {
         act.play = true;

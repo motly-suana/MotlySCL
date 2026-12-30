@@ -705,57 +705,59 @@ pub fn track_wave_card(
         let btn_h = 24.0;
         let mut bx = content_left;
 
-        // 1. Like pill button (`♥ <likes_count>`)
-        let (liked, likes_count) = effective_track_like(track);
-        let like_galley = (likes_count > 0).then(|| {
-            ui.painter().layout_no_wrap(
-                format_compact_count(likes_count),
-                semibold(11.0),
-                if liked { accent } else { ui_text_secondary() },
-            )
-        });
-        let like_w = match &like_galley {
-            Some(g) => 28.0 + g.size().x + 6.0,
-            None => 30.0,
-        };
-        let like_r = Rect::from_min_size(pos2(bx, bot_y), vec2(like_w, btn_h));
-        let like_resp = attach_like_hover(
-            ui.interact(like_r, id.with("wlike"), Sense::click())
-                .on_hover_cursor(CursorIcon::PointingHand),
-            likes_count,
-            if liked { s.unlike_tip } else { s.like_tip },
-        );
-        paint_wave_pill_bg(ui.painter(), like_r, like_resp.hovered(), liked, accent);
-        let heart_x = if like_galley.is_some() {
-            like_r.left() + 14.0
-        } else {
-            like_r.center().x
-        };
-        let heart_sz = if like_resp.is_pointer_button_down_on() {
-            11.0
-        } else {
-            12.0
-        };
-        paint_heart(
-            ui.ctx(),
-            ui.painter(),
-            pos2(heart_x, like_r.center().y),
-            heart_sz,
-            liked,
-            if liked { accent } else { ui_text_secondary() },
-        );
-        if let Some(g) = like_galley {
-            ui.painter().galley(
-                pos2(like_r.left() + 24.0, like_r.center().y - g.size().y * 0.5),
-                g,
+        // 1. Like pill button (`♥ <likes_count>`, SoundCloud tracks only)
+        if !track.is_local() {
+            let (liked, likes_count) = effective_track_like(track);
+            let like_galley = (likes_count > 0).then(|| {
+                ui.painter().layout_no_wrap(
+                    format_compact_count(likes_count),
+                    semibold(11.0),
+                    if liked { accent } else { ui_text_secondary() },
+                )
+            });
+            let like_w = match &like_galley {
+                Some(g) => 28.0 + g.size().x + 6.0,
+                None => 30.0,
+            };
+            let like_r = Rect::from_min_size(pos2(bx, bot_y), vec2(like_w, btn_h));
+            let like_resp = attach_like_hover(
+                ui.interact(like_r, id.with("wlike"), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand),
+                likes_count,
+                if liked { s.unlike_tip } else { s.like_tip },
+            );
+            paint_wave_pill_bg(ui.painter(), like_r, like_resp.hovered(), liked, accent);
+            let heart_x = if like_galley.is_some() {
+                like_r.left() + 14.0
+            } else {
+                like_r.center().x
+            };
+            let heart_sz = if like_resp.is_pointer_button_down_on() {
+                11.0
+            } else {
+                12.0
+            };
+            paint_heart(
+                ui.ctx(),
+                ui.painter(),
+                pos2(heart_x, like_r.center().y),
+                heart_sz,
+                liked,
                 if liked { accent } else { ui_text_secondary() },
             );
+            if let Some(g) = like_galley {
+                ui.painter().galley(
+                    pos2(like_r.left() + 24.0, like_r.center().y - g.size().y * 0.5),
+                    g,
+                    if liked { accent } else { ui_text_secondary() },
+                );
+            }
+            if like_resp.clicked() {
+                act.toggle_like = true;
+                child_clicked = true;
+            }
+            bx = like_r.right() + 6.0;
         }
-        if like_resp.clicked() {
-            act.toggle_like = true;
-            child_clicked = true;
-        }
-        bx = like_r.right() + 6.0;
 
         // 2. Copy link pill button (if track has a SoundCloud URL)
         if track.permalink_url.as_deref().is_some_and(|u| !u.is_empty()) {

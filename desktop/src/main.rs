@@ -13,6 +13,7 @@ mod config;
 mod history;
 mod i18n;
 mod library_cache;
+mod local;
 mod migration;
 mod models;
 mod paths;

@@ -725,6 +725,27 @@ pub struct Strings {
     pub perf_notif_test_btn: &'static str,
     pub perf_notif_test_title: &'static str,
     pub perf_notif_test_body: &'static str,
+
+    // Local Music Library
+    pub nav_local: &'static str,
+    pub local_title: &'static str,
+    pub local_sub: &'static str,
+    pub local_add_folder_btn: &'static str,
+    pub local_rescan_btn: &'static str,
+    pub local_scanning_lbl: &'static str,
+    pub local_filter_hint: &'static str,
+    pub local_path_hint: &'static str,
+    pub local_path_add_btn: &'static str,
+    pub local_empty_title: &'static str,
+    pub local_empty_sub: &'static str,
+    pub local_drop_title: &'static str,
+    pub local_drop_sub: &'static str,
+    pub local_remove_folder_tip: &'static str,
+    pub local_picker_title: &'static str,
+    pub local_folder_added_toast: &'static str,
+    pub local_folder_exists_toast: &'static str,
+    pub local_folder_invalid_toast: &'static str,
+    pub local_no_audio_dropped_toast: &'static str,
 }
 
 pub const fn tr(lang: Language) -> &'static Strings {

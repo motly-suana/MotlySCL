@@ -37,6 +37,9 @@ pub struct RelayEntry {
     pub live: Option<Arc<LiveDownload>>,
     pub format: CastAudioFormat,
     pub known_len: Option<u64>,
+    /// Strictly `true` ONLY for relay-owned transient `.part` downloads — never `true`
+    /// for finalized cache files or user local audio files.
+    pub owns_part: bool,
 }
 
 struct RelayState {
@@ -159,6 +162,7 @@ impl CastRelayServer {
                 cur.path = final_path;
                 cur.live = None;
                 cur.known_len = known_len;
+                cur.owns_part = false;
             }
         }
     }
@@ -185,7 +189,7 @@ fn cleanup_stale_relay_part(prev: Option<RelayEntry>, keep_path: Option<&std::pa
     let Some(entry) = prev else {
         return;
     };
-    if entry.path.extension().and_then(|e| e.to_str()) != Some("part") {
+    if !entry.owns_part {
         return;
     }
     if keep_path.is_some_and(|kp| kp == entry.path.as_path()) {
@@ -713,6 +717,7 @@ mod tests {
             live: None,
             format: sniff_audio_format(&payload),
             known_len: Some(payload.len() as u64),
+            owns_part: false,
         });
         assert!(!server.first_fetch_seen());
 
@@ -812,6 +817,7 @@ mod tests {
             live: Some(guard.live.clone()),
             format: sniff_audio_format(&initial),
             known_len: None,
+            owns_part: true,
         });
 
         let writer_handle = tokio::spawn(async move {
@@ -898,6 +904,7 @@ mod tests {
             live: Some(live),
             format: sniff_audio_format(&payload),
             known_len: Some(payload.len() as u64),
+            owns_part: true,
         });
 
         // 1. Publish completed audio to `final_path` while keeping `.part` readable.
@@ -961,6 +968,7 @@ mod tests {
             live: None,
             format: sniff_audio_format(b"ID3preview"),
             known_len: Some(10),
+            owns_part: true,
         });
         assert!(part_a.exists());
 
@@ -972,6 +980,7 @@ mod tests {
             live: None,
             format: sniff_audio_format(b"ID3cached"),
             known_len: Some(9),
+            owns_part: false,
         });
         for _ in 0..20 {
             if !part_a.exists() {

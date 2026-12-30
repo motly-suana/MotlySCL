@@ -1,0 +1,88 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Full-window Liquid Glass drag-and-drop overlay rendered while OS audio files or
+//! folders are hovered over the MotlySCL window.
+
+use egui::{pos2, vec2, Align2, Color32, CornerRadius, Id, Order, Pos2, Rect, Stroke, StrokeKind};
+
+use crate::i18n::{tr, Language};
+use crate::ui::icons::{paint_lucide, LUCIDE_FOLDER};
+use crate::ui::theme::{
+    bold, is_light_theme, regular, ui_text_primary, ui_text_secondary, with_alpha,
+};
+
+/// Paints a non-interactive translucent Liquid Glass drop indicator over the viewport.
+pub fn render_drop_overlay(ctx: &egui::Context, accent: Color32, lang: Language) {
+    let s = tr(lang);
+    let screen = ctx.content_rect();
+    if screen.width() < 64.0 || screen.height() < 64.0 {
+        return;
+    }
+
+    egui::Area::new(Id::new("motly_local_drop_overlay"))
+        .order(Order::Foreground)
+        .interactable(false)
+        .fixed_pos(Pos2::ZERO)
+        .show(ctx, |ui| {
+            let painter = ui.painter();
+            let scrim = if is_light_theme() {
+                Color32::from_rgba_unmultiplied(244, 246, 251, 218)
+            } else {
+                Color32::from_rgba_unmultiplied(11, 13, 19, 208)
+            };
+            painter.rect_filled(screen, CornerRadius::ZERO, scrim);
+
+            let inset = screen.shrink(22.0);
+            let card_fill = if is_light_theme() {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 214)
+            } else {
+                Color32::from_rgba_unmultiplied(22, 25, 34, 218)
+            };
+            painter.rect_filled(inset, CornerRadius::same(24), card_fill);
+            painter.rect_stroke(
+                inset,
+                CornerRadius::same(24),
+                Stroke::new(2.0_f32, with_alpha(accent, 0.78)),
+                StrokeKind::Inside,
+            );
+
+            let center = inset.center();
+            let badge_rect =
+                Rect::from_center_size(pos2(center.x, center.y - 44.0), vec2(68.0, 68.0));
+            painter.rect_filled(
+                badge_rect,
+                CornerRadius::same(20),
+                with_alpha(accent, if is_light_theme() { 0.14 } else { 0.2 }),
+            );
+            painter.rect_stroke(
+                badge_rect,
+                CornerRadius::same(20),
+                Stroke::new(1.0_f32, with_alpha(accent, 0.45)),
+                StrokeKind::Inside,
+            );
+            paint_lucide(
+                ctx,
+                painter,
+                LUCIDE_FOLDER,
+                badge_rect.center(),
+                30.0,
+                accent,
+            );
+
+            painter.text(
+                pos2(center.x, center.y + 12.0),
+                Align2::CENTER_CENTER,
+                s.local_drop_title,
+                bold(20.0),
+                ui_text_primary(),
+            );
+            painter.text(
+                pos2(center.x, center.y + 40.0),
+                Align2::CENTER_CENTER,
+                s.local_drop_sub,
+                regular(13.0),
+                ui_text_secondary(),
+            );
+        });
+}

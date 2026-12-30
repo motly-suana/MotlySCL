@@ -7,7 +7,7 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::num::NonZero;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,6 +22,60 @@ use crate::audio::pitch::{TimePitchParams, TimePitchSource};
 use crate::audio::prefetch::PcmPrefetchSource;
 use crate::audio::resampler::SincResamplerSource;
 
+/// Wraps a local `File` reader so genuine OS I/O faults (e.g. USB drive unplugged mid-play)
+/// latch `faulted = true` while ignoring normal EOF (`UnexpectedEof`) and `Interrupted`.
+pub struct IoErrorTracker<R> {
+    inner: R,
+    faulted: Arc<AtomicBool>,
+}
+
+impl<R> IoErrorTracker<R> {
+    pub fn new(inner: R) -> (Self, Arc<AtomicBool>) {
+        let faulted = Arc::new(AtomicBool::new(false));
+        (
+            Self {
+                inner,
+                faulted: Arc::clone(&faulted),
+            },
+            faulted,
+        )
+    }
+}
+
+impl<R: Read> Read for IoErrorTracker<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self.inner.read(buf) {
+            Ok(n) => Ok(n),
+            Err(e) => {
+                if !matches!(
+                    e.kind(),
+                    std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::Interrupted
+                ) {
+                    self.faulted.store(true, Ordering::Release);
+                }
+                Err(e)
+            }
+        }
+    }
+}
+
+impl<R: Seek> Seek for IoErrorTracker<R> {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        match self.inner.seek(pos) {
+            Ok(n) => Ok(n),
+            Err(e) => {
+                if !matches!(
+                    e.kind(),
+                    std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::Interrupted
+                ) {
+                    self.faulted.store(true, Ordering::Release);
+                }
+                Err(e)
+            }
+        }
+    }
+}
+
 /// Bundles a `rodio::Player` with its dedicated lock-free post-limiter `PlayerGainControl`
 /// so volume/crossfade/sleep-fade changes smooth per-sample without stepped `Amplify` zippering
 /// and resumes apply a click-free 6 ms micro fade-in while keeping `Player::is_paused()` untouched.
@@ -29,6 +83,7 @@ pub struct ManagedPlayer {
     pub player: Player,
     pub gain: Arc<PlayerGainControl>,
     underflow_tracker: Option<(Arc<AtomicU64>, u32)>,
+    io_faulted: Option<Arc<AtomicBool>>,
 }
 
 impl std::ops::Deref for ManagedPlayer {
@@ -61,6 +116,19 @@ impl ManagedPlayer {
             }
             _ => 0.0,
         }
+    }
+
+    /// Returns `true` when the underlying local file reader hit a real OS I/O error
+    /// (e.g. drive disconnected mid-track), distinguishing faults from clean EOF.
+    #[inline]
+    pub fn io_faulted(&self) -> bool {
+        self.io_faulted
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn set_io_faulted_tracker(&mut self, tracker: Arc<AtomicBool>) {
+        self.io_faulted = Some(tracker);
     }
 }
 
@@ -474,7 +542,15 @@ impl<R: Read + Seek> OpusSource<R> {
         }
 
         let serial = head_pkt.stream_serial();
-        let ch_count = if head[9] == 1 { 1usize } else { 2usize };
+        let ch_count = match (head[9], head[18]) {
+            (1, 0) => 1usize,
+            (2, 0) => 2usize,
+            (ch, fam) => {
+                return Err(format!(
+                    "Unsupported Opus channel layout (channels={ch}, mapping_family={fam})"
+                ));
+            }
+        };
         let pre_skip = u16::from_le_bytes([head[10], head[11]]) as usize;
         let output_gain = opus_head_output_gain_linear(head);
 
@@ -762,6 +838,7 @@ where
         player,
         gain,
         underflow_tracker,
+        io_faulted: None,
     }
 }
 
@@ -817,12 +894,50 @@ pub fn create_player_from_reader<R>(
 where
     R: Read + Seek + Send + Sync + 'static,
 {
+    create_player_from_reader_with_prefetch(
+        reader,
+        byte_len,
+        seekable,
+        opus,
+        false,
+        mixer,
+        output_sample_rate,
+        volume,
+        rate_nudge_bits,
+        initial_seek_secs,
+        eq_params,
+        time_pitch,
+        fx_handles,
+        start_paused,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn create_player_from_reader_with_prefetch<R>(
+    reader: R,
+    byte_len: u64,
+    seekable: bool,
+    opus: bool,
+    prefetch_disk_io: bool,
+    mixer: &Mixer,
+    output_sample_rate: u32,
+    volume: f32,
+    rate_nudge_bits: Option<Arc<AtomicU32>>,
+    initial_seek_secs: f64,
+    eq_params: Arc<EqParams>,
+    time_pitch: Arc<TimePitchParams>,
+    fx_handles: MasterFxHandles,
+    start_paused: bool,
+) -> Result<(ManagedPlayer, Option<f64>, f64), String>
+where
+    R: Read + Seek + Send + Sync + 'static,
+{
     let buffered = BufReader::with_capacity(READ_BUF_CAPACITY, reader);
 
     if opus {
         let (safe, dur, applied_seek) = open_opus_source(buffered, seekable, initial_seek_secs)?;
         // Always isolate Ogg Opus decoding off the real-time audio callback thread via the
-        // 64 KiB SPSC prefetch ring (keeps packet decoding and upstream I/O strictly off RT).
+        // SPSC prefetch ring (keeps packet decoding and upstream I/O strictly off RT).
         let prefetched = PcmPrefetchSource::try_new(safe)?;
         let underflow = Some((prefetched.underflow_counter(), prefetched.sample_rate().get()));
         let player = attach_source_to_player(
@@ -842,9 +957,9 @@ where
         let enable_seek = seekable && byte_len > 0;
         let (safe, dur, applied_seek) =
             open_symphonia_source(buffered, byte_len, enable_seek, initial_seek_secs)?;
-        let player = if !enable_seek {
-            // Every effectively-unseekable live stream (`GrowingReader` or unknown-length
-            // stream) decouples decoder/network waits off the real-time audio callback thread.
+        let player = if !enable_seek || prefetch_disk_io {
+            // Decouple unseekable live streams and local disk/USB/FLAC reads off the
+            // real-time audio callback thread via the dynamically tuned SPSC prefetch ring.
             let prefetched = PcmPrefetchSource::try_new(safe)?;
             let underflow = Some((prefetched.underflow_counter(), prefetched.sample_rate().get()));
             attach_source_to_player(

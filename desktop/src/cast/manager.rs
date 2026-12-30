@@ -487,9 +487,77 @@ impl CastManager {
             let meta = CastTrackMeta {
                 title: req.title.clone(),
                 artist: req.artist.clone(),
-                artwork_url: req.artwork_url.clone(),
+                artwork_url: req
+                    .artwork_url
+                    .clone()
+                    .filter(|u| !u.starts_with(crate::local::LOCAL_ART_PREFIX)),
                 duration_secs: dur_secs,
             };
+
+            // 0. Local filesystem track fast path (strictly read-only, never touches AudioCache).
+            if let Some(local_path) = req.local_path.clone() {
+                let probe = tokio::task::spawn_blocking(move || {
+                    if !crate::local::is_safe_regular_audio_file(&local_path) {
+                        return None;
+                    }
+                    let fmt = sniff_file_format(&local_path);
+                    let len = fs::metadata(&local_path).ok().map(|m| m.len());
+                    let quality = crate::local::stream_quality_for_local_path(&local_path);
+                    Some((local_path, fmt, len, quality))
+                })
+                .await
+                .ok()
+                .flatten();
+
+                if !still_active() {
+                    return;
+                }
+                if let Some((path, fmt, len, quality)) = probe {
+                    let rel_path = relay.set_entry(RelayEntry {
+                        gen,
+                        track_id: req.track_id,
+                        path,
+                        live: None,
+                        format: fmt,
+                        known_len: len,
+                        owns_part: false,
+                    });
+                    let media_url = format_lan_media_url(lan_ip, relay.port(), &rel_path);
+                    let _ = cmd_tx.send(CastSessionCmd::Load {
+                        gen,
+                        media_url,
+                        format: fmt,
+                        meta,
+                        start_secs: start_secs.max(0.0),
+                    });
+                    {
+                        let mut st = lock_unpoisoned(&snap);
+                        if st.active_gen == gen {
+                            st.ready_quality = Some(quality);
+                        }
+                    }
+                    (emit_track)(AppEvent::TrackLoadReady {
+                        generation: gen,
+                        quality,
+                    });
+                } else {
+                    lock_unpoisoned(&snap).loading_gen = 0;
+                    (emit_track)(AppEvent::TrackLoadFailed {
+                        generation: gen,
+                        error: "Local audio file is missing or unreadable".to_string(),
+                    });
+                }
+                return;
+            }
+
+            if crate::local::is_local_track_id(req.track_id) {
+                lock_unpoisoned(&snap).loading_gen = 0;
+                (emit_track)(AppEvent::TrackLoadFailed {
+                    generation: gen,
+                    error: "Local audio file path is unavailable".to_string(),
+                });
+                return;
+            }
 
             // 1. Fast path: already cached on disk (run sync FS probe off the 1-worker async thread).
             let probe_cache = cache.clone();
@@ -517,6 +585,7 @@ impl CastManager {
                     live: None,
                     format: fmt,
                     known_len: len,
+                    owns_part: false,
                 });
                 let media_url = format_lan_media_url(lan_ip, relay.port(), &rel_path);
                 let _ = cmd_tx.send(CastSessionCmd::Load {
@@ -727,6 +796,7 @@ impl CastManager {
                 live: Some(live.clone()),
                 format: fmt,
                 known_len,
+                owns_part: true,
             });
             let media_url = format_lan_media_url(lan_ip, relay.port(), &rel_path);
             let _ = cmd_tx.send(CastSessionCmd::Load {
@@ -972,9 +1042,24 @@ impl CastManager {
 }
 
 fn sniff_file_format(path: &Path) -> CastAudioFormat {
-    let mut buf = [0u8; 16];
+    use std::io::{Seek as _, SeekFrom};
+    let mut buf = [0u8; 64];
     if let Ok(mut f) = File::open(path) {
         if let Ok(n) = f.read(&mut buf) {
+            // Handle ID3v2-wrapped FLAC where the tag exceeds 64 bytes.
+            if n >= 10 && &buf[0..3] == b"ID3" {
+                let tag_sz = (((buf[6] & 0x7F) as u64) << 21)
+                    | (((buf[7] & 0x7F) as u64) << 14)
+                    | (((buf[8] & 0x7F) as u64) << 7)
+                    | ((buf[9] & 0x7F) as u64);
+                let after = 10u64.saturating_add(tag_sz);
+                if after > 60 && f.seek(SeekFrom::Start(after)).is_ok() {
+                    let mut magic = [0u8; 4];
+                    if f.read_exact(&mut magic).is_ok() && &magic == b"fLaC" {
+                        return sniff_audio_format(&magic);
+                    }
+                }
+            }
             return sniff_audio_format(&buf[..n]);
         }
     }

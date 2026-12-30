@@ -1,0 +1,367 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Incremental, bounded directory & drag-and-drop scanner for Local Music Library.
+//!
+//! Runs strictly on a dedicated `std::thread::Builder` OS thread (never on Tokio's compact
+//! 4-thread blocking pool) and uses `(norm_path, file_size, mtime_secs)` to skip unchanged
+//! files on re-scans in milliseconds with 0% background CPU.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::UNIX_EPOCH;
+
+use crate::local::tags::{
+    dir_has_folder_cover, is_supported_audio_extension, parse_audio_file_metadata,
+};
+use crate::local::{
+    canonical_local_track_id, local_art_key, normalize_path_for_id, LocalCachedTrack,
+    MAX_LOCAL_TRACKS,
+};
+use crate::models::Track;
+
+pub const MAX_SCAN_DEPTH: usize = 16;
+
+#[derive(Debug, Clone, Default)]
+pub struct LocalScanResult {
+    pub entries: Vec<LocalCachedTrack>,
+    pub skipped_unsupported: usize,
+    pub hit_cap: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DroppedBatchResult {
+    pub tracks: Vec<LocalCachedTrack>,
+    pub added_dirs: Vec<String>,
+    pub skipped_count: usize,
+}
+
+fn file_mtime_secs(meta: &fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn canonical_or_owned(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn build_cached_track(
+    path: &Path,
+    norm_path: String,
+    file_size: u64,
+    mtime_secs: u64,
+    dir_has_cover: bool,
+) -> Option<LocalCachedTrack> {
+    let parsed = parse_audio_file_metadata(path).ok()?;
+    let id = canonical_local_track_id(path);
+    let has_art = parsed.has_embedded_art || dir_has_cover;
+    let artwork_url = has_art.then(|| local_art_key(id));
+    let track = Track {
+        id,
+        urn: format!("local:tracks:{id}"),
+        title: parsed.title,
+        artist: parsed.artist,
+        uploader_name: parsed.album,
+        artist_id: None,
+        artist_urn: None,
+        artist_avatar_url: None,
+        duration_ms: parsed.duration_ms,
+        artwork_url,
+        permalink_url: None,
+        track_authorization: None,
+        created_at: None,
+        genre: parsed.genre,
+        waveform_url: None,
+        playback_count: 0,
+        likes_count: 0,
+        reposts_count: 0,
+        comment_count: 0,
+        is_go_plus: false,
+        liked: false,
+        local_path: Some(path.to_string_lossy().into_owned()),
+        local_has_real_tags: parsed.has_real_tags,
+    };
+    Some(LocalCachedTrack {
+        norm_path,
+        file_size,
+        mtime_secs,
+        has_embedded_art: has_art,
+        has_real_tags: parsed.has_real_tags,
+        track,
+    })
+}
+
+/// Incrementally scans `dirs`, skipping files whose `(norm_path, size, mtime_secs)` match
+/// `existing`. Returns `None` if cancelled via `cancel_gen != my_gen`.
+pub fn scan_local_directories(
+    dirs: &[PathBuf],
+    existing: &HashMap<String, LocalCachedTrack>,
+    cancel_gen: &AtomicU64,
+    my_gen: u64,
+) -> Option<LocalScanResult> {
+    let mut visited_dirs: HashSet<String> = HashSet::new();
+    let mut seen_tracks: HashSet<u64> = HashSet::new();
+    let mut out = LocalScanResult::default();
+
+    for root in dirs {
+        if cancel_gen.load(Ordering::Acquire) != my_gen {
+            return None;
+        }
+        walk_dir(
+            root,
+            0,
+            existing,
+            &mut visited_dirs,
+            &mut seen_tracks,
+            cancel_gen,
+            my_gen,
+            &mut out,
+        )?;
+        if out.hit_cap {
+            break;
+        }
+    }
+
+    out.entries.sort_by(|a, b| {
+        a.track
+            .artist
+            .to_lowercase()
+            .cmp(&b.track.artist.to_lowercase())
+            .then_with(|| {
+                a.track
+                    .title
+                    .to_lowercase()
+                    .cmp(&b.track.title.to_lowercase())
+            })
+            .then_with(|| a.norm_path.cmp(&b.norm_path))
+    });
+
+    Some(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_dir(
+    dir: &Path,
+    depth: usize,
+    existing: &HashMap<String, LocalCachedTrack>,
+    visited_dirs: &mut HashSet<String>,
+    seen_tracks: &mut HashSet<u64>,
+    cancel_gen: &AtomicU64,
+    my_gen: u64,
+    out: &mut LocalScanResult,
+) -> Option<()> {
+    if depth > MAX_SCAN_DEPTH {
+        return Some(());
+    }
+    if cancel_gen.load(Ordering::Acquire) != my_gen {
+        return None;
+    }
+
+    let canon_dir = canonical_or_owned(dir);
+    let dir_key = normalize_path_for_id(&canon_dir);
+    if !visited_dirs.insert(dir_key) {
+        // Symlink loop or overlapping user folder — skip cleanly.
+        return Some(());
+    }
+
+    let Ok(read_dir) = fs::read_dir(&canon_dir) else {
+        return Some(());
+    };
+    let dir_has_cover = dir_has_folder_cover(&canon_dir);
+
+    for entry in read_dir.flatten() {
+        if cancel_gen.load(Ordering::Acquire) != my_gen {
+            return None;
+        }
+        if out.entries.len() >= MAX_LOCAL_TRACKS {
+            out.hit_cap = true;
+            return Some(());
+        }
+
+        let path = entry.path();
+        let Ok(sym_meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let ftype = sym_meta.file_type();
+
+        if ftype.is_dir() {
+            walk_dir(
+                &path,
+                depth + 1,
+                existing,
+                visited_dirs,
+                seen_tracks,
+                cancel_gen,
+                my_gen,
+                out,
+            )?;
+            continue;
+        }
+
+        // Follow symlinks carefully: visited_dirs guards directory cycles; files must be regular.
+        let (target_path, meta) = if ftype.is_symlink() {
+            let Ok(target_meta) = fs::metadata(&path) else {
+                continue;
+            };
+            if target_meta.is_dir() {
+                walk_dir(
+                    &path,
+                    depth + 1,
+                    existing,
+                    visited_dirs,
+                    seen_tracks,
+                    cancel_gen,
+                    my_gen,
+                    out,
+                )?;
+                continue;
+            }
+            if !target_meta.is_file() {
+                continue;
+            }
+            (canonical_or_owned(&path), target_meta)
+        } else if ftype.is_file() {
+            (canonical_or_owned(&path), sym_meta)
+        } else {
+            // Skip FIFOs, sockets, device nodes.
+            continue;
+        };
+
+        if !is_supported_audio_extension(&target_path) {
+            continue;
+        }
+
+        let norm_path = normalize_path_for_id(&target_path);
+        let size = meta.len();
+        let mtime = file_mtime_secs(&meta);
+
+        if let Some(cached) = existing.get(&norm_path) {
+            if cached.file_size == size
+                && cached.mtime_secs == mtime
+                && (cached.has_embedded_art || !dir_has_cover)
+            {
+                if seen_tracks.insert(cached.track.id) {
+                    out.entries.push(cached.clone());
+                }
+                continue;
+            }
+        }
+
+        match build_cached_track(&target_path, norm_path, size, mtime, dir_has_cover) {
+            Some(built) => {
+                if seen_tracks.insert(built.track.id) {
+                    out.entries.push(built);
+                }
+            }
+            None => {
+                out.skipped_unsupported += 1;
+            }
+        }
+    }
+
+    Some(())
+}
+
+/// Processes a coalesced batch of drag-and-dropped OS paths (mixed audio files & folders).
+pub fn scan_dropped_paths(paths: &[PathBuf]) -> DroppedBatchResult {
+    let mut out = DroppedBatchResult::default();
+    let mut seen_ids: HashSet<u64> = HashSet::new();
+    let mut seen_dirs: HashSet<String> = HashSet::new();
+
+    for raw in paths {
+        let Ok(meta) = fs::metadata(raw) else {
+            out.skipped_count += 1;
+            continue;
+        };
+        let canon = canonical_or_owned(raw);
+        if meta.is_dir() {
+            let key = normalize_path_for_id(&canon);
+            if seen_dirs.insert(key) {
+                out.added_dirs.push(canon.to_string_lossy().into_owned());
+            }
+            continue;
+        }
+        if !meta.is_file() || !is_supported_audio_extension(&canon) {
+            out.skipped_count += 1;
+            continue;
+        }
+        if out.tracks.len() >= MAX_LOCAL_TRACKS {
+            break;
+        }
+        let norm = normalize_path_for_id(&canon);
+        let size = meta.len();
+        let mtime = file_mtime_secs(&meta);
+        let dir_has_cover = canon.parent().is_some_and(dir_has_folder_cover);
+        match build_cached_track(&canon, norm, size, mtime, dir_has_cover) {
+            Some(entry) => {
+                if seen_ids.insert(entry.track.id) {
+                    out.tracks.push(entry);
+                }
+            }
+            None => out.skipped_count += 1,
+        }
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_minimal_wav(duration_bytes: usize) -> Vec<u8> {
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF\0\0\0\0WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&44_100u32.to_le_bytes());
+        wav.extend_from_slice(&176_400u32.to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(duration_bytes as u32).to_le_bytes());
+        wav.resize(wav.len() + duration_bytes, 0);
+        wav
+    }
+
+    #[test]
+    fn scanner_indexes_supported_files_reuses_cache_and_skips_non_audio() {
+        let root = std::env::temp_dir().join(format!("motly_scan_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("Artist - Track.wav"), make_minimal_wav(176_400)).unwrap();
+        fs::write(root.join("sub/notes.txt"), b"not audio").unwrap();
+        // Fake .ogg containing Vorbis header must be skipped
+        fs::write(
+            root.join("sub/vorbis.ogg"),
+            b"OggS\0\x02\0\0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0\0\0\0\0\x01\x07\x01vorbis",
+        )
+        .unwrap();
+
+        let gen = AtomicU64::new(1);
+        let res1 = scan_local_directories(&[root.clone()], &HashMap::new(), &gen, 1).unwrap();
+        assert_eq!(res1.entries.len(), 1);
+        assert_eq!(res1.entries[0].track.artist, "Artist");
+        assert_eq!(res1.entries[0].track.title, "Track");
+        assert_eq!(res1.entries[0].track.duration_ms, 1000);
+        assert_eq!(res1.skipped_unsupported, 1);
+
+        // Incremental rescan hits existing cache
+        let existing: HashMap<String, LocalCachedTrack> = res1
+            .entries
+            .iter()
+            .map(|e| (e.norm_path.clone(), e.clone()))
+            .collect();
+        let res2 = scan_local_directories(&[root.clone()], &existing, &gen, 1).unwrap();
+        assert_eq!(res2.entries.len(), 1);
+        assert_eq!(res2.entries[0].track.id, res1.entries[0].track.id);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

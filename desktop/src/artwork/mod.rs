@@ -130,6 +130,7 @@ pub struct ArtworkCache {
     hero_sem: Arc<Semaphore>,
     rt: tokio::runtime::Handle,
     window_hidden: Arc<AtomicBool>,
+    local_paths: crate::local::LocalPathRegistry,
     mode: ArtworkMode,
     mode_atomic: Arc<AtomicU8>,
     fetch_gen: Arc<AtomicU64>,
@@ -162,6 +163,7 @@ impl ArtworkCache {
             hero_sem: Arc::new(Semaphore::new(1)),
             rt,
             window_hidden,
+            local_paths: crate::local::LocalPathRegistry::new(),
             mode: ArtworkMode::Full,
             mode_atomic: Arc::new(AtomicU8::new(ArtworkMode::Full.as_u8())),
             fetch_gen: Arc::new(AtomicU64::new(0)),
@@ -169,6 +171,51 @@ impl ArtworkCache {
             thumb_size_px: THUMB_SIZE_LIST_PX,
             frame_seq: 0,
         }
+    }
+
+    /// Binds the shared in-RAM `LocalPathRegistry` used to lazily decode `local-art://<id>`
+    /// covers on demand without storing raw filesystem paths in cache keys or URIs.
+    pub fn set_local_paths(&mut self, registry: crate::local::LocalPathRegistry) {
+        self.local_paths = registry;
+    }
+
+    /// Drops cached `local-art://` thumbnails, color palettes, and failed entries (e.g. after
+    /// removing a local folder, rescanning, or Factory Reset).
+    pub fn clear_local_art_cache(&mut self) {
+        let local_keys: Vec<String> = self
+            .textures
+            .iter()
+            .filter(|(k, _)| k.starts_with(crate::local::LOCAL_ART_PREFIX))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in local_keys {
+            self.textures.pop(&k);
+        }
+        let color_keys: Vec<String> = self
+            .color_meta
+            .iter()
+            .filter(|(k, _)| k.starts_with(crate::local::LOCAL_ART_PREFIX))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in color_keys {
+            self.color_meta.pop(&k);
+        }
+        if self
+            .hero
+            .as_ref()
+            .is_some_and(|(u, _)| u.starts_with(crate::local::LOCAL_ART_PREFIX))
+        {
+            self.hero = None;
+        }
+        if self
+            .active_ambient
+            .as_ref()
+            .is_some_and(|(u, _)| u.starts_with(crate::local::LOCAL_ART_PREFIX))
+        {
+            self.active_ambient = None;
+        }
+        self.failed
+            .retain(|k, _| !k.starts_with(crate::local::LOCAL_ART_PREFIX));
     }
 
     /// Switches thumbnail decode target (`96` for List, `128` for Grid), dropping stale-sized
@@ -711,6 +758,7 @@ impl ArtworkCache {
         let expected_gen = fetch_gen.load(Ordering::Acquire);
         let hero_gen = self.hero_gen.clone();
         let expected_hero_gen = hero_gen.load(Ordering::Acquire);
+        let local_paths = self.local_paths.clone();
 
         self.rt.spawn(async move {
             let is_stale = || {
@@ -752,6 +800,43 @@ impl ArtworkCache {
             };
             if is_stale() {
                 send_cancelled(url);
+                return;
+            }
+
+            // Local embedded/folder cover art (`local-art://<id>`): NEVER invoke HTTP.
+            if let Some(local_id) = crate::local::parse_local_art_key(&url) {
+                let Some(path) = local_paths.resolve(local_id) else {
+                    // Registry not hydrated yet (e.g. cold startup session restore): cancel
+                    // without recording into 60s `FAILED_RETRY_COOLDOWN`.
+                    send_cancelled(url);
+                    return;
+                };
+                let maybe = tokio::task::spawn_blocking(move || {
+                    let bytes = crate::local::tags::extract_embedded_artwork(&path)?;
+                    decode_artwork_bytes(bytes, size_px, is_hero || priority)
+                })
+                .await
+                .ok()
+                .flatten();
+                if is_stale() {
+                    send_cancelled(url);
+                    return;
+                }
+                let (image, accent, palette, ambient_64) = match maybe {
+                    Some((img, acc, pal, amb)) => (Some(img), acc, Some(pal), amb),
+                    None => (None, None, None, None),
+                };
+                let _ = tx.send(LoadedArtwork {
+                    url,
+                    is_hero,
+                    fetch_gen: expected_gen,
+                    hero_gen: expected_hero_gen,
+                    cancelled: false,
+                    image,
+                    accent,
+                    palette,
+                    ambient_64,
+                });
                 return;
             }
 
@@ -812,34 +897,7 @@ impl ArtworkCache {
                     return;
                 }
                 let maybe = tokio::task::spawn_blocking(move || {
-                    let mut reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
-                        .with_guessed_format()
-                        .ok()?;
-                    let mut limits = image::Limits::default();
-                    limits.max_image_width = Some(4096);
-                    limits.max_image_height = Some(4096);
-                    limits.max_alloc = Some(64 * 1024 * 1024);
-                    reader.limits(limits);
-                    let dyn_img = reader.decode().ok()?;
-                    drop(bytes);
-                    let resized = if dyn_img.width() == size_px && dyn_img.height() == size_px {
-                        dyn_img.into_rgba8()
-                    } else {
-                        let scaled = dyn_img.resize_to_fill(size_px, size_px, FilterType::Triangle);
-                        drop(dyn_img);
-                        scaled.into_rgba8()
-                    };
-                    let size = [resized.width() as usize, resized.height() as usize];
-                    let color = ColorImage::from_rgba_unmultiplied(size, resized.as_raw());
-                    drop(resized);
-                    let accent = extract_accent_color(&color);
-                    let palette = extract_artwork_palette(&color);
-                    let ambient_64 = if is_hero || priority {
-                        Some(Arc::new(build_ambient_cover_64(&color)))
-                    } else {
-                        None
-                    };
-                    Some((color, accent, palette, ambient_64))
+                    decode_artwork_bytes(bytes, size_px, is_hero || priority)
                 })
                 .await
                 .ok()
@@ -922,8 +980,47 @@ impl ArtworkCache {
     }
 }
 
+fn decode_artwork_bytes(
+    bytes: Vec<u8>,
+    size_px: u32,
+    build_ambient: bool,
+) -> Option<(ColorImage, Option<Color32>, ArtworkPalette, Option<Arc<AmbientCover64>>)> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    let dyn_img = reader.decode().ok()?;
+    drop(bytes);
+    let resized = if dyn_img.width() == size_px && dyn_img.height() == size_px {
+        dyn_img.into_rgba8()
+    } else {
+        let scaled = dyn_img.resize_to_fill(size_px, size_px, FilterType::Triangle);
+        drop(dyn_img);
+        scaled.into_rgba8()
+    };
+    let size = [resized.width() as usize, resized.height() as usize];
+    let color = ColorImage::from_rgba_unmultiplied(size, resized.as_raw());
+    drop(resized);
+    let accent = extract_accent_color(&color);
+    let palette = extract_artwork_palette(&color);
+    let ambient_64 = if build_ambient {
+        Some(Arc::new(build_ambient_cover_64(&color)))
+    } else {
+        None
+    };
+    Some((color, accent, palette, ambient_64))
+}
+
 fn hero_artwork_url(raw: &str) -> String {
-    let trimmed = normalize_artwork_scheme(raw.trim());
+    let t = raw.trim();
+    if t.starts_with(crate::local::LOCAL_ART_PREFIX) {
+        return t.to_string();
+    }
+    let trimmed = normalize_artwork_scheme(t);
     for pat in [
         "-large.",
         "-t200x200.",
@@ -950,7 +1047,11 @@ fn normalize_artwork_scheme(raw: &str) -> String {
 /// Builds deduplicated fallback URL candidates when SoundCloud CDN lacks a rewritten
 /// size variant (e.g. older avatars/tracks returning 404 for `-t200x200.` or `-t500x500.`).
 fn artwork_fallback_candidates(url: &str, is_hero: bool) -> Vec<String> {
-    let primary = normalize_artwork_scheme(url.trim());
+    let t = url.trim();
+    if t.starts_with(crate::local::LOCAL_ART_PREFIX) {
+        return Vec::new();
+    }
+    let primary = normalize_artwork_scheme(t);
     let mut out = Vec::with_capacity(4);
     if !primary.is_empty() {
         out.push(primary.clone());

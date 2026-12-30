@@ -1015,6 +1015,10 @@ pub struct AppConfig {
     /// Requires restart to take effect; never counted in `PERF_FEATURE_COUNT`.
     #[serde(default, skip_serializing_if = "LinuxRenderer::is_default")]
     pub linux_renderer: LinuxRenderer,
+
+    /// User-selected local music directories scanned on demand (never counted in `PERF_FEATURE_COUNT`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_music_dirs: Vec<String>,
 }
 
 pub const PERF_FEATURE_COUNT: usize = 20;
@@ -1248,6 +1252,7 @@ impl Default for AppConfig {
             track_notification_scope: TrackNotificationScope::InBackground,
             track_notification_artwork: true,
             linux_renderer: LinuxRenderer::OpenGl,
+            local_music_dirs: Vec::new(),
         }
     }
 }
@@ -1823,6 +1828,7 @@ impl AppConfig {
         }
         cfg.custom_eq_presets
             .retain(|preset| !preset.name.trim().is_empty() && preset.name.len() <= 64);
+        crate::local::sanitize_local_music_dirs(&mut cfg.local_music_dirs);
         for preset in &mut cfg.custom_eq_presets {
             preset.name = preset.name.trim().to_string();
             for g in &mut preset.gains {

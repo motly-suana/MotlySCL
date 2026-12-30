@@ -14,11 +14,14 @@ mod close_modal;
 pub mod demo;
 pub mod discover_shelf;
 mod display_text;
+mod drop_overlay;
 mod events;
 pub mod feed_view;
 pub mod glass_gl;
 pub mod icons;
 mod library_actions;
+mod local_actions;
+pub mod local_view;
 pub mod login_view;
 mod lyrics_stage;
 pub mod lyrics_view;
@@ -93,6 +96,7 @@ use crate::i18n::{
 use crate::library_cache::{
     clear_library_cache_at, load_library_cache_at, save_library_cache_refs_at,
 };
+use crate::local::LocalCachedTrack;
 use crate::migration::MigrationOutcome;
 use crate::models::{
     AppEvent, LoginBrowserTab, NavTab, Playlist, ProfileTab, ProfileTrackListKind, RepeatMode,
@@ -112,6 +116,7 @@ use crate::presence::discord::{
 use crate::presence::PresenceController;
 use crate::ui::backdrop::DynamicBackdrop;
 use crate::ui::close_modal::{render_close_confirm_modal, CloseModalAction};
+use crate::ui::local_view::LocalFilterCache;
 use crate::ui::main_view::{
     render_main_view, DiscoverShelvesCache, LikesFilterCache, MainViewProps,
 };
@@ -249,6 +254,7 @@ struct TabLeaveCleanupPlan {
     clear_playlist_tracks: bool,
     clear_output_devices: bool,
     clear_likes_filter: bool,
+    clear_local_filter: bool,
     arm_font_atlas_reclaim: bool,
 }
 
@@ -264,6 +270,7 @@ fn plan_tab_leave_cleanup(prev_tab: NavTab, next_tab: NavTab) -> TabLeaveCleanup
         clear_playlist_tracks: prev_tab == NavTab::Playlists,
         clear_output_devices: prev_tab == NavTab::Settings,
         clear_likes_filter: prev_tab == NavTab::Likes,
+        clear_local_filter: prev_tab == NavTab::Local,
         arm_font_atlas_reclaim: prev_tab == NavTab::Discover,
     }
 }
@@ -449,6 +456,19 @@ pub struct MotlyApp {
     likes_empty_append_pages: u8,
     likes_busy: bool,
     likes_error: Option<String>,
+
+    // Local Music Library (strictly offline, metadata-only cache, zero background polling)
+    local_tracks: Vec<Track>,
+    local_cached_entries: Vec<LocalCachedTrack>,
+    local_tracks_rev: u64,
+    local_filter: String,
+    local_filter_cache: LocalFilterCache,
+    local_path_input: String,
+    local_scan_busy: bool,
+    local_scan_gen: Arc<AtomicU64>,
+    drop_hover_active: bool,
+    pending_dropped_paths: Vec<PathBuf>,
+    pending_drop_deadline: Option<Instant>,
 
     playlists: Vec<Playlist>,
     /// Tracks which playlist IDs inside `self.playlists` are locally imported (single-copy
@@ -845,11 +865,14 @@ impl MotlyApp {
                 _ => (Vec::new(), None, None),
             };
         if let Some(restored_track) = initial_queue.first() {
+            let media_art = (!restored_track.is_local())
+                .then_some(restored_track.artwork_url.as_deref())
+                .flatten();
             media.set_metadata(
                 &restored_track.title,
                 &restored_track.artist,
                 restored_track.duration_ms as f64 / 1000.0,
-                restored_track.artwork_url.as_deref(),
+                media_art,
             );
             media.set_playback(false, restored_resume_secs.unwrap_or(0.0));
         }
@@ -1056,6 +1079,17 @@ impl MotlyApp {
             likes_empty_append_pages: 0,
             likes_busy: false,
             likes_error: None,
+            local_tracks: Vec::new(),
+            local_cached_entries: Vec::new(),
+            local_tracks_rev: 0,
+            local_filter: String::new(),
+            local_filter_cache: None,
+            local_path_input: String::new(),
+            local_scan_busy: false,
+            local_scan_gen: Arc::new(AtomicU64::new(0)),
+            drop_hover_active: false,
+            pending_dropped_paths: Vec::new(),
+            pending_drop_deadline: None,
             playlists: initial_playlists,
             imported_playlist_ids,
             imported_playlists_read_only,
@@ -1207,6 +1241,7 @@ impl MotlyApp {
         if demo_mode {
             app.imported_playlists_read_only = true;
         }
+        app.hydrate_local_library_on_startup();
         app.scan_loaded_scripts();
         if has_saved_token && !demo_mode {
             app.trigger_verify_auth();
@@ -1429,6 +1464,9 @@ impl MotlyApp {
             // Preserve `likes_tracks` pagination for large Likes libraries; drop only filter cache.
             self.likes_filtered_cache = None;
         }
+        if plan.clear_local_filter {
+            self.local_filter_cache = None;
+        }
         if plan.arm_font_atlas_reclaim {
             self.font_atlas_reclaim_armed = true;
         }
@@ -1578,6 +1616,10 @@ impl MotlyApp {
         self.update_status_msg = None;
         self.toast = None;
         self.likes_filtered_cache = None;
+        self.local_filter_cache = None;
+        self.drop_hover_active = false;
+        self.pending_dropped_paths.clear();
+        self.pending_drop_deadline = None;
         self.discover_shelves_cache = None;
         self.pending_playlist_removed = None;
         self.lyrics_smooth_pacing = false;
@@ -1737,6 +1779,7 @@ impl MotlyApp {
             artist: track.artist.clone(),
             artwork_url: track.artwork_url.clone(),
             start_offset_secs: 0.0,
+            local_path: track.local_path.as_ref().map(PathBuf::from),
         })
     }
 
@@ -2426,6 +2469,14 @@ impl MotlyApp {
                         mask |= detect_script_mask(&u.username) | detect_script_mask(&u.full_name);
                     }
                 }
+                NavTab::Local => {
+                    mask |= detect_script_mask(&self.local_filter)
+                        | detect_script_mask(&self.local_path_input)
+                        | Self::track_slice_script_mask(&self.local_tracks);
+                    for dir in &self.config.local_music_dirs {
+                        mask |= detect_script_mask(dir);
+                    }
+                }
                 NavTab::Playlists => {
                     for pl in &self.playlists {
                         mask |= detect_script_mask(&pl.title) | detect_script_mask(&pl.creator);
@@ -2832,6 +2883,7 @@ impl NativeApp for MotlyApp {
         if self.hide_requested || self.explicit_quit_requested() {
             return;
         }
+        self.handle_window_file_drops(ctx);
         let view_key = self.current_script_scan_view();
         if self.last_script_scan_view != Some(view_key) {
             self.scan_loaded_scripts();
@@ -3083,8 +3135,10 @@ impl NativeApp for MotlyApp {
                     && i.key_pressed(egui::Key::L)
             }) {
                 if let Some(ref track) = current_track_cloned {
-                    let (liked, _) = crate::ui::widgets::effective_track_like(track);
-                    self.toggle_like(ctx, track.id, !liked);
+                    if !track.is_local() {
+                        let (liked, _) = crate::ui::widgets::effective_track_like(track);
+                        self.toggle_like(ctx, track.id, !liked);
+                    }
                 }
             } else if ctx.input(|i| {
                 (!i.modifiers.command && !i.modifiers.alt && i.key_pressed(egui::Key::ArrowRight))
@@ -3541,6 +3595,7 @@ impl NativeApp for MotlyApp {
                     playlists: &self.playlists,
                     selected_playlist_id: self.selected_playlist_id,
                     likes_count: sidebar_likes_count,
+                    local_count: self.local_tracks.len(),
                     queue_count: self.queue.len(),
                     accent: self.accent_color,
                     dominant_tint: self.dominant_tint,
@@ -3610,6 +3665,13 @@ impl NativeApp for MotlyApp {
                         && !self.search_busy
                     {
                         self.trigger_search(self.search_query.clone(), false);
+                    }
+                } else if tab == NavTab::Local {
+                    if self.local_tracks.is_empty()
+                        && !self.config.local_music_dirs.is_empty()
+                        && !self.local_scan_busy
+                    {
+                        self.trigger_local_rescan();
                     }
                 } else if tab == NavTab::Playlists {
                     self.selected_playlist_id = None;
@@ -3765,6 +3827,14 @@ impl NativeApp for MotlyApp {
                 likes_has_more: self.likes_next_href.is_some(),
                 likes_busy: self.likes_busy,
                 likes_error: self.likes_error.as_deref(),
+                local_dirs: &self.config.local_music_dirs,
+                local_tracks: &self.local_tracks,
+                local_tracks_rev: self.local_tracks_rev,
+                local_filter: &mut self.local_filter,
+                local_filter_cache: &mut self.local_filter_cache,
+                local_path_input: &mut self.local_path_input,
+                local_scan_busy: self.local_scan_busy,
+                local_picker_open: crate::platform::folder_picker::is_folder_picker_open(),
                 playlists: &self.playlists,
                 selected_playlist: selected_pl,
                 can_delete_selected_playlist,
@@ -3957,6 +4027,29 @@ impl NativeApp for MotlyApp {
             .or(main_action.profile.play_next_track)
         {
             self.play_next_in_queue(ctx, track);
+        }
+        if main_action.local.add_folder_dialog {
+            self.trigger_add_local_folder_dialog();
+        }
+        if let Some(path) = main_action.local.add_folder_path {
+            self.add_local_music_dir(ctx, &path);
+        }
+        if let Some(idx) = main_action.local.remove_folder_index {
+            self.remove_local_music_dir(idx);
+        }
+        if main_action.local.rescan {
+            self.trigger_local_rescan();
+        }
+        if main_action.local.play_all && !self.local_tracks.is_empty() {
+            let list = self.local_tracks.clone();
+            let start = self.replace_queue(list, 0);
+            self.consecutive_unplayable_skips = 0;
+            self.auto_skip_unplayable = true;
+            self.play_queue_at_opts(start, false);
+        }
+        if main_action.local.play_shuffled && !self.local_tracks.is_empty() {
+            let list = self.local_tracks.clone();
+            self.replace_queue_shuffled(list);
         }
         if let Some(track) = main_action
             .enqueue_track
@@ -4967,6 +5060,9 @@ impl NativeApp for MotlyApp {
         ) {
             self.toggle_miniplayer(ctx, window);
         }
+        if self.drop_hover_active {
+            drop_overlay::render_drop_overlay(ctx, self.accent_color, self.config.language);
+        }
         let toast_active = self.render_toast(ctx, now);
         let active_art_url = current_track_cloned
             .as_ref()
@@ -4996,6 +5092,9 @@ impl NativeApp for MotlyApp {
         }
         if self.active_tab != NavTab::Likes && self.likes_filtered_cache.is_some() {
             self.likes_filtered_cache = None;
+        }
+        if self.active_tab != NavTab::Local && self.local_filter_cache.is_some() {
+            self.local_filter_cache = None;
         }
         if self.active_tab != NavTab::Settings && !self.output_devices.is_empty() {
             self.output_devices.clear();
@@ -5282,6 +5381,24 @@ impl MotlyApp {
         self.cast_scan_busy = false;
         self.cast_devices.clear();
         self.cast_devices.shrink_to_fit();
+        self.local_scan_gen.fetch_add(1, Ordering::AcqRel);
+        self.local_scan_busy = false;
+        self.local_tracks.clear();
+        self.local_tracks.shrink_to_fit();
+        self.local_cached_entries.clear();
+        self.local_cached_entries.shrink_to_fit();
+        self.local_tracks_rev = self.local_tracks_rev.wrapping_add(1);
+        self.local_filter.clear();
+        self.local_filter.shrink_to_fit();
+        self.local_filter_cache = None;
+        self.local_path_input.clear();
+        self.local_path_input.shrink_to_fit();
+        self.drop_hover_active = false;
+        self.pending_dropped_paths.clear();
+        self.pending_dropped_paths.shrink_to_fit();
+        self.pending_drop_deadline = None;
+        self.audio.local_paths().clear();
+        self.artwork.clear_local_art_cache();
 
         let client = self.client.clone();
         self.rt.block_on(async {
@@ -5565,6 +5682,10 @@ impl MotlyApp {
                 && !self.profile_view_open
                 && self.active_tab == NavTab::Likes
                 && self.likes_busy)
+            || (!self.now_playing_open
+                && !self.profile_view_open
+                && self.active_tab == NavTab::Local
+                && self.local_scan_busy)
             || (!self.now_playing_open
                 && !self.profile_view_open
                 && self.config.enable_discover
@@ -6331,6 +6452,11 @@ mod tests {
         assert!(from_likes.clear_likes_filter);
         assert!(!from_likes.clear_search);
         assert!(!from_likes.clear_playlist_tracks);
+
+        let from_local = plan_tab_leave_cleanup(NavTab::Local, NavTab::Queue);
+        assert!(from_local.clear_animations_and_media_caches);
+        assert!(from_local.clear_local_filter);
+        assert!(!from_local.clear_likes_filter);
     }
 
     #[test]

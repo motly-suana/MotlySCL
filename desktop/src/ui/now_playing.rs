@@ -1143,7 +1143,7 @@ fn render_queue_right_panel(
                 if r.play_next {
                     action.play_next_track = Some(item.clone());
                 }
-                if r.toggle_like {
+                if r.toggle_like && !item.is_local() {
                     let (liked, _) = effective_track_like(item);
                     action.toggle_like = Some((item.id, !liked));
                 }
@@ -1546,7 +1546,10 @@ fn paint_np_transport(
         action.next = true;
     }
 
-    // Heart (far right, crimson-pink filled when liked — matches Image 1!)
+    // Heart (far right, crimson-pink filled when liked; SoundCloud tracks only)
+    if track.is_local() {
+        return;
+    }
     let (liked, likes_count) = effective_track_like(track);
     let heart_c = pos2(rect.right() - 16.0, cy);
     let heart_r = Rect::from_center_size(heart_c, Vec2::splat(32.0));

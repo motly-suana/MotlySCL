@@ -1,0 +1,326 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Local Music Library orchestration methods on `MotlyApp`: startup cache hydration,
+//! dedicated-thread incremental directory rescanning, native OS folder picker dispatch,
+//! multi-file drag-and-drop coalescing, and `LocalPathRegistry` synchronization.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use crate::i18n::tr;
+use crate::local::scanner::{
+    scan_dropped_paths, scan_local_directories, DroppedBatchResult, LocalScanResult,
+};
+use crate::local::{
+    load_local_library_cache, normalize_path_for_id, sanitize_local_music_dirs,
+    save_local_library_cache, LocalCachedTrack, MAX_LOCAL_TRACKS,
+};
+use crate::models::{AppEvent, NavTab, ToastKind, Track};
+
+use super::MotlyApp;
+
+const DROP_COALESCE_WINDOW: Duration = Duration::from_millis(60);
+
+impl MotlyApp {
+    /// Syncs `AudioEngine`'s shared `LocalPathRegistry` with all currently known local tracks
+    /// across the Local Library, active queue, and recent history so Cover Art, hidden-tray
+    /// Next/Prev, AutoMix, and Cast relay always resolve local tracks deterministically.
+    pub(super) fn sync_local_path_registry(&self) {
+        let reg = self.audio.local_paths();
+        reg.replace_all(&self.local_tracks);
+        reg.register_tracks(self.queue.as_slice());
+        reg.register_tracks(&self.recent_history);
+    }
+
+    /// Loads rebuildable `local_library.json` on startup without blocking for a full disk scan,
+    /// and binds `ArtworkCache` to `AudioEngine`'s shared `LocalPathRegistry`.
+    pub(super) fn hydrate_local_library_on_startup(&mut self) {
+        self.artwork.set_local_paths(self.audio.local_paths());
+        if !self.config.local_music_dirs.is_empty() {
+            let entries = load_local_library_cache(&self.paths.local_library_path);
+            if !entries.is_empty() {
+                self.local_tracks = entries.iter().map(|e| e.track.clone()).collect();
+                self.local_cached_entries = entries;
+                self.local_tracks_rev = self.local_tracks_rev.wrapping_add(1);
+            }
+        }
+        self.sync_local_path_registry();
+    }
+
+    /// Spawns a bounded incremental scan of `self.config.local_music_dirs` on a dedicated
+    /// OS thread (never on Tokio's compact 4-thread blocking pool).
+    pub(super) fn trigger_local_rescan(&mut self) {
+        if self.config.local_music_dirs.is_empty() {
+            self.local_scan_gen.fetch_add(1, Ordering::AcqRel);
+            self.local_scan_busy = false;
+            self.local_tracks.clear();
+            self.local_tracks.shrink_to_fit();
+            self.local_cached_entries.clear();
+            self.local_cached_entries.shrink_to_fit();
+            self.local_tracks_rev = self.local_tracks_rev.wrapping_add(1);
+            self.local_filter_cache = None;
+            self.sync_local_path_registry();
+            self.persist_local_library_cache_now();
+            return;
+        }
+
+        let my_gen = self.local_scan_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let cancel_gen = self.local_scan_gen.clone();
+        self.local_scan_busy = true;
+
+        let dirs: Vec<PathBuf> = self
+            .config
+            .local_music_dirs
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        let existing: HashMap<String, LocalCachedTrack> = self
+            .local_cached_entries
+            .iter()
+            .cloned()
+            .map(|e| (e.norm_path.clone(), e))
+            .collect();
+        let cache_path = self.paths.local_library_path.clone();
+        let can_persist = !self.migration_failed_read_only && !self.data_purged_clean;
+        let tx = self.event_tx.clone();
+        let wake = self.wake_ui.clone();
+
+        let spawned = std::thread::Builder::new()
+            .name("motly-local-scan".into())
+            .spawn(move || {
+                let Some(result) = scan_local_directories(&dirs, &existing, &cancel_gen, my_gen)
+                else {
+                    return;
+                };
+                if can_persist && cancel_gen.load(Ordering::Acquire) == my_gen {
+                    let _ = save_local_library_cache(&cache_path, &result.entries);
+                }
+                let _ = tx.send(AppEvent::LocalLibraryScanned {
+                    scan_gen: my_gen,
+                    result,
+                });
+                (wake)();
+            });
+        if spawned.is_err() {
+            self.local_scan_busy = false;
+        }
+    }
+
+    pub(super) fn trigger_add_local_folder_dialog(&mut self) {
+        let title = tr(self.config.language).local_picker_title.to_string();
+        let tx = self.event_tx.clone();
+        let wake = self.wake_ui.clone();
+        let _ = crate::platform::folder_picker::spawn_folder_picker(title, move |path| {
+            let _ = tx.send(AppEvent::LocalFolderPicked { path });
+            (wake)();
+        });
+    }
+
+    /// Validates, canonicalizes, deduplicates, and adds a user-supplied folder path to
+    /// `local_music_dirs`, then triggers an incremental scan.
+    pub(super) fn add_local_music_dir(&mut self, ctx: &egui::Context, raw_path: &str) {
+        let trimmed = raw_path.trim().trim_matches(['"', '\'']).trim();
+        let s = tr(self.config.language);
+        if trimmed.is_empty() {
+            return;
+        }
+        let path = Path::new(trimmed);
+        let is_dir = fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false);
+        if !is_dir {
+            self.show_toast(ctx, ToastKind::Error, s.local_folder_invalid_toast);
+            return;
+        }
+
+        let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let new_key = normalize_path_for_id(&canonical);
+        let already_exists = self
+            .config
+            .local_music_dirs
+            .iter()
+            .any(|d| normalize_path_for_id(Path::new(d)) == new_key);
+        if already_exists {
+            self.local_path_input.clear();
+            self.show_toast(ctx, ToastKind::Info, s.local_folder_exists_toast);
+            return;
+        }
+
+        self.config
+            .local_music_dirs
+            .push(canonical.to_string_lossy().into_owned());
+        sanitize_local_music_dirs(&mut self.config.local_music_dirs);
+        self.local_path_input.clear();
+        self.save_config();
+        self.show_toast(ctx, ToastKind::Success, s.local_folder_added_toast);
+        self.trigger_local_rescan();
+    }
+
+    pub(super) fn remove_local_music_dir(&mut self, idx: usize) {
+        if idx >= self.config.local_music_dirs.len() {
+            return;
+        }
+        self.config.local_music_dirs.remove(idx);
+        self.artwork.clear_local_art_cache();
+        self.save_config();
+        self.trigger_local_rescan();
+    }
+
+    pub(super) fn remove_local_track_at(&mut self, idx: usize) {
+        if idx >= self.local_tracks.len() {
+            return;
+        }
+        let removed = self.local_tracks.remove(idx);
+        self.local_tracks.shrink_to_fit();
+        self.local_cached_entries
+            .retain(|e| e.track.id != removed.id);
+        self.local_cached_entries.shrink_to_fit();
+        self.local_tracks_rev = self.local_tracks_rev.wrapping_add(1);
+        self.local_filter_cache = None;
+        self.sync_local_path_registry();
+        self.persist_local_library_cache_now();
+    }
+
+    fn persist_local_library_cache_now(&self) {
+        if self.migration_failed_read_only || self.data_purged_clean {
+            return;
+        }
+        let _ =
+            save_local_library_cache(&self.paths.local_library_path, &self.local_cached_entries);
+    }
+
+    pub(super) fn apply_local_scan_result(&mut self, scan_gen: u64, result: LocalScanResult) {
+        if scan_gen != self.local_scan_gen.load(Ordering::Acquire) {
+            return;
+        }
+        self.local_scan_busy = false;
+        self.local_tracks = result.entries.iter().map(|e| e.track.clone()).collect();
+        self.local_cached_entries = result.entries;
+        self.local_tracks_rev = self.local_tracks_rev.wrapping_add(1);
+        self.local_filter_cache = None;
+        self.sync_local_path_registry();
+        if self.active_tab == NavTab::Local {
+            self.scan_loaded_scripts();
+        }
+    }
+
+    /// Polls `egui` drag-and-drop events, maintains the hover overlay state, and coalesces
+    /// multi-file OS drops (~60 ms window) before dispatching a single background scan thread.
+    pub(super) fn handle_window_file_drops(&mut self, ctx: &egui::Context) {
+        let (has_hovered, dropped_paths, escape_pressed) = ctx.input(|i| {
+            let hovered = !i.raw.hovered_files.is_empty();
+            let dropped: Vec<PathBuf> = i
+                .raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect();
+            let esc = i.key_pressed(egui::Key::Escape);
+            (hovered, dropped, esc)
+        });
+
+        if !dropped_paths.is_empty() || escape_pressed {
+            self.drop_hover_active = false;
+        } else {
+            self.drop_hover_active = has_hovered;
+        }
+
+        if !dropped_paths.is_empty() {
+            let remaining = MAX_LOCAL_TRACKS.saturating_sub(self.pending_dropped_paths.len());
+            if remaining > 0 {
+                self.pending_dropped_paths
+                    .extend(dropped_paths.into_iter().take(remaining));
+            }
+            self.pending_drop_deadline = Some(Instant::now() + DROP_COALESCE_WINDOW);
+        }
+
+        if let Some(deadline) = self.pending_drop_deadline {
+            let now_inst = Instant::now();
+            if now_inst >= deadline {
+                self.pending_drop_deadline = None;
+                let batch = std::mem::take(&mut self.pending_dropped_paths);
+                if !batch.is_empty() {
+                    let tx = self.event_tx.clone();
+                    let wake = self.wake_ui.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("motly-local-drop".into())
+                        .spawn(move || {
+                            let result = scan_dropped_paths(&batch);
+                            let _ = tx.send(AppEvent::LocalDroppedBatchReady { result });
+                            (wake)();
+                        });
+                }
+            } else {
+                ctx.request_repaint_after(deadline.saturating_duration_since(now_inst));
+            }
+        }
+    }
+
+    pub(super) fn apply_dropped_batch_result(
+        &mut self,
+        ctx: &egui::Context,
+        result: DroppedBatchResult,
+    ) {
+        let s = tr(self.config.language);
+        let mut added_any_dir = false;
+        if !result.added_dirs.is_empty() {
+            let mut existing_keys: HashSet<String> = self
+                .config
+                .local_music_dirs
+                .iter()
+                .map(|d| normalize_path_for_id(Path::new(d)))
+                .collect();
+            for dir in result.added_dirs {
+                let key = normalize_path_for_id(Path::new(&dir));
+                if existing_keys.insert(key) {
+                    self.config.local_music_dirs.push(dir);
+                    added_any_dir = true;
+                }
+            }
+            if added_any_dir {
+                sanitize_local_music_dirs(&mut self.config.local_music_dirs);
+                self.save_config();
+                self.trigger_local_rescan();
+            }
+        }
+
+        if !result.tracks.is_empty() {
+            let dropped_tracks: Vec<Track> =
+                result.tracks.iter().map(|e| e.track.clone()).collect();
+            let mut existing_ids: HashSet<u64> = self.local_tracks.iter().map(|t| t.id).collect();
+            let mut added_tracks = false;
+            for entry in result.tracks {
+                if self.local_tracks.len() >= MAX_LOCAL_TRACKS {
+                    break;
+                }
+                if existing_ids.insert(entry.track.id) {
+                    self.local_tracks.push(entry.track.clone());
+                    self.local_cached_entries.push(entry);
+                    added_tracks = true;
+                }
+            }
+            if added_tracks {
+                self.local_tracks_rev = self.local_tracks_rev.wrapping_add(1);
+                self.local_filter_cache = None;
+            }
+            self.sync_local_path_registry();
+            self.scan_tracks_scripts(&dropped_tracks);
+            let start = self.replace_queue(dropped_tracks, 0);
+            self.consecutive_unplayable_skips = 0;
+            self.auto_skip_unplayable = true;
+            self.play_queue_at_opts(start, false);
+            return;
+        }
+
+        if added_any_dir {
+            self.now_playing_open = false;
+            self.profile_view_open = false;
+            self.active_tab = NavTab::Local;
+            self.show_toast(ctx, ToastKind::Success, s.local_folder_added_toast);
+        } else {
+            self.show_toast(ctx, ToastKind::Info, s.local_no_audio_dropped_toast);
+        }
+    }
+}

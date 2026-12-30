@@ -1,0 +1,384 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Local Music Library core: deterministic top-bit track IDs, path normalization,
+//! thread-safe in-RAM path registry, and rebuildable `local_library.json` metadata cache.
+
+pub mod scanner;
+pub mod tags;
+
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+use serde::{Deserialize, Serialize};
+use unicode_normalization::UnicodeNormalization;
+
+use crate::config::write_atomic_private_opts;
+use crate::models::{StreamQuality, Track};
+
+/// Top bit reserved for local filesystem tracks so local track IDs can never collide
+/// with positive SoundCloud track IDs (`1..~10^10`).
+pub const LOCAL_TRACK_ID_BIT: u64 = 1u64 << 63;
+
+/// Internal cache/LRU URI scheme for lazily-decoded local cover art.
+/// Never sent over HTTP or leaked to external APIs.
+pub const LOCAL_ART_PREFIX: &str = "local-art://";
+
+pub const MAX_LOCAL_TRACKS: usize = 10_000;
+pub const MAX_LOCAL_MUSIC_DIRS: usize = 64;
+pub const MAX_LOCAL_DIR_PATH_BYTES: usize = 2048;
+const MAX_LOCAL_CACHE_READ_BYTES: usize = 16 * 1024 * 1024;
+const LOCAL_LIBRARY_CACHE_VERSION: u32 = 1;
+
+#[inline]
+pub const fn is_local_track_id(id: u64) -> bool {
+    (id & LOCAL_TRACK_ID_BIT) != 0
+}
+
+/// Normalizes a filesystem path into a canonical cross-source key before hashing so
+/// scanner paths (`canonicalize` with `\\?\` on Windows or NFD on macOS APFS),
+/// Win32 `IFileOpenDialog`, and `winit::DroppedFile` always hash to the exact same ID.
+pub fn normalize_path_for_id(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(win) = raw.strip_prefix(r"\\?\") {
+        win.to_string()
+    } else {
+        raw.into_owned()
+    };
+
+    let nfc: String = stripped.nfc().collect();
+    let mut norm = nfc.replace('\\', "/");
+
+    // Preserve root `/` or Windows drive root `C:/`, trim trailing slashes elsewhere.
+    while norm.len() > 1 && norm.ends_with('/') {
+        let bytes = norm.as_bytes();
+        if bytes.len() == 3 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+            break;
+        }
+        norm.pop();
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        norm = norm.to_lowercase();
+    }
+
+    norm
+}
+
+/// Deterministic 64-bit FNV-1a hash with `LOCAL_TRACK_ID_BIT` set.
+/// Stable across process restarts and Rust toolchain upgrades (`DefaultHasher` is never used).
+pub fn canonical_local_track_id(path: &Path) -> u64 {
+    let key = normalize_path_for_id(path);
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut h = FNV_OFFSET;
+    for b in key.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    let id = LOCAL_TRACK_ID_BIT | (h & !LOCAL_TRACK_ID_BIT);
+    // Avoid the degenerate value `LOCAL_TRACK_ID_BIT | 0` just in case.
+    if id == LOCAL_TRACK_ID_BIT {
+        LOCAL_TRACK_ID_BIT | 1
+    } else {
+        id
+    }
+}
+
+/// Builds the opaque internal `ArtworkCache` key for a local track.
+pub fn local_art_key(track_id: u64) -> String {
+    format!("{LOCAL_ART_PREFIX}{track_id}")
+}
+
+/// Strictly parses `local-art://<decimal-u64>`, rejecting path separators, `..`,
+/// queries, fragments, or non-local track IDs.
+pub fn parse_local_art_key(url: &str) -> Option<u64> {
+    let rest = url.strip_prefix(LOCAL_ART_PREFIX)?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let id = rest.parse::<u64>().ok()?;
+    is_local_track_id(id).then_some(id)
+}
+
+/// Sanitizes persisted `local_music_dirs` without touching the disk (safe for offline
+/// USB/NAS drives during startup `AppConfig::hydrate`).
+pub fn sanitize_local_music_dirs(dirs: &mut Vec<String>) {
+    let mut seen = HashSet::new();
+    let mut clean = Vec::with_capacity(dirs.len().min(MAX_LOCAL_MUSIC_DIRS));
+    for raw in dirs.drain(..) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > MAX_LOCAL_DIR_PATH_BYTES
+            || trimmed.chars().any(|c| c.is_control())
+        {
+            continue;
+        }
+        let key = normalize_path_for_id(Path::new(trimmed));
+        if seen.insert(key) {
+            clean.push(trimmed.to_string());
+            if clean.len() >= MAX_LOCAL_MUSIC_DIRS {
+                break;
+            }
+        }
+    }
+    *dirs = clean;
+}
+
+/// Maps a local audio file's extension to its compact player-bar quality badge tier.
+pub fn stream_quality_for_local_path(path: &Path) -> StreamQuality {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("flac") => StreamQuality::LocalFlac,
+        Some("wav") => StreamQuality::LocalWav,
+        Some("m4a") => StreamQuality::LocalM4a,
+        Some("opus" | "ogg") => StreamQuality::LocalOpus,
+        _ => StreamQuality::LocalMp3,
+    }
+}
+
+/// Checks that `path` exists as a regular filesystem file (never a FIFO, socket, or device
+/// node that could block indefinitely on `read`).
+pub fn is_safe_regular_audio_file(path: &Path) -> bool {
+    fs::metadata(path).map(|m| m.is_file()).unwrap_or(false)
+}
+
+/// Thread-safe in-RAM lookup table mapping `local track_id -> PathBuf`.
+/// Shared between `MotlyApp`, `AudioEngine`, `HeadlessController`, and `ArtworkCache` so
+/// hidden-tray Next/Prev, AutoMix crossfade, Cast relay, and lazy cover art always resolve
+/// local tracks without leaking raw paths into URIs or hitting disk unnecessarily.
+#[derive(Clone, Default)]
+pub struct LocalPathRegistry {
+    inner: Arc<RwLock<HashMap<u64, PathBuf>>>,
+}
+
+impl LocalPathRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&self, track_id: u64, path: PathBuf) {
+        if !is_local_track_id(track_id) {
+            return;
+        }
+        if let Ok(mut guard) = self.inner.write() {
+            if guard.len() < MAX_LOCAL_TRACKS || guard.contains_key(&track_id) {
+                guard.insert(track_id, path);
+            }
+        }
+    }
+
+    pub fn register_tracks(&self, tracks: &[Track]) {
+        if let Ok(mut guard) = self.inner.write() {
+            for t in tracks {
+                if is_local_track_id(t.id) {
+                    if let Some(ref p) = t.local_path {
+                        if guard.len() < MAX_LOCAL_TRACKS || guard.contains_key(&t.id) {
+                            guard.insert(t.id, PathBuf::from(p));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn replace_all(&self, tracks: &[Track]) {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.clear();
+            for t in tracks.iter().take(MAX_LOCAL_TRACKS) {
+                if is_local_track_id(t.id) {
+                    if let Some(ref p) = t.local_path {
+                        guard.insert(t.id, PathBuf::from(p));
+                    }
+                }
+            }
+            guard.shrink_to_fit();
+        }
+    }
+
+    pub fn resolve(&self, track_id: u64) -> Option<PathBuf> {
+        if !is_local_track_id(track_id) {
+            return None;
+        }
+        self.inner
+            .read()
+            .ok()
+            .and_then(|g| g.get(&track_id).cloned())
+    }
+
+    pub fn clear(&self) {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.clear();
+            guard.shrink_to_fit();
+        }
+    }
+}
+
+/// Persisted metadata entry for one local file inside rebuildable `local_library.json`.
+/// Never stores raw cover-art bytes (only `has_embedded_art: bool`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalCachedTrack {
+    pub norm_path: String,
+    pub file_size: u64,
+    pub mtime_secs: u64,
+    #[serde(default)]
+    pub has_embedded_art: bool,
+    #[serde(default)]
+    pub has_real_tags: bool,
+    pub track: Track,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LocalLibraryFile {
+    version: u32,
+    entries: Vec<LocalCachedTrack>,
+}
+
+/// Loads rebuildable `local_library.json` with a strict 16 MiB cap (returns empty on miss/error).
+pub fn load_local_library_cache(path: &Path) -> Vec<LocalCachedTrack> {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return Vec::new();
+    };
+    if !meta.file_type().is_file() || meta.len() > MAX_LOCAL_CACHE_READ_BYTES as u64 {
+        return Vec::new();
+    }
+    let Ok(file) = File::open(path) else {
+        return Vec::new();
+    };
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(256 * 1024));
+    if file
+        .take(MAX_LOCAL_CACHE_READ_BYTES as u64 + 1)
+        .read_to_end(&mut buf)
+        .is_err()
+        || buf.len() > MAX_LOCAL_CACHE_READ_BYTES
+    {
+        return Vec::new();
+    }
+    let Ok(parsed) = serde_json::from_slice::<LocalLibraryFile>(&buf) else {
+        return Vec::new();
+    };
+    if parsed.version != LOCAL_LIBRARY_CACHE_VERSION {
+        return Vec::new();
+    }
+    parsed
+        .entries
+        .into_iter()
+        .filter(|e| is_local_track_id(e.track.id) && e.track.local_path.is_some())
+        .take(MAX_LOCAL_TRACKS)
+        .collect()
+}
+
+/// Persists rebuildable `local_library.json` via atomic `0o600` non-blocking write.
+pub fn save_local_library_cache(path: &Path, entries: &[LocalCachedTrack]) -> Result<(), String> {
+    let payload = LocalLibraryFile {
+        version: LOCAL_LIBRARY_CACHE_VERSION,
+        entries: entries.iter().take(MAX_LOCAL_TRACKS).cloned().collect(),
+    };
+    let json = serde_json::to_string(&payload)
+        .map_err(|e| format!("Failed to serialize local library cache: {e}"))?;
+    write_atomic_private_opts(path, json.as_bytes(), false, false)
+        .map_err(|e| format!("Failed to save local library cache: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_local_id_is_deterministic_and_sets_top_bit() {
+        let p = Path::new("/music/Artist/01 - Song.flac");
+        let id1 = canonical_local_track_id(p);
+        let id2 = canonical_local_track_id(p);
+        assert_eq!(id1, id2);
+        assert!(is_local_track_id(id1));
+        assert!(!is_local_track_id(123_456_789));
+        assert!(!is_local_track_id(0));
+    }
+
+    #[test]
+    fn normalize_path_strips_win_verbatim_and_normalizes_nfc() {
+        // NFD "e\u{0301}" vs NFC "\u{00e9}" must hash identically
+        let nfd = Path::new("/music/Cafe\u{0301}.mp3");
+        let nfc = Path::new("/music/Caf\u{00e9}.mp3");
+        assert_eq!(normalize_path_for_id(nfd), normalize_path_for_id(nfc));
+        assert_eq!(canonical_local_track_id(nfd), canonical_local_track_id(nfc));
+
+        // Windows verbatim prefixes
+        let raw = Path::new(r"\\?\C:\Users\Test\song.mp3");
+        let plain = Path::new(r"C:\Users\Test\song.mp3");
+        assert_eq!(normalize_path_for_id(raw), normalize_path_for_id(plain));
+
+        let unc_verbatim = Path::new(r"\\?\UNC\nas\music\a.flac");
+        let unc_plain = Path::new(r"\\nas\music\a.flac");
+        assert_eq!(
+            normalize_path_for_id(unc_verbatim),
+            normalize_path_for_id(unc_plain)
+        );
+    }
+
+    #[test]
+    fn local_art_key_rejects_traversal_and_non_local_ids() {
+        let id = canonical_local_track_id(Path::new("/a/b.mp3"));
+        let key = local_art_key(id);
+        assert_eq!(parse_local_art_key(&key), Some(id));
+        assert_eq!(parse_local_art_key("local-art://12345"), None);
+        assert_eq!(parse_local_art_key("local-art://../etc/passwd"), None);
+        assert_eq!(parse_local_art_key("https://i1.sndcdn.com/art.jpg"), None);
+        assert_eq!(parse_local_art_key(&format!("{key}?x=1")), None);
+    }
+
+    #[test]
+    fn sanitize_local_music_dirs_dedups_and_strips_control_chars() {
+        let mut dirs = vec![
+            "  /music/rock/  ".to_string(),
+            "/music/rock".to_string(),
+            "".to_string(),
+            "/bad\0path".to_string(),
+            "/music/jazz".to_string(),
+        ];
+        sanitize_local_music_dirs(&mut dirs);
+        assert_eq!(dirs, vec!["/music/rock/", "/music/jazz"]);
+    }
+
+    #[test]
+    fn local_library_cache_roundtrip_persists_without_artwork_bytes() {
+        let tmp =
+            std::env::temp_dir().join(format!("motly_local_cache_{}.json", std::process::id()));
+        let path = PathBuf::from("/music/test.flac");
+        let id = canonical_local_track_id(&path);
+        let entry = LocalCachedTrack {
+            norm_path: normalize_path_for_id(&path),
+            file_size: 42_000,
+            mtime_secs: 1_700_000_000,
+            has_embedded_art: true,
+            has_real_tags: true,
+            track: Track {
+                id,
+                urn: format!("local:tracks:{id}"),
+                title: "Test".to_string(),
+                artist: "Artist".to_string(),
+                duration_ms: 180_000,
+                artwork_url: Some(local_art_key(id)),
+                local_path: Some(path.to_string_lossy().into_owned()),
+                local_has_real_tags: true,
+                ..Track::default()
+            },
+        };
+        save_local_library_cache(&tmp, &[entry]).unwrap();
+        let loaded = load_local_library_cache(&tmp);
+        let _ = fs::remove_file(&tmp);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].track.id, id);
+        assert!(loaded[0].has_embedded_art);
+        assert!(loaded[0].has_real_tags);
+    }
+}

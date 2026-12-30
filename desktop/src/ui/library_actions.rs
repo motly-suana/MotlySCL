@@ -967,6 +967,8 @@ impl MotlyApp {
                 Arc::clone(&self.lyrics_cache_epoch),
                 self.lyrics_cache_epoch.load(Ordering::SeqCst),
             )),
+            local_audio_path: track.local_path.as_ref().map(std::path::PathBuf::from),
+            skip_online_lookup: track.is_local() && !track.local_has_real_tags,
         };
         let tx = self.event_tx.clone();
         let wake = self.wake_ui_closure();

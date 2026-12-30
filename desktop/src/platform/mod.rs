@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
 // SPDX-License-Identifier: GPL-3.0-only
 
+pub mod folder_picker;
 pub mod font_mmap;
 #[cfg(target_os = "macos")]
 pub mod macos_app;

@@ -600,6 +600,9 @@ pub fn resolve_segment_target(
     seg_name: &str,
     total_segments: usize,
 ) -> Option<ArtistTarget> {
+    if track.is_local() {
+        return None;
+    }
     let trimmed = seg_name.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("Unknown Artist") {
         return None;

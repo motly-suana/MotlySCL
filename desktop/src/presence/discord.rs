@@ -174,9 +174,14 @@ pub fn build_set_activity_payload(
         });
     };
 
+    let default_source = if crate::local::is_local_track_id(track.track_id) {
+        "Local Library"
+    } else {
+        "SoundCloud"
+    };
     let details = sanitize_text(&track.title, 128).unwrap_or_else(|| "MotlySCL".to_string());
     let raw_artist = if track.artist.trim().is_empty() {
-        "SoundCloud"
+        default_source
     } else {
         track.artist.trim()
     };
@@ -185,7 +190,7 @@ pub fn build_set_activity_payload(
     } else {
         format!("Paused · {raw_artist}")
     };
-    let state = sanitize_text(&state_raw, 128).unwrap_or_else(|| "SoundCloud".to_string());
+    let state = sanitize_text(&state_raw, 128).unwrap_or_else(|| default_source.to_string());
 
     let mut activity = serde_json::Map::new();
     // 2 = Listening ("Listening to MotlySCL"), status_display_type = 0 (Name).

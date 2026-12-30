@@ -201,6 +201,9 @@ fn paint_mini_like_button(
     lang: Language,
     action: &mut MiniplayerAction,
 ) {
+    if track.is_local() {
+        return;
+    }
     let (liked, likes_count) = effective_track_like(track);
     let s = tr(lang);
     let hresp = attach_like_hover(
@@ -558,20 +561,23 @@ fn render_card(ctx: &egui::Context, props: MiniplayerProps<'_>) -> MiniplayerAct
                         ui.close();
                     }
                     if let Some(track) = props.current_track {
-                        ui.separator();
-                        let (liked, _) = effective_track_like(track);
-                        if ui
-                            .button(if liked { s.unlike_tip } else { s.like_tip })
-                            .clicked()
-                        {
-                            action.toggle_like = Some((track.id, !liked));
-                            ui.close();
-                        }
-                        if let Some(url) = track.permalink_url.as_deref().filter(|u| !u.is_empty())
-                        {
-                            if ui.button(s.ctx_copy_link).clicked() {
-                                action.copy_link = Some(url.to_string());
+                        if !track.is_local() {
+                            ui.separator();
+                            let (liked, _) = effective_track_like(track);
+                            if ui
+                                .button(if liked { s.unlike_tip } else { s.like_tip })
+                                .clicked()
+                            {
+                                action.toggle_like = Some((track.id, !liked));
                                 ui.close();
+                            }
+                            if let Some(url) =
+                                track.permalink_url.as_deref().filter(|u| !u.is_empty())
+                            {
+                                if ui.button(s.ctx_copy_link).clicked() {
+                                    action.copy_link = Some(url.to_string());
+                                    ui.close();
+                                }
                             }
                         }
                     }

@@ -335,8 +335,79 @@ fn should_persist_cache_entry(resolved: &Option<TrackLyrics>, had_transient_erro
     resolved.is_some() || !had_transient_error
 }
 
+/// Loads an offline sidecar `.lrc` file beside a local audio file (`song.lrc` / `song.LRC`),
+/// validating regular-file metadata (no symlinks/FIFOs), enforcing `<= 512 KiB` size cap,
+/// and normalizing UTF-8 BOM (`\u{FEFF}`) and CRLF (`\r\n`).
+pub(crate) fn load_local_sidecar_lrc(
+    audio_path: &std::path::Path,
+    track_id: u64,
+) -> Option<TrackLyrics> {
+    use std::io::Read as _;
+    let candidates = [
+        audio_path.with_extension("lrc"),
+        audio_path.with_extension("LRC"),
+    ];
+    for lrc_path in candidates {
+        let Ok(meta) = std::fs::symlink_metadata(&lrc_path) else {
+            continue;
+        };
+        if !meta.file_type().is_file()
+            || meta.len() == 0
+            || meta.len() > super::MAX_LYRICS_BYTES as u64
+        {
+            continue;
+        }
+        let Ok(file) = std::fs::File::open(&lrc_path) else {
+            continue;
+        };
+        if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+            continue;
+        }
+        let mut buf = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+        if file
+            .take(super::MAX_LYRICS_BYTES as u64 + 1)
+            .read_to_end(&mut buf)
+            .is_err()
+            || buf.len() > super::MAX_LYRICS_BYTES
+        {
+            continue;
+        }
+        let raw_str = String::from_utf8_lossy(&buf);
+        let stripped = raw_str.strip_prefix('\u{FEFF}').unwrap_or(&raw_str);
+        let clean = stripped.replace("\r\n", "\n").replace('\r', "\n");
+        let synced = super::parsers::parse_lrc(&clean);
+        if !synced.is_empty() {
+            let has_words = synced.iter().any(|l| !l.words.is_empty());
+            return Some(TrackLyrics {
+                track_id,
+                synced,
+                plain: None,
+                instrumental: false,
+                source: Some("local .lrc".to_string()),
+                precision: if has_words {
+                    SyncPrecision::Word
+                } else {
+                    SyncPrecision::Line
+                },
+            });
+        }
+        let plain_trimmed = clean.trim();
+        if !plain_trimmed.is_empty() {
+            return Some(TrackLyrics {
+                track_id,
+                synced: Vec::new(),
+                plain: Some(plain_trimmed.to_string()),
+                instrumental: false,
+                source: Some("local .lrc".to_string()),
+                precision: SyncPrecision::Plain,
+            });
+        }
+    }
+    None
+}
+
 /// Fetches synced, word/syllable-timed karaoke, or plain lyrics using the Smart Staggered
-/// Hedged Race engine, optional disk cache, and neutral no-redirect HTTPS client.
+/// Hedged Race engine, optional disk cache, offline local `.lrc` sidecar, and neutral HTTPS client.
 pub async fn fetch_lyrics_for_track_with_options(
     no_redirect_http: &Client,
     track_id: u64,
@@ -345,6 +416,19 @@ pub async fn fetch_lyrics_for_track_with_options(
     duration_secs: f64,
     opts: LyricsLookupOptions,
 ) -> Result<TrackLyrics, String> {
+    // Step -1: Offline sidecar `.lrc` beside a local audio file (0 network, 0 privacy leak).
+    if let Some(ref audio_path) = opts.local_audio_path {
+        let p = audio_path.clone();
+        if let Ok(Some(local_lrc)) =
+            tokio::task::spawn_blocking(move || load_local_sidecar_lrc(&p, track_id)).await
+        {
+            return Ok(local_lrc);
+        }
+    }
+    if opts.skip_online_lookup {
+        return Err("No local .lrc sidecar found".to_string());
+    }
+
     let active_mirror = normalized_active_mirror(&opts);
 
     // Step 0: 0-RAM Disk Cache lookup on blocking pool (~0.3ms).
@@ -587,5 +671,30 @@ mod tests {
         })
         .await;
         assert_eq!(bounded, 0);
+    }
+
+    #[test]
+    fn local_sidecar_lrc_handles_bom_crlf_and_rejects_oversized() {
+        let dir = std::env::temp_dir().join(format!("motly_lrc_sidecar_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let audio = dir.join("track.flac");
+        let lrc = dir.join("track.lrc");
+        std::fs::write(&audio, b"fLaC").unwrap();
+        std::fs::write(&lrc, "\u{FEFF}[00:01.00]Hello\r\n[00:05.50]World\r\n").unwrap();
+
+        let local_id = crate::local::LOCAL_TRACK_ID_BIT | 77;
+        let parsed = load_local_sidecar_lrc(&audio, local_id).expect("sidecar lrc");
+        assert_eq!(parsed.source.as_deref(), Some("local .lrc"));
+        assert_eq!(parsed.synced.len(), 2);
+        assert_eq!(parsed.synced[0].text, "Hello");
+        assert_eq!(parsed.synced[1].text, "World");
+
+        // Oversized (> 512 KiB) sidecar must be rejected cleanly.
+        let big = vec![b'a'; super::MAX_LYRICS_BYTES + 16];
+        std::fs::write(&lrc, big).unwrap();
+        assert!(load_local_sidecar_lrc(&audio, local_id).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

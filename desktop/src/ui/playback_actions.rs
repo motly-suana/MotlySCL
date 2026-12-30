@@ -282,11 +282,14 @@ impl MotlyApp {
             }
         }
 
+        let media_art = (!track.is_local())
+            .then(|| track.artwork_url.as_deref())
+            .flatten();
         self.media.set_metadata(
             &track.title,
             &track.artist,
             track.duration_ms as f64 / 1000.0,
-            track.artwork_url.as_deref(),
+            media_art,
         );
         self.media.set_playback(true, start_offset_secs);
         self.active_playback_id = self.notifications.begin_track_playback();
@@ -302,6 +305,7 @@ impl MotlyApp {
                 artist: track.artist.clone(),
                 artwork_url: track.artwork_url.clone(),
                 start_offset_secs,
+                local_path: track.local_path.as_ref().map(std::path::PathBuf::from),
             },
         );
         self.scan_tracks_scripts(std::slice::from_ref(&track));
@@ -957,6 +961,9 @@ impl MotlyApp {
     }
 
     pub(super) fn toggle_like(&mut self, ctx: &egui::Context, track_id: u64, now_liked: bool) {
+        if crate::local::is_local_track_id(track_id) {
+            return;
+        }
         let Some(uid) = self.user.as_ref().map(|u| u.id) else {
             self.enter_settings(SettingsTab::Account);
             let msg = tr(self.config.language).toast_signin_to_like;
@@ -1048,6 +1055,9 @@ impl MotlyApp {
                     self.likes_rev = self.likes_rev.wrapping_add(1);
                     self.likes_filtered_cache = None;
                 }
+            }
+            RemoveTrackTarget::Local(idx) => {
+                self.remove_local_track_at(idx);
             }
             RemoveTrackTarget::DiscoverCharts(idx) => {
                 if remove_and_shrink(&mut self.discover_tracks, idx) {

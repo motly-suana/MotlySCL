@@ -426,6 +426,9 @@ pub fn compact_artwork_url(url: Option<&str>) -> Option<Cow<'_, str>> {
     if raw.is_empty() {
         return None;
     }
+    if raw.starts_with(crate::local::LOCAL_ART_PREFIX) {
+        return Some(Cow::Borrowed(raw));
+    }
     for size in [
         "-original.",
         "-t500x500.",
@@ -445,6 +448,9 @@ pub fn compact_artwork_url(url: Option<&str>) -> Option<Cow<'_, str>> {
 }
 
 pub(crate) fn map_raw_track(raw: RawTrackDto, force_liked: bool) -> Option<Track> {
+    if raw.id == 0 || crate::local::is_local_track_id(raw.id) {
+        return None;
+    }
     let title = normalize_nfc(raw.title.as_deref()?);
     if title.is_empty() {
         return None;
@@ -558,6 +564,8 @@ pub(crate) fn map_raw_track(raw: RawTrackDto, force_liked: bool) -> Option<Track
         comment_count: raw.comment_count.unwrap_or(0),
         is_go_plus,
         liked: force_liked || raw.user_favorite,
+        local_path: None,
+        local_has_real_tags: false,
     })
 }
 
