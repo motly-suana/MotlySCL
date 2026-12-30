@@ -2333,14 +2333,14 @@ fn render_queue_tab(
                     if r.remove {
                         action.remove_list_track = Some(RemoveTrackTarget::RecentHistory(i));
                     }
-                    if r.toggle_like {
+                    if r.toggle_like && !t.is_local() {
                         let (liked, _) = effective_track_like(t);
                         action.toggle_like = Some((t.id, !liked));
                     }
-                    if r.copy_link {
+                    if r.copy_link && !t.is_local() {
                         action.copy_track_link = t.permalink_url.clone();
                     }
-                    if let Some(aid) = r.open_artist {
+                    if let Some(aid) = r.open_artist.filter(|_| !t.is_local()) {
                         action.open_artist = Some(aid);
                     }
                 }
@@ -2382,7 +2382,7 @@ fn render_queue_tab(
                 if r.play_next {
                     action.play_next_track = Some(t.clone());
                 }
-                if r.toggle_like {
+                if r.toggle_like && !t.is_local() {
                     let (liked, _) = effective_track_like(t);
                     action.toggle_like = Some((t.id, !liked));
                 }
@@ -2395,10 +2395,10 @@ fn render_queue_tab(
                 if r.remove {
                     action.remove_queue_index = Some(i);
                 }
-                if r.copy_link {
+                if r.copy_link && !t.is_local() {
                     action.copy_track_link = t.permalink_url.clone();
                 }
-                if let Some(aid) = r.open_artist {
+                if let Some(aid) = r.open_artist.filter(|_| !t.is_local()) {
                     action.open_artist = Some(aid);
                 }
             }

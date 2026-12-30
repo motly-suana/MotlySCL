@@ -30,6 +30,9 @@ pub struct LocalScanResult {
     #[cfg_attr(not(test), allow(dead_code))]
     pub skipped_unsupported: usize,
     pub hit_cap: bool,
+    /// `true` if the background scan panicked unexpectedly so UI clears `local_scan_busy`
+    /// without overwriting the existing library.
+    pub aborted: bool,
     /// Normalized directory prefixes that failed to open or encountered non-transient read
     /// errors (e.g. unplugged USB/NAS root or unreadable subfolder); cached tracks beneath
     /// these directories are preserved cleanly.
@@ -107,8 +110,9 @@ fn path_is_under_root(norm_path: &str, root_key: &str) -> bool {
     if norm_path == root_key {
         return true;
     }
-    if root_key == "/" {
-        return norm_path.starts_with('/');
+    // Handles both POSIX `/` and Windows drive roots (`e:/`) whose normalized form keeps `/`.
+    if root_key.ends_with('/') {
+        return norm_path.starts_with(root_key);
     }
     if let Some(rest) = norm_path.strip_prefix(root_key) {
         return rest.starts_with('/');
@@ -429,5 +433,14 @@ mod tests {
         assert_eq!(res2.entries[0].track.id, res1.entries[0].track.id);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn path_is_under_root_handles_posix_and_windows_drive_roots() {
+        assert!(path_is_under_root("/music/a.flac", "/"));
+        assert!(path_is_under_root("e:/artist/song.flac", "e:/"));
+        assert!(!path_is_under_root("d:/artist/song.flac", "e:/"));
+        assert!(path_is_under_root("/music/rock/a.mp3", "/music"));
+        assert!(!path_is_under_root("/music2/rock/a.mp3", "/music"));
     }
 }

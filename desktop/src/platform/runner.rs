@@ -2377,16 +2377,6 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
                 | WindowEvent::HoveredFileCancelled
                 | WindowEvent::DroppedFile(_)
         );
-        if matches!(
-            event,
-            WindowEvent::HoveredFile(_) | WindowEvent::DroppedFile(_)
-        ) && st.occluded
-            && is_minimized != Some(true)
-        {
-            // Dragging files from Explorer/Finder over an unfocused window must reveal the
-            // drop overlay and process drops immediately even if previously marked occluded.
-            st.occluded = false;
-        }
         let Some((resp_repaint, inner)) = st.session.as_mut().map(|sess| {
             let resp = sess.egui_winit.on_window_event(&sess.window, &event);
             (resp.repaint, sess.window.inner_size())

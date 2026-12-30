@@ -539,7 +539,11 @@ pub fn track_wave_card(
             clear_active_scrub(ui.ctx());
         }
 
-        let real_bars = waveform.get_or_request(ui.ctx(), track.id, track.waveform_url.as_deref());
+        let real_bars = if track.is_local() {
+            None
+        } else {
+            waveform.get_or_request(ui.ctx(), track.id, track.waveform_url.as_deref())
+        };
         let fallback;
         let (bars, is_real): (&[u8; WAVEFORM_BARS], bool) = match real_bars.as_deref() {
             Some(b) => (b, true),
@@ -760,7 +764,12 @@ pub fn track_wave_card(
         }
 
         // 2. Copy link pill button (if track has a SoundCloud URL)
-        if track.permalink_url.as_deref().is_some_and(|u| !u.is_empty()) {
+        if !track.is_local()
+            && track
+                .permalink_url
+                .as_deref()
+                .is_some_and(|u| !u.is_empty())
+        {
             let copy_r = Rect::from_min_size(pos2(bx, bot_y), vec2(28.0, btn_h));
             if wave_icon_pill(ui, copy_r, id.with("wcopy"), LUCIDE_COPY, 12.5, s.ctx_copy_link, accent) {
                 act.copy_link = true;

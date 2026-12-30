@@ -284,7 +284,7 @@ fn pick_folder_blocking(title: &str) -> Option<String> {
         return None;
     }
     let raw = String::from_utf8_lossy(&output.stdout);
-    let trimmed = raw.trim();
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
     if trimmed.is_empty() {
         return None;
     }
@@ -319,7 +319,7 @@ fn pick_folder_blocking(title: &str) -> Option<String> {
         return None;
     }
     let raw = String::from_utf8_lossy(&output.stdout);
-    let trimmed = raw.trim();
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 

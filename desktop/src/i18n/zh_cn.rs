@@ -572,4 +572,5 @@ pub(super) static STRINGS: Strings = Strings {
     local_folder_exists_toast: "该文件夹已在本地音乐库中",
     local_folder_invalid_toast: "文件夹不存在或无法读取",
     local_no_audio_dropped_toast: "未找到支持的音频文件（MP3、FLAC、M4A、Opus、WAV）",
+    local_folder_limit_toast: "已达到本地文件夹上限（最多 64 个文件夹）",
 };

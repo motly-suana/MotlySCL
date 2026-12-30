@@ -96,7 +96,7 @@ use crate::i18n::{
 use crate::library_cache::{
     clear_library_cache_at, load_library_cache_at, save_library_cache_refs_at,
 };
-use crate::local::LocalCachedTrack;
+use crate::local::LocalTrackMeta;
 use crate::migration::MigrationOutcome;
 use crate::models::{
     AppEvent, LoginBrowserTab, NavTab, Playlist, ProfileTab, ProfileTrackListKind, RepeatMode,
@@ -459,7 +459,7 @@ pub struct MotlyApp {
 
     // Local Music Library (strictly offline, metadata-only cache, zero background polling)
     local_tracks: Vec<Track>,
-    local_cached_entries: Vec<LocalCachedTrack>,
+    local_meta: Vec<LocalTrackMeta>,
     local_tracks_rev: u64,
     local_filter: String,
     local_filter_cache: LocalFilterCache,
@@ -468,7 +468,11 @@ pub struct MotlyApp {
     local_scan_gen: Arc<AtomicU64>,
     local_cache_io_lock: Arc<Mutex<()>>,
     local_input_gen: u64,
+    local_removed_ids: HashSet<u64>,
+    local_initial_scan_done: bool,
+    local_tracks_evicted_for_tray: bool,
     drop_hover_active: bool,
+    drop_esc_dismissed: bool,
     pending_dropped_paths: Vec<PathBuf>,
     pending_drop_deadline: Option<Instant>,
 
@@ -1082,7 +1086,7 @@ impl MotlyApp {
             likes_busy: false,
             likes_error: None,
             local_tracks: Vec::new(),
-            local_cached_entries: Vec::new(),
+            local_meta: Vec::new(),
             local_tracks_rev: 0,
             local_filter: String::new(),
             local_filter_cache: None,
@@ -1091,7 +1095,11 @@ impl MotlyApp {
             local_scan_gen: Arc::new(AtomicU64::new(0)),
             local_cache_io_lock: Arc::new(Mutex::new(())),
             local_input_gen: 0,
+            local_removed_ids: HashSet::new(),
+            local_initial_scan_done: false,
+            local_tracks_evicted_for_tray: false,
             drop_hover_active: false,
+            drop_esc_dismissed: false,
             pending_dropped_paths: Vec::new(),
             pending_drop_deadline: None,
             playlists: initial_playlists,
@@ -1622,8 +1630,10 @@ impl MotlyApp {
         self.likes_filtered_cache = None;
         self.local_filter_cache = None;
         self.drop_hover_active = false;
+        self.drop_esc_dismissed = false;
         self.pending_dropped_paths.clear();
         self.pending_drop_deadline = None;
+        self.evict_local_library_for_tray();
         self.discover_shelves_cache = None;
         self.pending_playlist_removed = None;
         self.lyrics_smooth_pacing = false;
@@ -1696,6 +1706,7 @@ impl MotlyApp {
             self.loaded_script_fonts,
             self.config.language.prefers_chinese_font(),
         );
+        self.ensure_local_library_hydrated();
         self.scan_loaded_scripts();
         if let Some(art_url) = self
             .current_track()
@@ -2887,7 +2898,7 @@ impl NativeApp for MotlyApp {
         if self.hide_requested || self.explicit_quit_requested() {
             return;
         }
-        self.handle_window_file_drops(ctx);
+        let drop_esc_consumed = self.handle_window_file_drops(ctx);
         let view_key = self.current_script_scan_view();
         if self.last_script_scan_view != Some(view_key) {
             self.scan_loaded_scripts();
@@ -3072,7 +3083,7 @@ impl NativeApp for MotlyApp {
         if any_centered_modal_open {
             // Centered modals have no text inputs: always honor Esc (even if a background search
             // field still held focus) and block underlying global shortcuts/paste behind the scrim.
-            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if !drop_esc_consumed && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 ctx.memory_mut(|m| {
                     if let Some(id) = m.focused() {
                         m.surrender_focus(id);
@@ -3101,10 +3112,12 @@ impl NativeApp for MotlyApp {
         } else if !ctx.wants_keyboard_input() {
             if (self.config.enable_miniplayer
                 && ctx.input(|i| miniplayer_chord(&i.modifiers) && i.key_pressed(egui::Key::M)))
-                || (self.miniplayer_mode && ctx.input(|i| i.key_pressed(egui::Key::Escape)))
+                || (!drop_esc_consumed
+                    && self.miniplayer_mode
+                    && ctx.input(|i| i.key_pressed(egui::Key::Escape)))
             {
                 self.toggle_miniplayer(ctx, window);
-            } else if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            } else if !drop_esc_consumed && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 if self.bookmarks_open {
                     if self.bookmarks_ui.editing_time_ms.is_some() {
                         self.bookmarks_ui.editing_time_ms = None;
@@ -3671,7 +3684,8 @@ impl NativeApp for MotlyApp {
                         self.trigger_search(self.search_query.clone(), false);
                     }
                 } else if tab == NavTab::Local {
-                    if self.local_tracks.is_empty()
+                    if !self.local_initial_scan_done
+                        && self.local_tracks.is_empty()
                         && !self.config.local_music_dirs.is_empty()
                         && !self.local_scan_busy
                     {
@@ -5399,8 +5413,12 @@ impl MotlyApp {
         self.local_scan_busy = false;
         self.local_tracks.clear();
         self.local_tracks.shrink_to_fit();
-        self.local_cached_entries.clear();
-        self.local_cached_entries.shrink_to_fit();
+        self.local_meta.clear();
+        self.local_meta.shrink_to_fit();
+        self.local_removed_ids.clear();
+        self.local_removed_ids.shrink_to_fit();
+        self.local_initial_scan_done = false;
+        self.local_tracks_evicted_for_tray = false;
         self.local_tracks_rev = self.local_tracks_rev.wrapping_add(1);
         self.local_filter.clear();
         self.local_filter.shrink_to_fit();
@@ -5408,6 +5426,7 @@ impl MotlyApp {
         self.local_path_input.clear();
         self.local_path_input.shrink_to_fit();
         self.drop_hover_active = false;
+        self.drop_esc_dismissed = false;
         self.pending_dropped_paths.clear();
         self.pending_dropped_paths.shrink_to_fit();
         self.pending_drop_deadline = None;

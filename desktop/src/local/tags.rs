@@ -519,10 +519,13 @@ fn parse_id3v2_frames<R: Read + Seek>(
         };
         let f_flags = u16::from_be_bytes([body[pos + 8], body[pos + 9]]);
         pos += 10;
-        if raw_size == 0 || pos + raw_size > body.len() {
+        let Some(frame_end) = pos.checked_add(raw_size) else {
+            break;
+        };
+        if raw_size == 0 || frame_end > body.len() {
             break;
         }
-        let frame_slice = &body[pos..pos + raw_size];
+        let frame_slice = &body[pos..frame_end];
         pos += raw_size;
 
         handle_id3v2_frame(
@@ -898,10 +901,55 @@ fn parse_flac_reader<R: Read + Seek>(
                     }
                 }
             }
-            4 if !want_art && blen <= MAX_ID3_TEXT_TAG_BYTES as u64 => {
+            4 if (!want_art && blen <= MAX_ID3_TEXT_TAG_BYTES as u64)
+                || (want_art && art_bytes.is_none() && blen <= MAX_OPUS_TAGS_ART_BYTES as u64) =>
+            {
                 let mut vc = vec![0u8; blen as usize];
                 if r.read_exact(&mut vc).is_ok() {
-                    parse_vorbis_comment_block(&vc, &mut fields, false, &mut None);
+                    parse_vorbis_comment_block(&vc, &mut fields, want_art, &mut art_bytes);
+                }
+            }
+            4 if !want_art
+                && blen > MAX_ID3_TEXT_TAG_BYTES as u64
+                && blen <= MAX_OPUS_TAGS_ART_BYTES as u64 =>
+            {
+                // Large VORBIS_COMMENT (> 512 KiB) typically embeds a base64 METADATA_BLOCK_PICTURE.
+                // Parse the leading 512 KiB for text tags, then stream the remainder in small 16 KiB
+                // chunks to detect `METADATA_BLOCK_PICTURE=` without allocating 12 MiB during scan.
+                let mut head = vec![0u8; MAX_ID3_TEXT_TAG_BYTES];
+                if r.read_exact(&mut head).is_ok() {
+                    parse_vorbis_comment_block(&head, &mut fields, false, &mut art_bytes);
+                    if !fields.has_embedded_art {
+                        const NEEDLE: &[u8] = b"METADATA_BLOCK_PICTURE=";
+                        if head
+                            .windows(NEEDLE.len())
+                            .any(|w| w.eq_ignore_ascii_case(NEEDLE))
+                        {
+                            fields.has_embedded_art = true;
+                        } else {
+                            let mut rem = blen - MAX_ID3_TEXT_TAG_BYTES as u64;
+                            let mut buf = vec![0u8; 16 * 1024 + NEEDLE.len()];
+                            let mut carry = NEEDLE.len().saturating_sub(1).min(head.len());
+                            buf[..carry].copy_from_slice(&head[head.len() - carry..]);
+                            while rem > 0 {
+                                let to_read = rem.min(16 * 1024) as usize;
+                                if r.read_exact(&mut buf[carry..carry + to_read]).is_err() {
+                                    break;
+                                }
+                                let window = &buf[..carry + to_read];
+                                if window
+                                    .windows(NEEDLE.len())
+                                    .any(|w| w.eq_ignore_ascii_case(NEEDLE))
+                                {
+                                    fields.has_embedded_art = true;
+                                    break;
+                                }
+                                carry = NEEDLE.len().saturating_sub(1).min(window.len());
+                                buf.copy_within(window.len() - carry..window.len(), 0);
+                                rem -= to_read as u64;
+                            }
+                        }
+                    }
                 }
             }
             6 => {
@@ -931,25 +979,26 @@ fn parse_flac_picture_block(data: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let mut p = 4usize; // skip picture type
-    if p + 4 > data.len() {
+    if p.checked_add(4).is_none_or(|end| end > data.len()) {
         return None;
     }
     let mime_len = read_be_u32(&data[p..p + 4]) as usize;
     p = p.checked_add(4)?.checked_add(mime_len)?;
-    if p + 4 > data.len() {
+    if p.checked_add(4).is_none_or(|end| end > data.len()) {
         return None;
     }
     let desc_len = read_be_u32(&data[p..p + 4]) as usize;
     p = p.checked_add(4)?.checked_add(desc_len)?.checked_add(16)?; // skip w, h, depth, colors
-    if p + 4 > data.len() {
+    if p.checked_add(4).is_none_or(|end| end > data.len()) {
         return None;
     }
     let img_len = read_be_u32(&data[p..p + 4]) as usize;
-    p += 4;
-    if img_len == 0 || img_len > MAX_EMBEDDED_ART_BYTES || p.checked_add(img_len)? > data.len() {
+    p = p.checked_add(4)?;
+    let img_end = p.checked_add(img_len)?;
+    if img_len == 0 || img_len > MAX_EMBEDDED_ART_BYTES || img_end > data.len() {
         return None;
     }
-    let img = &data[p..p + img_len];
+    let img = &data[p..img_end];
     looks_like_image(img).then(|| img.to_vec())
 }
 
@@ -966,22 +1015,25 @@ fn parse_vorbis_comment_block(
     let Some(mut p) = 4usize.checked_add(vendor_len) else {
         return;
     };
-    if p + 4 > data.len() {
+    if p.checked_add(4).is_none_or(|end| end > data.len()) {
         return;
     }
     let count = (read_le_u32(&data[p..p + 4]) as usize).min(256);
     p += 4;
     for _ in 0..count {
-        if p + 4 > data.len() {
+        if p.checked_add(4).is_none_or(|end| end > data.len()) {
             break;
         }
         let clen = read_le_u32(&data[p..p + 4]) as usize;
         p += 4;
-        if p.saturating_add(clen) > data.len() {
+        let Some(end) = p.checked_add(clen) else {
+            break;
+        };
+        if end > data.len() {
             break;
         }
-        let entry = &data[p..p + clen];
-        p += clen;
+        let entry = &data[p..end];
+        p = end;
 
         let Some(eq) = entry.iter().position(|&b| b == b'=') else {
             continue;
@@ -1388,14 +1440,14 @@ fn parse_ogg_opus_reader<R: Read + Seek>(
     };
     let mut tags_buf = Vec::new();
     let mut truncated_large_art = false;
-    for page_idx in 0..512 {
+    for _ in 0..512 {
         let Some((pg_serial, _, htype, body)) = read_ogg_page(r) else {
             break;
         };
         if pg_serial != serial {
             continue;
         }
-        if page_idx > 0 && (htype & 0x01) == 0 {
+        if !tags_buf.is_empty() && (htype & 0x01) == 0 {
             // Next fresh packet started; OpusTags complete.
             break;
         }

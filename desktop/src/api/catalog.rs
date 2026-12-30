@@ -807,6 +807,9 @@ impl SoundCloudClient {
         track_id: u64,
         liked: bool,
     ) -> Result<(), String> {
+        if track_id == 0 || crate::local::is_local_track_id(track_id) {
+            return Err("Cannot like local tracks".to_string());
+        }
         if let Some(tok) = self.oauth_token_value().await {
             let url = format!("{SC_API_V2}/users/{user_id}/track_likes/{track_id}");
             let method = if liked { Method::PUT } else { Method::DELETE };

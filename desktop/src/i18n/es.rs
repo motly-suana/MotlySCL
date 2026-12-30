@@ -572,4 +572,5 @@ pub(super) static STRINGS: Strings = Strings {
     local_folder_exists_toast: "La carpeta ya está en la Biblioteca local",
     local_folder_invalid_toast: "La carpeta no existe o no se puede leer",
     local_no_audio_dropped_toast: "No se encontraron archivos de audio compatibles (MP3, FLAC, M4A, Opus, WAV)",
+    local_folder_limit_toast: "Se alcanzó el límite de carpetas locales (máx. 64 carpetas)",
 };

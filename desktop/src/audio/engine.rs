@@ -1634,6 +1634,13 @@ impl AudioEngine {
             let active_lgen = self.active_load_gen.load(Ordering::Acquire);
             if lgen == 0 || active_lgen != lgen || self.loading_gen.load(Ordering::Acquire) != 0 {
                 None
+            } else if player_guard.is_none() {
+                // Player was intentionally detached (e.g. local USB disconnect or failed reload);
+                // sync `player_mixer_gen` so `mixer_stale` clears and leave recovery strictly to
+                // explicit user Play via `recover_unattached_playback()`.
+                self.player_mixer_gen
+                    .store(self.mixer_gen.load(Ordering::Acquire), Ordering::Release);
+                None
             } else {
                 let sgen = self.seek_gen.load(Ordering::Acquire);
                 let paused = player_guard.as_ref().is_some_and(|pl| pl.is_paused());

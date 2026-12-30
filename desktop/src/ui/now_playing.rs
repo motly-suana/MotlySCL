@@ -262,7 +262,11 @@ fn render_now_playing_inner(ui: &mut Ui, mut props: NowPlayingProps<'_>) -> NowP
         }
 
         // Copy SoundCloud link subtle button tucked in header
-        if let Some(url) = props.current_track.and_then(|t| t.permalink_url.as_ref()) {
+        if let Some(url) = props
+            .current_track
+            .filter(|t| !t.is_local())
+            .and_then(|t| t.permalink_url.as_ref())
+        {
             let (cr, cresp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
             let cresp = cresp
                 .on_hover_cursor(CursorIcon::PointingHand)
@@ -1156,10 +1160,10 @@ fn render_queue_right_panel(
                 if r.remove {
                     action.remove_queue_index = Some(i);
                 }
-                if r.copy_link {
+                if r.copy_link && !item.is_local() {
                     action.copy_link = item.permalink_url.clone();
                 }
-                if let Some(aid) = r.open_artist {
+                if let Some(aid) = r.open_artist.filter(|_| !item.is_local()) {
                     action.open_artist = Some(aid);
                 }
             }

@@ -1407,43 +1407,45 @@ async fn run_google_cast_session(
                         let _ = GoogleCastTransport::send_json(&mut writer, &tid, NS_CONNECTION, build_connect_payload()).await;
                         transport_id = Some(tid.clone());
                         if let Some(CastSessionCmd::Load { gen, media_url, format, meta, start_secs }) = pending_load.take() {
-                            let payload = build_load_payload(
-                                next_req(),
-                                &media_url,
-                                format.content_type,
-                                &meta,
-                                start_secs,
-                                true,
-                            );
-                            match GoogleCastTransport::send_json(&mut writer, &tid, NS_MEDIA, payload).await {
-                                Ok(()) => {
-                                    {
-                                        let mut st = lock_unpoisoned(&snap);
-                                        if st.active_gen == gen {
-                                            st.loading_gen = 0;
+                            if lock_unpoisoned(&snap).active_gen == gen {
+                                let payload = build_load_payload(
+                                    next_req(),
+                                    &media_url,
+                                    format.content_type,
+                                    &meta,
+                                    start_secs,
+                                    true,
+                                );
+                                match GoogleCastTransport::send_json(&mut writer, &tid, NS_MEDIA, payload).await {
+                                    Ok(()) => {
+                                        {
+                                            let mut st = lock_unpoisoned(&snap);
+                                            if st.active_gen == gen {
+                                                st.loading_gen = 0;
+                                            }
                                         }
+                                        (emit_track)(AppEvent::TrackBuffering {
+                                            generation: gen,
+                                            buffering: false,
+                                        });
+                                        firewall_deadline = Some(Instant::now() + FIREWALL_HINT_DELAY);
                                     }
-                                    (emit_track)(AppEvent::TrackBuffering {
-                                        generation: gen,
-                                        buffering: false,
-                                    });
-                                    firewall_deadline = Some(Instant::now() + FIREWALL_HINT_DELAY);
-                                }
-                                Err(err) => {
-                                    {
-                                        let mut st = lock_unpoisoned(&snap);
-                                        if st.active_gen == gen {
-                                            st.loading_gen = 0;
+                                    Err(err) => {
+                                        {
+                                            let mut st = lock_unpoisoned(&snap);
+                                            if st.active_gen == gen {
+                                                st.loading_gen = 0;
+                                            }
                                         }
+                                        (emit_track)(AppEvent::TrackBuffering {
+                                            generation: gen,
+                                            buffering: false,
+                                        });
+                                        (emit_track)(AppEvent::TrackLoadFailed {
+                                            generation: gen,
+                                            error: err,
+                                        });
                                     }
-                                    (emit_track)(AppEvent::TrackBuffering {
-                                        generation: gen,
-                                        buffering: false,
-                                    });
-                                    (emit_track)(AppEvent::TrackLoadFailed {
-                                        generation: gen,
-                                        error: err,
-                                    });
                                 }
                             }
                         }

@@ -572,4 +572,5 @@ pub(super) static STRINGS: Strings = Strings {
     local_folder_exists_toast: "Папка уже добавлена в локальную медиатеку",
     local_folder_invalid_toast: "Папка не существует или недоступна для чтения",
     local_no_audio_dropped_toast: "Поддерживаемые аудиофайлы не найдены (MP3, FLAC, M4A, Opus, WAV)",
+    local_folder_limit_toast: "Достигнут лимит локальных папок (макс. 64 папки)",
 };

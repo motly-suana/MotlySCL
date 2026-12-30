@@ -266,6 +266,33 @@ impl LocalPathRegistry {
     }
 }
 
+/// Lightweight per-track scan metadata held alongside `MotlyApp::local_tracks` in RAM
+/// (avoids retaining a duplicate cloned `Track` per entry for 10,000-track libraries).
+#[derive(Debug, Clone)]
+pub struct LocalTrackMeta {
+    pub norm_path: String,
+    pub file_size: u64,
+    pub mtime_secs: u64,
+    pub has_embedded_art: bool,
+    pub standalone: bool,
+}
+
+/// Builds serializable `LocalCachedTrack` records from parallel `tracks` + `meta` slices.
+pub fn build_cached_entries(tracks: &[Track], meta: &[LocalTrackMeta]) -> Vec<LocalCachedTrack> {
+    tracks
+        .iter()
+        .zip(meta.iter())
+        .map(|(t, m)| LocalCachedTrack {
+            norm_path: m.norm_path.clone(),
+            file_size: m.file_size,
+            mtime_secs: m.mtime_secs,
+            has_embedded_art: m.has_embedded_art,
+            standalone: m.standalone,
+            track: t.clone(),
+        })
+        .collect()
+}
+
 /// Persisted metadata entry for one local file inside rebuildable `local_library.json`.
 /// Never stores raw cover-art bytes (only `has_embedded_art: bool`).
 #[derive(Debug, Clone, Serialize, Deserialize)]

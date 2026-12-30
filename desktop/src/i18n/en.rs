@@ -572,4 +572,5 @@ pub(super) static STRINGS: Strings = Strings {
     local_folder_exists_toast: "Folder is already in Local Library",
     local_folder_invalid_toast: "Folder does not exist or is unreadable",
     local_no_audio_dropped_toast: "No supported audio files found (MP3, FLAC, M4A, Opus, WAV)",
+    local_folder_limit_toast: "Local folder limit reached (max 64 folders)",
 };

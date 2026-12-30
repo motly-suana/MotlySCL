@@ -572,4 +572,5 @@ pub(super) static STRINGS: Strings = Strings {
     local_folder_exists_toast: "Thư mục này đã có trong Thư viện trên máy",
     local_folder_invalid_toast: "Thư mục không tồn tại hoặc không đọc được",
     local_no_audio_dropped_toast: "Không tìm thấy định dạng nhạc hỗ trợ (MP3, FLAC, M4A, Opus, WAV)",
+    local_folder_limit_toast: "Đã đạt giới hạn thư mục Local (tối đa 64 thư mục)",
 };
