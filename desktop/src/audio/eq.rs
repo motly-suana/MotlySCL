@@ -9,7 +9,7 @@
 
 use std::f64::consts::PI;
 use std::num::NonZero;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -216,6 +216,8 @@ pub struct EqParams {
     enabled: AtomicBool,
     no_clip: AtomicBool,
     gains: [AtomicU32; 10],
+    bus_paused: AtomicBool,
+    reset_epoch: AtomicU64,
 }
 
 impl Default for EqParams {
@@ -225,11 +227,32 @@ impl Default for EqParams {
             enabled: AtomicBool::new(false),
             no_clip: AtomicBool::new(true),
             gains: std::array::from_fn(|_| AtomicU32::new(0.0f32.to_bits())),
+            bus_paused: AtomicBool::new(false),
+            reset_epoch: AtomicU64::new(0),
         }
     }
 }
 
 impl EqParams {
+    #[inline]
+    pub(crate) fn set_bus_paused(&self, paused: bool) {
+        self.bus_paused.store(paused, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn is_bus_paused(&self) -> bool {
+        self.bus_paused.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn request_signal_reset(&self) {
+        self.reset_epoch.fetch_add(1, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn reset_epoch(&self) -> u64 {
+        self.reset_epoch.load(Ordering::Acquire)
+    }
     pub fn set(&self, enabled: bool, gains: &Gains, no_clip: bool) {
         self.seq.write(|| {
             self.enabled.store(enabled, Ordering::Relaxed);
@@ -294,6 +317,7 @@ struct EqFilter {
     params: Arc<EqParams>,
     rate: f64,
     seen_ver: u32,
+    seen_reset_epoch: u64,
     target_gains: Gains,
     cur_gains: Gains,
     target_pre: f32,
@@ -308,6 +332,7 @@ struct EqFilter {
 impl EqFilter {
     fn new(params: Arc<EqParams>, rate: u32, channels: u16) -> Self {
         let rate_f = rate.max(8_000) as f64;
+        let seen_reset_epoch = params.reset_epoch();
         let (ver, gains, no_clip) = params.read_snapshot();
         let pre = if no_clip {
             headroom_db(&gains, rate_f)
@@ -320,6 +345,7 @@ impl EqFilter {
             params,
             rate: rate_f,
             seen_ver: ver,
+            seen_reset_epoch,
             target_gains: gains,
             cur_gains: gains,
             target_pre: pre,
@@ -394,6 +420,16 @@ impl EqFilter {
 
     #[inline]
     fn process(&mut self, sample: f32, channel: usize) -> f32 {
+        if channel == 0 {
+            let ep = self.params.reset_epoch();
+            if ep != self.seen_reset_epoch {
+                self.seen_reset_epoch = ep;
+                self.state.fill([[0.0; 2]; 10]);
+            }
+        }
+        if self.params.is_bus_paused() {
+            return 0.0;
+        }
         if !sample.is_finite() {
             if let Some(state) = self.state.get_mut(channel) {
                 *state = [[0.0; 2]; 10];

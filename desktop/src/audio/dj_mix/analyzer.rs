@@ -464,10 +464,12 @@ pub fn analyze_wave_macro_envelope(bars: &[u8], duration_secs: f64) -> WaveMacro
         }
     }
 
-    // Outro drop: scan backwards from end over final 25% to find where body energy drops < 45%
+    // Outro drop: scan backwards from end over final 25% to find where body energy drops < 45%.
+    // Initialize to `outro_scan_limit` so an outro that is quiet across the entire final quarter
+    // reports the full quiet window instead of `0.0`.
     let outro_thresh = (median * 0.45 * 255.0) as u8;
     let outro_scan_limit = (n * 3) / 4;
-    let mut last_full_bar = n - 1;
+    let mut last_full_bar = outro_scan_limit;
     for i in (outro_scan_limit..n).rev() {
         if bars[i] >= outro_thresh {
             last_full_bar = i;
@@ -569,5 +571,17 @@ mod tests {
         let cue = analyze_wave_macro_envelope(&bars, 240.0);
         assert!(cue.intro_drop_secs > 10.0 && cue.intro_drop_secs < 20.0);
         assert!(cue.outro_drop_remaining_secs > 18.0 && cue.outro_drop_remaining_secs <= 28.0);
+
+        // An outro quiet across the entire scanned final quarter must report a full quiet drop, not 0.
+        let mut quiet_outro = vec![200u8; 256];
+        for b in &mut quiet_outro[192..256] {
+            *b = 20;
+        }
+        let cue_quiet = analyze_wave_macro_envelope(&quiet_outro, 240.0);
+        assert!(
+            cue_quiet.outro_drop_remaining_secs >= 27.5,
+            "Expected capped ~28s outro drop for fully quiet last quarter, got {}",
+            cue_quiet.outro_drop_remaining_secs
+        );
     }
 }

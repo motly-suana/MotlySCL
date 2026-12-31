@@ -9,14 +9,16 @@
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use reqwest::header::{CONTENT_TYPE, LOCATION};
+use reqwest::header::{CONTENT_TYPE, LOCATION, RANGE};
 use url::Url;
 
 use crate::api::stream::{
     is_preview_url, is_streamable_audio_prefix, stream_hls_from_offset,
-    stream_progressive_from_offset, OffsetStreamOutcome, StreamSink,
+    stream_progressive_from_offset, stream_progressive_prefix_from_response, OffsetStreamOutcome,
+    StreamSink,
 };
 use crate::api::SoundCloudClient;
+use crate::audio::partial_prefetch::PARTIAL_PREFETCH_PROG_BYTES;
 use crate::models::StreamQuality;
 
 const MIN_FULL_MP3_PREVIEW_THRESHOLD_BYTES: u64 = 550_000;
@@ -104,11 +106,14 @@ async fn consume_oauth_media_response(
     start_offset_secs: f64,
     duration_hint_secs: f64,
     sink: &dyn StreamSink,
+    direct_gateway_resume: Option<(&str, &str)>,
 ) -> Option<OffsetStreamOutcome> {
     let final_url = resp.url().to_string();
     if is_preview_url(&final_url) {
         return None;
     }
+    let resolved_quality = infer_oauth_stream_quality(&final_url, detected_quality);
+    sink.on_stream_quality(resolved_quality);
     let ct = resp
         .headers()
         .get(CONTENT_TYPE)
@@ -123,19 +128,53 @@ async fn consume_oauth_media_response(
                 .await
         {
             return Some(OffsetStreamOutcome {
-                quality: detected_quality,
+                quality: resolved_quality,
                 is_complete_from_zero: complete,
                 resolved_duration_secs: hls_dur,
             });
         }
         return None;
     }
+    // Apply the partial-prefetch holding gate to direct progressive audio responses too,
+    // using the non-redirecting client when resuming against the authenticated gateway URL
+    // so `x-session-id` can never leak across a third-party redirect.
+    if start_offset_secs <= 0.5 {
+        if let Some(gate) = sink.prefetch_gate().filter(|g| g.is_holding()) {
+            let (resume_client, resume_url, auth_hdr) = match direct_gateway_resume {
+                Some((gw_url, sid)) => (
+                    sc.no_redirect_http_ref(),
+                    Some(gw_url),
+                    Some(("x-session-id", sid)),
+                ),
+                None => (&sc.http, None, None),
+            };
+            if let Ok((_, complete)) = stream_progressive_prefix_from_response(
+                resume_client,
+                resp,
+                duration_hint_secs,
+                sink,
+                false,
+                gate,
+                resume_url,
+                auth_hdr,
+            )
+            .await
+            {
+                return Some(OffsetStreamOutcome {
+                    quality: resolved_quality,
+                    is_complete_from_zero: complete,
+                    resolved_duration_secs: None,
+                });
+            }
+            return None;
+        }
+    }
     if stream_existing_response(resp, duration_hint_secs, sink)
         .await
         .is_ok()
     {
         return Some(OffsetStreamOutcome {
-            quality: detected_quality,
+            quality: resolved_quality,
             is_complete_from_zero: true,
             resolved_duration_secs: None,
         });
@@ -213,6 +252,7 @@ pub(crate) async fn try_stream_oauth_endpoint(
                 break;
             }
             let detected_quality = infer_oauth_stream_quality(&target_url, *default_quality);
+            sink.on_stream_quality(detected_quality);
             if target_url.to_ascii_lowercase().contains(".m3u8") {
                 if let Ok((_, complete, hls_dur)) = stream_hls_from_offset(
                     sc,
@@ -231,9 +271,7 @@ pub(crate) async fn try_stream_oauth_endpoint(
                 }
                 continue;
             }
-            // Route mid-track seeks AND partial-prefetch gated loads through
-            // `stream_progressive_from_offset` so both use HTTP Range without duplicating logic.
-            if start_offset_secs > 0.5 || sink.prefetch_gate().is_some_and(|g| g.is_holding()) {
+            if start_offset_secs > 0.5 {
                 if let Ok((_, complete)) = stream_progressive_from_offset(
                     &sc.http,
                     &target_url,
@@ -254,7 +292,18 @@ pub(crate) async fn try_stream_oauth_endpoint(
                 }
                 continue;
             }
-            if let Ok(media_resp) = sc.http.get(&target_url).send().await {
+            // For gated offset-0 redirects, send a 512 KiB Range GET and inspect `Content-Type`
+            // via `consume_oauth_media_response` so HLS playlists without `.m3u8` still route to
+            // `stream_hls_from_offset`, while progressive audio uses the gated prefix-and-resume path.
+            let media_req = if sink.prefetch_gate().is_some_and(|g| g.is_holding()) {
+                sc.http.get(&target_url).header(
+                    RANGE,
+                    format!("bytes=0-{}", PARTIAL_PREFETCH_PROG_BYTES - 1),
+                )
+            } else {
+                sc.http.get(&target_url)
+            };
+            if let Ok(media_resp) = media_req.send().await {
                 if media_resp.status().is_success() {
                     if let Some(outcome) = consume_oauth_media_response(
                         sc,
@@ -263,10 +312,14 @@ pub(crate) async fn try_stream_oauth_endpoint(
                         start_offset_secs,
                         duration_hint_secs,
                         sink,
+                        None,
                     )
                     .await
                     {
                         return Some(outcome);
+                    }
+                    if sink.is_aborted() {
+                        return None;
                     }
                 }
             }
@@ -283,6 +336,7 @@ pub(crate) async fn try_stream_oauth_endpoint(
                 start_offset_secs,
                 duration_hint_secs,
                 sink,
+                Some((&url, &sid)),
             )
             .await
             {

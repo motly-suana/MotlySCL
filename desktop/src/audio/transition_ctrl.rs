@@ -369,10 +369,10 @@ impl AudioEngine {
             .as_ref()
             .and_then(ManagedPlayer::deck_id);
         if let Some(bus) = self.current_deck_bus() {
-            // Immediately flushes any armed deck, outgoing deck, Echo-Out tail, and any
-            // just-promoted uncommitted Deck B off-RT.
+            // Immediately flushes any armed deck, outgoing deck, Echo-Out tail, and restores
+            // `expected_primary` if an uncommitted Deck B just promoted (RT clears
+            // `pending_transition_commit` strictly AFTER applying the restore/retire).
             bus.cancel_transition(expected_primary);
-            bus.clear_pending_transition_commit();
             bus.drain_reclaimed();
         }
         self.cleanup_outgoing_meta();
@@ -399,8 +399,8 @@ impl AudioEngine {
                 DeckEvent::TransitionStarted { arm_id, deck_id } => {
                     if self.on_deck_transition_started(arm_id, deck_id, bus.clone()) {
                         started_any = true;
+                        bus.clear_pending_transition_commit();
                     }
-                    bus.clear_pending_transition_commit();
                 }
                 DeckEvent::OutgoingFinished { arm_id } => {
                     self.cleanup_outgoing_if_arm(arm_id);
@@ -983,34 +983,63 @@ impl AudioEngine {
                             };
 
                             if complete {
-                                match *lock_unpoisoned(&dl_prefetch) {
-                                    PrefetchState::Ready(ref mut prep)
-                                        if prep.hint.track_id == dl_track_id
-                                            && prep.source.live.as_ref().is_some_and(|l| {
-                                                Arc::ptr_eq(l, &dl_live_check)
-                                            }) =>
-                                    {
-                                        prep.source.cached_path = Some(dl_final.clone());
-                                        prep.source.part_path = None;
-                                        prep.source.live = None;
-                                        prep.source.live_reset_epoch = 0;
-                                        prep.source.download_abort = None;
-                                        prep.source.prefetch_gate = None;
+                                let mut cancel_stale_arm = false;
+                                {
+                                    let mut pf = lock_unpoisoned(&dl_prefetch);
+                                    match *pf {
+                                        PrefetchState::Ready(ref mut prep)
+                                            if prep.hint.track_id == dl_track_id
+                                                && prep.source.live.as_ref().is_some_and(|l| {
+                                                    Arc::ptr_eq(l, &dl_live_check)
+                                                }) =>
+                                        {
+                                            prep.source.cached_path = Some(dl_final.clone());
+                                            prep.source.part_path = None;
+                                            prep.source.live = None;
+                                            prep.source.live_reset_epoch = 0;
+                                            prep.source.download_abort = None;
+                                            prep.source.prefetch_gate = None;
+                                        }
+                                        PrefetchState::Armed(ref mut meta)
+                                            if meta.prep.hint.track_id == dl_track_id
+                                                && meta.prep.source.live.as_ref().is_some_and(
+                                                    |l| Arc::ptr_eq(l, &dl_live_check),
+                                                ) =>
+                                        {
+                                            let epoch_mismatch =
+                                                meta.opened_live_epoch.is_some_and(|ep| {
+                                                    dl_live_check.reset_epoch() != ep
+                                                });
+                                            meta.prep.source.cached_path = Some(dl_final.clone());
+                                            meta.prep.source.part_path = None;
+                                            meta.prep.source.live = None;
+                                            meta.prep.source.live_reset_epoch = 0;
+                                            meta.prep.source.download_abort = None;
+                                            meta.prep.source.prefetch_gate = None;
+                                            if epoch_mismatch {
+                                                if let PrefetchState::Armed(stale_meta) =
+                                                    std::mem::replace(&mut *pf, PrefetchState::Idle)
+                                                {
+                                                    // Downgrade stale armed decoder back to `Ready`
+                                                    // backed by the finalized cache file so the
+                                                    // watcher re-arms cleanly from disk.
+                                                    *pf = PrefetchState::Ready(Box::new(
+                                                        stale_meta.prep,
+                                                    ));
+                                                    cancel_stale_arm = true;
+                                                }
+                                            }
+                                        }
+                                        _ => {}
                                     }
-                                    PrefetchState::Armed(ref mut meta)
-                                        if meta.prep.hint.track_id == dl_track_id
-                                            && meta.prep.source.live.as_ref().is_some_and(
-                                                |l| Arc::ptr_eq(l, &dl_live_check),
-                                            ) =>
-                                    {
-                                        meta.prep.source.cached_path = Some(dl_final.clone());
-                                        meta.prep.source.part_path = None;
-                                        meta.prep.source.live = None;
-                                        meta.prep.source.live_reset_epoch = 0;
-                                        meta.prep.source.download_abort = None;
-                                        meta.prep.source.prefetch_gate = None;
+                                }
+                                if cancel_stale_arm {
+                                    if let Some(bus) = dl_engine.current_deck_bus() {
+                                        let expected_primary = lock_unpoisoned(&dl_engine.player)
+                                            .as_ref()
+                                            .and_then(ManagedPlayer::deck_id);
+                                        bus.cancel_transition(expected_primary);
                                     }
-                                    _ => {}
                                 }
                                 tokio::task::spawn_blocking(move || {
                                     let mut protected = [dl_track_id, dl_track_id];
@@ -1226,6 +1255,8 @@ impl AudioEngine {
                 } else {
                     if live_ref.is_preview() {
                         in_quality = StreamQuality::Preview;
+                    } else if let Some(q) = live_ref.stream_quality() {
+                        in_quality = q;
                     }
                     if let Some(d) = live_ref.resolved_duration_secs() {
                         in_dur_secs = in_dur_secs.max(d);
@@ -1264,6 +1295,9 @@ impl AudioEngine {
             } else {
                 mode
             };
+            let out_existing_static_gain = engine
+                .current_deck_bus()
+                .map_or(1.0, |b| b.primary_static_gain());
             let plan = tokio::task::spawn_blocking(move || {
                 if effective_mode == TransitionMode::AutoMix || custom_spec.is_some() {
                     let out_win = out_p
@@ -1288,6 +1322,7 @@ impl AudioEngine {
                         None,
                         custom_spec.as_ref(),
                         key_lock_default,
+                        out_existing_static_gain,
                     )
                 } else {
                     plan_smart_transition(
@@ -1301,6 +1336,7 @@ impl AudioEngine {
                         None,
                         None,
                         false,
+                        out_existing_static_gain,
                     )
                 }
             })
@@ -1317,6 +1353,7 @@ impl AudioEngine {
                     None,
                     None,
                     false,
+                    1.0,
                 )
             });
 
@@ -1605,13 +1642,14 @@ impl AudioEngine {
             let deck_id = bus.alloc_deck_id();
             let lut = Box::new(prep.plan.lut.clone());
 
-            let armed_cmd = Box::new(ArmedIncomingDeck {
+            let mut armed_cmd = Box::new(ArmedIncomingDeck {
                 arm_id,
                 deck_id,
-                source: prepared.source,
+                cancel_epoch: 0,
+                source: Some(prepared.source),
                 trigger_at_out_frame,
                 fade_frames,
-                lut,
+                lut: Some(lut),
                 echo_buf,
                 in_nudge: crossfade_nudge,
                 initial_in_nudge: initial_nudge,
@@ -1631,8 +1669,10 @@ impl AudioEngine {
                 opened_live_epoch,
             });
 
-            // Store `PrefetchState::Armed` BEFORE sending `DeckCmd::ArmIncoming` so an immediate
-            // `TransitionStarted` event from the RT callback always finds its matching metadata.
+            // Store `PrefetchState::Armed` and snapshot `bus.current_cancel_epoch()` under the
+            // same `prefetch` lock BEFORE sending `DeckCmd::ArmIncoming`: any concurrent
+            // `clear_prefetch()` that runs after lock release bumps `cancel_epoch` on the bus,
+            // deterministically rejecting this stale arm both in `arm_incoming` and in RT.
             let rejected_meta = {
                 let mut pf = lock_unpoisoned(&engine.prefetch);
                 let still_prewarming = matches!(
@@ -1644,6 +1684,7 @@ impl AudioEngine {
                     && engine.transition_gen.load(Ordering::Acquire) == my_tgen
                     && engine.load_gen.load(Ordering::Acquire) == expected_lgen
                 {
+                    armed_cmd.cancel_epoch = bus.current_cancel_epoch();
                     *pf = PrefetchState::Armed(armed_meta);
                     None
                 } else {

@@ -169,9 +169,16 @@ impl PrefetchGate {
         self.gate_notify.notify_waiters();
     }
 
-    /// Cancels the gate, waking both prefix waiters and parked download tasks immediately.
+    /// Cancels a holding gate, waking both prefix waiters and parked download tasks immediately.
+    /// Once a prefetch has already been promoted (`STATE_RELEASED`), cancellation is ignored so
+    /// a stale prefetch handle can never abort the now-active playing track (which aborts via `LiveDownload::abort`).
     pub fn cancel(&self) {
-        self.state.store(STATE_CANCELLED, Ordering::Release);
+        let _ = self.state.compare_exchange(
+            STATE_HOLDING,
+            STATE_CANCELLED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
         self.gate_notify.notify_waiters();
         self.prefix_notify.notify_waiters();
     }
@@ -248,6 +255,10 @@ mod tests {
         gate.release_full_download();
         assert_eq!(waiter.await.unwrap(), GateWaitOutcome::ResumeFull);
         assert!(gate.is_released());
+        // A stale cancel after promotion must not overwrite STATE_RELEASED or fail commit.
+        gate.cancel();
+        assert!(gate.is_released());
+        assert!(!gate.is_cancelled());
     }
 
     #[tokio::test]

@@ -15,7 +15,7 @@
 //!   returned via `reclaim_tx` for off-RT deallocation.
 
 use std::num::NonZero;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -42,6 +42,7 @@ struct DeckSlot {
     source: DeckAudioSource,
     channels: u16,
     static_gain: f32,
+    frames_played: u64,
 }
 
 impl DeckSlot {
@@ -56,33 +57,40 @@ impl DeckSlot {
             } else {
                 1.0
             },
+            frames_played: 0,
         }
     }
 
     /// Pulls one guaranteed stereo frame `(l, r)` from this deck, expanding mono `(s, s)` inline.
     #[inline]
     fn next_stereo_frame(&mut self) -> Option<(f32, f32)> {
-        if self.channels == 1 {
+        let frame = if self.channels == 1 {
             let s = self.source.next()?;
-            Some((s, s))
+            (s, s)
         } else {
             let l = self.source.next()?;
             let r = self.source.next().unwrap_or(0.0);
-            Some((l, r))
-        }
+            (l, r)
+        };
+        self.frames_played = self.frames_played.saturating_add(1);
+        Some(frame)
     }
 }
 
 /// Pre-warmed incoming deck waiting for exact `trigger_at_out_frame` inside `DjDeckBusSource`.
+///
+/// `source` and `lut` are stored as `Option` so `launch_armed_transition` can move them out
+/// and retire the emptied `Box<ArmedIncomingDeck>` through `reclaim_tx` (zero RT `free()`).
 pub struct ArmedIncomingDeck {
     pub arm_id: u64,
     pub deck_id: u64,
-    pub source: DeckAudioSource,
+    pub cancel_epoch: u64,
+    pub source: Option<DeckAudioSource>,
     pub trigger_at_out_frame: u64,
     pub fade_frames: u64,
-    pub lut: Box<TransitionAutomationLut>,
+    pub lut: Option<Box<TransitionAutomationLut>>,
     pub echo_buf: Option<Box<EchoOutBuffer>>,
-    pub in_nudge: Option<Arc<std::sync::atomic::AtomicU32>>,
+    pub in_nudge: Option<Arc<AtomicU32>>,
     pub initial_in_nudge: f32,
 }
 
@@ -92,7 +100,6 @@ pub enum DeckCmd {
     /// Pause state lives strictly in `SharedBusState::paused` (written only by control threads)
     /// so RT command application can never overwrite a concurrent `pause()`/`play()`.
     LoadPrimary {
-        cmd_seq: u64,
         deck_id: u64,
         source: DeckAudioSource,
         static_gain: f32,
@@ -100,18 +107,20 @@ pub enum DeckCmd {
     /// Arms a pre-warmed Deck B to launch sample-accurately at `trigger_at_out_frame`.
     ArmIncoming(Box<ArmedIncomingDeck>),
     /// Cancels any armed incoming deck and flushes any outgoing deck + echo tail immediately.
-    /// If `expected_primary_deck_id` is `Some(exp)` and an armed deck just promoted to primary
-    /// before cancellation arrived (`primary.deck_id != exp`), retires that orphaned primary too.
+    /// If `expected_primary_deck_id` is `Some(exp)` and Deck B promoted just before cancellation
+    /// arrived, restores `outgoing` Deck A back to `primary` if it matches `exp` (otherwise
+    /// retires orphaned Deck B cleanly), and always clears `pending_transition_commit`.
     CancelTransition {
         expected_primary_deck_id: Option<u64>,
+        cancel_epoch: u64,
     },
-    /// Updates the live transition automation LUT in place (used by Edit DJ Mix Live Preview).
-    UpdateLiveLut(Box<TransitionAutomationLut>),
+    /// Updates the live transition automation LUT (and optional fade duration) in place.
+    UpdateLiveLut {
+        lut: Box<TransitionAutomationLut>,
+        fade_frames: Option<u64>,
+    },
     /// Stops playback and flushes all decks & echo tails (only if `expected_deck_id` matches when `Some`).
-    ClearAll {
-        cmd_seq: u64,
-        expected_deck_id: Option<u64>,
-    },
+    ClearAll { expected_deck_id: Option<u64> },
 }
 
 /// Events emitted lock-free from the RT audio callback to `audio-watcher` / `transition_ctrl`.
@@ -147,18 +156,21 @@ struct SharedBusState {
     primary_deck_id: AtomicU64,
     primary_frames: AtomicU64,
     primary_eof: AtomicBool,
+    primary_static_gain_bits: AtomicU32,
     has_outgoing_or_tail: AtomicBool,
     has_armed: AtomicBool,
+    /// Monotonic cancellation epoch bumped on every `cancel_transition` so a stale
+    /// `ArmIncoming` racing after cancellation is deterministically rejected.
+    cancel_epoch: AtomicU64,
     /// Latched `true` by the RT audio callback the instant an armed deck promotes to primary
     /// until `AudioEngine::on_deck_transition_started` swaps `self.player`, preventing a
     /// racing watcher tick from observing `primary_deck_id != old_deck_id` as spurious EOF.
     pending_transition_commit: AtomicBool,
-    /// Monotonic sequence numbers for `LoadPrimary` / `ClearAll` commands actually accepted by
-    /// `cmd_tx.try_send`: `pending_cmd_seq` is only updated on `Ok(())`, and RT advances
-    /// `applied_cmd_seq` via `fetch_max(cmd_seq)` so failed sends can never desync `empty()`.
-    next_cmd_seq: AtomicU64,
-    pending_cmd_seq: AtomicU64,
-    applied_cmd_seq: AtomicU64,
+    /// Number of state-mutating deck commands (`LoadPrimary`, `CancelTransition`, `ClearAll`)
+    /// currently queued in `cmd_rx` awaiting RT application. Incremented before `try_send`,
+    /// decremented on send error or in RT strictly AFTER applying the state transition, so
+    /// `is_primary_empty()` never fires spurious EOF during out-of-order concurrent enqueues.
+    in_flight_cmds: AtomicU64,
     next_deck_id: AtomicU64,
     next_arm_id: AtomicU64,
 }
@@ -172,12 +184,12 @@ impl SharedBusState {
             primary_deck_id: AtomicU64::new(0),
             primary_frames: AtomicU64::new(0),
             primary_eof: AtomicBool::new(true),
+            primary_static_gain_bits: AtomicU32::new(1.0_f32.to_bits()),
             has_outgoing_or_tail: AtomicBool::new(false),
             has_armed: AtomicBool::new(false),
+            cancel_epoch: AtomicU64::new(0),
             pending_transition_commit: AtomicBool::new(false),
-            next_cmd_seq: AtomicU64::new(0),
-            pending_cmd_seq: AtomicU64::new(0),
-            applied_cmd_seq: AtomicU64::new(0),
+            in_flight_cmds: AtomicU64::new(0),
             next_deck_id: AtomicU64::new(1),
             next_arm_id: AtomicU64::new(1),
         }
@@ -192,6 +204,7 @@ pub struct DeckBusHandle {
     event_rx: Arc<Mutex<Receiver<DeckEvent>>>,
     reclaim_rx: Arc<Mutex<Receiver<DeckReclaimItem>>>,
     master_gain: Arc<PlayerGainControl>,
+    fx: MasterFxHandles,
     /// Keeps the underlying persistent `rodio::Player` alive on `rodio::Mixer`.
     host_player: Arc<Mutex<Option<Player>>>,
 }
@@ -215,7 +228,7 @@ impl DeckBusHandle {
             event_tx,
             reclaim_tx,
             pending_reclaim: Vec::with_capacity(PENDING_RECLAIM_CAP),
-            fx,
+            fx: fx.clone(),
             primary: None,
             outgoing: None,
             armed: None,
@@ -224,6 +237,7 @@ impl DeckBusHandle {
             outgoing_strip: PerDeckDjStrip::new(sr, 1.0),
             pending_right: None,
             block_counter: 0,
+            last_cancel_epoch: 0,
         };
 
         let handle = Self {
@@ -232,6 +246,7 @@ impl DeckBusHandle {
             event_rx: Arc::new(Mutex::new(event_rx)),
             reclaim_rx: Arc::new(Mutex::new(reclaim_rx)),
             master_gain,
+            fx,
             host_player: Arc::new(Mutex::new(None)),
         };
 
@@ -266,15 +281,30 @@ impl DeckBusHandle {
 
     pub fn set_paused(&self, paused: bool) {
         self.state.paused.store(paused, Ordering::Release);
+        self.fx.set_bus_paused(paused);
     }
 
     pub fn resume_with_fade(&self) {
         self.master_gain.trigger_resume_fade();
         self.state.paused.store(false, Ordering::Release);
+        self.fx.set_bus_paused(false);
     }
 
     pub fn is_paused(&self) -> bool {
         self.state.paused.load(Ordering::Acquire)
+    }
+
+    pub fn current_cancel_epoch(&self) -> u64 {
+        self.state.cancel_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn primary_static_gain(&self) -> f32 {
+        let g = f32::from_bits(self.state.primary_static_gain_bits.load(Ordering::Acquire));
+        if g.is_finite() && g > 0.01 {
+            g.clamp(0.5, 2.0)
+        } else {
+            1.0
+        }
     }
 
     /// Used by Edit DJ Mix Live Preview (PR 2) and unit tests.
@@ -299,14 +329,19 @@ impl DeckBusHandle {
         if self.state.pending_transition_commit.load(Ordering::Acquire) {
             return false;
         }
-        let pending = self.state.pending_cmd_seq.load(Ordering::Acquire);
-        let applied = self.state.applied_cmd_seq.load(Ordering::Acquire);
-        if self.state.primary_deck_id.load(Ordering::Acquire) != deck_id {
-            // If our command is still queued, report not-empty so watcher never fires false EOF.
-            return applied >= pending;
-        }
-        if applied < pending {
+        if self.state.in_flight_cmds.load(Ordering::Acquire) > 0 {
             return false;
+        }
+        if self.state.primary_deck_id.load(Ordering::Acquire) != deck_id {
+            // RT thread sets `pending_transition_commit = true` BEFORE storing the new
+            // `primary_deck_id`, so re-checking both guards prevents false EOF during promotion
+            // or concurrent `LoadPrimary`/`CancelTransition` enqueue.
+            if self.state.pending_transition_commit.load(Ordering::Acquire)
+                || self.state.in_flight_cmds.load(Ordering::Acquire) > 0
+            {
+                return false;
+            }
+            return true;
         }
         self.state.primary_eof.load(Ordering::Acquire)
     }
@@ -325,8 +360,9 @@ impl DeckBusHandle {
         self.state.has_armed.load(Ordering::Acquire)
     }
 
-    /// Enqueues a new primary deck without blocking or dropping reclaimed objects inside
-    /// caller locks (callers invoke [`drain_reclaimed`] after releasing locks).
+    /// Enqueues a new primary deck without acquiring reclaim locks or dropping reclaimed
+    /// objects inside caller locks (callers invoke [`DeckBusHandle::drain_reclaimed`] after
+    /// releasing locks).
     pub fn load_primary(
         &self,
         deck_id: u64,
@@ -334,32 +370,22 @@ impl DeckBusHandle {
         start_paused: bool,
         static_gain: f32,
     ) -> Result<(), DeckAudioSource> {
-        let cmd_seq = self.state.next_cmd_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        let prev_deck = self.state.primary_deck_id.swap(deck_id, Ordering::AcqRel);
-        self.state.primary_frames.store(0, Ordering::Release);
-        self.state.primary_eof.store(false, Ordering::Release);
-        self.state
-            .pending_transition_commit
-            .store(false, Ordering::Release);
-        self.state.paused.store(start_paused, Ordering::Release);
+        // Set pause state atomically before enqueueing so a `start_paused = true` deck never
+        // leaks a single audible frame, and restore `prev_paused` cleanly if enqueue fails.
+        let prev_paused = self.state.paused.swap(start_paused, Ordering::AcqRel);
+        self.fx.set_bus_paused(start_paused);
+        self.state.in_flight_cmds.fetch_add(1, Ordering::AcqRel);
         match self.cmd_tx.try_send(DeckCmd::LoadPrimary {
-            cmd_seq,
             deck_id,
             source,
             static_gain,
         }) {
-            Ok(()) => {
-                self.state
-                    .pending_cmd_seq
-                    .fetch_max(cmd_seq, Ordering::AcqRel);
-                Ok(())
-            }
+            Ok(()) => Ok(()),
             Err(mpsc::TrySendError::Full(DeckCmd::LoadPrimary { source, .. }))
             | Err(mpsc::TrySendError::Disconnected(DeckCmd::LoadPrimary { source, .. })) => {
-                self.state
-                    .primary_deck_id
-                    .store(prev_deck, Ordering::Release);
-                self.state.primary_eof.store(true, Ordering::Release);
+                self.state.in_flight_cmds.fetch_sub(1, Ordering::AcqRel);
+                self.state.paused.store(prev_paused, Ordering::Release);
+                self.fx.set_bus_paused(prev_paused);
                 Err(source)
             }
             Err(_) => unreachable!(),
@@ -371,47 +397,56 @@ impl DeckBusHandle {
         armed: Box<ArmedIncomingDeck>,
     ) -> Result<(), Box<ArmedIncomingDeck>> {
         self.drain_reclaimed();
-        self.state.has_armed.store(true, Ordering::Release);
+        if armed.cancel_epoch < self.state.cancel_epoch.load(Ordering::Acquire) {
+            return Err(armed);
+        }
         match self.cmd_tx.try_send(DeckCmd::ArmIncoming(armed)) {
             Ok(()) => Ok(()),
             Err(mpsc::TrySendError::Full(DeckCmd::ArmIncoming(a)))
-            | Err(mpsc::TrySendError::Disconnected(DeckCmd::ArmIncoming(a))) => {
-                self.state.has_armed.store(false, Ordering::Release);
-                Err(a)
-            }
+            | Err(mpsc::TrySendError::Disconnected(DeckCmd::ArmIncoming(a))) => Err(a),
             Err(_) => unreachable!(),
         }
     }
 
     pub fn cancel_transition(&self, expected_primary_deck_id: Option<u64>) {
         self.drain_reclaimed();
-        let _ = self.cmd_tx.try_send(DeckCmd::CancelTransition {
-            expected_primary_deck_id,
-        });
+        let cancel_epoch = self.state.cancel_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        self.state.in_flight_cmds.fetch_add(1, Ordering::AcqRel);
+        if self
+            .cmd_tx
+            .try_send(DeckCmd::CancelTransition {
+                expected_primary_deck_id,
+                cancel_epoch,
+            })
+            .is_err()
+        {
+            self.state.in_flight_cmds.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 
     /// Used by Edit DJ Mix Live Preview (PR 2) to update transition curves on the fly.
     #[allow(dead_code)]
-    pub fn update_live_lut(&self, lut: Box<TransitionAutomationLut>) {
+    pub fn update_live_lut(&self, lut: Box<TransitionAutomationLut>, fade_secs: Option<f32>) {
         self.drain_reclaimed();
-        let _ = self.cmd_tx.try_send(DeckCmd::UpdateLiveLut(lut));
+        let fade_frames = fade_secs.filter(|s| s.is_finite() && *s > 0.0).map(|s| {
+            ((f64::from(s.max(0.25)) * f64::from(self.state.sample_rate)).round() as u64).max(1)
+        });
+        let _ = self
+            .cmd_tx
+            .try_send(DeckCmd::UpdateLiveLut { lut, fade_frames });
     }
 
     pub fn clear_all(&self) {
         self.drain_reclaimed();
-        let cmd_seq = self.state.next_cmd_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        self.state.primary_eof.store(true, Ordering::Release);
+        self.state.in_flight_cmds.fetch_add(1, Ordering::AcqRel);
         if self
             .cmd_tx
             .try_send(DeckCmd::ClearAll {
-                cmd_seq,
                 expected_deck_id: None,
             })
-            .is_ok()
+            .is_err()
         {
-            self.state
-                .pending_cmd_seq
-                .fetch_max(cmd_seq, Ordering::AcqRel);
+            self.state.in_flight_cmds.fetch_sub(1, Ordering::AcqRel);
         }
     }
 
@@ -420,19 +455,15 @@ impl DeckBusHandle {
         if self.state.primary_deck_id.load(Ordering::Acquire) != deck_id {
             return;
         }
-        let cmd_seq = self.state.next_cmd_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        self.state.primary_eof.store(true, Ordering::Release);
+        self.state.in_flight_cmds.fetch_add(1, Ordering::AcqRel);
         if self
             .cmd_tx
             .try_send(DeckCmd::ClearAll {
-                cmd_seq,
                 expected_deck_id: Some(deck_id),
             })
-            .is_ok()
+            .is_err()
         {
-            self.state
-                .pending_cmd_seq
-                .fetch_max(cmd_seq, Ordering::AcqRel);
+            self.state.in_flight_cmds.fetch_sub(1, Ordering::AcqRel);
         }
     }
 
@@ -463,11 +494,16 @@ impl DeckBusHandle {
     pub fn shutdown(&self) {
         self.state.shutdown.store(true, Ordering::Release);
         self.state.paused.store(true, Ordering::Release);
-        let cmd_seq = self.state.next_cmd_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        let _ = self.cmd_tx.try_send(DeckCmd::ClearAll {
-            cmd_seq,
-            expected_deck_id: None,
-        });
+        self.state.in_flight_cmds.fetch_add(1, Ordering::AcqRel);
+        if self
+            .cmd_tx
+            .try_send(DeckCmd::ClearAll {
+                expected_deck_id: None,
+            })
+            .is_err()
+        {
+            self.state.in_flight_cmds.fetch_sub(1, Ordering::AcqRel);
+        }
         if let Ok(mut guard) = self.host_player.lock() {
             if let Some(p) = guard.take() {
                 p.stop();
@@ -497,6 +533,7 @@ pub struct DjDeckBusSource {
     outgoing_strip: PerDeckDjStrip,
     pending_right: Option<f32>,
     block_counter: u32,
+    last_cancel_epoch: u64,
 }
 
 impl DjDeckBusSource {
@@ -510,7 +547,8 @@ impl DjDeckBusSource {
             if self.pending_reclaim.len() < self.pending_reclaim.capacity() {
                 self.pending_reclaim.push(returned);
             } else {
-                // Only reached if control thread completely died and channel disconnected.
+                // Bounded safety fallback if both reclaim queue (64) and overflow (16) fill
+                // (e.g., control thread stalled/disconnected): drop here to avoid unbounded RAM.
                 drop(returned);
             }
         }
@@ -565,7 +603,6 @@ impl DjDeckBusSource {
         loop {
             match self.cmd_rx.try_recv() {
                 Ok(DeckCmd::LoadPrimary {
-                    cmd_seq,
                     deck_id,
                     source,
                     static_gain,
@@ -579,52 +616,115 @@ impl DjDeckBusSource {
                         self.retire_item(DeckReclaimItem::Echo(echo));
                     }
                     self.primary_strip.reset(1.0);
-                    self.primary = Some(DeckSlot::new(deck_id, source, static_gain));
+                    let slot = DeckSlot::new(deck_id, source, static_gain);
+                    let clamped_gain = slot.static_gain;
+                    self.primary = Some(slot);
+                    self.state
+                        .pending_transition_commit
+                        .store(false, Ordering::Release);
+                    self.state
+                        .primary_static_gain_bits
+                        .store(clamped_gain.to_bits(), Ordering::Release);
                     self.state.primary_deck_id.store(deck_id, Ordering::Release);
                     self.state.primary_frames.store(0, Ordering::Release);
                     self.state.primary_eof.store(false, Ordering::Release);
-                    self.state
-                        .applied_cmd_seq
-                        .fetch_max(cmd_seq, Ordering::AcqRel);
+                    self.state.in_flight_cmds.fetch_sub(1, Ordering::AcqRel);
                 }
                 Ok(DeckCmd::ArmIncoming(armed)) => {
+                    // Reject any arm that raced behind a newer `CancelTransition`.
+                    if armed.cancel_epoch < self.last_cancel_epoch
+                        || armed.cancel_epoch < self.state.cancel_epoch.load(Ordering::Acquire)
+                    {
+                        self.retire_item(DeckReclaimItem::Armed(armed));
+                        continue;
+                    }
                     self.clear_armed();
                     self.armed = Some(armed);
                     self.state.has_armed.store(true, Ordering::Release);
                 }
                 Ok(DeckCmd::CancelTransition {
                     expected_primary_deck_id,
+                    cancel_epoch,
                 }) => {
+                    if cancel_epoch > self.last_cancel_epoch {
+                        self.last_cancel_epoch = cancel_epoch;
+                    }
                     self.clear_armed();
+                    // If Deck B promoted on RT right before cancellation arrived, Deck A (`exp`)
+                    // is still alive in `self.outgoing`: restore Deck A back to `self.primary`
+                    // before flushing transition resources so we never reclaim both decks!
+                    let restored_expected = if let Some(exp) = expected_primary_deck_id {
+                        let primary_is_other =
+                            self.primary.as_ref().is_some_and(|p| p.deck_id != exp);
+                        let outgoing_is_exp =
+                            self.outgoing.as_ref().is_some_and(|o| o.deck_id == exp);
+                        if primary_is_other && outgoing_is_exp {
+                            if let Some(orphan_b) = self.primary.take() {
+                                self.retire_item(DeckReclaimItem::Source(orphan_b.source));
+                            }
+                            if let Some(restored_a) = self.outgoing.take() {
+                                let a_frames = restored_a.frames_played;
+                                let a_gain = restored_a.static_gain;
+                                self.primary = Some(restored_a);
+                                self.state.primary_deck_id.store(exp, Ordering::Release);
+                                self.state.primary_frames.store(a_frames, Ordering::Release);
+                                self.state.primary_eof.store(false, Ordering::Release);
+                                self.state
+                                    .primary_static_gain_bits
+                                    .store(a_gain.to_bits(), Ordering::Release);
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+
                     self.clear_outgoing_and_transition(false);
                     self.primary_strip.reset(1.0);
-                    // If an armed Deck B just promoted on RT before cancellation arrived,
-                    // retire the orphaned Deck B so it cannot keep playing from a deleted `.part`.
-                    if let Some(exp) = expected_primary_deck_id {
-                        if self.primary.as_ref().is_some_and(|p| p.deck_id != exp) {
-                            if let Some(orphan) = self.primary.take() {
-                                self.retire_item(DeckReclaimItem::Source(orphan.source));
+
+                    if !restored_expected {
+                        if let Some(exp) = expected_primary_deck_id {
+                            if self.primary.as_ref().is_some_and(|p| p.deck_id != exp) {
+                                if let Some(orphan) = self.primary.take() {
+                                    self.retire_item(DeckReclaimItem::Source(orphan.source));
+                                }
+                                self.state.primary_frames.store(0, Ordering::Release);
+                                self.state.primary_eof.store(true, Ordering::Release);
                             }
-                            self.state.primary_frames.store(0, Ordering::Release);
-                            self.state.primary_eof.store(true, Ordering::Release);
                         }
                     }
+                    // Always clear `pending_transition_commit` strictly AFTER restore/retire
+                    // (including when `expected_primary_deck_id` is `None`) before releasing
+                    // the in-flight command guard.
+                    self.state
+                        .pending_transition_commit
+                        .store(false, Ordering::Release);
+                    self.state.in_flight_cmds.fetch_sub(1, Ordering::AcqRel);
                 }
-                Ok(DeckCmd::UpdateLiveLut(new_lut)) => {
+                Ok(DeckCmd::UpdateLiveLut {
+                    lut: new_lut,
+                    fade_frames,
+                }) => {
                     if let Some(ref mut tr) = self.transition {
                         let old = std::mem::replace(&mut tr.lut, new_lut);
+                        if let Some(ff) = fade_frames {
+                            tr.fade_frames = ff.max(1);
+                        }
                         self.retire_item(DeckReclaimItem::Lut(old));
                     } else if let Some(ref mut arm) = self.armed {
-                        let old = std::mem::replace(&mut arm.lut, new_lut);
-                        self.retire_item(DeckReclaimItem::Lut(old));
+                        if let Some(old) = arm.lut.replace(new_lut) {
+                            self.retire_item(DeckReclaimItem::Lut(old));
+                        }
+                        if let Some(ff) = fade_frames {
+                            arm.fade_frames = ff.max(1);
+                        }
                     } else {
                         self.retire_item(DeckReclaimItem::Lut(new_lut));
                     }
                 }
-                Ok(DeckCmd::ClearAll {
-                    cmd_seq,
-                    expected_deck_id,
-                }) => {
+                Ok(DeckCmd::ClearAll { expected_deck_id }) => {
                     let matches = expected_deck_id.is_none_or(|exp| {
                         self.primary.as_ref().is_some_and(|p| p.deck_id == exp)
                             || self.state.primary_deck_id.load(Ordering::Acquire) == exp
@@ -639,12 +739,16 @@ impl DjDeckBusSource {
                             self.retire_item(DeckReclaimItem::Echo(echo));
                         }
                         self.primary_strip.reset(1.0);
+                        self.state
+                            .pending_transition_commit
+                            .store(false, Ordering::Release);
+                        self.state
+                            .primary_static_gain_bits
+                            .store(1.0_f32.to_bits(), Ordering::Release);
                         self.state.primary_frames.store(0, Ordering::Release);
                         self.state.primary_eof.store(true, Ordering::Release);
                     }
-                    self.state
-                        .applied_cmd_seq
-                        .fetch_max(cmd_seq, Ordering::AcqRel);
+                    self.state.in_flight_cmds.fetch_sub(1, Ordering::AcqRel);
                 }
                 Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
             }
@@ -654,46 +758,59 @@ impl DjDeckBusSource {
     /// Promotes `self.armed` to `self.primary` and demotes old `primary` to `self.outgoing`
     /// on the exact trigger stereo frame (sample-accurate handoff!).
     fn launch_armed_transition(&mut self) {
-        let Some(arm) = self.armed.take() else {
+        let Some(mut arm) = self.armed.take() else {
             return;
         };
         self.state.has_armed.store(false, Ordering::Release);
+        let (Some(in_source), Some(lut)) = (arm.source.take(), arm.lut.take()) else {
+            self.retire_item(DeckReclaimItem::Armed(arm));
+            return;
+        };
+        let arm_id = arm.arm_id;
+        let deck_id = arm.deck_id;
+        let fade_frames = arm.fade_frames.max(1);
+        let echo_buf = arm.echo_buf.take();
+        let in_nudge = arm.in_nudge.take();
+        let initial_in_nudge = arm.initial_in_nudge;
+        // Reclaim the emptied `Box<ArmedIncomingDeck>` off-RT (zero `free()` in audio callback).
+        self.retire_item(DeckReclaimItem::Armed(arm));
+
         self.clear_outgoing_and_transition(false);
 
         let old_primary = self.primary.take();
-        let initial_sample = arm.lut.eval(0.0);
+        let initial_sample = lut.eval(0.0);
 
         self.outgoing = old_primary;
         self.outgoing_strip.reset(initial_sample.out_vol);
-        if let Some(old_echo) = self.outgoing_strip.attach_echo(arm.echo_buf) {
+        if let Some(old_echo) = self.outgoing_strip.attach_echo(echo_buf) {
             self.retire_item(DeckReclaimItem::Echo(old_echo));
         }
 
-        let static_in_gain = arm.lut.static_in_gain_lin;
-        self.primary = Some(DeckSlot::new(arm.deck_id, arm.source, static_in_gain));
+        let slot = DeckSlot::new(deck_id, in_source, lut.static_in_gain_lin);
+        let clamped_in_gain = slot.static_gain;
+        self.primary = Some(slot);
         self.primary_strip.reset(initial_sample.in_vol);
 
         self.state
             .pending_transition_commit
             .store(true, Ordering::Release);
         self.state
-            .primary_deck_id
-            .store(arm.deck_id, Ordering::Release);
+            .primary_static_gain_bits
+            .store(clamped_in_gain.to_bits(), Ordering::Release);
+        self.state.primary_deck_id.store(deck_id, Ordering::Release);
         self.state.primary_frames.store(0, Ordering::Release);
         self.state.primary_eof.store(false, Ordering::Release);
         self.state
             .has_outgoing_or_tail
             .store(self.outgoing.is_some(), Ordering::Release);
 
-        let arm_id = arm.arm_id;
-        let deck_id = arm.deck_id;
         self.transition = Some(ActiveTransition {
             arm_id,
-            fade_frames: arm.fade_frames.max(1),
+            fade_frames,
             xfade_frame: 0,
-            lut: arm.lut,
-            in_nudge: arm.in_nudge,
-            initial_in_nudge: arm.initial_in_nudge,
+            lut,
+            in_nudge,
+            initial_in_nudge,
         });
 
         self.fx.set_post_mix_crossfade_ceiling();
@@ -913,10 +1030,11 @@ mod tests {
             .arm_incoming(Box::new(ArmedIncomingDeck {
                 arm_id,
                 deck_id: id_b,
-                source: const_source(2, sr, 200, 1.0),
+                cancel_epoch: handle.current_cancel_epoch(),
+                source: Some(const_source(2, sr, 200, 1.0)),
                 trigger_at_out_frame: 50,
                 fade_frames: 40,
-                lut,
+                lut: Some(lut),
                 echo_buf: None,
                 in_nudge: None,
                 initial_in_nudge: 1.0,
@@ -981,10 +1099,11 @@ mod tests {
             .arm_incoming(Box::new(ArmedIncomingDeck {
                 arm_id: handle.alloc_arm_id(),
                 deck_id: id_b,
-                source: const_source(2, sr, 4_000, 0.0),
+                cancel_epoch: handle.current_cancel_epoch(),
+                source: Some(const_source(2, sr, 4_000, 0.0)),
                 trigger_at_out_frame: 10,
                 fade_frames: 400,
-                lut,
+                lut: Some(lut),
                 echo_buf,
                 in_nudge: None,
                 initial_in_nudge: 1.0,
@@ -1016,5 +1135,66 @@ mod tests {
         }
         assert!(!handle.has_outgoing_or_tail());
         assert!(handle.drain_reclaimed() >= 1);
+    }
+
+    #[test]
+    fn cancel_after_promotion_restores_expected_primary_and_rejects_stale_arm() {
+        let sr = 48_000;
+        let fx = MasterFxHandles::default();
+        let gain = Arc::new(PlayerGainControl::new(1.0));
+        let (mut bus, handle) = DeckBusHandle::create(sr, gain, fx);
+
+        let id_a = handle.alloc_deck_id();
+        handle
+            .load_primary(id_a, const_source(2, sr, 500, 0.4), false, 1.0)
+            .ok()
+            .unwrap();
+
+        let id_b = handle.alloc_deck_id();
+        let arm_epoch = handle.current_cancel_epoch();
+        handle
+            .arm_incoming(Box::new(ArmedIncomingDeck {
+                arm_id: handle.alloc_arm_id(),
+                deck_id: id_b,
+                cancel_epoch: arm_epoch,
+                source: Some(const_source(2, sr, 500, 0.9)),
+                trigger_at_out_frame: 20,
+                fade_frames: 80,
+                lut: Some(Box::new(TransitionAutomationLut::equal_power(1.0))),
+                echo_buf: None,
+                in_nudge: None,
+                initial_in_nudge: 1.0,
+            }))
+            .ok()
+            .unwrap();
+
+        // Advance past trigger so RT promotes Deck B while engine has not committed yet
+        for _ in 0..25 {
+            let _ = (bus.next().unwrap(), bus.next().unwrap());
+        }
+        assert_eq!(handle.current_primary_id(), id_b);
+
+        // Engine cancels transition expecting Deck A -> Deck A must be restored, not silence!
+        handle.cancel_transition(Some(id_a));
+        let l = bus.next().unwrap();
+        let r = bus.next().unwrap();
+        assert_eq!(handle.current_primary_id(), id_a);
+        assert!(!handle.is_primary_empty(id_a));
+        assert!((l - 0.4).abs() < 1e-3 && (r - 0.4).abs() < 1e-3);
+
+        // A stale arm carrying the pre-cancel epoch must be rejected outright.
+        let stale = Box::new(ArmedIncomingDeck {
+            arm_id: handle.alloc_arm_id(),
+            deck_id: handle.alloc_deck_id(),
+            cancel_epoch: arm_epoch,
+            source: Some(const_source(2, sr, 100, 0.2)),
+            trigger_at_out_frame: 50,
+            fade_frames: 40,
+            lut: Some(Box::new(TransitionAutomationLut::equal_power(1.0))),
+            echo_buf: None,
+            in_nudge: None,
+            initial_in_nudge: 1.0,
+        });
+        assert!(handle.arm_incoming(stale).is_err());
     }
 }

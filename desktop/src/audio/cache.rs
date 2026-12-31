@@ -135,6 +135,7 @@ pub struct LiveDownload {
     resolved_duration_ms: AtomicU64,
     complete_from_zero: AtomicBool,
     is_preview: AtomicBool,
+    stream_quality_code: AtomicU8,
     lock: Mutex<()>,
     cv: Condvar,
     async_notify: tokio::sync::Notify,
@@ -175,6 +176,40 @@ impl LiveDownload {
 
     pub fn is_preview(&self) -> bool {
         self.is_preview.load(Ordering::Acquire)
+    }
+
+    pub fn set_stream_quality(&self, quality: StreamQuality) {
+        let code = match quality {
+            StreamQuality::Hq256 => 1,
+            StreamQuality::Hq160 => 2,
+            StreamQuality::SqMp3 => 3,
+            StreamQuality::SqOpus => 4,
+            StreamQuality::Standard => 5,
+            StreamQuality::Preview => 6,
+            StreamQuality::LocalFlac => 7,
+            StreamQuality::LocalWav => 8,
+            StreamQuality::LocalMp3 => 9,
+            StreamQuality::LocalM4a => 10,
+            StreamQuality::LocalOpus => 11,
+        };
+        self.stream_quality_code.store(code, Ordering::Release);
+    }
+
+    pub fn stream_quality(&self) -> Option<StreamQuality> {
+        match self.stream_quality_code.load(Ordering::Acquire) {
+            1 => Some(StreamQuality::Hq256),
+            2 => Some(StreamQuality::Hq160),
+            3 => Some(StreamQuality::SqMp3),
+            4 => Some(StreamQuality::SqOpus),
+            5 => Some(StreamQuality::Standard),
+            6 => Some(StreamQuality::Preview),
+            7 => Some(StreamQuality::LocalFlac),
+            8 => Some(StreamQuality::LocalWav),
+            9 => Some(StreamQuality::LocalMp3),
+            10 => Some(StreamQuality::LocalM4a),
+            11 => Some(StreamQuality::LocalOpus),
+            _ => None,
+        }
     }
 
     /// Switches this live download into 30-second preview mode, replacing any prior full-track duration hint.
@@ -334,6 +369,7 @@ pub fn register_live(track_id: u64, part_path: PathBuf) -> LiveGuard {
         resolved_duration_ms: AtomicU64::new(0),
         complete_from_zero: AtomicBool::new(true),
         is_preview: AtomicBool::new(false),
+        stream_quality_code: AtomicU8::new(0),
         lock: Mutex::new(()),
         cv: Condvar::new(),
         async_notify: tokio::sync::Notify::new(),
@@ -730,6 +766,10 @@ impl StreamSink for DiskStreamSink {
 
     fn on_preview_mode(&self, duration_secs: f64) {
         self.live.set_preview_mode(duration_secs);
+    }
+
+    fn on_stream_quality(&self, quality: StreamQuality) {
+        self.live.set_stream_quality(quality);
     }
 
     fn is_aborted(&self) -> bool {

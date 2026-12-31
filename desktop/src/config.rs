@@ -1044,6 +1044,8 @@ struct LegacyFeatureFlags {
     enable_radio: Option<bool>,
     enable_miniplayer: Option<bool>,
     enable_playlist_import: Option<bool>,
+    automix_key_lock: Option<bool>,
+    enable_partial_prefetch: Option<bool>,
 }
 
 impl AppConfig {
@@ -1124,6 +1126,10 @@ impl AppConfig {
         self.enable_bookmarks = true;
     }
 
+    /// Counts the 20 UI-visible performance switches disabled for the Ultra-Lite badge
+    /// (`PERF_FEATURE_COUNT = 20`). `automix_key_lock` and `enable_partial_prefetch` are
+    /// toggled alongside Ultra-Lite/Restore (and migrated off for saved Ultra-Lite profiles)
+    /// without changing the 20-switch UI counter.
     pub fn disabled_feature_count(&self) -> usize {
         [
             !self.enable_backdrop_effects,
@@ -1645,6 +1651,17 @@ impl AppConfig {
                 }
                 if legacy.enable_playlist_import.is_none() {
                     cfg.enable_playlist_import = false;
+                }
+            }
+            // Preserve Ultra-Lite silence/zero-background-download behavior when migrating an
+            // older Ultra-Lite config.json that predates `enable_partial_prefetch` and
+            // `automix_key_lock`, while leaving explicitly stored values untouched.
+            if cfg.is_ultra_lite() {
+                if legacy.automix_key_lock.is_none() {
+                    cfg.automix_key_lock = false;
+                }
+                if legacy.enable_partial_prefetch.is_none() {
+                    cfg.enable_partial_prefetch = false;
                 }
             }
         }
@@ -3668,5 +3685,28 @@ mod tests {
         assert!(cfg.automix_key_lock);
         assert!(cfg.enable_partial_prefetch);
         assert_eq!(cfg.disabled_feature_count(), 0);
+
+        // Legacy Ultra-Lite JSON without the two new keys keeps both disabled on migration.
+        let mut ul = AppConfig::default();
+        ul.apply_ultra_lite();
+        let mut val = serde_json::to_value(&ul).expect("serialize ultra-lite");
+        if let Some(obj) = val.as_object_mut() {
+            obj.remove("automix_key_lock");
+            obj.remove("enable_partial_prefetch");
+        }
+        let migrated =
+            AppConfig::parse_from_str(&val.to_string()).expect("migrate legacy ultra-lite");
+        assert!(migrated.is_ultra_lite());
+        assert!(!migrated.automix_key_lock);
+        assert!(!migrated.enable_partial_prefetch);
+
+        // Explicit opt-in on an Ultra-Lite profile is preserved verbatim.
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("enable_partial_prefetch".to_string(), serde_json::Value::Bool(true));
+        }
+        let explicit =
+            AppConfig::parse_from_str(&val.to_string()).expect("preserve explicit override");
+        assert!(explicit.enable_partial_prefetch);
+        assert!(!explicit.automix_key_lock);
     }
 }

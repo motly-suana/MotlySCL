@@ -19,8 +19,3 @@ pub mod deck_bus;
 pub mod model;
 pub mod planner;
 pub mod strip;
-
-pub use model::{
-    AutomationCurve, CamelotKey, CurvePoint, DeckAutomationSample, EchoBeatDivision, MixPreset,
-    TrackMixMeta, TransitionAutomationLut, TransitionSpec,
-};

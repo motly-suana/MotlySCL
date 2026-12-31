@@ -35,6 +35,7 @@ pub trait StreamSink: Send + Sync {
     fn on_stream_origin(&self, _start_secs: f64, _complete_from_zero: bool) {}
     fn on_resolved_duration(&self, _duration_secs: f64) {}
     fn on_preview_mode(&self, _duration_secs: f64) {}
+    fn on_stream_quality(&self, _quality: StreamQuality) {}
     fn is_aborted(&self) -> bool {
         false
     }
@@ -658,7 +659,12 @@ fn validate_hls_playlist(
     if !allow_preview && expected_duration_secs >= 50.0 && total_dur > 0.0 && total_dur <= 34.0 {
         return Err("Rejected 30s preview HLS playlist".to_string());
     }
-    if !allow_preview && is_preview_url(&playlist.segments[start_idx].url) {
+    if !allow_preview
+        && (playlist.init_url.as_deref().is_some_and(is_preview_url)
+            || playlist.segments[start_idx..]
+                .iter()
+                .any(|seg| is_preview_url(&seg.url)))
+    {
         return Err("Rejected 30s preview HLS segment URL".to_string());
     }
     if let HlsKeyDirective::UnsupportedDrm(m) = &playlist.init_key {
@@ -670,6 +676,336 @@ fn validate_hls_playlist(
         }
     }
     Ok(total_dur)
+}
+
+/// Streams a progressive prefix from an already-fetched HTTP response (206 starting at 0 or
+/// 200 OK), parks on `gate` with 0 idle sockets, and resumes seamlessly without ever calling
+/// `sink.on_reset()` once `gate.mark_prefix_ready()` has exposed `.part` to consumers.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn stream_progressive_prefix_from_response(
+    resume_client: &Client,
+    prefix_resp: reqwest::Response,
+    duration_hint_secs: f64,
+    sink: &dyn StreamSink,
+    allow_preview: bool,
+    gate: &PrefetchGate,
+    resume_url_override: Option<&str>,
+    resume_auth_header: Option<(&str, &str)>,
+) -> Result<(f64, bool), String> {
+    let status = prefix_resp.status();
+    if status != StatusCode::PARTIAL_CONTENT && !status.is_success() {
+        return Err(format!("Progressive prefix HTTP {status}"));
+    }
+    let server_supported_range = if status == StatusCode::PARTIAL_CONTENT {
+        let start_ok = prefix_resp
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_content_range_start)
+            == Some(0);
+        if !start_ok {
+            return Err("Progressive 206 prefix Content-Range did not start at byte 0".to_string());
+        }
+        true
+    } else {
+        false
+    };
+
+    let final_url = prefix_resp.url().to_string();
+    if !allow_preview && is_preview_url(&final_url) {
+        return Err("Rejected 30s preview redirect URL".to_string());
+    }
+    let ct = prefix_resp
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_mpeg = ct.contains("mpeg") || ct.contains("mp3") || final_url.contains(".mp3");
+    let total = if server_supported_range {
+        prefix_resp
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_content_range_total)
+            .unwrap_or(0)
+    } else {
+        prefix_resp.content_length().unwrap_or(0)
+    };
+    if !allow_preview
+        && duration_hint_secs >= 50.0
+        && is_mpeg
+        && total > 0
+        && total < MIN_FULL_MP3_PREVIEW_THRESHOLD_BYTES
+    {
+        return Err("Rejected 30s preview progressive stream".to_string());
+    }
+    let etag = prefix_resp
+        .headers()
+        .get(ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
+    sink.on_reset();
+    sink.on_stream_origin(0.0, true);
+    sink.on_start(total);
+
+    let mut received = 0u64;
+    let mut header_checked = false;
+    let mut is_mp4 = ct.contains("mp4");
+    let mut saw_moov = false;
+    let mut moov_tail = [0u8; 3];
+    let mut moov_tail_len = 0usize;
+    let mut hit_prefix_cap = false;
+    let mut body = prefix_resp.bytes_stream();
+
+    while let Some(chunk) = body.next().await {
+        if sink.is_aborted() {
+            return Err("Stream aborted".to_string());
+        }
+        let chunk =
+            chunk.map_err(|e| format!("Progressive prefix read error: {}", e.without_url()))?;
+        if chunk.is_empty() {
+            continue;
+        }
+        if !header_checked {
+            header_checked = true;
+            if !is_streamable_audio_prefix(&chunk) {
+                return Err("Progressive stream did not start with valid audio".to_string());
+            }
+            if chunk.get(4..8) == Some(b"ftyp") {
+                is_mp4 = true;
+            }
+        }
+        if is_mp4 && !saw_moov {
+            if contains_subslice(&chunk, b"moov") {
+                saw_moov = true;
+            } else if moov_tail_len > 0 {
+                let mut boundary = [0u8; 6];
+                boundary[..moov_tail_len].copy_from_slice(&moov_tail[..moov_tail_len]);
+                let take = (6 - moov_tail_len).min(chunk.len());
+                boundary[moov_tail_len..moov_tail_len + take].copy_from_slice(&chunk[..take]);
+                if contains_subslice(&boundary[..moov_tail_len + take], b"moov") {
+                    saw_moov = true;
+                }
+            }
+            let keep = chunk.len().min(3);
+            moov_tail[..keep].copy_from_slice(&chunk[chunk.len() - keep..]);
+            moov_tail_len = keep;
+        }
+        let cap_bytes = if is_mp4 && !saw_moov {
+            PARTIAL_PREFETCH_HLS_MAX_BYTES
+        } else {
+            PARTIAL_PREFETCH_PROG_BYTES
+        };
+        let remaining_cap = cap_bytes.saturating_sub(received);
+        if gate.is_holding() && remaining_cap == 0 {
+            hit_prefix_cap = true;
+            break;
+        }
+        if gate.is_holding() && (chunk.len() as u64) >= remaining_cap {
+            let slice = &chunk[..remaining_cap as usize];
+            if !slice.is_empty() {
+                received += slice.len() as u64;
+                sink.on_chunk(slice)?;
+            }
+            hit_prefix_cap = true;
+            break;
+        }
+        received += chunk.len() as u64;
+        sink.on_chunk(&chunk)?;
+        if gate.is_holding() && received >= cap_bytes {
+            hit_prefix_cap = true;
+            break;
+        }
+    }
+    // Drop HTTP body/socket strictly BEFORE parking on the gate (0 idle sockets/TLS).
+    drop(body);
+
+    if received == 0 {
+        return Err("Empty progressive stream".to_string());
+    }
+    let finished_whole = total > 0 && received >= total;
+    if finished_whole || (!hit_prefix_cap && total == 0 && status == StatusCode::OK) {
+        if !allow_preview
+            && duration_hint_secs >= 50.0
+            && is_mpeg
+            && received < MIN_FULL_MP3_PREVIEW_THRESHOLD_BYTES
+        {
+            return Err("Rejected 30s preview progressive body".to_string());
+        }
+        sink.flush_prefix()?;
+        gate.mark_prefix_ready(received, duration_hint_secs.max(1.0));
+        return Ok((0.0, true));
+    }
+
+    // A progressive MP4 without `moov` inside the opening 512–768 KiB cannot be decoded
+    // partially: reject cleanly so HLS fMP4 candidate (with byte-0 init) wins.
+    if is_mp4 && !saw_moov {
+        return Err("Progressive MP4 moov atom missing from prefix".to_string());
+    }
+
+    // Prefix complete: flush `.part` so prefix head analysis & instant handover can read it
+    // immediately, then park until promoted or cancelled.
+    sink.flush_prefix()?;
+    let est_secs = if total > 0 && duration_hint_secs > 1.0 {
+        (received as f64 / total as f64) * duration_hint_secs
+    } else {
+        PARTIAL_PREFETCH_TARGET_SECS
+    };
+    gate.mark_prefix_ready(received, est_secs);
+    if gate.wait_resume_or_cancel().await == GateWaitOutcome::Cancelled {
+        return Err("Prefetch cancelled".to_string());
+    }
+    if sink.is_aborted() {
+        return Err("Stream aborted".to_string());
+    }
+
+    // From this point onward the consumer may already be reading bytes `0..received` of `.part`.
+    // NEVER call `sink.on_reset()`; resume via Range `bytes={received}-` with retry, or if the
+    // server answers 200 OK (ignored Range / rotated ETag on identical CDN asset), skip the first
+    // `received` bytes and append only the unseen tail.
+    let resume_target = resume_url_override.unwrap_or(final_url.as_str());
+    let mut use_range = server_supported_range;
+    let mut last_resume_err = "Progressive resume failed".to_string();
+
+    for attempt in 0..3usize {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(250 * attempt as u64)).await;
+        }
+        if sink.is_aborted() {
+            return Err("Stream aborted".to_string());
+        }
+        let mut req = resume_client.get(resume_target);
+        if let Some((hk, hv)) = resume_auth_header {
+            req = req.header(hk, hv);
+        }
+        if use_range {
+            req = req.header(RANGE, format!("bytes={received}-"));
+            if let Some(ref tag) = etag {
+                req = req.header(IF_RANGE, tag.as_str());
+            }
+        }
+        let cont_resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                last_resume_err = format!("Progressive resume send error: {}", e.without_url());
+                continue;
+            }
+        };
+        let cstatus = cont_resp.status();
+        if cstatus == StatusCode::PARTIAL_CONTENT {
+            let cr_header = cont_resp
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok());
+            let start_matches = cr_header.and_then(parse_content_range_start) == Some(received);
+            let total_matches = total == 0
+                || cr_header
+                    .and_then(parse_content_range_total)
+                    .is_none_or(|t| t == total);
+            if !total_matches {
+                return Err("Progressive resume Content-Range total mismatch".to_string());
+            }
+            if !start_matches {
+                last_resume_err = "Progressive resume Content-Range start mismatch".to_string();
+                use_range = false;
+                continue;
+            }
+            let mut cont_body = cont_resp.bytes_stream();
+            let mut read_failed = false;
+            while let Some(chunk) = cont_body.next().await {
+                if sink.is_aborted() {
+                    return Err("Stream aborted".to_string());
+                }
+                match chunk {
+                    Ok(bytes) if !bytes.is_empty() => {
+                        received += bytes.len() as u64;
+                        sink.on_chunk(&bytes)?;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        last_resume_err = format!("Progressive resume error: {}", e.without_url());
+                        read_failed = true;
+                        break;
+                    }
+                }
+            }
+            if !read_failed && (total == 0 || received >= total) {
+                return Ok((0.0, true));
+            }
+            if !read_failed {
+                last_resume_err = format!("Truncated progressive resume: {received}/{total}");
+            }
+            continue;
+        }
+        if cstatus == StatusCode::OK {
+            if total > 0 && cont_resp.content_length().is_some_and(|cl| cl != total) {
+                return Err("Progressive resume content length mismatch".to_string());
+            }
+            let target_skip = received;
+            let mut skipped = 0u64;
+            let mut cont_body = cont_resp.bytes_stream();
+            let mut read_failed = false;
+            while let Some(chunk) = cont_body.next().await {
+                if sink.is_aborted() {
+                    return Err("Stream aborted".to_string());
+                }
+                match chunk {
+                    Ok(bytes) if !bytes.is_empty() => {
+                        let len = bytes.len() as u64;
+                        if skipped + len <= target_skip {
+                            skipped += len;
+                            continue;
+                        }
+                        let start = target_skip.saturating_sub(skipped) as usize;
+                        skipped = target_skip;
+                        let tail = &bytes[start..];
+                        if !tail.is_empty() {
+                            received += tail.len() as u64;
+                            sink.on_chunk(tail)?;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        last_resume_err =
+                            format!("Progressive 200-skip resume error: {}", e.without_url());
+                        read_failed = true;
+                        break;
+                    }
+                }
+            }
+            if !read_failed && skipped >= target_skip && (total == 0 || received >= total) {
+                return Ok((0.0, true));
+            }
+            if !read_failed {
+                last_resume_err = if skipped < target_skip {
+                    format!("Progressive 200-skip ended before prefix offset: {skipped}/{target_skip}")
+                } else {
+                    format!("Truncated progressive 200-skip resume: {received}/{total}")
+                };
+            }
+            continue;
+        }
+        if cstatus == StatusCode::RANGE_NOT_SATISFIABLE {
+            if total > 0 && received >= total {
+                return Ok((0.0, true));
+            }
+            return Err("Progressive resume HTTP 416".to_string());
+        }
+        if cstatus.is_redirection() && resume_auth_header.is_some() {
+            return Err(format!(
+                "Authenticated progressive resume redirected ({cstatus})"
+            ));
+        }
+        let code = cstatus.as_u16();
+        last_resume_err = format!("Progressive resume HTTP {cstatus}");
+        if (400..500).contains(&code) && code != 408 && code != 429 {
+            return Err(last_resume_err);
+        }
+    }
+
+    Err(last_resume_err)
 }
 
 pub async fn stream_progressive_from_offset(
@@ -786,7 +1122,7 @@ async fn stream_progressive_from_offset_inner(
     if !allow_byte_range {
         // Two-phase Partial Prefetch for progressive streams (MP3/Ogg/fast-start MP4):
         // request only the opening 512 KiB via HTTP Range, flush `.part`, close the socket,
-        // and resume from `Range: bytes={received}-` (with `If-Range: <etag>`) on handover.
+        // and resume from `Range: bytes={received}-` (with `If-Range: <etag>` or 200-skip) on handover.
         if start_offset_secs <= 0.5 {
             if let Some(gate) = sink.prefetch_gate().filter(|g| g.is_holding()) {
                 let prefix_end = PARTIAL_PREFETCH_PROG_BYTES - 1;
@@ -797,202 +1133,29 @@ async fn stream_progressive_from_offset_inner(
                     .await
                     .map_err(|e| format!("Progressive prefix error: {}", e.without_url()))?;
                 let status = prefix_resp.status();
-                if status == StatusCode::PARTIAL_CONTENT || status.is_success() {
-                    let final_url = prefix_resp.url().to_string();
-                    if !allow_preview && is_preview_url(&final_url) {
-                        return Err("Rejected 30s preview redirect URL".to_string());
-                    }
-                    let ct = prefix_resp
-                        .headers()
-                        .get(CONTENT_TYPE)
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
-                    let is_mpeg =
-                        ct.contains("mpeg") || ct.contains("mp3") || final_url.contains(".mp3");
-                    let total = if status == StatusCode::PARTIAL_CONTENT {
-                        prefix_resp
-                            .headers()
-                            .get(CONTENT_RANGE)
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(parse_content_range_total)
-                            .unwrap_or(0)
-                    } else {
-                        prefix_resp.content_length().unwrap_or(0)
-                    };
-                    if !allow_preview
-                        && duration_hint_secs >= 50.0
-                        && is_mpeg
-                        && total > 0
-                        && total < MIN_FULL_MP3_PREVIEW_THRESHOLD_BYTES
-                    {
-                        return Err("Rejected 30s preview progressive stream".to_string());
-                    }
-                    let etag = prefix_resp
-                        .headers()
-                        .get(ETAG)
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::to_string);
-
-                    sink.on_reset();
-                    sink.on_stream_origin(0.0, true);
-                    sink.on_start(total);
-
-                    let mut received = 0u64;
-                    let mut header_checked = false;
-                    let mut is_mp4 = ct.contains("mp4");
-                    let mut saw_moov = false;
-                    let mut moov_tail = [0u8; 3];
-                    let mut moov_tail_len = 0usize;
-                    let mut hit_prefix_cap = false;
-                    let mut body = prefix_resp.bytes_stream();
-
-                    while let Some(chunk) = body.next().await {
-                        if sink.is_aborted() {
-                            return Err("Stream aborted".to_string());
-                        }
-                        let chunk = chunk.map_err(|e| {
-                            format!("Progressive prefix read error: {}", e.without_url())
-                        })?;
-                        if chunk.is_empty() {
-                            continue;
-                        }
-                        if !header_checked {
-                            header_checked = true;
-                            if !is_streamable_audio_prefix(&chunk) {
-                                return Err(
-                                    "Progressive stream did not start with valid audio".to_string()
-                                );
-                            }
-                            if chunk.get(4..8) == Some(b"ftyp") {
-                                is_mp4 = true;
-                            }
-                        }
-                        if is_mp4 && !saw_moov {
-                            if contains_subslice(&chunk, b"moov") {
-                                saw_moov = true;
-                            } else if moov_tail_len > 0 {
-                                let mut boundary = [0u8; 6];
-                                boundary[..moov_tail_len]
-                                    .copy_from_slice(&moov_tail[..moov_tail_len]);
-                                let take = (6 - moov_tail_len).min(chunk.len());
-                                boundary[moov_tail_len..moov_tail_len + take]
-                                    .copy_from_slice(&chunk[..take]);
-                                if contains_subslice(&boundary[..moov_tail_len + take], b"moov") {
-                                    saw_moov = true;
-                                }
-                            }
-                            let keep = chunk.len().min(3);
-                            moov_tail[..keep].copy_from_slice(&chunk[chunk.len() - keep..]);
-                            moov_tail_len = keep;
-                        }
-                        let cap_bytes = if is_mp4 && !saw_moov {
-                            PARTIAL_PREFETCH_HLS_MAX_BYTES
-                        } else {
-                            PARTIAL_PREFETCH_PROG_BYTES
-                        };
-                        let remaining_cap = cap_bytes.saturating_sub(received);
-                        if gate.is_holding()
-                            && remaining_cap > 0
-                            && (chunk.len() as u64) >= remaining_cap
-                        {
-                            let slice = &chunk[..remaining_cap as usize];
-                            if !slice.is_empty() {
-                                received += slice.len() as u64;
-                                sink.on_chunk(slice)?;
-                            }
-                            hit_prefix_cap = true;
-                            break;
-                        }
-                        received += chunk.len() as u64;
-                        sink.on_chunk(&chunk)?;
-                        if gate.is_holding() && received >= cap_bytes {
-                            hit_prefix_cap = true;
-                            break;
-                        }
-                    }
-                    // Drop HTTP body/socket strictly BEFORE parking on the gate (0 idle sockets/TLS).
-                    drop(body);
-
-                    if received == 0 {
-                        return Err("Empty progressive stream".to_string());
-                    }
-                    let finished_whole = total > 0 && received >= total;
-                    if finished_whole || (!hit_prefix_cap && status == StatusCode::OK) {
-                        if !allow_preview
-                            && duration_hint_secs >= 50.0
-                            && is_mpeg
-                            && received < MIN_FULL_MP3_PREVIEW_THRESHOLD_BYTES
-                        {
-                            return Err("Rejected 30s preview progressive body".to_string());
-                        }
-                        sink.flush_prefix()?;
-                        gate.mark_prefix_ready(received, duration_hint_secs.max(1.0));
-                        return Ok((0.0, true));
-                    }
-
-                    // A progressive MP4 without `moov` inside the opening 512–768 KiB cannot be
-                    // decoded partially: reject cleanly so HLS fMP4 candidate (with byte-0 init)
-                    // wins without marking an undecodable prefix ready.
-                    if is_mp4 && !saw_moov {
-                        return Err("Progressive MP4 moov atom missing from prefix".to_string());
-                    }
-
-                    // Prefix complete: flush `.part` so prefix head analysis & instant handover
-                    // can read it immediately, then park until promoted or cancelled.
-                    sink.flush_prefix()?;
-                    let est_secs = if total > 0 && duration_hint_secs > 1.0 {
-                        (received as f64 / total as f64) * duration_hint_secs
-                    } else {
-                        PARTIAL_PREFETCH_TARGET_SECS
-                    };
-                    gate.mark_prefix_ready(received, est_secs);
-                    if gate.wait_resume_or_cancel().await == GateWaitOutcome::Cancelled {
-                        return Err("Prefetch cancelled".to_string());
-                    }
-                    if sink.is_aborted() {
-                        return Err("Stream aborted".to_string());
-                    }
-
-                    // Resume seamlessly from `bytes={received}-` appending to the exact same `.part` FD.
-                    let mut cont_req = client
-                        .get(&final_url)
-                        .header(RANGE, format!("bytes={received}-"));
-                    if let Some(ref tag) = etag {
-                        cont_req = cont_req.header(IF_RANGE, tag.as_str());
-                    }
-                    if let Ok(cont_resp) = cont_req.send().await {
-                        let start_matches = cont_resp
+                let valid_prefix = status.is_success()
+                    && (status != StatusCode::PARTIAL_CONTENT
+                        || prefix_resp
                             .headers()
                             .get(CONTENT_RANGE)
                             .and_then(|v| v.to_str().ok())
                             .and_then(parse_content_range_start)
-                            == Some(received);
-                        if cont_resp.status() == StatusCode::PARTIAL_CONTENT && start_matches {
-                            let mut cont_body = cont_resp.bytes_stream();
-                            while let Some(chunk) = cont_body.next().await {
-                                if sink.is_aborted() {
-                                    return Err("Stream aborted".to_string());
-                                }
-                                let chunk = chunk.map_err(|e| {
-                                    format!("Progressive resume error: {}", e.without_url())
-                                })?;
-                                if !chunk.is_empty() {
-                                    received += chunk.len() as u64;
-                                    sink.on_chunk(&chunk)?;
-                                }
-                            }
-                            if total == 0 || received >= total {
-                                return Ok((0.0, true));
-                            }
-                            return Err(format!("Truncated progressive resume: {received}/{total}"));
-                        }
-                    }
-                    // Server rejected Range continuation (200 OK / mismatched Content-Range / 416):
-                    // verify we weren't aborted before falling back to full byte-0 download.
-                    if sink.is_aborted() {
-                        return Err("Stream aborted".to_string());
-                    }
+                            == Some(0));
+                if valid_prefix {
+                    return stream_progressive_prefix_from_response(
+                        client,
+                        prefix_resp,
+                        duration_hint_secs,
+                        sink,
+                        allow_preview,
+                        gate,
+                        None,
+                        None,
+                    )
+                    .await;
+                }
+                if sink.is_aborted() {
+                    return Err("Stream aborted".to_string());
                 }
             }
         }
@@ -1297,6 +1460,9 @@ async fn stream_hls_from_offset_inner(
                 gate.mark_prefix_ready(emitted_bytes, emitted_secs);
                 if gate.wait_resume_or_cancel().await == GateWaitOutcome::Cancelled {
                     return Err("Prefetch cancelled".to_string());
+                }
+                if sink.is_aborted() {
+                    return Err("Stream aborted".to_string());
                 }
             }
         }
@@ -1714,6 +1880,8 @@ impl SoundCloudClient {
                     .as_ref()
                     .and_then(|f| f.protocol.as_deref())
                     .unwrap_or("");
+                let candidate_quality = quality_for_transcoding(t);
+                sink.on_stream_quality(candidate_quality);
                 let is_progressive = is_progressive_protocol(proto);
                 let res = if is_progressive {
                     stream_progressive_from_offset(
@@ -1824,6 +1992,8 @@ impl SoundCloudClient {
                         .as_ref()
                         .and_then(|f| f.protocol.as_deref())
                         .unwrap_or("");
+                    let candidate_quality = quality_for_transcoding(t);
+                    sink.on_stream_quality(candidate_quality);
                     let res = if is_progressive_protocol(proto) {
                         stream_progressive_from_offset(
                             &self.http,

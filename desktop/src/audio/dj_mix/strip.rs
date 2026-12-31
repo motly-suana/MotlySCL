@@ -47,6 +47,10 @@ pub struct EchoOutBuffer {
     tail_peak_decay: f32,
     tail_frames_elapsed: u32,
     max_tail_frames: u32,
+    /// Frames elapsed since the last sample above threshold was written into `ring`.
+    /// Whenever `frames_since_loud_write <= delay_l`, at least one audible repeat is still
+    /// queued inside the ring awaiting playback even if `tail_peak` has decayed between repeats.
+    frames_since_loud_write: u32,
     has_energy: bool,
 }
 
@@ -84,6 +88,7 @@ impl EchoOutBuffer {
             tail_peak_decay,
             tail_frames_elapsed: 0,
             max_tail_frames,
+            frames_since_loud_write: u32::MAX,
             has_energy: false,
         })
     }
@@ -103,6 +108,7 @@ impl EchoOutBuffer {
         self.hp_prev_y = 0.0;
         self.tail_peak = 0.0;
         self.tail_frames_elapsed = 0;
+        self.frames_since_loud_write = u32::MAX;
         self.has_energy = false;
     }
 
@@ -150,9 +156,18 @@ impl EchoOutBuffer {
             self.write_pos = 0;
         }
 
+        let stored_abs = f32::from(stored).abs() * Q15_INV;
         let peak = wet_l.abs().max(wet_r.abs());
         self.tail_peak = peak.max(self.tail_peak * self.tail_peak_decay);
-        if dry_mono.abs() > ECHO_SILENCE_THRESHOLD || peak > ECHO_SILENCE_THRESHOLD {
+        if stored_abs >= ECHO_SILENCE_THRESHOLD * 0.5 || peak >= ECHO_SILENCE_THRESHOLD {
+            self.frames_since_loud_write = 0;
+        } else {
+            self.frames_since_loud_write = self.frames_since_loud_write.saturating_add(1);
+        }
+        if dry_mono.abs() > ECHO_SILENCE_THRESHOLD
+            || stored_abs > ECHO_SILENCE_THRESHOLD
+            || peak > ECHO_SILENCE_THRESHOLD
+        {
             self.has_energy = true;
         }
         if !input_active {
@@ -167,7 +182,7 @@ impl EchoOutBuffer {
     pub fn is_tail_active(&self) -> bool {
         self.has_energy
             && self.tail_frames_elapsed < self.max_tail_frames
-            && (self.tail_frames_elapsed <= self.delay_l as u32
+            && (self.frames_since_loud_write <= self.delay_l as u32
                 || self.tail_peak >= ECHO_SILENCE_THRESHOLD)
     }
 }
@@ -210,12 +225,18 @@ pub struct PerDeckDjStrip {
     echo: Option<Box<EchoOutBuffer>>,
     cur_vol: f32,
     vol_alpha: f32,
+    /// Short ~4 ms wet/dry crossfade (`0.0..=1.0`) when `eq_active` toggles so the LR4
+    /// all-pass phase shift never introduces an entry/exit click, while preserving bit-exact
+    /// dry bypass once `eq_wet == 0.0`.
+    eq_wet: f32,
+    eq_wet_step: f32,
 }
 
 impl PerDeckDjStrip {
     pub fn new(sample_rate: u32, initial_vol: f32) -> Self {
         let sr = sample_rate.max(8_000);
         let vol_alpha = one_pole_coeff(0.004, f64::from(sr)) as f32;
+        let eq_wet_step = (1.0 / (0.004 * sr as f32)).clamp(1e-4, 0.05);
         Self {
             eq: Lr4Crossover3Band::new(
                 sr,
@@ -226,6 +247,8 @@ impl PerDeckDjStrip {
             echo: None,
             cur_vol: initial_vol.clamp(0.0, 2.0),
             vol_alpha,
+            eq_wet: 0.0,
+            eq_wet_step,
         }
     }
 
@@ -239,6 +262,7 @@ impl PerDeckDjStrip {
 
     pub fn reset(&mut self, initial_vol: f32) {
         self.eq.reset();
+        self.eq_wet = 0.0;
         self.filter.reset();
         if let Some(ref mut e) = self.echo {
             e.clear();
@@ -281,6 +305,7 @@ impl PerDeckDjStrip {
         // Fast bit-exact passthrough when no DJ transition DSP is engaged.
         if input_active
             && !ctrl.eq_active
+            && self.eq_wet <= 0.0
             && !ctrl.filter_active
             && self.filter.is_bypassed(0.0)
             && self.echo.is_none()
@@ -295,8 +320,28 @@ impl PerDeckDjStrip {
             (0.0, 0.0)
         };
 
-        if input_active && ctrl.eq_active {
-            (l, r) = self.eq.process_stereo(l, r, ctrl.low, ctrl.mid, ctrl.high);
+        let want_eq = input_active && ctrl.eq_active;
+        if want_eq {
+            if self.eq_wet <= 0.0 {
+                self.eq.reset();
+            }
+            self.eq_wet = (self.eq_wet + self.eq_wet_step).min(1.0);
+        } else if self.eq_wet > 0.0 {
+            self.eq_wet = (self.eq_wet - self.eq_wet_step).max(0.0);
+            if self.eq_wet <= 0.0 {
+                self.eq.reset();
+            }
+        }
+
+        if input_active && self.eq_wet > 0.0 {
+            let (el, er) = self.eq.process_stereo(l, r, ctrl.low, ctrl.mid, ctrl.high);
+            if self.eq_wet >= 0.9999 {
+                l = el;
+                r = er;
+            } else {
+                l += (el - l) * self.eq_wet;
+                r += (er - r) * self.eq_wet;
+            }
         }
         if input_active && (ctrl.filter_active || !self.filter.is_bypassed(ctrl.filter_knob)) {
             (l, r) = self.filter.process_stereo(l, r, ctrl.filter_knob);
@@ -322,16 +367,34 @@ impl PerDeckDjStrip {
 pub struct DownmixToStereoIfMulti<S: Source<Item = f32>> {
     inner: S,
     in_channels: usize,
+    span_remaining: Option<usize>,
     pending_r: Option<f32>,
 }
 
 impl<S: Source<Item = f32>> DownmixToStereoIfMulti<S> {
     pub fn new(inner: S) -> Self {
         let in_channels = inner.channels().get().max(1) as usize;
+        let span_remaining = inner.current_span_len();
         Self {
             inner,
             in_channels,
+            span_remaining,
             pending_r: None,
+        }
+    }
+
+    #[inline]
+    fn refresh_span_if_boundary(&mut self) {
+        if self.span_remaining == Some(0) {
+            self.in_channels = self.inner.channels().get().max(1) as usize;
+            self.span_remaining = self.inner.current_span_len();
+        }
+    }
+
+    #[inline]
+    fn consume_inner_samples(&mut self, n: usize) {
+        if let Some(ref mut rem) = self.span_remaining {
+            *rem = rem.saturating_sub(n);
         }
     }
 }
@@ -341,19 +404,35 @@ impl<S: Source<Item = f32>> Iterator for DownmixToStereoIfMulti<S> {
 
     #[inline]
     fn next(&mut self) -> Option<f32> {
-        if self.in_channels <= 2 {
-            return self.inner.next();
-        }
         if let Some(r) = self.pending_r.take() {
             return Some(r);
         }
+        self.refresh_span_if_boundary();
+        if self.in_channels <= 2 {
+            let s = self.inner.next()?;
+            self.consume_inner_samples(1);
+            return Some(s);
+        }
         // Standard SMPTE channel order fold: FL(0), FR(1), FC(2), LFE(3), RL(4), RR(5), ...
         let fl = self.inner.next()?;
-        let fr = self.inner.next().unwrap_or(fl);
+        let mut consumed = 1usize;
+        let fr = match self.inner.next() {
+            Some(v) => {
+                consumed += 1;
+                v
+            }
+            None => fl,
+        };
         let mut l = fl;
         let mut r = fr;
         for ch_idx in 2..self.in_channels {
-            let s = self.inner.next().unwrap_or(0.0);
+            let s = match self.inner.next() {
+                Some(v) => {
+                    consumed += 1;
+                    v
+                }
+                None => 0.0,
+            };
             match ch_idx {
                 2 => {
                     // Center channel split equally with -3 dB power law
@@ -369,6 +448,7 @@ impl<S: Source<Item = f32>> Iterator for DownmixToStereoIfMulti<S> {
                 _ => r += s * 0.5,
             }
         }
+        self.consume_inner_samples(consumed);
         // Conservative normalization preventing overload on dense 5.1/7.1 masters.
         let norm = 1.0 / (1.0 + 0.35 * ((self.in_channels - 2) as f32).sqrt());
         self.pending_r = Some((r * norm).clamp(-1.0, 1.0));
@@ -379,15 +459,16 @@ impl<S: Source<Item = f32>> Iterator for DownmixToStereoIfMulti<S> {
 impl<S: Source<Item = f32>> Source for DownmixToStereoIfMulti<S> {
     fn current_span_len(&self) -> Option<usize> {
         if self.in_channels <= 2 {
-            self.inner.current_span_len()
+            self.span_remaining
         } else {
-            None
+            self.span_remaining
+                .map(|rem| (rem / self.in_channels) * 2 + usize::from(self.pending_r.is_some()))
         }
     }
 
     fn channels(&self) -> NonZero<u16> {
         if self.in_channels <= 2 {
-            self.inner.channels()
+            NonZero::new(self.in_channels as u16).unwrap()
         } else {
             NonZero::new(2).unwrap()
         }
@@ -403,7 +484,10 @@ impl<S: Source<Item = f32>> Source for DownmixToStereoIfMulti<S> {
 
     fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
         self.pending_r = None;
-        self.inner.try_seek(pos)
+        let res = self.inner.try_seek(pos);
+        self.in_channels = self.inner.channels().get().max(1) as usize;
+        self.span_remaining = self.inner.current_span_len();
+        res
     }
 }
 
@@ -420,10 +504,10 @@ mod tests {
             echo.byte_len()
         );
 
-        // Feed 0.3s burst of dry audio with echo send = 0.7
+        // Feed 0.3s burst of dry audio with echo send = 0.7 (in-phase stereo so mono send has full energy)
         for i in 0..(48_000 * 3 / 10) {
             let s = (i as f32 * 0.08).sin() * 0.6;
-            let _ = echo.process_stereo(s, -s, 0.7, true);
+            let _ = echo.process_stereo(s, s, 0.7, true);
         }
         assert!(echo.is_tail_active());
 
@@ -439,6 +523,56 @@ mod tests {
         assert!(max_wet > 0.05, "Echo tail should emit audible wet audio");
         assert!(!echo.is_tail_active(), "Echo tail should decay and stop");
         assert!(tail_frames <= (MAX_ECHO_TAIL_SECS * 48_000.0) as usize + 2);
+    }
+
+    #[test]
+    fn echo_out_keeps_tail_alive_for_quiet_pending_repeats() {
+        let mut echo = EchoOutBuffer::preallocate(48_000, 0.42, 0.55);
+        for i in 0..480 {
+            let s = (i as f32 * 0.08).sin() * 0.03;
+            let _ = echo.process_stereo(s, s, 0.7, true);
+        }
+        assert!(echo.is_tail_active());
+        let mut tail_frames = 0usize;
+        let mut saw_second_repeat = false;
+        while echo.is_tail_active() && tail_frames < 48_000 * 5 {
+            let (el, er) = echo.process_stereo(0.0, 0.0, 0.7, false);
+            if tail_frames > 32_000 && el.abs().max(er.abs()) > ECHO_SILENCE_THRESHOLD {
+                saw_second_repeat = true;
+            }
+            tail_frames += 1;
+        }
+        assert!(
+            saw_second_repeat,
+            "Echo tail ended prematurely at frame {tail_frames} before queued second repeat"
+        );
+    }
+
+    #[test]
+    fn per_deck_strip_ramps_eq_entry_and_restores_bit_exact_bypass() {
+        let mut strip = PerDeckDjStrip::new(48_000, 1.0);
+        let mut ctrl = DeckStripControl::default();
+        assert_eq!(strip.process_stereo(0.5, 0.5, &ctrl, true), (0.5, 0.5));
+
+        // First frame with eq_active = true must not jump abruptly from 0.5 to ~0.228.
+        ctrl.eq_active = true;
+        let (first_l, _) = strip.process_stereo(0.5, 0.5, &ctrl, true);
+        assert!(
+            (first_l - 0.5).abs() < 0.05,
+            "EQ entry should ramp smoothly without click, got {first_l}"
+        );
+        for _ in 0..300 {
+            let _ = strip.process_stereo(0.5, 0.5, &ctrl, true);
+        }
+        // Disable EQ and let 4 ms exit ramp finish -> returns to bit-exact passthrough.
+        ctrl.eq_active = false;
+        for _ in 0..300 {
+            let _ = strip.process_stereo(0.5, 0.5, &ctrl, true);
+        }
+        assert_eq!(
+            strip.process_stereo(0.37, -0.81, &ctrl, true),
+            (0.37, -0.81)
+        );
     }
 
     #[test]

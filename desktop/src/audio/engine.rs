@@ -1603,6 +1603,11 @@ impl AudioEngine {
                 self.discard_active_source(meta);
                 return false;
             }
+            // Reset Master Bus FX/EQ signal state on manual track replacement or seek so
+            // previous track reverb/filter tails never bleed into the replacement track
+            // (intentional dual-deck transitions commit via `on_deck_transition_started`
+            // without resetting master continuity).
+            self.fx.request_master_signal_reset();
             if !effective_paused {
                 bus.master_gain().trigger_resume_fade();
             }
@@ -2056,6 +2061,8 @@ impl AudioEngine {
             bus.clear_all();
             bus.drain_reclaimed();
         }
+        self.fx.set_bus_paused(false);
+        self.fx.request_master_signal_reset();
         self.fx.crossfade_active.store(false, Ordering::Release);
         self.fx.reset_crossfade_ceiling();
         self.fx.reverb_needs_supply.store(false, Ordering::Release);
@@ -4007,7 +4014,7 @@ pub(super) enum CachedOpenError {
 }
 
 impl CachedOpenError {
-    fn into_message(self) -> String {
+    pub(super) fn into_message(self) -> String {
         match self {
             Self::NotFound(msg) | Self::Transient(msg) | Self::Corrupt(msg) => msg,
         }

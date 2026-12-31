@@ -26,7 +26,7 @@
 //!   64-frame block parameter gliding + per-sample wet crossfade (no zipper/click noise),
 //!   and portable anti-denormal + `NaN`/`Inf` protection.
 
-use std::f64::consts::{LN_10, PI, SQRT_2};
+use std::f64::consts::{LN_10, SQRT_2};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 

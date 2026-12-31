@@ -10,7 +10,7 @@
 
 use std::f64::consts::PI;
 use std::num::NonZero;
-use std::sync::atomic::{fence, AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -170,6 +170,8 @@ pub struct MasterFxHandles {
     pub pitch_reclaimer: Arc<PitchBufferReclaimer>,
     pub reverb_needs_supply: Arc<AtomicBool>,
     pub crossfade_active: Arc<AtomicBool>,
+    pub bus_paused: Arc<AtomicBool>,
+    master_reset_epoch: Arc<AtomicU64>,
     crossfade_ceiling_bits: Arc<AtomicU32>,
     /// Co-owned `(sample_rate, ReverbSlot)` entries for currently alive `<= 2ch` sources.
     /// Touched strictly off the audio thread so `Drop` never calls `free()` on RT threads,
@@ -193,6 +195,8 @@ impl Default for MasterFxHandles {
             pitch_reclaimer: Arc::new(PitchBufferReclaimer::new()),
             reverb_needs_supply: Arc::new(AtomicBool::new(false)),
             crossfade_active: Arc::new(AtomicBool::new(false)),
+            bus_paused: Arc::new(AtomicBool::new(false)),
+            master_reset_epoch: Arc::new(AtomicU64::new(0)),
             crossfade_ceiling_bits: Arc::new(AtomicU32::new(CROSSFADE_CEILING.to_bits())),
             live_reverb_slots: Arc::new(Mutex::new(Vec::new())),
             live_pitch_slots: Arc::new(Mutex::new(Vec::new())),
@@ -236,6 +240,26 @@ impl MasterFxHandles {
     pub fn set_post_mix_crossfade_ceiling(&self) {
         self.crossfade_ceiling_bits
             .store(NORMAL_CEILING.to_bits(), Ordering::Release);
+    }
+
+    /// Freezes or unfreezes the complete post-mix Master Bus (`EqSource` + `MasterFxSource` +
+    /// `SpaceReverb`) cleanly on Pause so wet reverb tails stop immediately without advancing.
+    pub fn set_bus_paused(&self, paused: bool) {
+        self.bus_paused.store(paused, Ordering::Release);
+        self.eq_params.set_bus_paused(paused);
+    }
+
+    /// Requests a lock-free RT signal-state reset across the shared Master Bus (`EqSource`,
+    /// `LoudnessAgc`, `PunchyBassProcessor`, `SpaceReverb`, `StereoSoftLimiter`) on manual track
+    /// replacement, stop, or seek — while leaving intentional dual-deck crossfades continuous.
+    pub fn request_master_signal_reset(&self) {
+        self.eq_params.request_signal_reset();
+        self.master_reset_epoch.fetch_add(1, Ordering::Release);
+    }
+
+    #[inline]
+    fn master_reset_epoch(&self) -> u64 {
+        self.master_reset_epoch.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -558,6 +582,8 @@ pub struct MasterFxSource<S: Source> {
     multi_ch_idx: usize,
     multi_frame_ramp: f32,
     block_counter: u32,
+    seen_reset_epoch: u64,
+    pending_reverb_clear: bool,
 }
 
 impl<S: Source> MasterFxSource<S> {
@@ -622,6 +648,7 @@ impl<S: Source> MasterFxSource<S> {
         // Mono & stereo both advance `LoudnessAgc` once per audio frame (stereo-linked),
         // while rare >2ch fallback advances once per sample.
         let agc_steps_per_frame = if supports_stereo_fx { 1 } else { channels };
+        let seen_reset_epoch = handles.master_reset_epoch();
 
         Self {
             inner,
@@ -657,7 +684,33 @@ impl<S: Source> MasterFxSource<S> {
             multi_ch_idx: 0,
             multi_frame_ramp: 1.0,
             block_counter: 0,
+            seen_reset_epoch,
+            pending_reverb_clear: false,
         }
+    }
+
+    fn try_clear_reverb(&mut self) {
+        if !self.reverb_attached {
+            self.pending_reverb_clear = false;
+            return;
+        }
+        if let Ok(mut guard) = self.reverb_slot.try_lock() {
+            if let Some(ref mut rev) = *guard {
+                rev.clear();
+            } else {
+                self.reverb_attached = false;
+            }
+            self.pending_reverb_clear = false;
+        } else {
+            self.pending_reverb_clear = true;
+        }
+    }
+
+    fn reset_signal_state(&mut self) {
+        self.loudness_agc.reset();
+        self.bass.reset();
+        self.limiter.reset();
+        self.try_clear_reverb();
     }
 
     #[cfg(test)]
@@ -743,6 +796,16 @@ impl<S: Source> MasterFxSource<S> {
 
     #[inline]
     fn process_stereo_frame(&mut self, in_l: f32, in_r: f32, mono_agc: bool) -> (f32, f32) {
+        let reset_ep = self.handles.master_reset_epoch();
+        if reset_ep != self.seen_reset_epoch {
+            self.seen_reset_epoch = reset_ep;
+            self.reset_signal_state();
+        } else if self.pending_reverb_clear {
+            self.try_clear_reverb();
+        }
+        if self.handles.bus_paused.load(Ordering::Acquire) {
+            return (0.0, 0.0);
+        }
         if self.block_counter.is_multiple_of(BLOCK_FRAMES) {
             self.sync_block();
         }

@@ -40,15 +40,26 @@ impl DjTransitionPlan {
 }
 
 /// Computes static linear gain compensation (`[0.5, 2.0]`, ±6 dB) to match incoming track
-/// loudness to outgoing track loudness smoothly from sample 0.
-pub fn compute_static_loudness_gain(out_lufs: Option<f32>, in_lufs: Option<f32>) -> f32 {
+/// loudness to outgoing track's **effective** playback loudness (`out_lufs + 20*log10(out_existing_static_gain)`),
+/// preventing alternating loud/quiet drift across chained transitions `A -> B -> C`.
+pub fn compute_static_loudness_gain(
+    out_lufs: Option<f32>,
+    in_lufs: Option<f32>,
+    out_existing_static_gain: f32,
+) -> f32 {
     let (Some(out_db), Some(in_db)) = (out_lufs, in_lufs) else {
         return 1.0;
     };
     if !out_db.is_finite() || !in_db.is_finite() {
         return 1.0;
     }
-    let delta_db = (out_db - in_db).clamp(-6.0, 6.0);
+    let existing = if out_existing_static_gain.is_finite() && out_existing_static_gain > 0.01 {
+        out_existing_static_gain.clamp(0.5, 2.0)
+    } else {
+        1.0
+    };
+    let effective_out_db = out_db + 20.0 * existing.log10();
+    let delta_db = (effective_out_db - in_db).clamp(-6.0, 6.0);
     10.0_f32.powf(delta_db / 20.0).clamp(0.5, 2.0)
 }
 
@@ -79,10 +90,12 @@ pub fn plan_smart_transition(
     in_macro: Option<WaveMacroCue>,
     custom_spec: Option<&TransitionSpec>,
     default_key_lock: bool,
+    out_existing_static_gain: f32,
 ) -> DjTransitionPlan {
     let static_gain = compute_static_loudness_gain(
         out_analysis.and_then(|o| o.lufs_db),
         in_analysis.and_then(|i| i.lufs_db),
+        out_existing_static_gain,
     );
 
     let out_bpm = out_analysis.and_then(|o| o.beat.bpm);
@@ -449,12 +462,22 @@ mod tests {
             None,
             None,
             true,
+            1.0,
         );
         assert_eq!(plan.chosen_preset, MixPreset::Blend);
         assert!(plan.beat_matched && plan.use_key_lock);
         assert!(plan.lut.out_eq_active && plan.lut.in_eq_active);
         // Track B was 3 dB quieter -> static loudness gain boosts it by ~+3 dB (~1.41x)
         assert!((plan.static_in_gain() - 1.4125).abs() < 0.02);
+
+        // Chained A (-10 LUFS) -> B (-16 LUFS, +6 dB gain) -> C (-10 LUFS) must land C near 1.0x!
+        let g_b = compute_static_loudness_gain(Some(-10.0), Some(-16.0), 1.0);
+        let g_c = compute_static_loudness_gain(Some(-16.0), Some(-10.0), g_b);
+        assert!((g_b - 1.995).abs() < 0.02);
+        assert!(
+            (g_c - 1.0).abs() < 0.02,
+            "Chained C gain should stay ~1.0, got {g_c}"
+        );
 
         // Key clash (8A -> 2A, distance 6) at compatible BPM -> FilterSweep
         let in_clash = make_win(
@@ -474,6 +497,7 @@ mod tests {
             None,
             None,
             true,
+            1.0,
         );
         assert_eq!(clash_plan.chosen_preset, MixPreset::FilterSweep);
         assert!(clash_plan.lut.out_filter_active);
@@ -504,6 +528,7 @@ mod tests {
             None,
             None,
             true,
+            1.0,
         );
         assert_eq!(plan.chosen_preset, MixPreset::EchoOut);
         assert!(!plan.beat_matched);
