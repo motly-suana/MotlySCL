@@ -327,6 +327,7 @@ struct EqFilter {
     state: Vec<[[f64; 2]; 10]>,
     frame: u32,
     active: bool,
+    was_paused: bool,
 }
 
 impl EqFilter {
@@ -355,6 +356,7 @@ impl EqFilter {
             state: vec![[[0.0; 2]; 10]; channels.max(1) as usize],
             frame: 0,
             active,
+            was_paused: false,
         }
     }
 
@@ -428,8 +430,13 @@ impl EqFilter {
             }
         }
         if self.params.is_bus_paused() {
+            if !self.was_paused {
+                self.state.fill([[0.0; 2]; 10]);
+                self.was_paused = true;
+            }
             return 0.0;
         }
+        self.was_paused = false;
         if !sample.is_finite() {
             if let Some(state) = self.state.get_mut(channel) {
                 *state = [[0.0; 2]; 10];

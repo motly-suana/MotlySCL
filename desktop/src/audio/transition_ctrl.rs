@@ -161,40 +161,47 @@ impl AudioEngine {
         if mode == TransitionMode::Off && !partial_on {
             hint = None;
         }
-        let matches_existing_prefetch = match (&hint, &*lock_unpoisoned(&self.prefetch)) {
-            (
-                Some(h),
-                PrefetchState::Loading {
-                    track_id,
-                    queue_index,
-                    ..
-                },
-            )
-            | (
-                Some(h),
-                PrefetchState::PreWarming {
-                    track_id,
-                    queue_index,
-                    ..
-                },
-            )
-            | (
-                Some(h),
-                PrefetchState::Failed {
-                    track_id,
-                    queue_index,
-                },
-            ) => *track_id == h.track_id && *queue_index == h.queue_index,
-            (Some(h), PrefetchState::Ready(prep)) => {
-                prep.hint.track_id == h.track_id && prep.hint.queue_index == h.queue_index
+        let matches_existing_prefetch = {
+            // Strictly follow `next_track_hint -> prefetch` lock order so concurrent stale-arm
+            // recovery cannot race between hint publication and the prefetch state check.
+            let mut hint_guard = lock_unpoisoned(&self.next_track_hint);
+            *hint_guard = hint;
+            let pf = lock_unpoisoned(&self.prefetch);
+            match (&*hint_guard, &*pf) {
+                (
+                    Some(h),
+                    PrefetchState::Loading {
+                        track_id,
+                        queue_index,
+                        ..
+                    },
+                )
+                | (
+                    Some(h),
+                    PrefetchState::PreWarming {
+                        track_id,
+                        queue_index,
+                        ..
+                    },
+                )
+                | (
+                    Some(h),
+                    PrefetchState::Failed {
+                        track_id,
+                        queue_index,
+                    },
+                ) => *track_id == h.track_id && *queue_index == h.queue_index,
+                (Some(h), PrefetchState::Ready(prep)) => {
+                    prep.hint.track_id == h.track_id && prep.hint.queue_index == h.queue_index
+                }
+                (Some(h), PrefetchState::Armed(meta)) => {
+                    meta.prep.hint.track_id == h.track_id
+                        && meta.prep.hint.queue_index == h.queue_index
+                }
+                (None, PrefetchState::Idle) => true,
+                _ => false,
             }
-            (Some(h), PrefetchState::Armed(meta)) => {
-                meta.prep.hint.track_id == h.track_id && meta.prep.hint.queue_index == h.queue_index
-            }
-            (None, PrefetchState::Idle) => true,
-            _ => false,
         };
-        *lock_unpoisoned(&self.next_track_hint) = hint;
         if !matches_existing_prefetch {
             // Strictly 1 PartialPrefetchSlot: immediately cancel & delete old `.part` on hint change.
             self.clear_prefetch();
@@ -983,7 +990,7 @@ impl AudioEngine {
                             };
 
                             if complete {
-                                let mut cancel_stale_arm = false;
+                                let mut stale_armed_prep: Option<Box<PreparedNext>> = None;
                                 {
                                     let mut pf = lock_unpoisoned(&dl_prefetch);
                                     match *pf {
@@ -1020,25 +1027,49 @@ impl AudioEngine {
                                                 if let PrefetchState::Armed(stale_meta) =
                                                     std::mem::replace(&mut *pf, PrefetchState::Idle)
                                                 {
-                                                    // Downgrade stale armed decoder back to `Ready`
-                                                    // backed by the finalized cache file so the
-                                                    // watcher re-arms cleanly from disk.
-                                                    *pf = PrefetchState::Ready(Box::new(
-                                                        stale_meta.prep,
-                                                    ));
-                                                    cancel_stale_arm = true;
+                                                    // Keep `PrefetchState::Idle` until the stale
+                                                    // arm is cancelled on the bus outside locks so
+                                                    // the watcher cannot re-arm prematurely.
+                                                    stale_armed_prep =
+                                                        Some(Box::new(stale_meta.prep));
                                                 }
                                             }
                                         }
                                         _ => {}
                                     }
                                 }
-                                if cancel_stale_arm {
+                                if let Some(prep) = stale_armed_prep {
+                                    let expected_primary = lock_unpoisoned(&dl_engine.player)
+                                        .as_ref()
+                                        .and_then(ManagedPlayer::deck_id);
                                     if let Some(bus) = dl_engine.current_deck_bus() {
-                                        let expected_primary = lock_unpoisoned(&dl_engine.player)
-                                            .as_ref()
-                                            .and_then(ManagedPlayer::deck_id);
                                         bus.cancel_transition(expected_primary);
+                                    }
+                                    let discarded = {
+                                        // Hold `next_track_hint` across `dl_prefetch` (strict
+                                        // `next_track_hint -> prefetch` order) so a concurrent
+                                        // `set_next_track_hint` cannot race between both checks.
+                                        let hint_guard =
+                                            lock_unpoisoned(&dl_engine.next_track_hint);
+                                        let hint_still_matches =
+                                            hint_guard.as_ref().is_some_and(|h| {
+                                                h.track_id == prep.hint.track_id
+                                                    && h.queue_index == prep.hint.queue_index
+                                            });
+                                        if hint_still_matches {
+                                            let mut pf = lock_unpoisoned(&dl_prefetch);
+                                            if matches!(*pf, PrefetchState::Idle) {
+                                                *pf = PrefetchState::Ready(prep);
+                                                None
+                                            } else {
+                                                Some(prep)
+                                            }
+                                        } else {
+                                            Some(prep)
+                                        }
+                                    };
+                                    if let Some(unused) = discarded {
+                                        dl_engine.discard_active_source(unused.source);
                                     }
                                 }
                                 tokio::task::spawn_blocking(move || {

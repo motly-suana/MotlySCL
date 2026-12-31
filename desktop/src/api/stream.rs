@@ -678,6 +678,40 @@ fn validate_hls_playlist(
     Ok(total_dur)
 }
 
+/// Lightweight 128-bit streaming byte digest (two independent 64-bit FNV-1a lanes, 0 B heap)
+/// used to verify that a `200 OK` continuation response serves the exact same prefix bytes
+/// already exposed on disk before appending its unseen tail.
+#[derive(Clone, Copy)]
+struct StreamDigest128 {
+    lane_a: u64,
+    lane_b: u64,
+}
+
+impl StreamDigest128 {
+    const fn new() -> Self {
+        Self {
+            lane_a: 0xcbf2_9ce4_8422_2325,
+            lane_b: 0x8422_2325_cbf2_9ce4,
+        }
+    }
+
+    #[inline]
+    fn update(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            let v = u64::from(b);
+            self.lane_a ^= v;
+            self.lane_a = self.lane_a.wrapping_mul(0x0000_0100_0000_01b3);
+            self.lane_b = self.lane_b.rotate_left(7) ^ v.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            self.lane_b = self.lane_b.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+
+    #[inline]
+    const fn finish(self) -> (u64, u64) {
+        (self.lane_a, self.lane_b)
+    }
+}
+
 /// Streams a progressive prefix from an already-fetched HTTP response (206 starting at 0 or
 /// 200 OK), parks on `gate` with 0 idle sockets, and resumes seamlessly without ever calling
 /// `sink.on_reset()` once `gate.mark_prefix_ready()` has exposed `.part` to consumers.
@@ -751,6 +785,7 @@ pub(crate) async fn stream_progressive_prefix_from_response(
     sink.on_start(total);
 
     let mut received = 0u64;
+    let mut written_digest = StreamDigest128::new();
     let mut header_checked = false;
     let mut is_mp4 = ct.contains("mp4");
     let mut saw_moov = false;
@@ -777,23 +812,9 @@ pub(crate) async fn stream_progressive_prefix_from_response(
                 is_mp4 = true;
             }
         }
-        if is_mp4 && !saw_moov {
-            if contains_subslice(&chunk, b"moov") {
-                saw_moov = true;
-            } else if moov_tail_len > 0 {
-                let mut boundary = [0u8; 6];
-                boundary[..moov_tail_len].copy_from_slice(&moov_tail[..moov_tail_len]);
-                let take = (6 - moov_tail_len).min(chunk.len());
-                boundary[moov_tail_len..moov_tail_len + take].copy_from_slice(&chunk[..take]);
-                if contains_subslice(&boundary[..moov_tail_len + take], b"moov") {
-                    saw_moov = true;
-                }
-            }
-            let keep = chunk.len().min(3);
-            moov_tail[..keep].copy_from_slice(&chunk[chunk.len() - keep..]);
-            moov_tail_len = keep;
-        }
-        let cap_bytes = if is_mp4 && !saw_moov {
+        // Keep the full 768 KiB cap for MP4 streams throughout the prefix phase so detecting
+        // `moov` past 512 KiB never lowers `cap_bytes` and discards the chunk containing `moov`.
+        let cap_bytes = if is_mp4 {
             PARTIAL_PREFETCH_HLS_MAX_BYTES
         } else {
             PARTIAL_PREFETCH_PROG_BYTES
@@ -803,18 +824,36 @@ pub(crate) async fn stream_progressive_prefix_from_response(
             hit_prefix_cap = true;
             break;
         }
-        if gate.is_holding() && (chunk.len() as u64) >= remaining_cap {
-            let slice = &chunk[..remaining_cap as usize];
-            if !slice.is_empty() {
-                received += slice.len() as u64;
-                sink.on_chunk(slice)?;
+        let (to_write, reached_cap) = if gate.is_holding() && (chunk.len() as u64) >= remaining_cap
+        {
+            (&chunk[..remaining_cap as usize], true)
+        } else {
+            (&chunk[..], false)
+        };
+        // Scan strictly the slice actually written to disk so a `moov` atom past `remaining_cap`
+        // can never mark an incomplete prefix ready.
+        if is_mp4 && !saw_moov && !to_write.is_empty() {
+            if contains_subslice(to_write, b"moov") {
+                saw_moov = true;
+            } else if moov_tail_len > 0 {
+                let mut boundary = [0u8; 6];
+                boundary[..moov_tail_len].copy_from_slice(&moov_tail[..moov_tail_len]);
+                let take = (6 - moov_tail_len).min(to_write.len());
+                boundary[moov_tail_len..moov_tail_len + take].copy_from_slice(&to_write[..take]);
+                if contains_subslice(&boundary[..moov_tail_len + take], b"moov") {
+                    saw_moov = true;
+                }
             }
-            hit_prefix_cap = true;
-            break;
+            let keep = to_write.len().min(3);
+            moov_tail[..keep].copy_from_slice(&to_write[to_write.len() - keep..]);
+            moov_tail_len = keep;
         }
-        received += chunk.len() as u64;
-        sink.on_chunk(&chunk)?;
-        if gate.is_holding() && received >= cap_bytes {
+        if !to_write.is_empty() {
+            received += to_write.len() as u64;
+            written_digest.update(to_write);
+            sink.on_chunk(to_write)?;
+        }
+        if reached_cap || (gate.is_holding() && received >= cap_bytes) {
             hit_prefix_cap = true;
             break;
         }
@@ -921,6 +960,7 @@ pub(crate) async fn stream_progressive_prefix_from_response(
                 match chunk {
                     Ok(bytes) if !bytes.is_empty() => {
                         received += bytes.len() as u64;
+                        written_digest.update(&bytes);
                         sink.on_chunk(&bytes)?;
                     }
                     Ok(_) => {}
@@ -944,6 +984,9 @@ pub(crate) async fn stream_progressive_prefix_from_response(
                 return Err("Progressive resume content length mismatch".to_string());
             }
             let target_skip = received;
+            let expected_digest = written_digest.finish();
+            let mut skip_digest = StreamDigest128::new();
+            let mut digest_verified = target_skip == 0;
             let mut skipped = 0u64;
             let mut cont_body = cont_resp.bytes_stream();
             let mut read_failed = false;
@@ -953,17 +996,29 @@ pub(crate) async fn stream_progressive_prefix_from_response(
                 }
                 match chunk {
                     Ok(bytes) if !bytes.is_empty() => {
-                        let len = bytes.len() as u64;
-                        if skipped + len <= target_skip {
-                            skipped += len;
-                            continue;
-                        }
-                        let start = target_skip.saturating_sub(skipped) as usize;
-                        skipped = target_skip;
-                        let tail = &bytes[start..];
-                        if !tail.is_empty() {
-                            received += tail.len() as u64;
-                            sink.on_chunk(tail)?;
+                        if skipped < target_skip {
+                            let need = (target_skip - skipped) as usize;
+                            let take_skip = need.min(bytes.len());
+                            skip_digest.update(&bytes[..take_skip]);
+                            skipped += take_skip as u64;
+                            if skipped == target_skip {
+                                if skip_digest.finish() != expected_digest {
+                                    return Err(
+                                        "Progressive 200-skip prefix digest mismatch".to_string()
+                                    );
+                                }
+                                digest_verified = true;
+                            }
+                            let tail = &bytes[take_skip..];
+                            if !tail.is_empty() {
+                                received += tail.len() as u64;
+                                written_digest.update(tail);
+                                sink.on_chunk(tail)?;
+                            }
+                        } else {
+                            received += bytes.len() as u64;
+                            written_digest.update(&bytes);
+                            sink.on_chunk(&bytes)?;
                         }
                     }
                     Ok(_) => {}
@@ -975,12 +1030,18 @@ pub(crate) async fn stream_progressive_prefix_from_response(
                     }
                 }
             }
-            if !read_failed && skipped >= target_skip && (total == 0 || received >= total) {
+            if !read_failed
+                && digest_verified
+                && skipped >= target_skip
+                && (total == 0 || received >= total)
+            {
                 return Ok((0.0, true));
             }
             if !read_failed {
                 last_resume_err = if skipped < target_skip {
-                    format!("Progressive 200-skip ended before prefix offset: {skipped}/{target_skip}")
+                    format!(
+                        "Progressive 200-skip ended before prefix offset: {skipped}/{target_skip}"
+                    )
                 } else {
                     format!("Truncated progressive 200-skip resume: {received}/{total}")
                 };
@@ -1091,7 +1152,8 @@ async fn stream_progressive_from_offset_inner(
                     let mut received = 0u64;
                     let mut body = resp.bytes_stream();
                     while let Some(chunk) = body.next().await {
-                        let chunk = chunk.map_err(|e| format!("Progressive read error: {}", e.without_url()))?;
+                        let chunk = chunk
+                            .map_err(|e| format!("Progressive read error: {}", e.without_url()))?;
                         if chunk.is_empty() {
                             continue;
                         }
@@ -1190,7 +1252,8 @@ async fn stream_progressive_from_offset_inner(
         let mut header_checked = false;
         let mut body = resp.bytes_stream();
         while let Some(chunk) = body.next().await {
-            let chunk = chunk.map_err(|e| format!("Progressive read error: {}", e.without_url()))?;
+            let chunk =
+                chunk.map_err(|e| format!("Progressive read error: {}", e.without_url()))?;
             if chunk.is_empty() {
                 continue;
             }

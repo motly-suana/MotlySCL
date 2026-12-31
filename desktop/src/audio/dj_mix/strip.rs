@@ -64,8 +64,8 @@ impl EchoOutBuffer {
             as usize)
             .clamp(512, max_frames.saturating_sub(1).max(512));
         let len = (req_frames + 1).min(max_frames);
-        let delay_l = req_frames.min(len - 1).max(1);
-        let delay_r = ((delay_l * 3) / 4).max(1).min(len - 1);
+        let delay_l = req_frames.clamp(1, len - 1);
+        let delay_r = ((delay_l * 3) / 4).clamp(1, len - 1);
 
         let sr_f = f64::from(sr);
         let lp_alpha = one_pole_coeff(1.0 / (2.0 * std::f64::consts::PI * 3_200.0), sr_f) as f32;

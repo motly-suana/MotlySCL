@@ -804,6 +804,10 @@ impl<S: Source> MasterFxSource<S> {
             self.try_clear_reverb();
         }
         if self.handles.bus_paused.load(Ordering::Acquire) {
+            if self.block_counter.is_multiple_of(BLOCK_FRAMES) {
+                self.flush_pending_reclaim();
+            }
+            self.block_counter = self.block_counter.wrapping_add(1);
             return (0.0, 0.0);
         }
         if self.block_counter.is_multiple_of(BLOCK_FRAMES) {

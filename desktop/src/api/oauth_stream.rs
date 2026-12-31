@@ -252,8 +252,8 @@ pub(crate) async fn try_stream_oauth_endpoint(
                 break;
             }
             let detected_quality = infer_oauth_stream_quality(&target_url, *default_quality);
-            sink.on_stream_quality(detected_quality);
             if target_url.to_ascii_lowercase().contains(".m3u8") {
+                sink.on_stream_quality(detected_quality);
                 if let Ok((_, complete, hls_dur)) = stream_hls_from_offset(
                     sc,
                     &target_url,
@@ -272,6 +272,7 @@ pub(crate) async fn try_stream_oauth_endpoint(
                 continue;
             }
             if start_offset_secs > 0.5 {
+                sink.on_stream_quality(detected_quality);
                 if let Ok((_, complete)) = stream_progressive_from_offset(
                     &sc.http,
                     &target_url,

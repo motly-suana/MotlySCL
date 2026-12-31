@@ -714,11 +714,12 @@ impl DjDeckBusSource {
                         }
                         self.retire_item(DeckReclaimItem::Lut(old));
                     } else if let Some(ref mut arm) = self.armed {
-                        if let Some(old) = arm.lut.replace(new_lut) {
-                            self.retire_item(DeckReclaimItem::Lut(old));
-                        }
                         if let Some(ff) = fade_frames {
                             arm.fade_frames = ff.max(1);
+                        }
+                        let old = arm.lut.replace(new_lut);
+                        if let Some(old) = old {
+                            self.retire_item(DeckReclaimItem::Lut(old));
                         }
                     } else {
                         self.retire_item(DeckReclaimItem::Lut(new_lut));
