@@ -5096,6 +5096,9 @@ impl NativeApp for MotlyApp {
                         self.active_tab = NavTab::Settings;
                         self.settings_tab = SettingsTab::Appearance;
                         self.scroll_settings_to_close = true;
+                        if self.evict_local_library_for_tray() {
+                            self.post_paint_trim_requested = true;
+                        }
                     }
                     CloseModalAction::None => {}
                 }
@@ -5155,8 +5158,13 @@ impl NativeApp for MotlyApp {
         if self.active_tab != NavTab::Likes && self.likes_filtered_cache.is_some() {
             self.likes_filtered_cache = None;
         }
-        if self.active_tab != NavTab::Local && self.local_filter_cache.is_some() {
-            self.local_filter_cache = None;
+        if self.active_tab != NavTab::Local {
+            if self.local_filter_cache.is_some() {
+                self.local_filter_cache = None;
+            }
+            if self.evict_local_library_for_tray() {
+                self.post_paint_trim_requested = true;
+            }
         }
         if self.active_tab != NavTab::Settings && !self.output_devices.is_empty() {
             self.output_devices.clear();
@@ -5738,19 +5746,23 @@ impl MotlyApp {
         if self.hidden_list_evicted {
             return;
         }
-        if !self.artwork.has_non_active_thumbs(active_art_url) {
+        let has_evictable_local =
+            !self.is_local_view_visible() && self.has_evictable_local_library();
+        if !self.artwork.has_non_active_thumbs(active_art_url) && !has_evictable_local {
             self.hidden_list_evicted = true;
             return;
         }
-        // Debounce 7s (`HIDDEN_LIST_EVICT_DELAY`) before evicting offscreen library thumbnails so quick visits never
-        // flash white on return, while scheduling one exact wakeup so paused/idle views
-        // still reclaim ~2–4 MB of hidden GPU textures cleanly at 0% CPU.
+        // Debounce 7s (`HIDDEN_LIST_EVICT_DELAY`) before evicting offscreen library thumbnails
+        // and hidden Local Library lists so quick visits to Now Playing never flash or churn disk,
+        // while scheduling one exact wakeup so paused/idle views still reclaim RAM at 0% CPU.
         let started = *self.hidden_list_since.get_or_insert_with(Instant::now);
         let elapsed = started.elapsed();
         if elapsed >= HIDDEN_LIST_EVICT_DELAY {
-            let evicted = self.artwork.evict_all_except_active(active_art_url);
+            let evicted_thumbs = self.artwork.evict_all_except_active(active_art_url);
+            let evicted_local =
+                !self.is_local_view_visible() && self.evict_local_library_for_tray();
             self.hidden_list_evicted = true;
-            if evicted > 0 {
+            if evicted_thumbs > 0 || evicted_local {
                 self.post_paint_trim_requested = true;
             }
         } else {

@@ -1305,9 +1305,14 @@ impl MotlyApp {
                             let pid = pl.id;
                             let need_fetch = playlist_needs_full_fetch(&pl);
                             if self.config.enable_discover {
+                                let prev_tab = self.active_tab;
+                                self.return_page = None;
                                 self.active_tab = NavTab::Discover;
                                 self.profile_view_open = false;
                                 self.now_playing_open = false;
+                                if self.cleanup_on_tab_leave(prev_tab, NavTab::Discover) {
+                                    self.post_paint_trim_requested = true;
+                                }
                                 self.selected_discover_playlist = Some(pl);
                                 if need_fetch {
                                     self.playlists_busy = true;

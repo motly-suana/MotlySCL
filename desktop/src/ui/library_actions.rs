@@ -169,6 +169,9 @@ impl MotlyApp {
                     return;
                 }
                 self.now_playing_open = false;
+                if self.evict_local_library_for_tray() {
+                    self.post_paint_trim_requested = true;
+                }
                 let norm_key = crate::artist_names::normalize_artist_strict(trimmed);
                 // Reuse the currently loaded profile without a request ONLY when an earlier
                 // resolution already confirmed this exact `(normalized_name, user_id)` pair.
@@ -239,6 +242,9 @@ impl MotlyApp {
         self.now_playing_open = false;
         self.profile_view_open = true;
         self.profile_selected_playlist = None;
+        if self.evict_local_library_for_tray() {
+            self.post_paint_trim_requested = true;
+        }
         if !force_refresh
             && self
                 .active_profile

@@ -1485,6 +1485,7 @@ async fn run_google_cast_session(
                         }
                     };
                     if let Some(fg) = fault_gen {
+                        relay.clear_entry_if_gen(fg);
                         (emit_track)(AppEvent::TrackLoadFailed {
                             generation: fg,
                             error: "Local audio file read interrupted".to_string(),
@@ -1556,6 +1557,7 @@ async fn run_google_cast_session(
                         });
                     }
                     if let Some(fault_gen) = emit_read_fault_gen {
+                        relay.clear_entry_if_gen(fault_gen);
                         (emit_track)(AppEvent::TrackLoadFailed {
                             generation: fault_gen,
                             error: "Local audio file read interrupted".to_string(),
@@ -1684,10 +1686,6 @@ async fn run_dlna_session(
                                     false
                                 }
                             };
-                            if still_current {
-                                relay.clear_entry_if_gen(gen);
-                                let _ = dlna.stop().await;
-                            }
                             (emit_track)(AppEvent::TrackBuffering {
                                 generation: gen,
                                 buffering: false,
@@ -1696,6 +1694,12 @@ async fn run_dlna_session(
                                 generation: gen,
                                 error: err,
                             });
+                            if still_current {
+                                relay.clear_entry_if_gen(gen);
+                                let _ =
+                                    tokio::time::timeout(Duration::from_millis(800), dlna.stop())
+                                        .await;
+                            }
                             continue;
                         }
                         if let Err(err) = dlna.play().await {
@@ -1712,10 +1716,6 @@ async fn run_dlna_session(
                                     false
                                 }
                             };
-                            if still_current {
-                                relay.clear_entry_if_gen(gen);
-                                let _ = dlna.stop().await;
-                            }
                             (emit_track)(AppEvent::TrackBuffering {
                                 generation: gen,
                                 buffering: false,
@@ -1724,6 +1724,12 @@ async fn run_dlna_session(
                                 generation: gen,
                                 error: err,
                             });
+                            if still_current {
+                                relay.clear_entry_if_gen(gen);
+                                let _ =
+                                    tokio::time::timeout(Duration::from_millis(800), dlna.stop())
+                                        .await;
+                            }
                             continue;
                         }
                         if start_secs > 1.0 {
@@ -1860,6 +1866,7 @@ async fn run_dlna_session(
                         });
                     }
                     if let Some(fault_gen) = emit_read_fault_gen {
+                        relay.clear_entry_if_gen(fault_gen);
                         (emit_track)(AppEvent::TrackLoadFailed {
                             generation: fault_gen,
                             error: "Local audio file read interrupted".to_string(),

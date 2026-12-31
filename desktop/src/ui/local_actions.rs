@@ -18,8 +18,9 @@ use crate::local::scanner::{
 };
 use crate::local::{
     build_cached_entries, load_local_library_cache, normalize_path_for_id,
-    sanitize_local_music_dirs, save_local_library_cache, LocalCachedTrack, LocalTrackMeta,
-    MAX_LOCAL_DIR_PATH_BYTES, MAX_LOCAL_MUSIC_DIRS, MAX_LOCAL_TRACKS,
+    sanitize_local_music_dirs, save_local_library_cache, save_local_library_cache_refs,
+    LocalCachedTrack, LocalTrackMeta, MAX_LOCAL_DIR_PATH_BYTES, MAX_LOCAL_MUSIC_DIRS,
+    MAX_LOCAL_TRACKS,
 };
 use crate::models::{AppEvent, NavTab, ToastKind, Track};
 
@@ -113,28 +114,43 @@ impl MotlyApp {
         self.sync_local_path_registry();
     }
 
-    /// Releases `local_tracks`, `local_meta`, and unqueued `LocalPathRegistry` entries from RAM
-    /// when parked in System Tray or browsing other tabs (strictly when the current revision is
-    /// confirmed saved on disk and no scan is in flight). Returns `true` if memory was released.
-    pub(super) fn evict_local_library_for_tray(&mut self) -> bool {
-        if !self.local_scan_busy
+    /// Returns `true` when `local_tracks` is currently populated in RAM and safely evictable
+    /// to the confirmed on-disk `local_library.json` snapshot.
+    pub(super) fn has_evictable_local_library(&self) -> bool {
+        !self.local_scan_busy
             && !self.migration_failed_read_only
             && !self.data_purged_clean
             && !self.local_tracks.is_empty()
             && self.local_cache_saved_rev == Some(self.local_tracks_rev)
             && self.paths.local_library_path.is_file()
+    }
+
+    /// Releases `local_tracks`, `local_meta`, and unqueued `LocalPathRegistry` entries from RAM
+    /// when parked in System Tray or browsing other tabs (strictly when the current revision is
+    /// confirmed saved on disk and no scan is in flight). Returns `true` if memory was released.
+    pub(super) fn evict_local_library_for_tray(&mut self) -> bool {
+        if self.local_scan_busy
+            || self.migration_failed_read_only
+            || self.data_purged_clean
+            || self.local_tracks.is_empty()
+            || self.local_cache_saved_rev != Some(self.local_tracks_rev)
         {
-            self.local_tracks_cached_count = self.local_tracks.len();
-            self.local_tracks.clear();
-            self.local_tracks.shrink_to_fit();
-            self.local_meta.clear();
-            self.local_meta.shrink_to_fit();
-            self.local_tracks_evicted_for_tray = true;
-            self.sync_local_path_registry();
-            true
-        } else {
-            false
+            return false;
         }
+        if !self.paths.local_library_path.is_file() {
+            // Cache file vanished externally: clear saved stamp so we keep tracks in RAM
+            // and avoid repeated `stat()` syscalls on subsequent frames.
+            self.local_cache_saved_rev = None;
+            return false;
+        }
+        self.local_tracks_cached_count = self.local_tracks.len();
+        self.local_tracks.clear();
+        self.local_tracks.shrink_to_fit();
+        self.local_meta.clear();
+        self.local_meta.shrink_to_fit();
+        self.local_tracks_evicted_for_tray = true;
+        self.sync_local_path_registry();
+        true
     }
 
     /// Re-hydrates `local_tracks` + `local_meta` from disk if previously evicted for System Tray,
@@ -437,13 +453,16 @@ impl MotlyApp {
         if self.migration_failed_read_only || self.data_purged_clean {
             return Ok(());
         }
-        let entries = build_cached_entries(&self.local_tracks, &self.local_meta);
         let res = {
             let _guard = self
                 .local_cache_io_lock
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let res = save_local_library_cache(&self.paths.local_library_path, &entries);
+            let res = save_local_library_cache_refs(
+                &self.paths.local_library_path,
+                &self.local_tracks,
+                &self.local_meta,
+            );
             if res.is_ok() {
                 self.local_cache_write_gen.fetch_add(1, Ordering::AcqRel);
             }

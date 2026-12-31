@@ -606,7 +606,10 @@ fn parse_id3v2_frames_streaming<R: Read + Seek>(
         if is_apic && !want_art {
             fields.has_embedded_art = true;
         } else if (is_text && raw_size <= 64 * 1024)
-            || (is_apic && want_art && raw_size <= MAX_ID3_ART_TAG_BYTES as u64)
+            || (is_apic
+                && want_art
+                && art_bytes.is_none()
+                && raw_size <= MAX_ID3_ART_TAG_BYTES as u64)
         {
             let mut payload = vec![0u8; raw_size as usize];
             if r.read_exact(&mut payload).is_ok() {

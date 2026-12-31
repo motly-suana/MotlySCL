@@ -680,6 +680,9 @@ impl MotlyApp {
             ));
             self.miniplayer_last_applied_pos = target_pos_px;
             self.miniplayer_sync_grace_frames = 3;
+            if self.evict_local_library_for_tray() {
+                self.post_paint_trim_requested = true;
+            }
             if show_mini_lyrics {
                 self.ensure_visible_lyrics_loaded();
             } else {

@@ -29,6 +29,9 @@ pub const LOCAL_TRACK_ID_BIT: u64 = 1u64 << 63;
 pub const LOCAL_ART_PREFIX: &str = "local-art://";
 
 pub const MAX_LOCAL_TRACKS: usize = 10_000;
+/// Capacity of `LocalPathRegistry`: exceeds `MAX_LOCAL_TRACKS` by 2,048 headroom so active
+/// `queue` and `recent_history` tracks never displace tail `local_tracks` at the 10,000 cap.
+pub const MAX_LOCAL_PATH_REGISTRY_ENTRIES: usize = MAX_LOCAL_TRACKS + 2_048;
 pub const MAX_LOCAL_MUSIC_DIRS: usize = 64;
 pub const MAX_LOCAL_DIR_PATH_BYTES: usize = 2048;
 const MAX_LOCAL_CACHE_READ_BYTES: usize = 16 * 1024 * 1024;
@@ -222,14 +225,14 @@ impl LocalPathRegistry {
     }
 
     /// Replaces all registered paths in a single write lock, prioritizing earlier groups
-    /// (e.g. active `queue`, then `recent_history`, then `local_tracks`) so active playback
-    /// and artwork paths are never evicted when `local_tracks` is at `MAX_LOCAL_TRACKS`.
+    /// (e.g. active `queue`, then `recent_history`, then `local_tracks`) with headroom above
+    /// `MAX_LOCAL_TRACKS` so neither active tracks nor tail library tracks are evicted.
     pub fn replace_all_prioritized(&self, groups: &[&[Track]]) {
         if let Ok(mut guard) = self.inner.write() {
             guard.clear();
             for group in groups {
                 for t in *group {
-                    if guard.len() >= MAX_LOCAL_TRACKS {
+                    if guard.len() >= MAX_LOCAL_PATH_REGISTRY_ENTRIES {
                         break;
                     }
                     if is_local_track_id(t.id) {
@@ -238,7 +241,7 @@ impl LocalPathRegistry {
                         }
                     }
                 }
-                if guard.len() >= MAX_LOCAL_TRACKS {
+                if guard.len() >= MAX_LOCAL_PATH_REGISTRY_ENTRIES {
                     break;
                 }
             }
@@ -311,10 +314,26 @@ pub struct LocalCachedTrack {
     pub track: Track,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Deserialize)]
 struct LocalLibraryFile {
     version: u32,
     entries: Vec<LocalCachedTrack>,
+}
+
+#[derive(Serialize)]
+struct LocalLibraryFileRef<'a, T: Serialize> {
+    version: u32,
+    entries: &'a [T],
+}
+
+#[derive(Serialize)]
+struct LocalCachedTrackRef<'a> {
+    norm_path: String,
+    file_size: u64,
+    mtime_secs: u64,
+    has_embedded_art: bool,
+    standalone: bool,
+    track: &'a Track,
 }
 
 /// Loads rebuildable `local_library.json` with a strict 16 MiB cap (returns empty on miss/error).
@@ -351,15 +370,12 @@ pub fn load_local_library_cache(path: &Path) -> Vec<LocalCachedTrack> {
         .collect()
 }
 
-/// Persists rebuildable `local_library.json` via atomic `0o600` non-blocking write.
-/// Enforces the same byte ceiling as `load_local_library_cache` so a saved cache is always
-/// guaranteed to be loadable on restart.
-pub fn save_local_library_cache(path: &Path, entries: &[LocalCachedTrack]) -> Result<(), String> {
-    let payload = LocalLibraryFile {
+fn write_serialized_local_cache<T: Serialize>(path: &Path, entries: &[T]) -> Result<(), String> {
+    let payload = LocalLibraryFileRef {
         version: LOCAL_LIBRARY_CACHE_VERSION,
-        entries: entries.iter().take(MAX_LOCAL_TRACKS).cloned().collect(),
+        entries: &entries[..entries.len().min(MAX_LOCAL_TRACKS)],
     };
-    let json = serde_json::to_string(&payload)
+    let json = serde_json::to_vec(&payload)
         .map_err(|e| format!("Failed to serialize local library cache: {e}"))?;
     if json.len() > MAX_LOCAL_CACHE_READ_BYTES {
         return Err(format!(
@@ -368,8 +384,40 @@ pub fn save_local_library_cache(path: &Path, entries: &[LocalCachedTrack]) -> Re
             json.len()
         ));
     }
-    write_atomic_private_opts(path, json.as_bytes(), false, false)
+    write_atomic_private_opts(path, &json, false, false)
         .map_err(|e| format!("Failed to save local library cache: {e}"))
+}
+
+/// Persists rebuildable `local_library.json` via atomic `0o600` non-blocking write without
+/// cloning `entries`. Enforces the same byte ceiling as `load_local_library_cache`.
+pub fn save_local_library_cache(path: &Path, entries: &[LocalCachedTrack]) -> Result<(), String> {
+    write_serialized_local_cache(path, entries)
+}
+
+/// Persists rebuildable `local_library.json` directly from borrowed `(tracks, meta)` slices
+/// without cloning `Track` structs on the UI thread (eliminates ~12 MB transient spikes).
+pub fn save_local_library_cache_refs(
+    path: &Path,
+    tracks: &[Track],
+    meta: &[LocalTrackMeta],
+) -> Result<(), String> {
+    let count = tracks.len().min(meta.len()).min(MAX_LOCAL_TRACKS);
+    let mut borrowed = Vec::with_capacity(count);
+    for (t, m) in tracks.iter().zip(meta.iter()).take(count) {
+        borrowed.push(LocalCachedTrackRef {
+            norm_path: t
+                .local_path
+                .as_deref()
+                .map(|p| normalize_path_for_id(Path::new(p)))
+                .unwrap_or_default(),
+            file_size: m.file_size,
+            mtime_secs: m.mtime_secs,
+            has_embedded_art: m.has_embedded_art,
+            standalone: m.standalone,
+            track: t,
+        });
+    }
+    write_serialized_local_cache(path, &borrowed)
 }
 
 #[cfg(test)]
@@ -515,5 +563,10 @@ mod tests {
             .collect();
         reg.replace_all_prioritized(&[std::slice::from_ref(&active), &library]);
         assert_eq!(reg.resolve(active_id), Some(active_path));
+        let last_lib = library.last().expect("non-empty library");
+        assert_eq!(
+            reg.resolve(last_lib.id),
+            last_lib.local_path.as_deref().map(PathBuf::from)
+        );
     }
 }

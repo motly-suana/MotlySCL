@@ -23,6 +23,15 @@ use crate::local::{
 use crate::models::Track;
 
 pub const MAX_SCAN_DEPTH: usize = 16;
+/// Hard ceiling on visited directories per scan so accidentally adding `/` or `C:\` can never
+/// grow `visited_dirs` unboundedly in RAM.
+pub const MAX_SCAN_DIRS: usize = 50_000;
+
+fn cmp_case_insensitive(a: &str, b: &str) -> std::cmp::Ordering {
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .cmp(b.chars().flat_map(char::to_lowercase))
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct LocalScanResult {
@@ -183,16 +192,8 @@ pub fn scan_local_directories(
     }
 
     out.entries.sort_by(|a, b| {
-        a.track
-            .artist
-            .to_lowercase()
-            .cmp(&b.track.artist.to_lowercase())
-            .then_with(|| {
-                a.track
-                    .title
-                    .to_lowercase()
-                    .cmp(&b.track.title.to_lowercase())
-            })
+        cmp_case_insensitive(&a.track.artist, &b.track.artist)
+            .then_with(|| cmp_case_insensitive(&a.track.title, &b.track.title))
             .then_with(|| a.norm_path.cmp(&b.norm_path))
     });
 
@@ -220,8 +221,8 @@ fn walk_dir(
 
     let canon_dir = canonical_or_owned(dir);
     let dir_key = normalize_path_for_id(&canon_dir);
-    if !visited_dirs.insert(dir_key.clone()) {
-        // Symlink loop or overlapping user folder — skip cleanly.
+    if visited_dirs.len() >= MAX_SCAN_DIRS || !visited_dirs.insert(dir_key.clone()) {
+        // Symlink loop, overlapping user folder, or broad root cap — skip cleanly.
         return Some(());
     }
 
