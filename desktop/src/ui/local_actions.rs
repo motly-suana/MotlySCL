@@ -48,7 +48,6 @@ fn split_cached_entries(entries: Vec<LocalCachedTrack>) -> (Vec<Track>, Vec<Loca
     let mut meta = Vec::with_capacity(entries.len());
     for e in entries {
         meta.push(LocalTrackMeta {
-            norm_path: e.norm_path,
             file_size: e.file_size,
             mtime_secs: e.mtime_secs,
             has_embedded_art: e.has_embedded_art,
@@ -60,19 +59,37 @@ fn split_cached_entries(entries: Vec<LocalCachedTrack>) -> (Vec<Track>, Vec<Loca
 }
 
 impl MotlyApp {
-    /// Syncs `AudioEngine`'s shared `LocalPathRegistry` with all currently known local tracks
-    /// across the Local Library, active queue, and recent history so Cover Art, hidden-tray
-    /// Next/Prev, AutoMix, and Cast relay always resolve local tracks deterministically.
-    pub(super) fn sync_local_path_registry(&self) {
-        let reg = self.audio.local_paths();
-        reg.replace_all(&self.local_tracks);
-        reg.register_tracks(self.queue.as_slice());
-        reg.register_tracks(&self.recent_history);
+    /// Returns `true` only when the Local Music Library list is actually visible on screen.
+    pub(super) fn is_local_view_visible(&self) -> bool {
+        self.active_tab == NavTab::Local
+            && !self.miniplayer_mode
+            && !self.now_playing_open
+            && !self.profile_view_open
     }
 
-    /// Loads rebuildable `local_library.json` on startup (or after restoring from System Tray)
-    /// without blocking for a full disk scan, keeping only lightweight `LocalTrackMeta` alongside
-    /// `local_tracks` (zero duplicate `Track` clones in RAM).
+    /// Returns the sidebar track count even while `local_tracks` is disk-evicted off-tab/in Tray.
+    pub(super) fn visible_local_track_count(&self) -> usize {
+        if self.local_tracks_evicted_for_tray {
+            self.local_tracks_cached_count
+        } else {
+            self.local_tracks.len()
+        }
+    }
+
+    /// Syncs `AudioEngine`'s shared `LocalPathRegistry` prioritizing active `queue` and
+    /// `recent_history` ahead of `local_tracks` so active playback, Cover Art, hidden-tray
+    /// Next/Prev, AutoMix, and Cast relay never drop active tracks at `MAX_LOCAL_TRACKS`.
+    pub(super) fn sync_local_path_registry(&self) {
+        self.audio.local_paths().replace_all_prioritized(&[
+            self.queue.as_slice(),
+            &self.recent_history,
+            &self.local_tracks,
+        ]);
+    }
+
+    /// Loads rebuildable `local_library.json` on startup (or when entering the Local tab /
+    /// restoring from System Tray) without blocking for a full disk scan, keeping only
+    /// 24-byte `Copy` `LocalTrackMeta` alongside `local_tracks` (zero duplicate `Track` clones).
     pub(super) fn hydrate_local_library_on_startup(&mut self) {
         self.artwork.set_local_paths(self.audio.local_paths());
         self.local_tracks_evicted_for_tray = false;
@@ -84,20 +101,22 @@ impl MotlyApp {
                 .collect();
         if !entries.is_empty() {
             let (tracks, meta) = split_cached_entries(entries);
+            self.local_tracks_cached_count = tracks.len();
             self.local_tracks = tracks;
             self.local_meta = meta;
             self.local_tracks_rev = self.local_tracks_rev.wrapping_add(1);
             self.local_cache_saved_rev = Some(self.local_tracks_rev);
             self.local_initial_scan_done = true;
+        } else {
+            self.local_tracks_cached_count = self.local_tracks.len();
         }
         self.sync_local_path_registry();
     }
 
-    /// Releases local library lists from RAM while parked in System Tray (only when the current
-    /// library revision is confirmed saved on disk and no scan is in flight) so Tray RSS stays
-    /// within 2–8 MB even with 10,000 indexed tracks; active `queue`/`recent_history` paths
-    /// remain in `LocalPathRegistry`.
-    pub(super) fn evict_local_library_for_tray(&mut self) {
+    /// Releases `local_tracks`, `local_meta`, and unqueued `LocalPathRegistry` entries from RAM
+    /// when parked in System Tray or browsing other tabs (strictly when the current revision is
+    /// confirmed saved on disk and no scan is in flight). Returns `true` if memory was released.
+    pub(super) fn evict_local_library_for_tray(&mut self) -> bool {
         if !self.local_scan_busy
             && !self.migration_failed_read_only
             && !self.data_purged_clean
@@ -105,12 +124,16 @@ impl MotlyApp {
             && self.local_cache_saved_rev == Some(self.local_tracks_rev)
             && self.paths.local_library_path.is_file()
         {
+            self.local_tracks_cached_count = self.local_tracks.len();
             self.local_tracks.clear();
             self.local_tracks.shrink_to_fit();
             self.local_meta.clear();
             self.local_meta.shrink_to_fit();
             self.local_tracks_evicted_for_tray = true;
             self.sync_local_path_registry();
+            true
+        } else {
+            false
         }
     }
 
@@ -146,12 +169,16 @@ impl MotlyApp {
             }
             kept_tracks.shrink_to_fit();
             kept_meta.shrink_to_fit();
+            self.local_tracks_cached_count = kept_tracks.len();
             self.local_tracks = kept_tracks;
             self.local_meta = kept_meta;
             self.local_tracks_rev = self.local_tracks_rev.wrapping_add(1);
             self.local_filter_cache = None;
             self.sync_local_path_registry();
             let _ = self.persist_local_library_cache_now();
+            if !self.is_local_view_visible() {
+                let _ = self.evict_local_library_for_tray();
+            }
             return;
         }
 
@@ -168,16 +195,18 @@ impl MotlyApp {
             .iter()
             .map(PathBuf::from)
             .collect();
+        // Single-pass move into `existing` (cloning ONLY `standalone == true` entries instead of
+        // duplicating all 10,000 tracks a second time during scan startup).
         let cached_snapshot = build_cached_entries(&self.local_tracks, &self.local_meta);
-        let existing: HashMap<String, LocalCachedTrack> = cached_snapshot
-            .iter()
-            .cloned()
-            .map(|e| (e.norm_path.clone(), e))
-            .collect();
-        let standalone_keep: Vec<LocalCachedTrack> = cached_snapshot
-            .into_iter()
-            .filter(|e| e.standalone)
-            .collect();
+        let mut existing: HashMap<String, LocalCachedTrack> =
+            HashMap::with_capacity(cached_snapshot.len());
+        let mut standalone_keep: Vec<LocalCachedTrack> = Vec::new();
+        for entry in cached_snapshot {
+            if entry.standalone {
+                standalone_keep.push(entry.clone());
+            }
+            existing.insert(entry.norm_path.clone(), entry);
+        }
         let cache_path = self.paths.local_library_path.clone();
         let can_persist = !self.migration_failed_read_only && !self.data_purged_clean;
         let tx = self.event_tx.clone();
@@ -188,16 +217,23 @@ impl MotlyApp {
             .spawn(move || {
                 let outcome = catch_unwind(AssertUnwindSafe(|| {
                     let mut result = scan_local_directories(&dirs, &existing, &cancel_gen, my_gen)?;
+                    // Drop the stat-reuse map early before merging/persisting to minimize peak RAM.
+                    drop(existing);
                     if !standalone_keep.is_empty() {
                         let mut merged = Vec::with_capacity(
                             (standalone_keep.len() + result.entries.len()).min(MAX_LOCAL_TRACKS),
                         );
                         let mut seen: HashSet<u64> = HashSet::new();
-                        let mut dir_by_id: HashMap<u64, LocalCachedTrack> = result
-                            .entries
-                            .iter()
-                            .map(|e| (e.track.id, e.clone()))
-                            .collect();
+                        let standalone_ids: HashSet<u64> =
+                            standalone_keep.iter().map(|e| e.track.id).collect();
+                        // Only extract folder entries matching a previously-standalone ID
+                        // (avoids cloning all 10,000 directory entries into an auxiliary map).
+                        let mut dir_by_id: HashMap<u64, LocalCachedTrack> = HashMap::new();
+                        for e in &result.entries {
+                            if standalone_ids.contains(&e.track.id) {
+                                dir_by_id.insert(e.track.id, e.clone());
+                            }
+                        }
                         let mut promoted_dirs: Vec<LocalCachedTrack> = Vec::new();
                         // Reserve slots for every still-standalone import FIRST so all
                         // `standalone == true` entries strictly occupy `0..existing_standalone`,
@@ -384,6 +420,7 @@ impl MotlyApp {
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(removed.id);
         }
+        self.local_tracks_cached_count = self.local_tracks.len();
         self.local_tracks_rev = self.local_tracks_rev.wrapping_add(1);
         self.local_filter_cache = None;
         self.sync_local_path_registry();
@@ -444,34 +481,41 @@ impl MotlyApp {
         }
 
         // Preserve any standalone tracks dropped while this scan was running — reserving slots
-        // for them even when the folder scan reached `MAX_LOCAL_TRACKS`.
-        let mut seen_ids: HashSet<u64> = result.entries.iter().map(|e| e.track.id).collect();
-        let mut new_standalone: Vec<LocalCachedTrack> = Vec::new();
-        for (track, meta) in self.local_tracks.iter().zip(self.local_meta.iter()) {
-            if meta.standalone && seen_ids.insert(track.id) {
-                new_standalone.push(LocalCachedTrack {
-                    norm_path: meta.norm_path.clone(),
-                    file_size: meta.file_size,
-                    mtime_secs: meta.mtime_secs,
-                    has_embedded_art: meta.has_embedded_art,
-                    standalone: true,
-                    track: track.clone(),
-                });
+        // for them even when the folder scan reached `MAX_LOCAL_TRACKS`. Skip allocating a
+        // 10,000-entry `HashSet` when there are no standalone tracks in RAM.
+        if self.local_meta.iter().any(|m| m.standalone) {
+            let mut seen_ids: HashSet<u64> = result.entries.iter().map(|e| e.track.id).collect();
+            let mut new_standalone: Vec<LocalCachedTrack> = Vec::new();
+            for (track, meta) in self.local_tracks.iter().zip(self.local_meta.iter()) {
+                if meta.standalone && seen_ids.insert(track.id) {
+                    new_standalone.push(LocalCachedTrack {
+                        norm_path: track
+                            .local_path
+                            .as_deref()
+                            .map(|p| normalize_path_for_id(Path::new(p)))
+                            .unwrap_or_default(),
+                        file_size: meta.file_size,
+                        mtime_secs: meta.mtime_secs,
+                        has_embedded_art: meta.has_embedded_art,
+                        standalone: true,
+                        track: track.clone(),
+                    });
+                }
             }
-        }
-        if !new_standalone.is_empty() {
-            needs_repersist = true;
-            // `result.entries` places previously-kept standalone entries before folder entries,
-            // so budget `new_standalone` against `MAX_LOCAL_TRACKS - existing_standalone` and
-            // only truncate the trailing directory-entry portion.
-            let existing_standalone = result.entries.iter().filter(|e| e.standalone).count();
-            let add_budget = MAX_LOCAL_TRACKS.saturating_sub(existing_standalone);
-            new_standalone.truncate(add_budget);
-            let keep_total = MAX_LOCAL_TRACKS.saturating_sub(new_standalone.len());
-            if result.entries.len() > keep_total {
-                result.entries.truncate(keep_total);
+            if !new_standalone.is_empty() {
+                needs_repersist = true;
+                // `result.entries` places previously-kept standalone entries before folder entries,
+                // so budget `new_standalone` against `MAX_LOCAL_TRACKS - existing_standalone` and
+                // only truncate the trailing directory-entry portion.
+                let existing_standalone = result.entries.iter().filter(|e| e.standalone).count();
+                let add_budget = MAX_LOCAL_TRACKS.saturating_sub(existing_standalone);
+                new_standalone.truncate(add_budget);
+                let keep_total = MAX_LOCAL_TRACKS.saturating_sub(new_standalone.len());
+                if result.entries.len() > keep_total {
+                    result.entries.truncate(keep_total);
+                }
+                result.entries.extend(new_standalone);
             }
-            result.entries.extend(new_standalone);
         }
 
         // Invalidate decoded local covers when cover presence changes (e.g. cover.jpg deleted/added).
@@ -490,6 +534,7 @@ impl MotlyApp {
         }
 
         let (tracks, meta) = split_cached_entries(result.entries);
+        self.local_tracks_cached_count = tracks.len();
         self.local_tracks = tracks;
         self.local_meta = meta;
         self.local_tracks_rev = self.local_tracks_rev.wrapping_add(1);
@@ -507,8 +552,10 @@ impl MotlyApp {
         if needs_repersist {
             let _ = self.persist_local_library_cache_now();
         }
-        if self.active_tab == NavTab::Local {
+        if self.is_local_view_visible() {
             self.scan_loaded_scripts();
+        } else {
+            let _ = self.evict_local_library_for_tray();
         }
     }
 
@@ -593,7 +640,6 @@ impl MotlyApp {
         ctx: &egui::Context,
         result: DroppedBatchResult,
     ) {
-        self.ensure_local_library_hydrated();
         let s = tr(self.config.language);
         let mut added_any_dir = false;
         let mut hit_dir_limit = false;
@@ -641,6 +687,7 @@ impl MotlyApp {
         }
 
         if !result.tracks.is_empty() {
+            self.ensure_local_library_hydrated();
             let dropped_tracks: Vec<Track> =
                 result.tracks.iter().map(|e| e.track.clone()).collect();
             let mut existing_ids: HashSet<u64> = self.local_tracks.iter().map(|t| t.id).collect();
@@ -655,7 +702,6 @@ impl MotlyApp {
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(&entry.track.id);
                     self.local_meta.push(LocalTrackMeta {
-                        norm_path: entry.norm_path,
                         file_size: entry.file_size,
                         mtime_secs: entry.mtime_secs,
                         has_embedded_art: entry.has_embedded_art,
@@ -665,6 +711,7 @@ impl MotlyApp {
                     added_tracks = true;
                 }
             }
+            self.local_tracks_cached_count = self.local_tracks.len();
             if added_tracks {
                 self.data_purged_clean = false;
                 self.local_tracks_rev = self.local_tracks_rev.wrapping_add(1);
@@ -678,6 +725,9 @@ impl MotlyApp {
             // Sync registry AFTER `replace_queue` so newly dropped tracks stay registered even
             // when `local_tracks` was already at `MAX_LOCAL_TRACKS`.
             self.sync_local_path_registry();
+            if !self.is_local_view_visible() {
+                let _ = self.evict_local_library_for_tray();
+            }
             self.consecutive_unplayable_skips = 0;
             self.auto_skip_unplayable = true;
             self.play_queue_at_opts(start, false);

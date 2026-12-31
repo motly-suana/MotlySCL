@@ -33,56 +33,98 @@ pub fn render_drop_overlay(ctx: &egui::Context, accent: Color32, lang: Language)
             };
             painter.rect_filled(screen, CornerRadius::ZERO, scrim);
 
-            let inset = screen.shrink(22.0);
+            let compact = screen.height() < 220.0 || screen.width() < 360.0;
+            let inset = screen.shrink(if compact { 10.0 } else { 22.0 });
+            let card_radius = CornerRadius::same(if compact { 16 } else { 24 });
             let card_fill = if is_light_theme() {
                 Color32::from_rgba_unmultiplied(255, 255, 255, 214)
             } else {
                 Color32::from_rgba_unmultiplied(22, 25, 34, 218)
             };
-            painter.rect_filled(inset, CornerRadius::same(24), card_fill);
+            painter.rect_filled(inset, card_radius, card_fill);
             painter.rect_stroke(
                 inset,
-                CornerRadius::same(24),
+                card_radius,
                 Stroke::new(2.0_f32, with_alpha(accent, 0.78)),
                 StrokeKind::Inside,
             );
 
             let center = inset.center();
-            let badge_rect =
-                Rect::from_center_size(pos2(center.x, center.y - 44.0), vec2(68.0, 68.0));
-            painter.rect_filled(
-                badge_rect,
-                CornerRadius::same(20),
-                with_alpha(accent, if is_light_theme() { 0.14 } else { 0.2 }),
-            );
-            painter.rect_stroke(
-                badge_rect,
-                CornerRadius::same(20),
-                Stroke::new(1.0_f32, with_alpha(accent, 0.45)),
-                StrokeKind::Inside,
-            );
-            paint_lucide(
-                ctx,
-                painter,
-                LUCIDE_FOLDER,
-                badge_rect.center(),
-                30.0,
-                accent,
-            );
+            if compact {
+                let badge_rect =
+                    Rect::from_center_size(pos2(center.x, center.y - 20.0), vec2(40.0, 40.0));
+                painter.rect_filled(
+                    badge_rect,
+                    CornerRadius::same(12),
+                    with_alpha(accent, if is_light_theme() { 0.14 } else { 0.2 }),
+                );
+                painter.rect_stroke(
+                    badge_rect,
+                    CornerRadius::same(12),
+                    Stroke::new(1.0_f32, with_alpha(accent, 0.45)),
+                    StrokeKind::Inside,
+                );
+                paint_lucide(
+                    ctx,
+                    painter,
+                    LUCIDE_FOLDER,
+                    badge_rect.center(),
+                    20.0,
+                    accent,
+                );
+                painter.text(
+                    pos2(center.x, center.y + 14.0),
+                    Align2::CENTER_CENTER,
+                    s.local_drop_title,
+                    bold(14.0),
+                    ui_text_primary(),
+                );
+                if inset.height() >= 112.0 {
+                    painter.text(
+                        pos2(center.x, center.y + 34.0),
+                        Align2::CENTER_CENTER,
+                        s.local_drop_sub,
+                        regular(11.0),
+                        ui_text_secondary(),
+                    );
+                }
+            } else {
+                let badge_rect =
+                    Rect::from_center_size(pos2(center.x, center.y - 44.0), vec2(68.0, 68.0));
+                painter.rect_filled(
+                    badge_rect,
+                    CornerRadius::same(20),
+                    with_alpha(accent, if is_light_theme() { 0.14 } else { 0.2 }),
+                );
+                painter.rect_stroke(
+                    badge_rect,
+                    CornerRadius::same(20),
+                    Stroke::new(1.0_f32, with_alpha(accent, 0.45)),
+                    StrokeKind::Inside,
+                );
+                paint_lucide(
+                    ctx,
+                    painter,
+                    LUCIDE_FOLDER,
+                    badge_rect.center(),
+                    30.0,
+                    accent,
+                );
 
-            painter.text(
-                pos2(center.x, center.y + 12.0),
-                Align2::CENTER_CENTER,
-                s.local_drop_title,
-                bold(20.0),
-                ui_text_primary(),
-            );
-            painter.text(
-                pos2(center.x, center.y + 40.0),
-                Align2::CENTER_CENTER,
-                s.local_drop_sub,
-                regular(13.0),
-                ui_text_secondary(),
-            );
+                painter.text(
+                    pos2(center.x, center.y + 12.0),
+                    Align2::CENTER_CENTER,
+                    s.local_drop_title,
+                    bold(20.0),
+                    ui_text_primary(),
+                );
+                painter.text(
+                    pos2(center.x, center.y + 40.0),
+                    Align2::CENTER_CENTER,
+                    s.local_drop_sub,
+                    regular(13.0),
+                    ui_text_secondary(),
+                );
+            }
         });
 }

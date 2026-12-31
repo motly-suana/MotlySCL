@@ -221,30 +221,25 @@ impl LocalPathRegistry {
         Self::default()
     }
 
-    pub fn register_tracks(&self, tracks: &[Track]) {
+    /// Replaces all registered paths in a single write lock, prioritizing earlier groups
+    /// (e.g. active `queue`, then `recent_history`, then `local_tracks`) so active playback
+    /// and artwork paths are never evicted when `local_tracks` is at `MAX_LOCAL_TRACKS`.
+    pub fn replace_all_prioritized(&self, groups: &[&[Track]]) {
         if let Ok(mut guard) = self.inner.write() {
-            for t in tracks {
-                if is_local_track_id(t.id) {
-                    if let Some(ref p) = t.local_path {
-                        if guard.len() < MAX_LOCAL_TRACKS || guard.contains_key(&t.id) {
-                            guard.insert(t.id, PathBuf::from(p));
+            guard.clear();
+            for group in groups {
+                for t in *group {
+                    if guard.len() >= MAX_LOCAL_TRACKS {
+                        break;
+                    }
+                    if is_local_track_id(t.id) {
+                        if let Some(ref p) = t.local_path {
+                            guard.entry(t.id).or_insert_with(|| PathBuf::from(p));
                         }
                     }
                 }
-            }
-        }
-    }
-
-    pub fn replace_all(&self, tracks: &[Track]) {
-        if let Ok(mut guard) = self.inner.write() {
-            guard.clear();
-            for t in tracks
-                .iter()
-                .filter(|t| is_local_track_id(t.id) && t.local_path.is_some())
-                .take(MAX_LOCAL_TRACKS)
-            {
-                if let Some(ref p) = t.local_path {
-                    guard.insert(t.id, PathBuf::from(p));
+                if guard.len() >= MAX_LOCAL_TRACKS {
+                    break;
                 }
             }
             guard.shrink_to_fit();
@@ -270,10 +265,10 @@ impl LocalPathRegistry {
 }
 
 /// Lightweight per-track scan metadata held alongside `MotlyApp::local_tracks` in RAM
-/// (avoids retaining a duplicate cloned `Track` per entry for 10,000-track libraries).
-#[derive(Debug, Clone)]
+/// (24-byte `Copy` struct with zero heap allocations per track; `norm_path` is derived on
+/// demand from `Track::local_path` only when persisting or starting a rescan).
+#[derive(Debug, Clone, Copy)]
 pub struct LocalTrackMeta {
-    pub norm_path: String,
     pub file_size: u64,
     pub mtime_secs: u64,
     pub has_embedded_art: bool,
@@ -286,7 +281,11 @@ pub fn build_cached_entries(tracks: &[Track], meta: &[LocalTrackMeta]) -> Vec<Lo
         .iter()
         .zip(meta.iter())
         .map(|(t, m)| LocalCachedTrack {
-            norm_path: m.norm_path.clone(),
+            norm_path: t
+                .local_path
+                .as_deref()
+                .map(|p| normalize_path_for_id(Path::new(p)))
+                .unwrap_or_default(),
             file_size: m.file_size,
             mtime_secs: m.mtime_secs,
             has_embedded_art: m.has_embedded_art,
@@ -492,5 +491,29 @@ mod tests {
         assert!(loaded[0].has_embedded_art);
         assert!(loaded[0].standalone);
         assert!(loaded[0].track.local_has_real_tags);
+    }
+
+    #[test]
+    fn local_path_registry_prioritizes_active_queue_over_full_library() {
+        let reg = LocalPathRegistry::new();
+        let active_path = PathBuf::from("/dropped/active.flac");
+        let active_id = canonical_local_track_id(&active_path);
+        let active = Track {
+            id: active_id,
+            local_path: Some(active_path.to_string_lossy().into_owned()),
+            ..Track::default()
+        };
+        let library: Vec<Track> = (0..MAX_LOCAL_TRACKS)
+            .map(|i| {
+                let p = PathBuf::from(format!("/lib/track_{i}.mp3"));
+                Track {
+                    id: canonical_local_track_id(&p),
+                    local_path: Some(p.to_string_lossy().into_owned()),
+                    ..Track::default()
+                }
+            })
+            .collect();
+        reg.replace_all_prioritized(&[std::slice::from_ref(&active), &library]);
+        assert_eq!(reg.resolve(active_id), Some(active_path));
     }
 }

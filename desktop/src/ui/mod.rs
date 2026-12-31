@@ -460,6 +460,7 @@ pub struct MotlyApp {
     // Local Music Library (strictly offline, metadata-only cache, zero background polling)
     local_tracks: Vec<Track>,
     local_meta: Vec<LocalTrackMeta>,
+    local_tracks_cached_count: usize,
     local_tracks_rev: u64,
     local_filter: String,
     local_filter_cache: LocalFilterCache,
@@ -1089,6 +1090,7 @@ impl MotlyApp {
             likes_error: None,
             local_tracks: Vec::new(),
             local_meta: Vec::new(),
+            local_tracks_cached_count: 0,
             local_tracks_rev: 0,
             local_filter: String::new(),
             local_filter_cache: None,
@@ -1258,6 +1260,9 @@ impl MotlyApp {
             app.imported_playlists_read_only = true;
         }
         app.hydrate_local_library_on_startup();
+        if app.active_tab != NavTab::Local {
+            let _ = app.evict_local_library_for_tray();
+        }
         app.scan_loaded_scripts();
         if has_saved_token && !demo_mode {
             app.trigger_verify_auth();
@@ -1482,6 +1487,9 @@ impl MotlyApp {
         }
         if plan.clear_local_filter {
             self.local_filter_cache = None;
+            if self.evict_local_library_for_tray() {
+                freed_heavy = true;
+            }
         }
         if plan.arm_font_atlas_reclaim {
             self.font_atlas_reclaim_armed = true;
@@ -1633,11 +1641,27 @@ impl MotlyApp {
         self.toast = None;
         self.likes_filtered_cache = None;
         self.local_filter_cache = None;
+        if self.local_filter.is_empty() {
+            self.local_filter.shrink_to_fit();
+        }
+        if self.local_path_input.is_empty() {
+            self.local_path_input.shrink_to_fit();
+        }
         self.drop_hover_active = false;
         self.drop_esc_dismissed = false;
         self.pending_dropped_paths.clear();
+        self.pending_dropped_paths.shrink_to_fit();
         self.pending_drop_deadline = None;
-        self.evict_local_library_for_tray();
+        {
+            let mut removed = self
+                .local_removed_ids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if removed.is_empty() {
+                removed.shrink_to_fit();
+            }
+        }
+        let _ = self.evict_local_library_for_tray();
         self.discover_shelves_cache = None;
         self.pending_playlist_removed = None;
         self.lyrics_smooth_pacing = false;
@@ -1710,7 +1734,9 @@ impl MotlyApp {
             self.loaded_script_fonts,
             self.config.language.prefers_chinese_font(),
         );
-        self.ensure_local_library_hydrated();
+        if self.is_local_view_visible() {
+            self.ensure_local_library_hydrated();
+        }
         self.scan_loaded_scripts();
         if let Some(art_url) = self
             .current_track()
@@ -2903,6 +2929,9 @@ impl NativeApp for MotlyApp {
             return;
         }
         let drop_esc_consumed = self.handle_window_file_drops(ctx);
+        if self.is_local_view_visible() && self.local_tracks_evicted_for_tray {
+            self.ensure_local_library_hydrated();
+        }
         let view_key = self.current_script_scan_view();
         if self.last_script_scan_view != Some(view_key) {
             self.scan_loaded_scripts();
@@ -3342,6 +3371,9 @@ impl NativeApp for MotlyApp {
                 .as_ref()
                 .and_then(|t| t.artwork_url.as_deref().or(t.artist_avatar_url.as_deref()));
             self.run_hidden_list_cache_eviction(ctx, mini_active_art);
+            if self.drop_hover_active {
+                drop_overlay::render_drop_overlay(ctx, self.accent_color, self.config.language);
+            }
             let mini_toast_active = self.render_toast(ctx, now);
             self.ui_animation_active = spring::any_active_this_frame();
             self.poll_deferred_sidebar_save(ctx);
@@ -3616,7 +3648,7 @@ impl NativeApp for MotlyApp {
                     playlists: &self.playlists,
                     selected_playlist_id: self.selected_playlist_id,
                     likes_count: sidebar_likes_count,
-                    local_count: self.local_tracks.len(),
+                    local_count: self.visible_local_track_count(),
                     queue_count: self.queue.len(),
                     accent: self.accent_color,
                     dominant_tint: self.dominant_tint,
@@ -3688,6 +3720,7 @@ impl NativeApp for MotlyApp {
                         self.trigger_search(self.search_query.clone(), false);
                     }
                 } else if tab == NavTab::Local {
+                    self.ensure_local_library_hydrated();
                     if !self.local_initial_scan_done
                         && self.local_tracks.is_empty()
                         && !self.config.local_music_dirs.is_empty()
@@ -3735,6 +3768,9 @@ impl NativeApp for MotlyApp {
         }
 
         // ── 4. Floating Rounded Liquid Glass Main Stage / Now Playing ────────
+        if self.is_local_view_visible() && self.local_tracks_evicted_for_tray {
+            self.ensure_local_library_hydrated();
+        }
         let selected_pl = self
             .selected_playlist_id
             .and_then(|id| self.playlists.iter().find(|p| p.id == id));
@@ -5420,6 +5456,7 @@ impl MotlyApp {
         self.local_tracks.shrink_to_fit();
         self.local_meta.clear();
         self.local_meta.shrink_to_fit();
+        self.local_tracks_cached_count = 0;
         {
             let mut removed = self
                 .local_removed_ids

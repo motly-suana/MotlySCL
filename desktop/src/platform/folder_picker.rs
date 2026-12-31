@@ -49,6 +49,9 @@ where
             }
             let _guard = FlightGuard;
             let picked = pick_folder_blocking(&title);
+            // Clear `PICKER_IN_FLIGHT` BEFORE waking the UI thread so the Add Folder button
+            // re-enables immediately on the woken frame.
+            drop(_guard);
             on_done(picked);
         });
 
