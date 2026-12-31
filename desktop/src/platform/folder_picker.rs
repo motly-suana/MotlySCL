@@ -305,12 +305,13 @@ fn pick_folder_blocking(title: &str) -> Option<String> {
     };
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
 
+    let title_arg = format!("--title={dialog_title}");
     let output = std::process::Command::new("zenity")
-        .args(["--file-selection", "--directory", "--title", dialog_title])
+        .args(["--file-selection", "--directory", &title_arg])
         .output()
         .or_else(|_| {
             std::process::Command::new("kdialog")
-                .args(["--getexistingdirectory", &home, "--title", dialog_title])
+                .args(["--getexistingdirectory", &home, &title_arg])
                 .output()
         })
         .ok()?;

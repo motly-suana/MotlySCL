@@ -174,7 +174,8 @@ pub fn build_set_activity_payload(
         });
     };
 
-    let default_source = if crate::local::is_local_track_id(track.track_id) {
+    let is_local = crate::local::is_local_track_id(track.track_id);
+    let default_source = if is_local {
         "Local Library"
     } else {
         "SoundCloud"
@@ -217,7 +218,7 @@ pub fn build_set_activity_payload(
         );
     }
 
-    let track_art = if snapshot.artwork_off {
+    let track_art = if snapshot.artwork_off || is_local {
         None
     } else {
         sanitize_http_url(track.artwork_url.as_deref(), 256)
@@ -239,11 +240,13 @@ pub fn build_set_activity_payload(
     activity.insert("assets".to_string(), Value::Object(assets));
 
     let mut buttons = Vec::with_capacity(2);
-    if let Some(track_url) = sanitize_http_url(track.permalink_url.as_deref(), 512) {
-        buttons.push(json!({
-            "label": "Listen on SoundCloud",
-            "url": track_url
-        }));
+    if !is_local {
+        if let Some(track_url) = sanitize_http_url(track.permalink_url.as_deref(), 512) {
+            buttons.push(json!({
+                "label": "Listen on SoundCloud",
+                "url": track_url
+            }));
+        }
     }
     buttons.push(json!({
         "label": "Get MotlySCL",

@@ -239,7 +239,10 @@ impl WaveformCache {
         if let Some(cached) = self.entries.get(&track_id) {
             return Some(Arc::clone(cached));
         }
-        if self.window_hidden.load(Ordering::Relaxed) || track_id == 0 {
+        if self.window_hidden.load(Ordering::Relaxed)
+            || track_id == 0
+            || crate::local::is_local_track_id(track_id)
+        {
             return None;
         }
         let raw_url = waveform_url?;

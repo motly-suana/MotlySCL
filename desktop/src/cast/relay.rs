@@ -197,26 +197,32 @@ impl CastRelayServer {
             self.state.token, entry.gen, entry.track_id, entry.format.extension
         );
         let next_path = entry.path.clone();
-        self.state.first_fetch_seen.store(false, Ordering::Release);
-        self.state.read_faulted_gen.store(0, Ordering::Release);
-        let prev = self
-            .state
-            .current
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .replace(entry);
+        let prev = {
+            let mut guard = self
+                .state
+                .current
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let prev = guard.replace(entry);
+            self.state.first_fetch_seen.store(false, Ordering::Release);
+            self.state.read_faulted_gen.store(0, Ordering::Release);
+            prev
+        };
         cleanup_stale_relay_part(prev, Some(&next_path));
         path
     }
 
     pub fn clear_entry(&self) {
-        self.state.read_faulted_gen.store(0, Ordering::Release);
-        let prev = self
-            .state
-            .current
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        let prev = {
+            let mut guard = self
+                .state
+                .current
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let prev = guard.take();
+            self.state.read_faulted_gen.store(0, Ordering::Release);
+            prev
+        };
         cleanup_stale_relay_part(prev, None);
     }
 
@@ -666,7 +672,10 @@ Connection: close\r\n",
             {
                 Ok(Ok(bytes)) => bytes,
                 _ => {
-                    state.read_faulted_gen.store(entry.gen, Ordering::Release);
+                    let cur = state.current.read().unwrap_or_else(|e| e.into_inner());
+                    if cur.as_ref().is_some_and(|c| c.gen == entry.gen) {
+                        state.read_faulted_gen.store(entry.gen, Ordering::Release);
+                    }
                     break;
                 }
             };

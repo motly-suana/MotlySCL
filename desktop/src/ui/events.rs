@@ -1457,7 +1457,7 @@ impl MotlyApp {
                 AppEvent::LocalFolderPicked { input_gen, path } => {
                     if input_gen == self.local_input_gen {
                         if let Some(p) = path {
-                            self.add_local_music_dir(ctx, &p);
+                            self.add_local_music_dir(ctx, &p, true);
                         }
                     }
                 }

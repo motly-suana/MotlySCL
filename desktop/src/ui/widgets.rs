@@ -1289,7 +1289,7 @@ impl TrackListActions {
         if r.play_next {
             self.play_next_track = Some(track.clone());
         }
-        if r.copy_link {
+        if r.copy_link && !track.is_local() {
             self.copy_track_link = track.permalink_url.clone();
         }
         if let Some(aid) = r.open_artist {

@@ -467,6 +467,7 @@ pub struct MotlyApp {
     local_scan_busy: bool,
     local_scan_gen: Arc<AtomicU64>,
     local_cache_io_lock: Arc<Mutex<()>>,
+    local_cache_write_gen: Arc<AtomicU64>,
     local_input_gen: u64,
     local_removed_ids: Arc<Mutex<HashSet<u64>>>,
     local_cache_saved_rev: Option<u64>,
@@ -1095,6 +1096,7 @@ impl MotlyApp {
             local_scan_busy: false,
             local_scan_gen: Arc::new(AtomicU64::new(0)),
             local_cache_io_lock: Arc::new(Mutex::new(())),
+            local_cache_write_gen: Arc::new(AtomicU64::new(0)),
             local_input_gen: 0,
             local_removed_ids: Arc::new(Mutex::new(HashSet::new())),
             local_cache_saved_rev: None,
@@ -4051,7 +4053,7 @@ impl NativeApp for MotlyApp {
             self.trigger_add_local_folder_dialog();
         }
         if let Some(path) = main_action.local.add_folder_path {
-            self.add_local_music_dir(ctx, &path);
+            self.add_local_music_dir(ctx, &path, false);
         }
         if let Some(idx) = main_action.local.remove_folder_index {
             self.remove_local_music_dir(idx);
@@ -5411,6 +5413,7 @@ impl MotlyApp {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         self.local_scan_gen.fetch_add(1, Ordering::AcqRel);
+        self.local_cache_write_gen.fetch_add(1, Ordering::AcqRel);
         self.local_input_gen = self.local_input_gen.wrapping_add(1);
         self.local_scan_busy = false;
         self.local_tracks.clear();

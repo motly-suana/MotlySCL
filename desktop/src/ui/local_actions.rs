@@ -19,13 +19,29 @@ use crate::local::scanner::{
 use crate::local::{
     build_cached_entries, load_local_library_cache, normalize_path_for_id,
     sanitize_local_music_dirs, save_local_library_cache, LocalCachedTrack, LocalTrackMeta,
-    MAX_LOCAL_MUSIC_DIRS, MAX_LOCAL_TRACKS,
+    MAX_LOCAL_DIR_PATH_BYTES, MAX_LOCAL_MUSIC_DIRS, MAX_LOCAL_TRACKS,
 };
 use crate::models::{AppEvent, NavTab, ToastKind, Track};
 
 use super::MotlyApp;
 
 const DROP_COALESCE_WINDOW: Duration = Duration::from_millis(60);
+
+/// Trims manual text-field input and unwraps only a matching surrounding `"..."` or `'...'`
+/// quote pair so folder names legitimately ending in `'` or `"` are never corrupted.
+fn unwrap_manual_path_input(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        inner
+    } else if let Some(inner) = trimmed
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+    {
+        inner
+    } else {
+        trimmed
+    }
+}
 
 fn split_cached_entries(entries: Vec<LocalCachedTrack>) -> (Vec<Track>, Vec<LocalTrackMeta>) {
     let mut tracks = Vec::with_capacity(entries.len());
@@ -142,6 +158,7 @@ impl MotlyApp {
         let my_gen = self.local_scan_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let cancel_gen = self.local_scan_gen.clone();
         let io_lock = self.local_cache_io_lock.clone();
+        let cache_write_gen = self.local_cache_write_gen.clone();
         let removed_ids = self.local_removed_ids.clone();
         self.local_scan_busy = true;
 
@@ -181,20 +198,28 @@ impl MotlyApp {
                             .iter()
                             .map(|e| (e.track.id, e.clone()))
                             .collect();
-                        // Reserve slots for every previously standalone import FIRST (preferring the
-                        // freshly scanned folder entry when the file now lives inside a configured
-                        // folder) so a 10,000-track folder scan never silently evicts user drops.
+                        let mut promoted_dirs: Vec<LocalCachedTrack> = Vec::new();
+                        // Reserve slots for every still-standalone import FIRST so all
+                        // `standalone == true` entries strictly occupy `0..existing_standalone`,
+                        // followed by promoted folder entries, then remaining directory entries.
                         for st in standalone_keep {
                             if merged.len() >= MAX_LOCAL_TRACKS {
                                 break;
                             }
                             if seen.insert(st.track.id) {
                                 if let Some(fresh_dir_entry) = dir_by_id.remove(&st.track.id) {
-                                    merged.push(fresh_dir_entry);
+                                    promoted_dirs.push(fresh_dir_entry);
                                 } else {
                                     merged.push(st);
                                 }
                             }
+                        }
+                        for promoted in promoted_dirs {
+                            if merged.len() >= MAX_LOCAL_TRACKS {
+                                result.hit_cap = true;
+                                break;
+                            }
+                            merged.push(promoted);
                         }
                         for dir_entry in result.entries {
                             if merged.len() >= MAX_LOCAL_TRACKS {
@@ -210,7 +235,7 @@ impl MotlyApp {
                     // Hold `local_cache_io_lock` across removal reconciliation, generation check,
                     // and atomic file write so Factory Reset / concurrent removals never race with
                     // disk persistence (strict lock order: `local_cache_io_lock` -> `removed_ids`).
-                    let mut worker_saved = false;
+                    let mut worker_write_gen: Option<u64> = None;
                     {
                         let _guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
                         {
@@ -219,12 +244,15 @@ impl MotlyApp {
                                 result.entries.retain(|e| !removed.contains(&e.track.id));
                             }
                         }
-                        if can_persist && cancel_gen.load(Ordering::Acquire) == my_gen {
-                            worker_saved =
-                                save_local_library_cache(&cache_path, &result.entries).is_ok();
+                        if can_persist
+                            && cancel_gen.load(Ordering::Acquire) == my_gen
+                            && save_local_library_cache(&cache_path, &result.entries).is_ok()
+                        {
+                            worker_write_gen =
+                                Some(cache_write_gen.fetch_add(1, Ordering::AcqRel) + 1);
                         }
                     }
-                    result.cache_saved = worker_saved;
+                    result.cache_write_gen = worker_write_gen;
                     Some(result)
                 }));
 
@@ -268,13 +296,22 @@ impl MotlyApp {
 
     /// Validates, canonicalizes, deduplicates, and adds a user-supplied folder path to
     /// `local_music_dirs`, then triggers an incremental scan.
-    pub(super) fn add_local_music_dir(&mut self, ctx: &egui::Context, raw_path: &str) {
-        let trimmed = raw_path.trim().trim_matches(['"', '\'']).trim();
+    pub(super) fn add_local_music_dir(
+        &mut self,
+        ctx: &egui::Context,
+        raw_path: &str,
+        from_picker: bool,
+    ) {
+        let cleaned = if from_picker {
+            raw_path
+        } else {
+            unwrap_manual_path_input(raw_path)
+        };
         let s = tr(self.config.language);
-        if trimmed.is_empty() {
+        if cleaned.trim().is_empty() {
             return;
         }
-        let path = Path::new(trimmed);
+        let path = Path::new(cleaned);
         let is_dir = fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false);
         if !is_dir {
             self.show_toast(ctx, ToastKind::Error, s.local_folder_invalid_toast);
@@ -286,6 +323,13 @@ impl MotlyApp {
             self.show_toast(ctx, ToastKind::Error, s.local_folder_invalid_toast);
             return;
         };
+        if canon_str.trim().is_empty()
+            || canon_str.len() > MAX_LOCAL_DIR_PATH_BYTES
+            || canon_str.chars().any(|c| c.is_control())
+        {
+            self.show_toast(ctx, ToastKind::Error, s.local_folder_invalid_toast);
+            return;
+        }
         let new_key = normalize_path_for_id(&canonical);
         let already_exists = self
             .config
@@ -305,15 +349,6 @@ impl MotlyApp {
 
         self.config.local_music_dirs.push(canon_str.to_string());
         sanitize_local_music_dirs(&mut self.config.local_music_dirs);
-        let retained = self
-            .config
-            .local_music_dirs
-            .iter()
-            .any(|d| normalize_path_for_id(Path::new(d)) == new_key);
-        if !retained {
-            self.show_toast(ctx, ToastKind::Error, s.local_folder_invalid_toast);
-            return;
-        }
         self.local_path_input.clear();
         self.save_config();
         self.show_toast(ctx, ToastKind::Success, s.local_folder_added_toast);
@@ -365,7 +400,11 @@ impl MotlyApp {
                 .local_cache_io_lock
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            save_local_library_cache(&self.paths.local_library_path, &entries)
+            let res = save_local_library_cache(&self.paths.local_library_path, &entries);
+            if res.is_ok() {
+                self.local_cache_write_gen.fetch_add(1, Ordering::AcqRel);
+            }
+            res
         };
         if res.is_ok() {
             self.local_cache_saved_rev = Some(self.local_tracks_rev);
@@ -454,7 +493,11 @@ impl MotlyApp {
         self.local_tracks = tracks;
         self.local_meta = meta;
         self.local_tracks_rev = self.local_tracks_rev.wrapping_add(1);
-        self.local_cache_saved_rev = if result.cache_saved && !needs_repersist {
+        let latest_write_gen = self.local_cache_write_gen.load(Ordering::Acquire);
+        if result.cache_write_gen != Some(latest_write_gen) {
+            needs_repersist = true;
+        }
+        self.local_cache_saved_rev = if !needs_repersist {
             Some(self.local_tracks_rev)
         } else {
             None
@@ -492,6 +535,18 @@ impl MotlyApp {
         } else if escape_pressed && self.drop_hover_active {
             self.drop_esc_dismissed = true;
             self.drop_hover_active = false;
+            ctx.input_mut(|i| {
+                i.events.retain(|ev| {
+                    !matches!(
+                        ev,
+                        egui::Event::Key {
+                            key: egui::Key::Escape,
+                            pressed: true,
+                            ..
+                        }
+                    )
+                });
+            });
             consumed_escape = true;
         } else {
             self.drop_hover_active = !self.drop_esc_dismissed;
@@ -551,6 +606,12 @@ impl MotlyApp {
                 .collect();
             let mut newly_added_keys: Vec<String> = Vec::new();
             for dir in result.added_dirs {
+                if dir.trim().is_empty()
+                    || dir.len() > MAX_LOCAL_DIR_PATH_BYTES
+                    || dir.chars().any(|c| c.is_control())
+                {
+                    continue;
+                }
                 let key = normalize_path_for_id(Path::new(&dir));
                 if existing_keys.contains(&key) {
                     continue;

@@ -122,21 +122,21 @@ pub fn parse_local_art_key(url: &str) -> Option<u64> {
 }
 
 /// Sanitizes persisted `local_music_dirs` without touching the disk (safe for offline
-/// USB/NAS drives during startup `AppConfig::hydrate`).
+/// USB/NAS drives during startup `AppConfig::hydrate`) while preserving valid OS folder
+/// names that contain leading or trailing spaces.
 pub fn sanitize_local_music_dirs(dirs: &mut Vec<String>) {
     let mut seen = HashSet::new();
     let mut clean = Vec::with_capacity(dirs.len().min(MAX_LOCAL_MUSIC_DIRS));
     for raw in dirs.drain(..) {
-        let trimmed = raw.trim();
-        if trimmed.is_empty()
-            || trimmed.len() > MAX_LOCAL_DIR_PATH_BYTES
-            || trimmed.chars().any(|c| c.is_control())
+        if raw.trim().is_empty()
+            || raw.len() > MAX_LOCAL_DIR_PATH_BYTES
+            || raw.chars().any(|c| c.is_control())
         {
             continue;
         }
-        let key = normalize_path_for_id(Path::new(trimmed));
+        let key = normalize_path_for_id(Path::new(&raw));
         if seen.insert(key) {
-            clean.push(trimmed.to_string());
+            clean.push(raw);
             if clean.len() >= MAX_LOCAL_MUSIC_DIRS {
                 break;
             }
@@ -177,6 +177,9 @@ pub fn open_regular_file_safe(path: &Path, no_follow: bool) -> std::io::Result<F
             opts.custom_flags(flags);
         }
     }
+    // On Windows we deliberately check `symlink_metadata` instead of passing
+    // `FILE_FLAG_OPEN_REPARSE_POINT` so OneDrive Files On-Demand / WOF-compressed folders
+    // still hydrate normally when reading companion `.lrc` / folder cover files.
     #[cfg(not(unix))]
     if no_follow {
         let meta = fs::symlink_metadata(path)?;
@@ -445,14 +448,16 @@ mod tests {
     #[test]
     fn sanitize_local_music_dirs_dedups_and_strips_control_chars() {
         let mut dirs = vec![
-            "  /music/rock/  ".to_string(),
+            "/music/rock/".to_string(),
             "/music/rock".to_string(),
+            "   ".to_string(),
             "".to_string(),
             "/bad\0path".to_string(),
+            "/music/Chill ".to_string(),
             "/music/jazz".to_string(),
         ];
         sanitize_local_music_dirs(&mut dirs);
-        assert_eq!(dirs, vec!["/music/rock/", "/music/jazz"]);
+        assert_eq!(dirs, vec!["/music/rock/", "/music/Chill ", "/music/jazz"]);
     }
 
     #[test]

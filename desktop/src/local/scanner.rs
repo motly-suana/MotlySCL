@@ -33,8 +33,9 @@ pub struct LocalScanResult {
     /// `true` if the background scan panicked unexpectedly so UI clears `local_scan_busy`
     /// without overwriting the existing library.
     pub aborted: bool,
-    /// `true` if the scan worker successfully persisted `entries` to `local_library.json`.
-    pub cache_saved: bool,
+    /// Monotonic `local_cache_write_gen` stamped when the scan worker successfully persisted
+    /// `entries` to `local_library.json` (`None` if persistence was skipped or failed).
+    pub cache_write_gen: Option<u64>,
     /// Normalized directory prefixes that failed to open or encountered non-transient read
     /// errors (e.g. unplugged USB/NAS root or unreadable subfolder); cached tracks beneath
     /// these directories are preserved cleanly.
