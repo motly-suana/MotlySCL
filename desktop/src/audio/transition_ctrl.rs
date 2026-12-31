@@ -121,6 +121,7 @@ impl AudioEngine {
                 *lock_unpoisoned(&self.next_track_hint) = None;
             }
         } else if prev_mode != mode.as_u8() || (prev_secs - clean_secs).abs() > 0.2 {
+            self.transition_gen.fetch_add(1, Ordering::AcqRel);
             self.clear_prefetch();
         }
         self.wake_watcher();
@@ -129,6 +130,7 @@ impl AudioEngine {
     pub fn set_automix_key_lock(&self, enabled: bool) {
         let prev = self.automix_key_lock.swap(enabled, Ordering::AcqRel);
         if prev != enabled {
+            self.transition_gen.fetch_add(1, Ordering::AcqRel);
             self.clear_prefetch();
         }
     }
@@ -151,6 +153,7 @@ impl AudioEngine {
     #[allow(dead_code)]
     pub fn set_next_transition_override(&self, spec: Option<TransitionSpec>) {
         *lock_unpoisoned(&self.next_transition_override) = spec;
+        self.transition_gen.fetch_add(1, Ordering::AcqRel);
         self.clear_prefetch();
         self.wake_watcher();
     }
@@ -354,11 +357,68 @@ impl AudioEngine {
                     .as_ref()
                     .and_then(ManagedPlayer::deck_id);
                 if let Some(bus) = self.current_deck_bus() {
-                    bus.cancel_transition(expected_primary);
+                    bus.cancel_transition(expected_primary, Some(meta.deck_id));
                 }
                 self.discard_active_source(meta.prep.source);
             }
             PrefetchState::Idle | PrefetchState::Failed { .. } => {}
+        }
+    }
+
+    /// Invalidates any pending armed trigger deadline when playback speed changes so the
+    /// watcher immediately re-arms Deck B with an updated `trigger_at_out_frame` matching
+    /// the new song-position rate (while keeping Pause clock freeze behavior untouched).
+    pub(super) fn reschedule_armed_for_speed_change(&self) {
+        let displaced = {
+            let mut pf = lock_unpoisoned(&self.prefetch);
+            match &*pf {
+                PrefetchState::PreWarming { cancel, .. } => {
+                    cancel.store(true, Ordering::Release);
+                    *pf = PrefetchState::Idle;
+                    None
+                }
+                PrefetchState::Armed(_) => {
+                    if let PrefetchState::Armed(meta) =
+                        std::mem::replace(&mut *pf, PrefetchState::Idle)
+                    {
+                        Some(meta)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        };
+        if let Some(meta) = displaced {
+            let expected_primary = lock_unpoisoned(&self.player)
+                .as_ref()
+                .and_then(ManagedPlayer::deck_id);
+            if let Some(bus) = self.current_deck_bus() {
+                bus.cancel_transition(expected_primary, Some(meta.deck_id));
+            }
+            let discarded = {
+                let hint_guard = lock_unpoisoned(&self.next_track_hint);
+                let hint_still_matches = hint_guard.as_ref().is_some_and(|h| {
+                    h.track_id == meta.prep.hint.track_id
+                        && h.queue_index == meta.prep.hint.queue_index
+                });
+                let gens_still_valid = self.transition_gen.load(Ordering::Acquire) == meta.my_tgen
+                    && self.load_gen.load(Ordering::Acquire) == meta.expected_lgen;
+                if hint_still_matches && gens_still_valid {
+                    let mut pf = lock_unpoisoned(&self.prefetch);
+                    if matches!(*pf, PrefetchState::Idle) {
+                        *pf = PrefetchState::Ready(Box::new(meta.prep));
+                        None
+                    } else {
+                        Some(meta.prep)
+                    }
+                } else {
+                    Some(meta.prep)
+                }
+            };
+            if let Some(unused) = discarded {
+                self.discard_active_source(unused.source);
+            }
         }
     }
 
@@ -372,6 +432,10 @@ impl AudioEngine {
             nudge.store(1.0f32.to_bits(), Ordering::Release);
         }
         *lock_unpoisoned(&self.automix_badge) = None;
+        let armed_deck_id = match &*lock_unpoisoned(&self.prefetch) {
+            PrefetchState::Armed(m) => Some(m.deck_id),
+            _ => None,
+        };
         let expected_primary = lock_unpoisoned(&self.player)
             .as_ref()
             .and_then(ManagedPlayer::deck_id);
@@ -379,7 +443,7 @@ impl AudioEngine {
             // Immediately flushes any armed deck, outgoing deck, Echo-Out tail, and restores
             // `expected_primary` if an uncommitted Deck B just promoted (RT clears
             // `pending_transition_commit` strictly AFTER applying the restore/retire).
-            bus.cancel_transition(expected_primary);
+            bus.cancel_transition(expected_primary, armed_deck_id);
             bus.drain_reclaimed();
         }
         self.cleanup_outgoing_meta();
@@ -642,13 +706,16 @@ impl AudioEngine {
             has_outgoing_or_armed,
             loading_gen,
         ) {
-            let hint_opt = lock_unpoisoned(&self.next_track_hint).clone();
-            let Some(hint) = hint_opt else {
-                return;
-            };
             let cancel = Arc::new(AtomicBool::new(false));
             let gate = Arc::new(PrefetchGate::new());
-            {
+            // Hold `next_track_hint` across `prefetch` (strict `next_track_hint -> prefetch`
+            // order) so a concurrent `set_next_track_hint` cannot replace the hint before
+            // `Loading` is installed.
+            let hint = {
+                let hint_guard = lock_unpoisoned(&self.next_track_hint);
+                let Some(hint) = hint_guard.clone() else {
+                    return;
+                };
                 let mut pf = lock_unpoisoned(&self.prefetch);
                 if !matches!(*pf, PrefetchState::Idle) {
                     return;
@@ -659,7 +726,8 @@ impl AudioEngine {
                     cancel: cancel.clone(),
                     gate: Some(gate.clone()),
                 };
-            }
+                hint
+            };
             let active_cached_path = if crate::local::is_local_track_id(active_id) {
                 active_cached.or_else(|| self.local_paths.resolve(active_id))
             } else {
@@ -990,7 +1058,7 @@ impl AudioEngine {
                             };
 
                             if complete {
-                                let mut stale_armed_prep: Option<Box<PreparedNext>> = None;
+                                let mut stale_armed_recovery = None;
                                 {
                                     let mut pf = lock_unpoisoned(&dl_prefetch);
                                     match *pf {
@@ -1030,25 +1098,35 @@ impl AudioEngine {
                                                     // Keep `PrefetchState::Idle` until the stale
                                                     // arm is cancelled on the bus outside locks so
                                                     // the watcher cannot re-arm prematurely.
-                                                    stale_armed_prep =
-                                                        Some(Box::new(stale_meta.prep));
+                                                    stale_armed_recovery = Some((
+                                                        Box::new(stale_meta.prep),
+                                                        stale_meta.deck_id,
+                                                        stale_meta.my_tgen,
+                                                        stale_meta.expected_lgen,
+                                                    ));
                                                 }
                                             }
                                         }
                                         _ => {}
                                     }
                                 }
-                                if let Some(prep) = stale_armed_prep {
+                                if let Some((prep, stale_deck_id, my_tgen, expected_lgen)) =
+                                    stale_armed_recovery
+                                {
                                     let expected_primary = lock_unpoisoned(&dl_engine.player)
                                         .as_ref()
                                         .and_then(ManagedPlayer::deck_id);
                                     if let Some(bus) = dl_engine.current_deck_bus() {
-                                        bus.cancel_transition(expected_primary);
+                                        bus.cancel_transition(
+                                            expected_primary,
+                                            Some(stale_deck_id),
+                                        );
                                     }
                                     let discarded = {
                                         // Hold `next_track_hint` across `dl_prefetch` (strict
-                                        // `next_track_hint -> prefetch` order) so a concurrent
-                                        // `set_next_track_hint` cannot race between both checks.
+                                        // `next_track_hint -> prefetch` order) and also verify
+                                        // `transition_gen` / `load_gen` so a concurrent settings
+                                        // change or track load invalidates recovery cleanly.
                                         let hint_guard =
                                             lock_unpoisoned(&dl_engine.next_track_hint);
                                         let hint_still_matches =
@@ -1056,7 +1134,12 @@ impl AudioEngine {
                                                 h.track_id == prep.hint.track_id
                                                     && h.queue_index == prep.hint.queue_index
                                             });
-                                        if hint_still_matches {
+                                        let gens_still_valid =
+                                            dl_engine.transition_gen.load(Ordering::Acquire)
+                                                == my_tgen
+                                                && dl_engine.load_gen.load(Ordering::Acquire)
+                                                    == expected_lgen;
+                                        if hint_still_matches && gens_still_valid {
                                             let mut pf = lock_unpoisoned(&dl_prefetch);
                                             if matches!(*pf, PrefetchState::Idle) {
                                                 *pf = PrefetchState::Ready(prep);
@@ -1494,7 +1577,15 @@ impl AudioEngine {
             let echo_delay_secs = prep.plan.lut.echo_delay_secs;
             let echo_feedback = prep.plan.lut.echo_feedback;
 
-            let built = tokio::task::spawn_blocking(move || -> Result<(PreparedDeckSource, u64, u32, Option<u64>, Option<Box<EchoOutBuffer>>), String> {
+            struct PrewarmedDeck {
+                prepared: PreparedDeckSource,
+                used_mgen: u64,
+                output_sr: u32,
+                opened_live_epoch: Option<u64>,
+                echo_buf: Option<Box<EchoOutBuffer>>,
+            }
+
+            let built = tokio::task::spawn_blocking(move || -> Result<PrewarmedDeck, String> {
                 let (prepared, used_mgen, output_sr, opened_live_epoch) = if let Some(ref path) = cached {
                     let (prep_src, mgen) = eng_build
                         .build_deck_from_file_with_params(
@@ -1566,13 +1657,26 @@ impl AudioEngine {
                 } else {
                     None
                 };
-                Ok((prepared, used_mgen, output_sr, opened_live_epoch, echo_buf))
+                Ok(PrewarmedDeck {
+                    prepared,
+                    used_mgen,
+                    output_sr,
+                    opened_live_epoch,
+                    echo_buf,
+                })
             })
             .await
             .map_err(|e| format!("Pre-warm deck join failed: {e}"))
             .and_then(|r| r);
 
-            let Ok((prepared, used_mgen, output_sr, opened_live_epoch, echo_buf)) = built else {
+            let Ok(PrewarmedDeck {
+                prepared,
+                used_mgen,
+                output_sr,
+                opened_live_epoch,
+                echo_buf,
+            }) = built
+            else {
                 engine.clear_prewarming_if_matches(&prewarm_cancel);
                 engine.discard_active_source(prep.source);
                 return;

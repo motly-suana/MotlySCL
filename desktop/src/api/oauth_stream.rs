@@ -57,6 +57,26 @@ async fn stream_existing_response(
     if is_preview_url(&url_str) {
         return Err("Rejected 30s preview stream URL".to_string());
     }
+    // Never finalize a truncated 206 Range slice as a complete track in the full-stream path.
+    if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+        let covers_whole = resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|cr| {
+                let rest = cr.trim().strip_prefix("bytes ")?;
+                let (range_part, total_part) = rest.split_once('/')?;
+                let (start_s, end_s) = range_part.split_once('-')?;
+                let start = start_s.trim().parse::<u64>().ok()?;
+                let end = end_s.trim().parse::<u64>().ok()?;
+                let total = total_part.trim().parse::<u64>().ok()?;
+                Some(start == 0 && total > 0 && end.saturating_add(1) == total)
+            })
+            .unwrap_or(false);
+        if !covers_whole {
+            return Err("Rejected incomplete 206 response in full-stream fallback".to_string());
+        }
+    }
     let is_mpeg = is_mpeg_response(&resp, &url_str);
     let total = resp.content_length().unwrap_or(0);
     if duration_hint_secs >= 50.0
@@ -135,11 +155,15 @@ async fn consume_oauth_media_response(
         }
         return None;
     }
-    // Apply the partial-prefetch holding gate to direct progressive audio responses too,
-    // using the non-redirecting client when resuming against the authenticated gateway URL
-    // so `x-session-id` can never leak across a third-party redirect.
-    if start_offset_secs <= 0.5 {
-        if let Some(gate) = sink.prefetch_gate().filter(|g| g.is_holding()) {
+    // Apply the partial-prefetch prefix-and-resume path both while the gate is holding AND
+    // whenever a bounded `Range` request returned `206 Partial Content` (even if the gate was
+    // just promoted to `RELEASED` while the response was in flight, so the 512 KiB slice resumes
+    // seamlessly instead of falling into `stream_existing_response`).
+    if start_offset_secs <= 0.5
+        && (resp.status() == reqwest::StatusCode::PARTIAL_CONTENT
+            || sink.prefetch_gate().is_some_and(|g| g.is_holding()))
+    {
+        if let Some(gate) = sink.prefetch_gate().filter(|g| !g.is_cancelled()) {
             let (resume_client, resume_url, auth_hdr) = match direct_gateway_resume {
                 Some((gw_url, sid)) => (
                     sc.no_redirect_http_ref(),

@@ -170,6 +170,9 @@ pub struct MasterFxHandles {
     pub pitch_reclaimer: Arc<PitchBufferReclaimer>,
     pub reverb_needs_supply: Arc<AtomicBool>,
     pub crossfade_active: Arc<AtomicBool>,
+    /// `true` while the active primary deck retains loudness compensation above unity (`> 1.001`),
+    /// keeping the Master Soft Limiter engaged after a transition completes so boosted peaks never clip.
+    pub deck_amplified: Arc<AtomicBool>,
     pub bus_paused: Arc<AtomicBool>,
     master_reset_epoch: Arc<AtomicU64>,
     crossfade_ceiling_bits: Arc<AtomicU32>,
@@ -195,6 +198,7 @@ impl Default for MasterFxHandles {
             pitch_reclaimer: Arc::new(PitchBufferReclaimer::new()),
             reverb_needs_supply: Arc::new(AtomicBool::new(false)),
             crossfade_active: Arc::new(AtomicBool::new(false)),
+            deck_amplified: Arc::new(AtomicBool::new(false)),
             bus_paused: Arc::new(AtomicBool::new(false)),
             master_reset_epoch: Arc::new(AtomicU64::new(0)),
             crossfade_ceiling_bits: Arc::new(AtomicU32::new(CROSSFADE_CEILING.to_bits())),
@@ -560,6 +564,7 @@ pub struct MasterFxSource<S: Source> {
     loudness_agc: LoudnessAgc,
     bass_enabled_hint: bool,
     crossfade_active_cached: bool,
+    deck_amplified_cached: bool,
     eq_unclamped_cached: bool,
     time_pitch_active_cached: bool,
     limiter_active: bool,
@@ -607,6 +612,7 @@ impl<S: Source> MasterFxSource<S> {
         let loudness_enabled = handles.loudness.is_enabled();
         let bass_enabled_hint = handles.bass_boost.is_active();
         let crossfade_active_cached = handles.crossfade_active.load(Ordering::Acquire);
+        let deck_amplified_cached = handles.deck_amplified.load(Ordering::Acquire);
         let eq_unclamped_cached = handles.eq_params.has_unclamped_boost();
         let time_pitch_active_cached = !handles.time_pitch.is_passthrough();
         let bass = PunchyBassProcessor::new(handles.bass_boost.clone(), sample_rate);
@@ -634,6 +640,7 @@ impl<S: Source> MasterFxSource<S> {
             || bass_enabled_hint
             || reverb_attached
             || crossfade_active_cached
+            || deck_amplified_cached
             || eq_unclamped_cached
             || time_pitch_active_cached;
         let limiter_mix = if limiter_active { 1.0 } else { 0.0 };
@@ -662,6 +669,7 @@ impl<S: Source> MasterFxSource<S> {
             ),
             bass_enabled_hint,
             crossfade_active_cached,
+            deck_amplified_cached,
             eq_unclamped_cached,
             time_pitch_active_cached,
             limiter_active,
@@ -740,6 +748,7 @@ impl<S: Source> MasterFxSource<S> {
             self.bass_enabled_hint = bass_active;
         }
         self.crossfade_active_cached = self.handles.crossfade_active.load(Ordering::Acquire);
+        self.deck_amplified_cached = self.handles.deck_amplified.load(Ordering::Acquire);
         if let Some(unclamped) = self.handles.eq_params.try_has_unclamped_boost() {
             self.eq_unclamped_cached = unclamped;
         }
@@ -835,6 +844,7 @@ impl<S: Source> MasterFxSource<S> {
         let any_stage_fx = loudness_running || bass_might_run || self.reverb_attached;
         let want_limiter = any_stage_fx
             || self.crossfade_active_cached
+            || self.deck_amplified_cached
             || self.eq_unclamped_cached
             || self.time_pitch_active_cached;
         if want_limiter {
@@ -898,6 +908,7 @@ impl<S: Source> MasterFxSource<S> {
                     let still_want_limiter = loudness_running
                         || bass_might_run
                         || self.crossfade_active_cached
+                        || self.deck_amplified_cached
                         || self.eq_unclamped_cached
                         || self.time_pitch_active_cached;
                     if !still_want_limiter

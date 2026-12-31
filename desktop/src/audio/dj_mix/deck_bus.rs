@@ -107,11 +107,14 @@ pub enum DeckCmd {
     /// Arms a pre-warmed Deck B to launch sample-accurately at `trigger_at_out_frame`.
     ArmIncoming(Box<ArmedIncomingDeck>),
     /// Cancels any armed incoming deck and flushes any outgoing deck + echo tail immediately.
-    /// If `expected_primary_deck_id` is `Some(exp)` and Deck B promoted just before cancellation
-    /// arrived, restores `outgoing` Deck A back to `primary` if it matches `exp` (otherwise
-    /// retires orphaned Deck B cleanly), and always clears `pending_transition_commit`.
+    /// If `expected_primary_deck_id` is `Some(exp)` and Deck B (`target_armed_deck_id`) promoted
+    /// just before cancellation arrived, restores `outgoing` Deck A back to `primary` if it
+    /// matches `exp`; otherwise retires `primary` ONLY if it matches `target_armed_deck_id` (so a
+    /// stale cancel can never retire a newer unrelated `LoadPrimary`). Always clears
+    /// `pending_transition_commit`.
     CancelTransition {
         expected_primary_deck_id: Option<u64>,
+        target_armed_deck_id: Option<u64>,
         cancel_epoch: u64,
     },
     /// Updates the live transition automation LUT (and optional fade duration) in place.
@@ -133,6 +136,8 @@ pub enum DeckEvent {
 }
 
 /// Heavy objects transferred off the real-time audio thread so `free()` never runs in `next()`.
+/// Inner fields exist solely to retain ownership until dropped off-RT in `drain_reclaimed()`.
+#[allow(dead_code)]
 pub enum DeckReclaimItem {
     Source(DeckAudioSource),
     Echo(Box<EchoOutBuffer>),
@@ -408,7 +413,11 @@ impl DeckBusHandle {
         }
     }
 
-    pub fn cancel_transition(&self, expected_primary_deck_id: Option<u64>) {
+    pub fn cancel_transition(
+        &self,
+        expected_primary_deck_id: Option<u64>,
+        target_armed_deck_id: Option<u64>,
+    ) {
         self.drain_reclaimed();
         let cancel_epoch = self.state.cancel_epoch.fetch_add(1, Ordering::AcqRel) + 1;
         self.state.in_flight_cmds.fetch_add(1, Ordering::AcqRel);
@@ -416,6 +425,7 @@ impl DeckBusHandle {
             .cmd_tx
             .try_send(DeckCmd::CancelTransition {
                 expected_primary_deck_id,
+                target_armed_deck_id,
                 cancel_epoch,
             })
             .is_err()
@@ -563,6 +573,12 @@ impl DjDeckBusSource {
         }
     }
 
+    #[inline]
+    fn sync_deck_amplified(&self) {
+        let amplified = self.primary.as_ref().is_some_and(|p| p.static_gain > 1.001);
+        self.fx.deck_amplified.store(amplified, Ordering::Release);
+    }
+
     fn emit_event(&self, ev: DeckEvent) {
         // Strictly lock-free non-blocking send: NEVER invoke a Mutex/Condvar from RT callback.
         let _ = self.event_tx.try_send(ev);
@@ -619,6 +635,7 @@ impl DjDeckBusSource {
                     let slot = DeckSlot::new(deck_id, source, static_gain);
                     let clamped_gain = slot.static_gain;
                     self.primary = Some(slot);
+                    self.sync_deck_amplified();
                     self.state
                         .pending_transition_commit
                         .store(false, Ordering::Release);
@@ -644,6 +661,7 @@ impl DjDeckBusSource {
                 }
                 Ok(DeckCmd::CancelTransition {
                     expected_primary_deck_id,
+                    target_armed_deck_id,
                     cancel_epoch,
                 }) => {
                     if cancel_epoch > self.last_cancel_epoch {
@@ -654,11 +672,13 @@ impl DjDeckBusSource {
                     // is still alive in `self.outgoing`: restore Deck A back to `self.primary`
                     // before flushing transition resources so we never reclaim both decks!
                     let restored_expected = if let Some(exp) = expected_primary_deck_id {
-                        let primary_is_other =
-                            self.primary.as_ref().is_some_and(|p| p.deck_id != exp);
+                        let primary_matches_target = target_armed_deck_id.map_or_else(
+                            || self.primary.as_ref().is_some_and(|p| p.deck_id != exp),
+                            |b_id| self.primary.as_ref().is_some_and(|p| p.deck_id == b_id),
+                        );
                         let outgoing_is_exp =
                             self.outgoing.as_ref().is_some_and(|o| o.deck_id == exp);
-                        if primary_is_other && outgoing_is_exp {
+                        if primary_matches_target && outgoing_is_exp {
                             if let Some(orphan_b) = self.primary.take() {
                                 self.retire_item(DeckReclaimItem::Source(orphan_b.source));
                             }
@@ -666,6 +686,7 @@ impl DjDeckBusSource {
                                 let a_frames = restored_a.frames_played;
                                 let a_gain = restored_a.static_gain;
                                 self.primary = Some(restored_a);
+                                self.sync_deck_amplified();
                                 self.state.primary_deck_id.store(exp, Ordering::Release);
                                 self.state.primary_frames.store(a_frames, Ordering::Release);
                                 self.state.primary_eof.store(false, Ordering::Release);
@@ -685,11 +706,14 @@ impl DjDeckBusSource {
                     self.primary_strip.reset(1.0);
 
                     if !restored_expected {
-                        if let Some(exp) = expected_primary_deck_id {
-                            if self.primary.as_ref().is_some_and(|p| p.deck_id != exp) {
+                        // Retire an unmatched primary ONLY if it is the exact orphaned armed deck
+                        // owned by this cancellation — never retire a newer unrelated `LoadPrimary`.
+                        if let Some(b_id) = target_armed_deck_id {
+                            if self.primary.as_ref().is_some_and(|p| p.deck_id == b_id) {
                                 if let Some(orphan) = self.primary.take() {
                                     self.retire_item(DeckReclaimItem::Source(orphan.source));
                                 }
+                                self.sync_deck_amplified();
                                 self.state.primary_frames.store(0, Ordering::Release);
                                 self.state.primary_eof.store(true, Ordering::Release);
                             }
@@ -740,6 +764,7 @@ impl DjDeckBusSource {
                             self.retire_item(DeckReclaimItem::Echo(echo));
                         }
                         self.primary_strip.reset(1.0);
+                        self.sync_deck_amplified();
                         self.state
                             .pending_transition_commit
                             .store(false, Ordering::Release);
@@ -790,6 +815,7 @@ impl DjDeckBusSource {
         let slot = DeckSlot::new(deck_id, in_source, lut.static_in_gain_lin);
         let clamped_in_gain = slot.static_gain;
         self.primary = Some(slot);
+        self.sync_deck_amplified();
         self.primary_strip.reset(initial_sample.in_vol);
 
         self.state
@@ -854,6 +880,7 @@ impl DjDeckBusSource {
                 if let Some(eof_p) = self.primary.take() {
                     self.retire_item(DeckReclaimItem::Source(eof_p.source));
                 }
+                self.sync_deck_amplified();
                 self.state.primary_eof.store(true, Ordering::Release);
             }
         }
@@ -1176,12 +1203,26 @@ mod tests {
         assert_eq!(handle.current_primary_id(), id_b);
 
         // Engine cancels transition expecting Deck A -> Deck A must be restored, not silence!
-        handle.cancel_transition(Some(id_a));
+        handle.cancel_transition(Some(id_a), Some(id_b));
         let l = bus.next().unwrap();
         let r = bus.next().unwrap();
         assert_eq!(handle.current_primary_id(), id_a);
         assert!(!handle.is_primary_empty(id_a));
         assert!((l - 0.4).abs() < 1e-3 && (r - 0.4).abs() < 1e-3);
+
+        // A stale cancel carrying `(Some(id_a), Some(id_b))` after a newer `LoadPrimary(id_c)`
+        // must NOT retire Deck C!
+        let id_c = handle.alloc_deck_id();
+        handle
+            .load_primary(id_c, const_source(2, sr, 200, 0.7), false, 1.0)
+            .ok()
+            .unwrap();
+        handle.cancel_transition(Some(id_a), Some(id_b));
+        let lc = bus.next().unwrap();
+        let rc = bus.next().unwrap();
+        assert_eq!(handle.current_primary_id(), id_c);
+        assert!(!handle.is_primary_empty(id_c));
+        assert!((lc - 0.7).abs() < 1e-3 && (rc - 0.7).abs() < 1e-3);
 
         // A stale arm carrying the pre-cancel epoch must be rejected outright.
         let stale = Box::new(ArmedIncomingDeck {

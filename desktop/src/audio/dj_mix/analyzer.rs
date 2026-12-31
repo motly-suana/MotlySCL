@@ -115,6 +115,7 @@ pub struct WaveMacroCue {
     pub intro_drop_secs: f64,
     /// Seconds from track end where outro energy drops below body energy.
     pub outro_drop_remaining_secs: f64,
+    #[allow(dead_code)]
     pub body_energy: f32,
 }
 

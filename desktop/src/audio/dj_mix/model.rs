@@ -277,7 +277,7 @@ impl TransitionSpec {
                 out_volume: AutomationCurve::from_points(
                     vec![
                         CurvePoint::new(0.0, 1.0),
-                        CurvePoint::new(0.5, 0.7071),
+                        CurvePoint::new(0.5, std::f32::consts::FRAC_1_SQRT_2),
                         CurvePoint::new(1.0, 0.0),
                     ],
                     0.0,
@@ -286,7 +286,7 @@ impl TransitionSpec {
                 in_volume: AutomationCurve::from_points(
                     vec![
                         CurvePoint::new(0.0, 0.0),
-                        CurvePoint::new(0.5, 0.7071),
+                        CurvePoint::new(0.5, std::f32::consts::FRAC_1_SQRT_2),
                         CurvePoint::new(1.0, 1.0),
                     ],
                     0.0,

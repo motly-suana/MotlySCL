@@ -1928,6 +1928,9 @@ impl AudioEngine {
             }
         }
         self.time_pitch.set_speed(clamped);
+        if (clamped - old_speed).abs() > 1e-4 {
+            self.reschedule_armed_for_speed_change();
+        }
         if self.time_pitch.is_passthrough() && !self.any_player_running() {
             self.fx.retire_paused_pitch_buffers();
             self.fx.prune_dead_pitch_slots();

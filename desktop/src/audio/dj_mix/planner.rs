@@ -25,8 +25,11 @@ pub struct DjTransitionPlan {
     pub use_key_lock: bool,
     pub beat_matched: bool,
     pub matched_bpm: Option<u16>,
+    #[allow(dead_code)]
     pub out_camelot: Option<CamelotKey>,
+    #[allow(dead_code)]
     pub in_camelot: Option<CamelotKey>,
+    #[allow(dead_code)]
     pub chosen_preset: MixPreset,
     pub lut: TransitionAutomationLut,
 }
