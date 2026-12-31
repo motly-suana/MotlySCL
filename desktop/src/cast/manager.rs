@@ -1466,12 +1466,35 @@ async fn run_google_cast_session(
                         }
                     }
                 }
-                if upd.load_failed
-                    && !relay.first_fetch_seen()
-                    && !firewall_hinted.swap(true, Ordering::AcqRel)
-                {
-                    let _ = event_tx.send(AppEvent::CastFirewallHint);
-                    (repaint)();
+                if upd.load_failed {
+                    let fault_gen = {
+                        let mut st = lock_unpoisoned(&snap);
+                        if st.has_track
+                            && st.loading_gen == 0
+                            && st.ended_emitted_for_gen != st.active_gen
+                            && relay.read_faulted_for(st.active_gen)
+                        {
+                            st.ended_emitted_for_gen = st.active_gen;
+                            st.has_track = false;
+                            st.is_playing = false;
+                            st.has_ever_played = false;
+                            st.ready_quality = None;
+                            Some(st.active_gen)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(fg) = fault_gen {
+                        (emit_track)(AppEvent::TrackLoadFailed {
+                            generation: fg,
+                            error: "Local audio file read interrupted".to_string(),
+                        });
+                    } else if !relay.first_fetch_seen()
+                        && !firewall_hinted.swap(true, Ordering::AcqRel)
+                    {
+                        let _ = event_tx.send(AppEvent::CastFirewallHint);
+                        (repaint)();
+                    }
                 }
                 if upd.has_media_status {
                     if let Some(msid) = upd.media_session_id {
@@ -1648,7 +1671,7 @@ async fn run_dlna_session(
                             continue;
                         }
                         if let Err(err) = dlna.set_av_transport_uri(&media_url, &meta, format).await {
-                            {
+                            let still_current = {
                                 let mut st = lock_unpoisoned(&snap);
                                 if st.active_gen == gen {
                                     st.loading_gen = 0;
@@ -1656,7 +1679,14 @@ async fn run_dlna_session(
                                     st.is_playing = false;
                                     st.has_ever_played = false;
                                     st.ready_quality = None;
+                                    true
+                                } else {
+                                    false
                                 }
+                            };
+                            if still_current {
+                                relay.clear_entry_if_gen(gen);
+                                let _ = dlna.stop().await;
                             }
                             (emit_track)(AppEvent::TrackBuffering {
                                 generation: gen,
@@ -1669,7 +1699,7 @@ async fn run_dlna_session(
                             continue;
                         }
                         if let Err(err) = dlna.play().await {
-                            {
+                            let still_current = {
                                 let mut st = lock_unpoisoned(&snap);
                                 if st.active_gen == gen {
                                     st.loading_gen = 0;
@@ -1677,7 +1707,14 @@ async fn run_dlna_session(
                                     st.is_playing = false;
                                     st.has_ever_played = false;
                                     st.ready_quality = None;
+                                    true
+                                } else {
+                                    false
                                 }
+                            };
+                            if still_current {
+                                relay.clear_entry_if_gen(gen);
+                                let _ = dlna.stop().await;
                             }
                             (emit_track)(AppEvent::TrackBuffering {
                                 generation: gen,

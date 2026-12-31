@@ -272,6 +272,7 @@ impl MotlyApp {
                     // and atomic file write so Factory Reset / concurrent removals never race with
                     // disk persistence (strict lock order: `local_cache_io_lock` -> `removed_ids`).
                     let mut worker_write_gen: Option<u64> = None;
+                    let mut worker_save_failed = false;
                     {
                         let _guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
                         {
@@ -280,15 +281,20 @@ impl MotlyApp {
                                 result.entries.retain(|e| !removed.contains(&e.track.id));
                             }
                         }
-                        if can_persist
-                            && cancel_gen.load(Ordering::Acquire) == my_gen
-                            && save_local_library_cache(&cache_path, &result.entries).is_ok()
-                        {
-                            worker_write_gen =
-                                Some(cache_write_gen.fetch_add(1, Ordering::AcqRel) + 1);
+                        if can_persist && cancel_gen.load(Ordering::Acquire) == my_gen {
+                            match save_local_library_cache(&cache_path, &result.entries) {
+                                Ok(()) => {
+                                    worker_write_gen =
+                                        Some(cache_write_gen.fetch_add(1, Ordering::AcqRel) + 1);
+                                }
+                                Err(_) => {
+                                    worker_save_failed = true;
+                                }
+                            }
                         }
                     }
                     result.cache_write_gen = worker_write_gen;
+                    result.cache_save_failed = worker_save_failed;
                     Some(result)
                 }));
 
@@ -539,14 +545,19 @@ impl MotlyApp {
         self.local_meta = meta;
         self.local_tracks_rev = self.local_tracks_rev.wrapping_add(1);
         let latest_write_gen = self.local_cache_write_gen.load(Ordering::Acquire);
-        if result.cache_write_gen != Some(latest_write_gen) {
+        if result
+            .cache_write_gen
+            .is_some_and(|g| g != latest_write_gen)
+            || (!result.cache_save_failed && result.cache_write_gen.is_none())
+        {
             needs_repersist = true;
         }
-        self.local_cache_saved_rev = if !needs_repersist {
-            Some(self.local_tracks_rev)
-        } else {
-            None
-        };
+        self.local_cache_saved_rev =
+            if !needs_repersist && result.cache_write_gen == Some(latest_write_gen) {
+                Some(self.local_tracks_rev)
+            } else {
+                None
+            };
         self.local_filter_cache = None;
         self.sync_local_path_registry();
         if needs_repersist {

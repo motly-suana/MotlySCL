@@ -226,6 +226,25 @@ impl CastRelayServer {
         cleanup_stale_relay_part(prev, None);
     }
 
+    /// Retires the active relay entry ONLY if it still belongs to `gen` (safe when an
+    /// older load fails concurrently with a newer track selection).
+    pub fn clear_entry_if_gen(&self, gen: u64) {
+        let prev = {
+            let mut guard = self
+                .state
+                .current
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard.as_ref().is_some_and(|cur| cur.gen == gen) {
+                self.state.read_faulted_gen.store(0, Ordering::Release);
+                guard.take()
+            } else {
+                None
+            }
+        };
+        cleanup_stale_relay_part(prev, None);
+    }
+
     /// Promotes a completed `.part` relay entry to its finalized cache file without
     /// resetting `first_fetch_seen`, so DLNA end-detection and firewall hints remain accurate.
     pub fn promote_completed_path(&self, gen: u64, final_path: PathBuf, known_len: Option<u64>) {

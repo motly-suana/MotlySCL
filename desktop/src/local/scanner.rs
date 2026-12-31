@@ -36,6 +36,9 @@ pub struct LocalScanResult {
     /// Monotonic `local_cache_write_gen` stamped when the scan worker successfully persisted
     /// `entries` to `local_library.json` (`None` if persistence was skipped or failed).
     pub cache_write_gen: Option<u64>,
+    /// `true` if the scan worker attempted to write `local_library.json` and hit an I/O or
+    /// size-cap error (avoids synchronously retrying the exact same failing write on the UI thread).
+    pub cache_save_failed: bool,
     /// Normalized directory prefixes that failed to open or encountered non-transient read
     /// errors (e.g. unplugged USB/NAS root or unreadable subfolder); cached tracks beneath
     /// these directories are preserved cleanly.
