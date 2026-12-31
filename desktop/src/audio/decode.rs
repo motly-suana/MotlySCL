@@ -15,6 +15,8 @@ use rodio::mixer::Mixer;
 use rodio::source::SeekError;
 use rodio::{Decoder, Player, Source};
 
+use crate::audio::dj_mix::deck_bus::{DeckAudioSource, DeckBusHandle};
+use crate::audio::dj_mix::strip::DownmixToStereoIfMulti;
 use crate::audio::eq::{EqParams, EqSource};
 use crate::audio::fx_chain::{MasterFxHandles, MasterFxSource, PlayerGainControl};
 use crate::audio::pitch::{TimePitchParams, TimePitchSource};
@@ -77,25 +79,112 @@ impl<R: Seek> Seek for IoErrorTracker<R> {
     }
 }
 
-/// Bundles a `rodio::Player` with its dedicated lock-free post-limiter `PlayerGainControl`
-/// so volume/crossfade/sleep-fade changes smooth per-sample without stepped `Amplify` zippering
-/// and resumes apply a click-free 6 ms micro fade-in while keeping `Player::is_paused()` untouched.
+enum PlayerBackend {
+    #[cfg(test)]
+    Rodio(Player),
+    DeckBus { bus: DeckBusHandle, deck_id: u64 },
+}
+
+/// Bundles either a standalone `rodio::Player` (unit tests) or a deck handle on the
+/// persistent `DjDeckBusSource` single post-mix Master Bus, with lock-free `PlayerGainControl`,
+/// underflow tracking, and local I/O fault detection.
 pub struct ManagedPlayer {
-    pub player: Player,
+    backend: PlayerBackend,
     pub gain: Arc<PlayerGainControl>,
     underflow_tracker: Option<(Arc<AtomicU64>, u32)>,
     io_faulted: Option<Arc<AtomicBool>>,
 }
 
-impl std::ops::Deref for ManagedPlayer {
-    type Target = Player;
-
-    fn deref(&self) -> &Self::Target {
-        &self.player
-    }
-}
-
 impl ManagedPlayer {
+    pub(crate) fn from_deck_bus(
+        bus: DeckBusHandle,
+        deck_id: u64,
+        underflow_tracker: Option<(Arc<AtomicU64>, u32)>,
+        io_faulted: Option<Arc<AtomicBool>>,
+    ) -> Self {
+        let gain = Arc::clone(bus.master_gain());
+        Self {
+            backend: PlayerBackend::DeckBus { bus, deck_id },
+            gain,
+            underflow_tracker,
+            io_faulted,
+        }
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub fn deck_id(&self) -> Option<u64> {
+        match self.backend {
+            PlayerBackend::DeckBus { deck_id, .. } => Some(deck_id),
+            #[cfg(test)]
+            PlayerBackend::Rodio(_) => None,
+        }
+    }
+
+    #[inline]
+    pub fn play(&self) {
+        match &self.backend {
+            #[cfg(test)]
+            PlayerBackend::Rodio(p) => p.play(),
+            PlayerBackend::DeckBus { bus, .. } => bus.set_paused(false),
+        }
+    }
+
+    #[inline]
+    pub fn pause(&self) {
+        match &self.backend {
+            #[cfg(test)]
+            PlayerBackend::Rodio(p) => p.pause(),
+            PlayerBackend::DeckBus { bus, .. } => bus.set_paused(true),
+        }
+    }
+
+    #[inline]
+    pub fn stop(&self) {
+        match &self.backend {
+            #[cfg(test)]
+            PlayerBackend::Rodio(p) => p.stop(),
+            PlayerBackend::DeckBus { bus, deck_id } => bus.stop_if_deck(*deck_id),
+        }
+    }
+
+    #[inline]
+    pub fn is_paused(&self) -> bool {
+        match &self.backend {
+            #[cfg(test)]
+            PlayerBackend::Rodio(p) => p.is_paused(),
+            PlayerBackend::DeckBus { bus, .. } => bus.is_paused(),
+        }
+    }
+
+    #[inline]
+    pub fn empty(&self) -> bool {
+        match &self.backend {
+            #[cfg(test)]
+            PlayerBackend::Rodio(p) => p.empty(),
+            PlayerBackend::DeckBus { bus, deck_id } => bus.is_primary_empty(*deck_id),
+        }
+    }
+
+    #[inline]
+    pub fn get_pos(&self) -> Duration {
+        match &self.backend {
+            #[cfg(test)]
+            PlayerBackend::Rodio(p) => p.get_pos(),
+            PlayerBackend::DeckBus { bus, deck_id } => bus.primary_pos(*deck_id),
+        }
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub fn set_volume(&self, vol: f32) {
+        match &self.backend {
+            #[cfg(test)]
+            PlayerBackend::Rodio(p) => p.set_volume(vol),
+            PlayerBackend::DeckBus { bus, .. } => bus.set_master_gain(vol),
+        }
+    }
+
     #[inline]
     pub fn set_smooth_gain(&self, gain: f32) {
         self.gain.set_gain(gain);
@@ -103,8 +192,14 @@ impl ManagedPlayer {
 
     #[inline]
     pub fn resume_with_fade(&self) {
-        self.gain.trigger_resume_fade();
-        self.player.play();
+        match &self.backend {
+            #[cfg(test)]
+            PlayerBackend::Rodio(p) => {
+                self.gain.trigger_resume_fade();
+                p.play();
+            }
+            PlayerBackend::DeckBus { bus, .. } => bus.resume_with_fade(),
+        }
     }
 
     /// Cumulative input-stream seconds of synthetic silence emitted during upstream
@@ -126,10 +221,6 @@ impl ManagedPlayer {
         self.io_faulted
             .as_ref()
             .is_some_and(|f| f.load(Ordering::Acquire))
-    }
-
-    pub(crate) fn set_io_faulted_tracker(&mut self, tracker: Arc<AtomicBool>) {
-        self.io_faulted = Some(tracker);
     }
 }
 
@@ -790,6 +881,7 @@ fn open_symphonia_source<R: Read + Seek + Send + Sync + 'static>(
     Ok((safe, dur, applied_seek))
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn attach_source_to_player<S>(
     source: S,
@@ -836,10 +928,235 @@ where
     ));
     mixer.add(queue_rx);
     ManagedPlayer {
-        player,
+        backend: PlayerBackend::Rodio(player),
         gain,
         underflow_tracker,
         io_faulted: None,
+    }
+}
+
+/// Mounts a single persistent `DjDeckBusSource` feeding ONE shared Post-Mix Master Bus
+/// (`EqSource -> MasterFxSource -> SincResamplerSource(resume_ctrl) -> AudioCallbackPrioritySource`)
+/// onto `mixer`, eliminating per-deck `SpaceReverbState` / `EqSource` / `Limiter` duplication.
+pub fn mount_deck_bus_on_mixer(
+    mixer: &Mixer,
+    output_sample_rate: u32,
+    initial_volume: f32,
+    eq_params: Arc<EqParams>,
+    fx_handles: MasterFxHandles,
+) -> DeckBusHandle {
+    let out_sr = output_sample_rate.max(8_000);
+    let master_gain = Arc::new(PlayerGainControl::new(initial_volume));
+    let (bus_source, handle) =
+        DeckBusHandle::create(out_sr, Arc::clone(&master_gain), fx_handles.clone());
+
+    let (player, queue_rx) = Player::new();
+    player.set_volume(1.0);
+    let eq_src = EqSource::new(bus_source, eq_params);
+    let fx_src = MasterFxSource::with_gain_control(eq_src, fx_handles, Arc::clone(&master_gain));
+    // `src_rate == out_sr` here => bit-exact resampling bypass while retaining 6 ms resume fade-in.
+    let resampled = SincResamplerSource::with_resume_control(fx_src, out_sr, Some(master_gain));
+    player.append(crate::audio::priority::AudioCallbackPrioritySource::new(
+        resampled,
+    ));
+    mixer.add(queue_rx);
+    handle.attach_host_player(player);
+    handle
+}
+
+/// Decoded, time-pitched, stereo-normalized, and resampled per-deck audio source prepared
+/// completely off the real-time thread before committing to `DjDeckBusSource`.
+pub struct PreparedDeckSource {
+    pub source: DeckAudioSource,
+    pub underflow_tracker: Option<(Arc<AtomicU64>, u32)>,
+    pub io_faulted: Option<Arc<AtomicBool>>,
+    pub duration_secs: Option<f64>,
+    pub applied_seek_secs: f64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wrap_per_deck_dsp<S>(
+    source: S,
+    output_sample_rate: u32,
+    rate_nudge_bits: Option<Arc<AtomicU32>>,
+    nudge_key_lock: bool,
+    time_pitch: Arc<TimePitchParams>,
+    fx_handles: &MasterFxHandles,
+) -> DeckAudioSource
+where
+    S: Source<Item = f32> + Send + 'static,
+{
+    let pitch_reclaim_tx = Some(fx_handles.pitch_reclaimer.sender());
+    let has_rate_nudge = rate_nudge_bits.is_some();
+    let pitch_src = TimePitchSource::with_nudge_key_lock_and_reclaimer(
+        source,
+        time_pitch,
+        rate_nudge_bits,
+        nudge_key_lock,
+        pitch_reclaim_tx,
+    );
+    fx_handles.register_pitch_slot(pitch_src.ola_slot(), has_rate_nudge);
+    // Downmix >2ch BEFORE `SincResamplerSource` so surround FLACs never hit the >2ch bypass;
+    // mono stays 1ch through the resampler and expands `(s, s)` inline right before `PerDeckDjStrip`.
+    let norm = DownmixToStereoIfMulti::new(pitch_src);
+    let resampled = SincResamplerSource::with_resume_control(norm, output_sample_rate, None);
+    Box::new(resampled)
+}
+
+/// Builds a lightweight per-deck `PreparedDeckSource` normalized to `output_sample_rate`
+/// (`<= 2ch`, ready for `DjDeckBusSource`) without instantiating duplicate Master FX chains.
+#[allow(clippy::too_many_arguments)]
+pub fn build_deck_source_from_reader_with_prefetch<R>(
+    reader: R,
+    byte_len: u64,
+    seekable: bool,
+    opus: bool,
+    prefetch_disk_io: bool,
+    output_sample_rate: u32,
+    rate_nudge_bits: Option<Arc<AtomicU32>>,
+    nudge_key_lock: bool,
+    initial_seek_secs: f64,
+    time_pitch: Arc<TimePitchParams>,
+    fx_handles: &MasterFxHandles,
+) -> Result<PreparedDeckSource, String>
+where
+    R: Read + Seek + Send + Sync + 'static,
+{
+    let buffered = BufReader::with_capacity(READ_BUF_CAPACITY, reader);
+    if opus {
+        let (safe, dur, applied_seek) = open_opus_source(buffered, seekable, initial_seek_secs)?;
+        let prefetched = PcmPrefetchSource::try_new(safe)?;
+        let underflow = Some((prefetched.underflow_counter(), prefetched.sample_rate().get()));
+        let source = wrap_per_deck_dsp(
+            prefetched,
+            output_sample_rate,
+            rate_nudge_bits,
+            nudge_key_lock,
+            time_pitch,
+            fx_handles,
+        );
+        Ok(PreparedDeckSource {
+            source,
+            underflow_tracker: underflow,
+            io_faulted: None,
+            duration_secs: dur,
+            applied_seek_secs: applied_seek,
+        })
+    } else {
+        let enable_seek = seekable && byte_len > 0;
+        let (safe, dur, applied_seek) =
+            open_symphonia_source(buffered, byte_len, enable_seek, initial_seek_secs)?;
+        if !enable_seek || prefetch_disk_io {
+            let prefetched = PcmPrefetchSource::try_new(safe)?;
+            let underflow = Some((prefetched.underflow_counter(), prefetched.sample_rate().get()));
+            let source = wrap_per_deck_dsp(
+                prefetched,
+                output_sample_rate,
+                rate_nudge_bits,
+                nudge_key_lock,
+                time_pitch,
+                fx_handles,
+            );
+            Ok(PreparedDeckSource {
+                source,
+                underflow_tracker: underflow,
+                io_faulted: None,
+                duration_secs: dur,
+                applied_seek_secs: applied_seek,
+            })
+        } else {
+            let source = wrap_per_deck_dsp(
+                safe,
+                output_sample_rate,
+                rate_nudge_bits,
+                nudge_key_lock,
+                time_pitch,
+                fx_handles,
+            );
+            Ok(PreparedDeckSource {
+                source,
+                underflow_tracker: None,
+                io_faulted: None,
+                duration_secs: dur,
+                applied_seek_secs: applied_seek,
+            })
+        }
+    }
+}
+
+/// Read-only bounded prefix reader over a `.part` file snapshot (`0..limit`) so streaming
+/// AutoMix head analysis can decode partially prefetched files without reading unflushed tails.
+struct PrefixSliceReader {
+    file: std::fs::File,
+    pos: u64,
+    limit: u64,
+}
+
+impl Read for PrefixSliceReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos >= self.limit || buf.is_empty() {
+            return Ok(0);
+        }
+        let max_n = (self.limit - self.pos).min(buf.len() as u64) as usize;
+        let n = self.file.read(&mut buf[..max_n])?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for PrefixSliceReader {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        let target: i128 = match pos {
+            SeekFrom::Start(n) => i128::from(n),
+            SeekFrom::Current(d) => i128::from(self.pos) + i128::from(d),
+            SeekFrom::End(d) => i128::from(self.limit) + i128::from(d),
+        };
+        if target < 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Negative seek on prefix slice",
+            ));
+        }
+        let clamped = (target as u64).min(self.limit);
+        self.file.seek(SeekFrom::Start(clamped))?;
+        self.pos = clamped;
+        Ok(clamped)
+    }
+}
+
+/// Opens a lightweight standalone decoded `Source` over the first `byte_cap` flushed bytes
+/// of a partially prefetched `.part` file (`seekable = false`, `byte_len = 0` for Symphonia
+/// so HLS fMP4 / MP3 / Ogg Opus prefixes decode cleanly for AutoMix head analysis).
+pub fn open_prefix_analysis_source(
+    path: &Path,
+    byte_cap: u64,
+) -> Option<Box<dyn Source<Item = f32> + Send>> {
+    if byte_cap < 16 * 1024 {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    let limit = file_len.min(byte_cap);
+    if limit < 16 * 1024 {
+        return None;
+    }
+    let mut head = [0u8; 64];
+    let n = file.read(&mut head).ok()?;
+    file.seek(SeekFrom::Start(0)).ok()?;
+
+    let opus = is_ogg_opus(&head[..n]);
+    let slice_reader = PrefixSliceReader {
+        file,
+        pos: 0,
+        limit,
+    };
+    let buffered = BufReader::with_capacity(READ_BUF_CAPACITY, slice_reader);
+    if opus {
+        let (safe, _, _) = open_opus_source(buffered, false, 0.0).ok()?;
+        Some(Box::new(safe))
+    } else {
+        let (safe, _, _) = open_symphonia_source(buffered, 0, false, 0.0).ok()?;
+        Some(Box::new(safe))
     }
 }
 
@@ -876,6 +1193,7 @@ pub fn open_analysis_source(
 /// `seekable` MUST be `false` for in-progress live streams (`GrowingReader`, especially HLS fMP4
 /// where `byte_len == 0`): Symphonia's `IsoMp4Reader` errors with `SeekError(Unseekable)` when
 /// `is_seekable == true` without a known `byte_len`, which makes rodio hit `unreachable!()`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn create_player_from_reader<R>(
     reader: R,
@@ -913,6 +1231,7 @@ where
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn create_player_from_reader_with_prefetch<R>(
     reader: R,

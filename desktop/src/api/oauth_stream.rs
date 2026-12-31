@@ -231,11 +231,9 @@ pub(crate) async fn try_stream_oauth_endpoint(
                 }
                 continue;
             }
-            // A mid-track seek on a progressive (non-HLS) redirect
-            // must issue a Range request instead of re-downloading
-            // the whole file from byte 0; the helper degrades to a
-            // full download when the server ignores Range.
-            if start_offset_secs > 0.5 {
+            // Route mid-track seeks AND partial-prefetch gated loads through
+            // `stream_progressive_from_offset` so both use HTTP Range without duplicating logic.
+            if start_offset_secs > 0.5 || sink.prefetch_gate().is_some_and(|g| g.is_holding()) {
                 if let Ok((_, complete)) = stream_progressive_from_offset(
                     &sc.http,
                     &target_url,
@@ -250,6 +248,9 @@ pub(crate) async fn try_stream_oauth_endpoint(
                         is_complete_from_zero: complete,
                         resolved_duration_secs: None,
                     });
+                }
+                if sink.is_aborted() {
+                    return None;
                 }
                 continue;
             }

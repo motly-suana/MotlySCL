@@ -212,6 +212,7 @@ impl MasterFxHandles {
     /// Dynamically scales crossfade headroom to `NORMAL_CEILING / (out_gain + in_gain)`
     /// clamped to `[CROSSFADE_CEILING, NORMAL_CEILING]`, preventing both mixer sum clipping
     /// around `t = 0.5` and an audible level dip at `t = 0.0` / `t = 1.0`.
+    #[allow(dead_code)]
     pub fn set_crossfade_ceiling_for_gains(&self, out_gain: f32, in_gain: f32) {
         let sum = (out_gain.max(0.0) + in_gain.max(0.0)).max(1.0);
         let ceiling = if sum.is_finite() {
@@ -227,6 +228,14 @@ impl MasterFxHandles {
     pub fn reset_crossfade_ceiling(&self) {
         self.crossfade_ceiling_bits
             .store(CROSSFADE_CEILING.to_bits(), Ordering::Release);
+    }
+
+    /// Sets post-mix Master Bus limiter ceiling to full `NORMAL_CEILING` (`0.96`): when
+    /// `DjDeckBusSource` sums Deck A + Deck B upstream of this single `MasterFxSource`, the
+    /// soft limiter guards the true summed output directly without crushing the midpoint to `0.68`.
+    pub fn set_post_mix_crossfade_ceiling(&self) {
+        self.crossfade_ceiling_bits
+            .store(NORMAL_CEILING.to_bits(), Ordering::Release);
     }
 
     #[inline]

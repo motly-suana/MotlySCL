@@ -32,6 +32,10 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::audio::biquad::{
+    design_bandpass_peak, design_highpass, design_lowpass, design_peaking, one_pole_coeff,
+    BiquadCoefs, BiquadState, DENORMAL_GUARD, IDENTITY,
+};
 use crate::audio::fx_chain::ParamSeqLock;
 
 pub const BASS_FREQ_MIN_HZ: f32 = 50.0;
@@ -40,7 +44,6 @@ pub const BASS_FREQ_MAX_HZ: f32 = 180.0;
 const BLOCK_FRAMES: u32 = 64;
 const PARAM_GLIDE: f32 = 0.10;
 const MIX_GLIDE_SECS: f32 = 0.025;
-const DENORMAL_GUARD: f64 = 1e-20;
 const DB_TO_LN: f64 = LN_10 / 20.0;
 
 /// Built-in Punchy Bass Boost presets.
@@ -265,121 +268,6 @@ impl BassBoostParams {
     fn read_snapshot(&self) -> (u32, BassBoostConfig) {
         self.seq.read_consistent(|| self.load_fields_relaxed())
     }
-}
-
-#[derive(Clone, Copy)]
-struct BiquadCoefs {
-    b0: f64,
-    b1: f64,
-    b2: f64,
-    a1: f64,
-    a2: f64,
-}
-
-const IDENTITY: BiquadCoefs = BiquadCoefs {
-    b0: 1.0,
-    b1: 0.0,
-    b2: 0.0,
-    a1: 0.0,
-    a2: 0.0,
-};
-
-#[derive(Clone, Copy, Default)]
-struct BiquadState {
-    z1: f64,
-    z2: f64,
-}
-
-impl BiquadState {
-    #[inline]
-    fn process(&mut self, x: f64, c: &BiquadCoefs) -> f64 {
-        let y = c.b0 * x + self.z1;
-        self.z1 = c.b1 * x - c.a1 * y + self.z2;
-        self.z2 = c.b2 * x - c.a2 * y;
-        y
-    }
-
-    #[inline]
-    fn flush_denormals(&mut self) {
-        if self.z1.abs() < DENORMAL_GUARD {
-            self.z1 = 0.0;
-        }
-        if self.z2.abs() < DENORMAL_GUARD {
-            self.z2 = 0.0;
-        }
-    }
-}
-
-fn design_lowpass(freq_hz: f64, q: f64, rate: f64) -> BiquadCoefs {
-    let fc = freq_hz.clamp(20.0, rate * 0.25);
-    let w0 = 2.0 * PI * fc / rate;
-    let (sin, cos) = w0.sin_cos();
-    let alpha = sin / (2.0 * q);
-    let a0 = 1.0 + alpha;
-    let b1 = 1.0 - cos;
-    BiquadCoefs {
-        b0: (b1 * 0.5) / a0,
-        b1: b1 / a0,
-        b2: (b1 * 0.5) / a0,
-        a1: (-2.0 * cos) / a0,
-        a2: (1.0 - alpha) / a0,
-    }
-}
-
-fn design_highpass(freq_hz: f64, q: f64, rate: f64) -> BiquadCoefs {
-    let fc = freq_hz.clamp(15.0, rate * 0.25);
-    let w0 = 2.0 * PI * fc / rate;
-    let (sin, cos) = w0.sin_cos();
-    let alpha = sin / (2.0 * q);
-    let a0 = 1.0 + alpha;
-    let b0 = (1.0 + cos) * 0.5;
-    BiquadCoefs {
-        b0: b0 / a0,
-        b1: -(1.0 + cos) / a0,
-        b2: b0 / a0,
-        a1: (-2.0 * cos) / a0,
-        a2: (1.0 - alpha) / a0,
-    }
-}
-
-fn design_peaking(freq_hz: f64, q: f64, gain_db: f64, rate: f64) -> BiquadCoefs {
-    if gain_db.abs() < 0.005 {
-        return IDENTITY;
-    }
-    let fc = freq_hz.clamp(20.0, rate * 0.40);
-    let a = 10.0_f64.powf(gain_db / 40.0);
-    let w0 = 2.0 * PI * fc / rate;
-    let (sin, cos) = w0.sin_cos();
-    let alpha = sin / (2.0 * q);
-    let a0 = 1.0 + alpha / a;
-    BiquadCoefs {
-        b0: (1.0 + alpha * a) / a0,
-        b1: (-2.0 * cos) / a0,
-        b2: (1.0 - alpha * a) / a0,
-        a1: (-2.0 * cos) / a0,
-        a2: (1.0 - alpha / a) / a0,
-    }
-}
-
-/// Constant-0-dB-peak 2nd-order bandpass isolating the `72–118 Hz` kick chest-thump zone.
-fn design_bandpass_peak(freq_hz: f64, q: f64, rate: f64) -> BiquadCoefs {
-    let fc = freq_hz.clamp(35.0, rate * 0.25);
-    let w0 = 2.0 * PI * fc / rate;
-    let (sin, cos) = w0.sin_cos();
-    let alpha = sin / (2.0 * q);
-    let a0 = 1.0 + alpha;
-    BiquadCoefs {
-        b0: alpha / a0,
-        b1: 0.0,
-        b2: -alpha / a0,
-        a1: (-2.0 * cos) / a0,
-        a2: (1.0 - alpha) / a0,
-    }
-}
-
-#[inline]
-fn one_pole_coeff(time_secs: f64, rate: f64) -> f64 {
-    (1.0 - (-1.0 / (time_secs * rate).max(1.0)).exp()).clamp(1e-6, 1.0)
 }
 
 #[derive(Clone, Copy, Default)]

@@ -873,6 +873,12 @@ pub struct AppConfig {
     pub transition_mode: TransitionMode,
     #[serde(default = "default_transition_secs")]
     pub transition_secs: f32,
+    /// Preserve musical key (WSOLA key-lock) during AutoMix ±6% beat-matching (ON by default; OFF in Ultra-Lite).
+    #[serde(default = "default_true")]
+    pub automix_key_lock: bool,
+    /// Pre-warm the opening ~22s / 512–768 KiB of the next track for instant handover even when transitions are Off (ON by default; OFF in Ultra-Lite).
+    #[serde(default = "default_true")]
+    pub enable_partial_prefetch: bool,
     #[serde(default)]
     pub normalize_volume: bool,
     #[serde(default)]
@@ -1077,6 +1083,8 @@ impl AppConfig {
         self.enable_space_reverb = false;
         self.enable_speed_pitch = false;
         self.enable_transitions = false;
+        self.automix_key_lock = false;
+        self.enable_partial_prefetch = false;
         self.enable_normalization = false;
         self.enable_discover = false;
         self.enable_following_feed = false;
@@ -1101,6 +1109,8 @@ impl AppConfig {
         self.enable_space_reverb = true;
         self.enable_speed_pitch = true;
         self.enable_transitions = true;
+        self.automix_key_lock = true;
+        self.enable_partial_prefetch = true;
         self.enable_normalization = true;
         self.enable_discover = true;
         self.enable_following_feed = true;
@@ -1197,6 +1207,8 @@ impl Default for AppConfig {
             custom_eq_presets: Vec::new(),
             transition_mode: TransitionMode::AutoMix,
             transition_secs: 5.0,
+            automix_key_lock: true,
+            enable_partial_prefetch: true,
             normalize_volume: false,
             bass_boost: BassBoostConfig::default(),
             space_reverb: SpaceReverbConfig::default(),
@@ -3637,5 +3649,24 @@ mod tests {
         let obj_val: AppConfig = serde_json::from_str(r#"{"linux_renderer":{"mode":"software"}}"#)
             .expect("fallback on object linux_renderer");
         assert_eq!(obj_val.linux_renderer, LinuxRenderer::OpenGl);
+    }
+
+    #[test]
+    fn automix_key_lock_and_partial_prefetch_default_on_and_disable_in_ultra_lite() {
+        let mut cfg = AppConfig::default();
+        assert!(cfg.automix_key_lock);
+        assert!(cfg.enable_partial_prefetch);
+        assert_eq!(cfg.disabled_feature_count(), 0);
+
+        cfg.apply_ultra_lite();
+        assert!(!cfg.automix_key_lock);
+        assert!(!cfg.enable_partial_prefetch);
+        assert!(cfg.is_ultra_lite());
+        assert_eq!(cfg.disabled_feature_count(), PERF_FEATURE_COUNT);
+
+        cfg.restore_all_features();
+        assert!(cfg.automix_key_lock);
+        assert!(cfg.enable_partial_prefetch);
+        assert_eq!(cfg.disabled_feature_count(), 0);
     }
 }

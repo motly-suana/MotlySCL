@@ -26,9 +26,9 @@ const MAX_FRAMES: usize = 1_600;
 const LAG_MIN_FRAMES: usize = 34; // ~176.5 BPM
 const LAG_MAX_FRAMES: usize = 92; // ~65.2 BPM
 const MIN_BEAT_CONFIDENCE: f32 = 0.35;
-const MAX_TEMPO_NUDGE: f32 = 0.06;
+pub const MAX_TEMPO_NUDGE: f32 = 0.06;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct TrackBeatProfile {
     pub bpm: Option<f32>,
     pub confidence: f32,
@@ -47,6 +47,7 @@ pub struct TransitionPlan {
 }
 
 /// Equal-power crossfade gains `(out_gain, in_gain)` satisfying `out^2 + in^2 == 1.0`.
+#[allow(dead_code)]
 #[inline]
 pub fn equal_power_gains(t: f32) -> (f32, f32) {
     let t = t.clamp(0.0, 1.0);
@@ -68,12 +69,14 @@ pub fn glide_speed_ratio(start_ratio: f32, t: f32) -> f32 {
 }
 
 /// Analyzes up to the first 14 seconds of `path` to find intro silence & beat grid.
+#[allow(dead_code)]
 pub fn analyze_head_profile(path: &Path) -> Option<TrackBeatProfile> {
     let source = open_analysis_source(path, 0.0)?;
     Some(analyze_source_window(source, 0.0, ANALYSIS_WINDOW_SECS, true))
 }
 
 /// Analyzes up to the last 14 seconds of `path` to find outro silence & beat grid.
+#[allow(dead_code)]
 pub fn analyze_tail_profile(path: &Path, duration_secs: f64) -> Option<TrackBeatProfile> {
     if !duration_secs.is_finite() || duration_secs < MIN_TRACK_SECS_FOR_TRANSITION {
         return None;
@@ -84,6 +87,7 @@ pub fn analyze_tail_profile(path: &Path, duration_secs: f64) -> Option<TrackBeat
     Some(analyze_source_window(source, start_secs, window_secs, false))
 }
 
+#[allow(dead_code)]
 fn analyze_source_window(
     mut source: Box<dyn Source<Item = f32> + Send>,
     window_start_secs: f64,

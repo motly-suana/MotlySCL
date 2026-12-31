@@ -11,6 +11,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::api::stream::StreamSink;
+use crate::audio::partial_prefetch::PrefetchGate;
 use crate::models::StreamQuality;
 
 const MIN_AUDIO_SIZE: u64 = 8192;
@@ -527,6 +528,7 @@ pub struct DiskStreamSink {
     live: Arc<LiveDownload>,
     written_bytes: AtomicU64,
     sniff: Mutex<([u8; AUDIO_SNIFF_LEN], usize)>,
+    prefetch_gate: Option<Arc<PrefetchGate>>,
 }
 
 /// Hard safety cap on a single downloaded audio stream (`512 MiB` — accommodates
@@ -576,6 +578,14 @@ fn tighten_private_file_perms(path: &Path) {
 
 impl DiskStreamSink {
     pub fn create(part_path: PathBuf, live: Arc<LiveDownload>) -> Result<Self, String> {
+        Self::create_with_gate(part_path, live, None)
+    }
+
+    pub fn create_with_gate(
+        part_path: PathBuf,
+        live: Arc<LiveDownload>,
+        prefetch_gate: Option<Arc<PrefetchGate>>,
+    ) -> Result<Self, String> {
         if let Some(parent) = part_path.parent() {
             create_private_dir_all(parent)
                 .map_err(|e| format!("Failed to create cache dir: {e}"))?;
@@ -591,6 +601,7 @@ impl DiskStreamSink {
             live,
             written_bytes: AtomicU64::new(0),
             sniff: Mutex::new(([0u8; AUDIO_SNIFF_LEN], 0)),
+            prefetch_gate,
         })
     }
 
@@ -634,7 +645,7 @@ impl DiskStreamSink {
                 .fetch_add(tail_flushed, Ordering::AcqRel);
             self.live.add_written(tail_flushed);
         }
-        if self.live.is_aborted() {
+        if self.is_aborted() {
             if remove_on_err {
                 let _ = fs::remove_file(&self.part_path);
             }
@@ -723,10 +734,22 @@ impl StreamSink for DiskStreamSink {
 
     fn is_aborted(&self) -> bool {
         self.live.is_aborted()
+            || self
+                .prefetch_gate
+                .as_ref()
+                .is_some_and(|g| g.is_cancelled())
+    }
+
+    fn prefetch_gate(&self) -> Option<&PrefetchGate> {
+        self.prefetch_gate.as_deref()
+    }
+
+    fn flush_prefix(&self) -> Result<(), String> {
+        self.flush_remaining()
     }
 
     fn on_reset(&self) {
-        if self.live.is_aborted() {
+        if self.is_aborted() {
             return;
         }
         let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
@@ -753,7 +776,7 @@ impl StreamSink for DiskStreamSink {
     }
 
     fn on_chunk(&self, bytes: &[u8]) -> Result<(), String> {
-        if self.live.is_aborted() {
+        if self.is_aborted() {
             return Err("Stream aborted".to_string());
         }
         if bytes.is_empty() {

@@ -407,6 +407,7 @@ pub struct TimePitchSource<S: Source> {
     inner: S,
     params: Arc<TimePitchParams>,
     nudge_bits: Option<Arc<AtomicU32>>,
+    nudge_key_lock: bool,
     channels: usize,
     sample_rate: u32,
     win_frames: usize,
@@ -461,6 +462,16 @@ impl<S: Source> TimePitchSource<S> {
         nudge_bits: Option<Arc<AtomicU32>>,
         reclaim_tx: Option<SyncSender<PitchReclaimPacket>>,
     ) -> Self {
+        Self::with_nudge_key_lock_and_reclaimer(inner, params, nudge_bits, false, reclaim_tx)
+    }
+
+    pub(crate) fn with_nudge_key_lock_and_reclaimer(
+        inner: S,
+        params: Arc<TimePitchParams>,
+        nudge_bits: Option<Arc<AtomicU32>>,
+        nudge_key_lock: bool,
+        reclaim_tx: Option<SyncSender<PitchReclaimPacket>>,
+    ) -> Self {
         let channels = inner.channels().get().max(1) as usize;
         let sample_rate = inner.sample_rate().get();
         // ~40ms periodic Hann window (even length => hop_out = win_frames / 2 sums to exact 1.0).
@@ -470,14 +481,18 @@ impl<S: Source> TimePitchSource<S> {
         let win_frames = (((sample_rate as usize) * 40 / 1000).clamp(512, 4096)) & !1;
         let hop_out = win_frames / 2;
         let seek_radius = ((sample_rate as usize) * 12 / 1000).clamp(128, 768);
-        let resample_ratio = Self::compute_resample_ratio(&params, nudge_bits.as_deref());
-        let wsola_bypass = Self::is_wsola_bypass(params.stretch_ratio());
+        let initial_stretch =
+            Self::compute_stretch_ratio(&params, nudge_bits.as_deref(), nudge_key_lock);
+        let resample_ratio =
+            Self::compute_resample_ratio(&params, nudge_bits.as_deref(), nudge_key_lock);
+        let wsola_bypass = Self::is_wsola_bypass(initial_stretch);
         let last_param_gen = params.generation();
 
         let mut src = Self {
             inner,
             params,
             nudge_bits,
+            nudge_key_lock,
             channels,
             sample_rate,
             win_frames,
@@ -534,13 +549,39 @@ impl<S: Source> TimePitchSource<S> {
     }
 
     #[inline]
-    fn compute_resample_ratio(params: &TimePitchParams, nudge_bits: Option<&AtomicU32>) -> f32 {
-        let nudge = nudge_bits
+    fn read_nudge(nudge_bits: Option<&AtomicU32>) -> f32 {
+        nudge_bits
             .map(|a| f32::from_bits(a.load(Ordering::Relaxed)))
             .filter(|n| n.is_finite())
             .map(|n| n.clamp(0.85, 1.18))
-            .unwrap_or(1.0);
-        (params.pitch_ratio() * nudge).clamp(0.25, 4.0)
+            .unwrap_or(1.0)
+    }
+
+    #[inline]
+    fn compute_stretch_ratio(
+        params: &TimePitchParams,
+        nudge_bits: Option<&AtomicU32>,
+        nudge_key_lock: bool,
+    ) -> f32 {
+        let base = params.stretch_ratio();
+        if nudge_key_lock {
+            (base * Self::read_nudge(nudge_bits)).clamp(0.25, 4.0)
+        } else {
+            base
+        }
+    }
+
+    #[inline]
+    fn compute_resample_ratio(
+        params: &TimePitchParams,
+        nudge_bits: Option<&AtomicU32>,
+        nudge_key_lock: bool,
+    ) -> f32 {
+        if nudge_key_lock {
+            params.pitch_ratio().clamp(0.25, 4.0)
+        } else {
+            (params.pitch_ratio() * Self::read_nudge(nudge_bits)).clamp(0.25, 4.0)
+        }
     }
 
     #[inline]
@@ -561,10 +602,17 @@ impl<S: Source> TimePitchSource<S> {
             self.cached_resample_ratio = 1.0;
             return;
         }
-        let stretch = self.params.stretch_ratio();
+        let stretch = Self::compute_stretch_ratio(
+            &self.params,
+            self.nudge_bits.as_deref(),
+            self.nudge_key_lock,
+        );
         self.cached_wsola_bypass = Self::is_wsola_bypass(stretch);
-        self.cached_resample_ratio =
-            Self::compute_resample_ratio(&self.params, self.nudge_bits.as_deref());
+        self.cached_resample_ratio = Self::compute_resample_ratio(
+            &self.params,
+            self.nudge_bits.as_deref(),
+            self.nudge_key_lock,
+        );
     }
 
     fn ensure_ola_buffers(&mut self) {
@@ -1222,7 +1270,11 @@ impl<S: Source> TimePitchSource<S> {
                 }
             }
         } else {
-            let stretch = self.params.stretch_ratio();
+            let stretch = Self::compute_stretch_ratio(
+                &self.params,
+                self.nudge_bits.as_deref(),
+                self.nudge_key_lock,
+            );
             match self.produce_grain(stretch) {
                 GrainOutcome::Ready => self.out_buf.pop_front(),
                 // Emit a complete silence frame without advancing `inner` so unread `ola.in_buf`

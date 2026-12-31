@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use futures_util::stream::FuturesOrdered;
 use futures_util::StreamExt;
-use reqwest::header::{AUTHORIZATION, CONTENT_RANGE, CONTENT_TYPE, RANGE};
+use reqwest::header::{AUTHORIZATION, CONTENT_RANGE, CONTENT_TYPE, ETAG, IF_RANGE, RANGE};
 use reqwest::{Client, Method, StatusCode};
 use serde::Deserialize;
 use url::Url;
@@ -17,9 +17,14 @@ use crate::api::hls_crypto::{
 };
 use crate::api::oauth_stream::try_stream_oauth_endpoint;
 use crate::api::{append_client_id, SoundCloudClient, SC_API_V2};
+use crate::audio::partial_prefetch::{
+    contains_subslice, GateWaitOutcome, PrefetchGate, PARTIAL_PREFETCH_HLS_MAX_BYTES,
+    PARTIAL_PREFETCH_PROG_BYTES, PARTIAL_PREFETCH_TARGET_SECS,
+};
 use crate::models::StreamQuality;
 
 const HLS_PREFETCH_SEGMENTS: usize = 2;
+const HLS_PREFETCH_SEGMENTS_PARTIAL: usize = 1;
 const SEGMENT_RETRY_DELAY_MS: u64 = 200;
 const MIN_FULL_MP3_PREVIEW_THRESHOLD_BYTES: u64 = 560_000;
 
@@ -32,6 +37,12 @@ pub trait StreamSink: Send + Sync {
     fn on_preview_mode(&self, _duration_secs: f64) {}
     fn is_aborted(&self) -> bool {
         false
+    }
+    fn prefetch_gate(&self) -> Option<&PrefetchGate> {
+        None
+    }
+    fn flush_prefix(&self) -> Result<(), String> {
+        Ok(())
     }
     fn on_reset(&self);
     fn on_chunk(&self, bytes: &[u8]) -> Result<(), String>;
@@ -620,6 +631,47 @@ fn parse_content_range_total(header_val: &str) -> Option<u64> {
     header_val[slash + 1..].trim().parse::<u64>().ok()
 }
 
+/// Parses the starting byte offset from `Content-Range: bytes START-END/TOTAL`.
+fn parse_content_range_start(header_val: &str) -> Option<u64> {
+    let rest = header_val.trim().strip_prefix("bytes ")?;
+    let dash = rest.find('-')?;
+    rest[..dash].trim().parse::<u64>().ok()
+}
+
+/// Validates HLS playlist bounds, DRM directives, and preview rejection on both initial
+/// playlist fetch and 403/410 CDN refresh.
+fn validate_hls_playlist(
+    playlist: &HlsPlaylist,
+    allow_preview: bool,
+    expected_duration_secs: f64,
+    start_idx: usize,
+) -> Result<f64, String> {
+    if playlist.segments.is_empty() || start_idx >= playlist.segments.len() {
+        return Err("No HLS segments found in playlist".to_string());
+    }
+    if playlist.segments.len() > MAX_HLS_SEGMENTS {
+        return Err(format!(
+            "HLS playlist exceeded {MAX_HLS_SEGMENTS} segment safety limit"
+        ));
+    }
+    let total_dur = playlist.total_duration_secs();
+    if !allow_preview && expected_duration_secs >= 50.0 && total_dur > 0.0 && total_dur <= 34.0 {
+        return Err("Rejected 30s preview HLS playlist".to_string());
+    }
+    if !allow_preview && is_preview_url(&playlist.segments[start_idx].url) {
+        return Err("Rejected 30s preview HLS segment URL".to_string());
+    }
+    if let HlsKeyDirective::UnsupportedDrm(m) = &playlist.init_key {
+        return Err(format!("Unsupported HLS init DRM method: {m}"));
+    }
+    for seg in &playlist.segments[start_idx..] {
+        if let HlsKeyDirective::UnsupportedDrm(m) = &seg.key {
+            return Err(format!("Unsupported HLS DRM method: {m}"));
+        }
+    }
+    Ok(total_dur)
+}
+
 pub async fn stream_progressive_from_offset(
     client: &Client,
     url: &str,
@@ -732,6 +784,219 @@ async fn stream_progressive_from_offset_inner(
     }
 
     if !allow_byte_range {
+        // Two-phase Partial Prefetch for progressive streams (MP3/Ogg/fast-start MP4):
+        // request only the opening 512 KiB via HTTP Range, flush `.part`, close the socket,
+        // and resume from `Range: bytes={received}-` (with `If-Range: <etag>`) on handover.
+        if start_offset_secs <= 0.5 {
+            if let Some(gate) = sink.prefetch_gate().filter(|g| g.is_holding()) {
+                let prefix_end = PARTIAL_PREFETCH_PROG_BYTES - 1;
+                let prefix_resp = client
+                    .get(url)
+                    .header(RANGE, format!("bytes=0-{prefix_end}"))
+                    .send()
+                    .await
+                    .map_err(|e| format!("Progressive prefix error: {}", e.without_url()))?;
+                let status = prefix_resp.status();
+                if status == StatusCode::PARTIAL_CONTENT || status.is_success() {
+                    let final_url = prefix_resp.url().to_string();
+                    if !allow_preview && is_preview_url(&final_url) {
+                        return Err("Rejected 30s preview redirect URL".to_string());
+                    }
+                    let ct = prefix_resp
+                        .headers()
+                        .get(CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let is_mpeg =
+                        ct.contains("mpeg") || ct.contains("mp3") || final_url.contains(".mp3");
+                    let total = if status == StatusCode::PARTIAL_CONTENT {
+                        prefix_resp
+                            .headers()
+                            .get(CONTENT_RANGE)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(parse_content_range_total)
+                            .unwrap_or(0)
+                    } else {
+                        prefix_resp.content_length().unwrap_or(0)
+                    };
+                    if !allow_preview
+                        && duration_hint_secs >= 50.0
+                        && is_mpeg
+                        && total > 0
+                        && total < MIN_FULL_MP3_PREVIEW_THRESHOLD_BYTES
+                    {
+                        return Err("Rejected 30s preview progressive stream".to_string());
+                    }
+                    let etag = prefix_resp
+                        .headers()
+                        .get(ETAG)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+
+                    sink.on_reset();
+                    sink.on_stream_origin(0.0, true);
+                    sink.on_start(total);
+
+                    let mut received = 0u64;
+                    let mut header_checked = false;
+                    let mut is_mp4 = ct.contains("mp4");
+                    let mut saw_moov = false;
+                    let mut moov_tail = [0u8; 3];
+                    let mut moov_tail_len = 0usize;
+                    let mut hit_prefix_cap = false;
+                    let mut body = prefix_resp.bytes_stream();
+
+                    while let Some(chunk) = body.next().await {
+                        if sink.is_aborted() {
+                            return Err("Stream aborted".to_string());
+                        }
+                        let chunk = chunk.map_err(|e| {
+                            format!("Progressive prefix read error: {}", e.without_url())
+                        })?;
+                        if chunk.is_empty() {
+                            continue;
+                        }
+                        if !header_checked {
+                            header_checked = true;
+                            if !is_streamable_audio_prefix(&chunk) {
+                                return Err(
+                                    "Progressive stream did not start with valid audio".to_string()
+                                );
+                            }
+                            if chunk.get(4..8) == Some(b"ftyp") {
+                                is_mp4 = true;
+                            }
+                        }
+                        if is_mp4 && !saw_moov {
+                            if contains_subslice(&chunk, b"moov") {
+                                saw_moov = true;
+                            } else if moov_tail_len > 0 {
+                                let mut boundary = [0u8; 6];
+                                boundary[..moov_tail_len]
+                                    .copy_from_slice(&moov_tail[..moov_tail_len]);
+                                let take = (6 - moov_tail_len).min(chunk.len());
+                                boundary[moov_tail_len..moov_tail_len + take]
+                                    .copy_from_slice(&chunk[..take]);
+                                if contains_subslice(&boundary[..moov_tail_len + take], b"moov") {
+                                    saw_moov = true;
+                                }
+                            }
+                            let keep = chunk.len().min(3);
+                            moov_tail[..keep].copy_from_slice(&chunk[chunk.len() - keep..]);
+                            moov_tail_len = keep;
+                        }
+                        let cap_bytes = if is_mp4 && !saw_moov {
+                            PARTIAL_PREFETCH_HLS_MAX_BYTES
+                        } else {
+                            PARTIAL_PREFETCH_PROG_BYTES
+                        };
+                        let remaining_cap = cap_bytes.saturating_sub(received);
+                        if gate.is_holding()
+                            && remaining_cap > 0
+                            && (chunk.len() as u64) >= remaining_cap
+                        {
+                            let slice = &chunk[..remaining_cap as usize];
+                            if !slice.is_empty() {
+                                received += slice.len() as u64;
+                                sink.on_chunk(slice)?;
+                            }
+                            hit_prefix_cap = true;
+                            break;
+                        }
+                        received += chunk.len() as u64;
+                        sink.on_chunk(&chunk)?;
+                        if gate.is_holding() && received >= cap_bytes {
+                            hit_prefix_cap = true;
+                            break;
+                        }
+                    }
+                    // Drop HTTP body/socket strictly BEFORE parking on the gate (0 idle sockets/TLS).
+                    drop(body);
+
+                    if received == 0 {
+                        return Err("Empty progressive stream".to_string());
+                    }
+                    let finished_whole = total > 0 && received >= total;
+                    if finished_whole || (!hit_prefix_cap && status == StatusCode::OK) {
+                        if !allow_preview
+                            && duration_hint_secs >= 50.0
+                            && is_mpeg
+                            && received < MIN_FULL_MP3_PREVIEW_THRESHOLD_BYTES
+                        {
+                            return Err("Rejected 30s preview progressive body".to_string());
+                        }
+                        sink.flush_prefix()?;
+                        gate.mark_prefix_ready(received, duration_hint_secs.max(1.0));
+                        return Ok((0.0, true));
+                    }
+
+                    // A progressive MP4 without `moov` inside the opening 512–768 KiB cannot be
+                    // decoded partially: reject cleanly so HLS fMP4 candidate (with byte-0 init)
+                    // wins without marking an undecodable prefix ready.
+                    if is_mp4 && !saw_moov {
+                        return Err("Progressive MP4 moov atom missing from prefix".to_string());
+                    }
+
+                    // Prefix complete: flush `.part` so prefix head analysis & instant handover
+                    // can read it immediately, then park until promoted or cancelled.
+                    sink.flush_prefix()?;
+                    let est_secs = if total > 0 && duration_hint_secs > 1.0 {
+                        (received as f64 / total as f64) * duration_hint_secs
+                    } else {
+                        PARTIAL_PREFETCH_TARGET_SECS
+                    };
+                    gate.mark_prefix_ready(received, est_secs);
+                    if gate.wait_resume_or_cancel().await == GateWaitOutcome::Cancelled {
+                        return Err("Prefetch cancelled".to_string());
+                    }
+                    if sink.is_aborted() {
+                        return Err("Stream aborted".to_string());
+                    }
+
+                    // Resume seamlessly from `bytes={received}-` appending to the exact same `.part` FD.
+                    let mut cont_req = client
+                        .get(&final_url)
+                        .header(RANGE, format!("bytes={received}-"));
+                    if let Some(ref tag) = etag {
+                        cont_req = cont_req.header(IF_RANGE, tag.as_str());
+                    }
+                    if let Ok(cont_resp) = cont_req.send().await {
+                        let start_matches = cont_resp
+                            .headers()
+                            .get(CONTENT_RANGE)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(parse_content_range_start)
+                            == Some(received);
+                        if cont_resp.status() == StatusCode::PARTIAL_CONTENT && start_matches {
+                            let mut cont_body = cont_resp.bytes_stream();
+                            while let Some(chunk) = cont_body.next().await {
+                                if sink.is_aborted() {
+                                    return Err("Stream aborted".to_string());
+                                }
+                                let chunk = chunk.map_err(|e| {
+                                    format!("Progressive resume error: {}", e.without_url())
+                                })?;
+                                if !chunk.is_empty() {
+                                    received += chunk.len() as u64;
+                                    sink.on_chunk(&chunk)?;
+                                }
+                            }
+                            if total == 0 || received >= total {
+                                return Ok((0.0, true));
+                            }
+                            return Err(format!("Truncated progressive resume: {received}/{total}"));
+                        }
+                    }
+                    // Server rejected Range continuation (200 OK / mismatched Content-Range / 416):
+                    // verify we weren't aborted before falling back to full byte-0 download.
+                    if sink.is_aborted() {
+                        return Err("Stream aborted".to_string());
+                    }
+                }
+            }
+        }
+
         let resp = send_media_ok(client, url).await?;
         let final_url = resp.url().to_string();
         if !allow_preview && is_preview_url(&final_url) {
@@ -841,59 +1106,16 @@ async fn stream_hls_from_offset_inner(
         m3u8_text = String::from_utf8_lossy(&variant_bytes).into_owned();
     }
 
-    let playlist = parse_m3u8_timed(&m3u8_text, &playlist_url);
-    if playlist.segments.is_empty() {
-        return Err("No HLS segments found in playlist".to_string());
-    }
-    if playlist.segments.len() > MAX_HLS_SEGMENTS {
-        return Err(format!(
-            "HLS playlist exceeded {MAX_HLS_SEGMENTS} segment safety limit"
-        ));
-    }
-
-    let total_dur = playlist.total_duration_secs();
-    if !allow_preview && expected_duration_secs >= 50.0 && total_dur > 0.0 && total_dur <= 34.0 {
-        return Err("Rejected 30s preview HLS playlist".to_string());
-    }
-
+    let mut playlist = parse_m3u8_timed(&m3u8_text, &playlist_url);
     let (start_idx, actual_start_secs) =
         find_hls_segment_index(&playlist.segments, start_offset_secs);
     let is_complete = start_idx == 0;
+    let mut total_dur =
+        validate_hls_playlist(&playlist, allow_preview, expected_duration_secs, start_idx)?;
 
-    // Validate encryption method up front so Widevine/FairPlay CENC falls back immediately.
+    // AES-128 keys are fetched lazily right before the init/segment that references them.
     const MAX_HLS_DISTINCT_KEYS: usize = 32;
     let mut key_cache: HashMap<String, [u8; 16]> = HashMap::new();
-    match &playlist.init_key {
-        HlsKeyDirective::UnsupportedDrm(m) => {
-            return Err(format!("Unsupported HLS init DRM method: {m}"));
-        }
-        HlsKeyDirective::Aes128 { uri, .. } if !key_cache.contains_key(uri) => {
-            if sink.is_aborted() {
-                return Err("Stream aborted".to_string());
-            }
-            let key = fetch_hls_aes_key(sc, uri).await?;
-            key_cache.insert(uri.clone(), key);
-        }
-        _ => {}
-    }
-    for seg in &playlist.segments[start_idx..] {
-        if sink.is_aborted() {
-            return Err("Stream aborted".to_string());
-        }
-        match &seg.key {
-            HlsKeyDirective::UnsupportedDrm(m) => {
-                return Err(format!("Unsupported HLS DRM method: {m}"));
-            }
-            HlsKeyDirective::Aes128 { uri, .. } if !key_cache.contains_key(uri) => {
-                if key_cache.len() >= MAX_HLS_DISTINCT_KEYS {
-                    return Err("HLS playlist exceeded distinct AES-128 key limit".to_string());
-                }
-                let key = fetch_hls_aes_key(sc, uri).await?;
-                key_cache.insert(uri.clone(), key);
-            }
-            _ => {}
-        }
-    }
 
     sink.on_reset();
     if total_dur > 1.0 {
@@ -903,19 +1125,31 @@ async fn stream_hls_from_offset_inner(
     sink.on_start(0);
 
     let mut emitted_audio_header = false;
+    let mut emitted_bytes = 0u64;
     if let Some(ref init) = playlist.init_url {
         let mut init_data = fetch_segment_with_retry(&sc.http, init, MAX_HLS_SEGMENT_BYTES).await?;
         if let HlsKeyDirective::Aes128 { uri, iv } = &playlist.init_key {
-            let key = key_cache
-                .get(uri)
-                .ok_or_else(|| "Missing AES-128 init key".to_string())?;
+            if sink.is_aborted() {
+                return Err("Stream aborted".to_string());
+            }
+            let key = if let Some(k) = key_cache.get(uri) {
+                *k
+            } else {
+                if key_cache.len() >= MAX_HLS_DISTINCT_KEYS {
+                    return Err("HLS playlist exceeded distinct AES-128 key limit".to_string());
+                }
+                let k = fetch_hls_aes_key(sc, uri).await?;
+                key_cache.insert(uri.clone(), k);
+                k
+            };
             let computed_iv = segment_iv(*iv, playlist.media_sequence, 0);
-            init_data = decrypt_aes128_cbc_pkcs7(&init_data, key, &computed_iv)?;
+            init_data = decrypt_aes128_cbc_pkcs7(&init_data, &key, &computed_iv)?;
         }
         if !is_streamable_audio_prefix(&init_data) {
             return Err("HLS init segment is encrypted or invalid".to_string());
         }
         emitted_audio_header = true;
+        emitted_bytes += init_data.len() as u64;
         sink.on_chunk(&init_data)?;
     } else if !is_complete {
         // Check whether segment 0 contains Ogg Opus headers needed when jumping mid-stream.
@@ -923,9 +1157,15 @@ async fn stream_hls_from_offset_inner(
             fetch_segment_with_retry(&sc.http, &playlist.segments[0].url, MAX_HLS_SEGMENT_BYTES)
                 .await?;
         if let HlsKeyDirective::Aes128 { uri, iv } = &playlist.segments[0].key {
+            if sink.is_aborted() {
+                return Err("Stream aborted".to_string());
+            }
             let key = if let Some(k) = key_cache.get(uri) {
                 *k
             } else {
+                if key_cache.len() >= MAX_HLS_DISTINCT_KEYS {
+                    return Err("HLS playlist exceeded distinct AES-128 key limit".to_string());
+                }
                 let k = fetch_hls_aes_key(sc, uri).await?;
                 key_cache.insert(uri.clone(), k);
                 k
@@ -948,10 +1188,19 @@ async fn stream_hls_from_offset_inner(
 
     let mut inflight = FuturesOrdered::new();
     let mut next_idx = start_idx;
-    let total_segs = playlist.segments.len();
+    let mut emitted_secs = 0.0_f64;
+    let mut emitted_segs = 0usize;
+    let mut refreshed_after_pause = false;
 
     loop {
-        while next_idx < total_segs && inflight.len() < HLS_PREFETCH_SEGMENTS {
+        let total_segs = playlist.segments.len();
+        let holding_prefix = sink.prefetch_gate().is_some_and(|g| g.is_holding());
+        let max_inflight = if holding_prefix {
+            HLS_PREFETCH_SEGMENTS_PARTIAL
+        } else {
+            HLS_PREFETCH_SEGMENTS
+        };
+        while next_idx < total_segs && inflight.len() < max_inflight {
             let c = sc.http.clone();
             let u = playlist.segments[next_idx].url.clone();
             let idx = next_idx;
@@ -968,13 +1217,57 @@ async fn stream_hls_from_offset_inner(
             break;
         };
 
-        let mut segment = seg_res.map_err(|e| format!("HLS segment failed: {e}"))?;
+        let mut segment = match seg_res {
+            Ok(data) => data,
+            Err(e)
+                if !refreshed_after_pause
+                    && (e.starts_with("HTTP 403") || e.starts_with("HTTP 410"))
+                    && !sink.is_aborted() =>
+            {
+                // Refresh expired CDN segment URLs once if the partial prefetch sat paused,
+                // enforcing full DRM, segment-limit, and preview validation on the refreshed m3u8.
+                refreshed_after_pause = true;
+                inflight.clear();
+                let fresh_bytes =
+                    fetch_segment_with_retry(&sc.http, &playlist_url, MAX_HLS_PLAYLIST_BYTES)
+                        .await?;
+                let fresh_text = String::from_utf8_lossy(&fresh_bytes);
+                let fresh_pl = parse_m3u8_timed(&fresh_text, &playlist_url);
+                total_dur = validate_hls_playlist(
+                    &fresh_pl,
+                    allow_preview,
+                    expected_duration_secs,
+                    orig_idx,
+                )?;
+                playlist = fresh_pl;
+                next_idx = orig_idx + 1;
+                fetch_segment_with_retry(
+                    &sc.http,
+                    &playlist.segments[orig_idx].url,
+                    MAX_HLS_SEGMENT_BYTES,
+                )
+                .await
+                .map_err(|re| format!("HLS segment failed after refresh: {re}"))?
+            }
+            Err(e) => return Err(format!("HLS segment failed: {e}")),
+        };
+
         if let HlsKeyDirective::Aes128 { uri, iv } = &playlist.segments[orig_idx].key {
-            let key = key_cache
-                .get(uri)
-                .ok_or_else(|| "Missing cached AES-128 key".to_string())?;
+            if sink.is_aborted() {
+                return Err("Stream aborted".to_string());
+            }
+            let key = if let Some(k) = key_cache.get(uri) {
+                *k
+            } else {
+                if key_cache.len() >= MAX_HLS_DISTINCT_KEYS {
+                    return Err("HLS playlist exceeded distinct AES-128 key limit".to_string());
+                }
+                let k = fetch_hls_aes_key(sc, uri).await?;
+                key_cache.insert(uri.clone(), k);
+                k
+            };
             let computed_iv = segment_iv(*iv, playlist.media_sequence, orig_idx);
-            segment = decrypt_aes128_cbc_pkcs7(&segment, key, &computed_iv)?;
+            segment = decrypt_aes128_cbc_pkcs7(&segment, &key, &computed_iv)?;
         }
         if let Some(stripped) = unwrap_mpeg_ts_audio(&segment) {
             segment = stripped;
@@ -985,7 +1278,35 @@ async fn stream_hls_from_offset_inner(
             }
             emitted_audio_header = true;
         }
+        emitted_bytes += segment.len() as u64;
+        emitted_secs += playlist.segments[orig_idx].duration_secs;
+        emitted_segs += 1;
         sink.on_chunk(&segment)?;
+
+        // Pause after opening prefix (~22 s or 768 KiB, >= 2 segments) while gated:
+        // flush `.part`, drop in-flight futures/sockets, and park until promoted or cancelled.
+        if let Some(gate) = sink.prefetch_gate() {
+            if gate.is_holding()
+                && next_idx < playlist.segments.len()
+                && emitted_segs >= 2
+                && (emitted_secs >= PARTIAL_PREFETCH_TARGET_SECS
+                    || emitted_bytes >= PARTIAL_PREFETCH_HLS_MAX_BYTES)
+            {
+                inflight.clear();
+                sink.flush_prefix()?;
+                gate.mark_prefix_ready(emitted_bytes, emitted_secs);
+                if gate.wait_resume_or_cancel().await == GateWaitOutcome::Cancelled {
+                    return Err("Prefetch cancelled".to_string());
+                }
+            }
+        }
+    }
+
+    if let Some(gate) = sink.prefetch_gate() {
+        if !gate.is_prefix_ready() && !gate.is_cancelled() {
+            sink.flush_prefix()?;
+            gate.mark_prefix_ready(emitted_bytes, emitted_secs.max(total_dur));
+        }
     }
 
     let resolved_dur = (total_dur > 1.0).then_some(total_dur);
