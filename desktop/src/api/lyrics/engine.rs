@@ -335,8 +335,128 @@ fn should_persist_cache_entry(resolved: &Option<TrackLyrics>, had_transient_erro
     resolved.is_some() || !had_transient_error
 }
 
+/// Returns `true` only when the entire trimmed line consists of one or more valid LRC
+/// timestamp tags (`[mm:ss]`, `[mm:ss.xx]`, `[mm:ss.xxx]`) with no lyric text following.
+/// Preserves digit-prefixed plain text lines such as `[2x Chorus]` or `[99 Luftballons]`.
+fn is_empty_lrc_timestamp_line(trimmed: &str) -> bool {
+    let mut rest = trimmed;
+    let mut saw_timestamp = false;
+    while rest.starts_with('[') {
+        let Some(end) = rest.find(']') else {
+            return false;
+        };
+        let tag_with_probe = format!("{} x", &rest[..=end]);
+        if super::parsers::parse_lrc(&tag_with_probe).is_empty() {
+            return false;
+        }
+        saw_timestamp = true;
+        rest = rest[end + 1..].trim_start();
+    }
+    saw_timestamp && rest.is_empty()
+}
+
+/// Loads an offline sidecar `.lrc` file beside a local audio file (`song.lrc` / `song.LRC`),
+/// validating regular-file metadata (no symlinks/FIFOs), enforcing `<= 512 KiB` size cap,
+/// and normalizing UTF-8 BOM (`\u{FEFF}`) and CRLF (`\r\n`).
+pub(crate) fn load_local_sidecar_lrc(
+    audio_path: &std::path::Path,
+    track_id: u64,
+) -> Option<TrackLyrics> {
+    use std::io::Read as _;
+    let candidates = [
+        audio_path.with_extension("lrc"),
+        audio_path.with_extension("LRC"),
+    ];
+    for lrc_path in candidates {
+        let Ok(file) = crate::local::open_regular_file_safe(&lrc_path, true) else {
+            continue;
+        };
+        let Ok(meta) = file.metadata() else {
+            continue;
+        };
+        if meta.len() == 0 || meta.len() > super::MAX_LYRICS_BYTES as u64 {
+            continue;
+        }
+        let mut buf = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+        if file
+            .take(super::MAX_LYRICS_BYTES as u64 + 1)
+            .read_to_end(&mut buf)
+            .is_err()
+            || buf.len() > super::MAX_LYRICS_BYTES
+        {
+            continue;
+        }
+        let raw_str = String::from_utf8_lossy(&buf);
+        let stripped = raw_str.strip_prefix('\u{FEFF}').unwrap_or(&raw_str);
+        let clean = stripped.replace("\r\n", "\n").replace('\r', "\n");
+        let synced = super::parsers::parse_lrc(&clean);
+        if !synced.is_empty() {
+            let has_words = synced.iter().any(|l| !l.words.is_empty());
+            return Some(TrackLyrics {
+                track_id,
+                synced,
+                plain: None,
+                instrumental: false,
+                source: Some("local .lrc".to_string()),
+                precision: if has_words {
+                    SyncPrecision::Word
+                } else {
+                    SyncPrecision::Line
+                },
+            });
+        }
+        // Strip LRC metadata-only header tags (`[ar:...]`, `[ti:...]`, `[offset:...]`) and
+        // validated empty timestamp lines (`[00:12.00]`) before accepting a plain-lyrics fallback
+        // while preserving bracketed section/lyric lines such as `[Verse: 1]` or `[2x Chorus]`.
+        let plain_lines: Vec<&str> = clean
+            .lines()
+            .filter(|line| {
+                let t = line.trim();
+                if is_empty_lrc_timestamp_line(t) {
+                    return false;
+                }
+                if t.starts_with('[') && t.ends_with(']') && t.len() >= 4 {
+                    let inner = &t[1..t.len() - 1];
+                    if let Some((k, _)) = inner.split_once(':') {
+                        let key = k.trim();
+                        if matches!(
+                            key.to_ascii_lowercase().as_str(),
+                            "ar" | "ti"
+                                | "al"
+                                | "by"
+                                | "offset"
+                                | "re"
+                                | "ve"
+                                | "length"
+                                | "au"
+                                | "lr"
+                                | "tool"
+                        ) {
+                            return false;
+                        }
+                    }
+                }
+                true
+            })
+            .collect();
+        let plain_joined = plain_lines.join("\n");
+        let plain_trimmed = plain_joined.trim();
+        if !plain_trimmed.is_empty() {
+            return Some(TrackLyrics {
+                track_id,
+                synced: Vec::new(),
+                plain: Some(plain_trimmed.to_string()),
+                instrumental: false,
+                source: Some("local .lrc".to_string()),
+                precision: SyncPrecision::Plain,
+            });
+        }
+    }
+    None
+}
+
 /// Fetches synced, word/syllable-timed karaoke, or plain lyrics using the Smart Staggered
-/// Hedged Race engine, optional disk cache, and neutral no-redirect HTTPS client.
+/// Hedged Race engine, optional disk cache, offline local `.lrc` sidecar, and neutral HTTPS client.
 pub async fn fetch_lyrics_for_track_with_options(
     no_redirect_http: &Client,
     track_id: u64,
@@ -345,6 +465,19 @@ pub async fn fetch_lyrics_for_track_with_options(
     duration_secs: f64,
     opts: LyricsLookupOptions,
 ) -> Result<TrackLyrics, String> {
+    // Step -1: Offline sidecar `.lrc` beside a local audio file (0 network, 0 privacy leak).
+    if let Some(ref audio_path) = opts.local_audio_path {
+        let p = audio_path.clone();
+        if let Ok(Some(local_lrc)) =
+            tokio::task::spawn_blocking(move || load_local_sidecar_lrc(&p, track_id)).await
+        {
+            return Ok(local_lrc);
+        }
+    }
+    if opts.skip_online_lookup {
+        return Err("No local .lrc sidecar found".to_string());
+    }
+
     let active_mirror = normalized_active_mirror(&opts);
 
     // Step 0: 0-RAM Disk Cache lookup on blocking pool (~0.3ms).
@@ -587,5 +720,43 @@ mod tests {
         })
         .await;
         assert_eq!(bounded, 0);
+    }
+
+    #[test]
+    fn local_sidecar_lrc_handles_bom_crlf_and_rejects_oversized() {
+        let dir = std::env::temp_dir().join(format!("motly_lrc_sidecar_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let audio = dir.join("track.flac");
+        let lrc = dir.join("track.lrc");
+        std::fs::write(&audio, b"fLaC").unwrap();
+        std::fs::write(&lrc, "\u{FEFF}[00:01.00]Hello\r\n[00:05.50]World\r\n").unwrap();
+
+        let local_id = crate::local::LOCAL_TRACK_ID_BIT | 77;
+        let parsed = load_local_sidecar_lrc(&audio, local_id).expect("sidecar lrc");
+        assert_eq!(parsed.source.as_deref(), Some("local .lrc"));
+        assert_eq!(parsed.synced.len(), 2);
+        assert_eq!(parsed.synced[0].text, "Hello");
+        assert_eq!(parsed.synced[1].text, "World");
+
+        // Metadata-only & empty-timestamp `.lrc` files must not render tags as plain lyrics.
+        std::fs::write(
+            &lrc,
+            "[ar:Artist]\r\n[ti:Title]\r\n[00:12.00]\r\n[offset:0]\r\n",
+        )
+        .unwrap();
+        assert!(load_local_sidecar_lrc(&audio, local_id).is_none());
+
+        // Digit-prefixed plain text lines such as `[2x Chorus]` must be preserved.
+        std::fs::write(&lrc, "[ar:Artist]\r\n[2x Chorus]\r\nLine one\r\n").unwrap();
+        let plain = load_local_sidecar_lrc(&audio, local_id).expect("plain lrc");
+        assert_eq!(plain.plain.as_deref(), Some("[2x Chorus]\nLine one"));
+
+        // Oversized (> 512 KiB) sidecar must be rejected cleanly.
+        let big = vec![b'a'; crate::api::lyrics::MAX_LYRICS_BYTES + 16];
+        std::fs::write(&lrc, big).unwrap();
+        assert!(load_local_sidecar_lrc(&audio, local_id).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

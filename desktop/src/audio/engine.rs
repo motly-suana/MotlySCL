@@ -21,7 +21,10 @@ use crate::audio::cache::{
     get_live, is_stream_waiting, register_live, AudioCache, DiskStreamSink, GrowingReader,
     LiveDownload, LiveGuard,
 };
-use crate::audio::decode::{create_player_from_reader, is_ogg_opus, ManagedPlayer};
+use crate::audio::decode::{
+    create_player_from_reader, create_player_from_reader_with_prefetch, is_ogg_opus,
+    IoErrorTracker, ManagedPlayer,
+};
 use crate::audio::eq::{EqParams, Gains};
 use crate::audio::fx_chain::MasterFxHandles;
 use crate::audio::headless::BgAction;
@@ -279,6 +282,8 @@ pub struct PlayTrackRequest {
     pub artwork_url: Option<String>,
     /// Optional start position in seconds (`0.0` for normal start; `> 0.5` for exact resume).
     pub start_offset_secs: f64,
+    /// Present for Local Music Library tracks; strictly read-only, never managed by `AudioCache`.
+    pub local_path: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -289,6 +294,7 @@ pub struct PrefetchTrackHint {
     pub prefer_hq: bool,
     pub cache_limit_mb: u64,
     pub client: SoundCloudClient,
+    pub local_path: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -340,6 +346,9 @@ enum PrefetchState {
 struct ActiveSource {
     track_id: u64,
     cached_path: Option<PathBuf>,
+    /// `true` when `cached_path` points to a user-owned local audio file (strictly read-only:
+    /// never deleted on corrupt/poison/cache-clear and never falls back to SoundCloud HTTP).
+    is_local_file: bool,
     /// Live `.part` file the player is decoding from; removed when this
     /// source is replaced or stopped so incomplete seek downloads never
     /// orphan on disk.
@@ -466,9 +475,9 @@ pub fn is_player_mixer_stale(
         && player_mixer_gen != live_mixer_gen
 }
 
-/// Returns `true` only when a valid track should schedule a deferred play-history report.
+/// Returns `true` only when a valid SoundCloud track should schedule a deferred play-history report.
 fn should_schedule_play_report(reporting_enabled: bool, track_id: u64) -> bool {
-    reporting_enabled && track_id != 0
+    reporting_enabled && track_id != 0 && !crate::local::is_local_track_id(track_id)
 }
 
 /// Re-checks privacy toggle, track generation, and output health after the reporting delay
@@ -557,6 +566,7 @@ pub struct AudioEngine {
     event_tx: CbSender<AppEvent>,
     repaint_notify: Arc<dyn Fn() + Send + Sync>,
     cast: Arc<CastManager>,
+    local_paths: crate::local::LocalPathRegistry,
     pub cache: AudioCache,
 }
 
@@ -923,11 +933,16 @@ impl AudioEngine {
             event_tx,
             repaint_notify,
             cast,
+            local_paths: crate::local::LocalPathRegistry::new(),
             cache: AudioCache::new(cache_dir),
         };
 
         engine.spawn_watcher();
         engine
+    }
+
+    pub fn local_paths(&self) -> crate::local::LocalPathRegistry {
+        self.local_paths.clone()
     }
 
     pub fn attach_headless_tx(&self, tx: CbSender<BgAction>) {
@@ -1166,17 +1181,21 @@ impl AudioEngine {
                         let guard = lock_unpoisoned(&engine.player);
                         match guard.as_ref() {
                             None => None,
-                            Some(p) if p.empty() => Some((true, 0.0, 0.0, !p.is_paused())),
+                            Some(p) if p.empty() => {
+                                Some((true, 0.0, 0.0, !p.is_paused(), p.io_faulted()))
+                            }
                             Some(p) => Some((
                                 false,
                                 p.get_pos().as_secs_f64(),
                                 p.underflow_song_secs(),
                                 !p.is_paused(),
+                                p.io_faulted(),
                             )),
                         }
                     };
 
-                    let Some((is_empty, wall_secs, underflow_secs, playing)) = snapshot else {
+                    let Some((is_empty, wall_secs, underflow_secs, playing, io_faulted)) = snapshot
+                    else {
                         active_playing = false;
                         if !engine.cast.is_active() && lock_unpoisoned(&engine.fading_out).is_none()
                         {
@@ -1257,19 +1276,46 @@ impl AudioEngine {
                             && !engine.device_error.load(Ordering::Acquire)
                             && !engine.device_suspended.load(Ordering::Acquire)
                             && !suppressed
-                            && !engine.ended_notified.swap(true, Ordering::Relaxed)
                         {
-                            if end_on_sleep {
-                                *lock_unpoisoned(&engine.sleep_timer) = None;
-                                engine.pause();
-                                engine.notify_sleep_timer_paused();
-                            } else if engine.window_hidden.load(Ordering::Acquire) {
-                                if let Some(ref tx) = *lock_unpoisoned(&engine.bg_tx) {
-                                    let _ = tx.send(BgAction::AudioEnded);
+                            if io_faulted {
+                                // Re-verify under strict `active -> player` lock order BEFORE
+                                // touching `ended_notified` so a concurrent healthy seek/reload
+                                // replacement is never detached and still delivers its natural end.
+                                let fault_gen = {
+                                    let _active_guard = lock_unpoisoned(&engine.active);
+                                    let mut player_guard = lock_unpoisoned(&engine.player);
+                                    let still_faulted = player_guard
+                                        .as_ref()
+                                        .is_some_and(|p| p.empty() && p.io_faulted());
+                                    if still_faulted {
+                                        let gen = engine.active_load_gen.load(Ordering::Acquire);
+                                        let old_player = player_guard.take();
+                                        engine.ended_notified.store(false, Ordering::Release);
+                                        Some((gen, old_player))
+                                    } else {
+                                        None
+                                    }
+                                };
+                                if let Some((gen, old_player)) = fault_gen {
+                                    drop(old_player);
+                                    engine.emit_track_load_event(AppEvent::TrackLoadFailed {
+                                        generation: gen,
+                                        error: "Local audio file could not be read (moved or drive disconnected)".to_string(),
+                                    });
                                 }
-                            } else {
-                                let _ = engine.event_tx.send(AppEvent::AudioEnded);
-                                (engine.repaint_notify)();
+                            } else if !engine.ended_notified.swap(true, Ordering::Relaxed) {
+                                if end_on_sleep {
+                                    *lock_unpoisoned(&engine.sleep_timer) = None;
+                                    engine.pause();
+                                    engine.notify_sleep_timer_paused();
+                                } else if engine.window_hidden.load(Ordering::Acquire) {
+                                    if let Some(ref tx) = *lock_unpoisoned(&engine.bg_tx) {
+                                        let _ = tx.send(BgAction::AudioEnded);
+                                    }
+                                } else {
+                                    let _ = engine.event_tx.send(AppEvent::AudioEnded);
+                                    (engine.repaint_notify)();
+                                }
                             }
                         }
                         continue;
@@ -1588,6 +1634,13 @@ impl AudioEngine {
             let active_lgen = self.active_load_gen.load(Ordering::Acquire);
             if lgen == 0 || active_lgen != lgen || self.loading_gen.load(Ordering::Acquire) != 0 {
                 None
+            } else if player_guard.is_none() {
+                // Player was intentionally detached (e.g. local USB disconnect or failed reload);
+                // sync `player_mixer_gen` so `mixer_stale` clears and leave recovery strictly to
+                // explicit user Play via `recover_unattached_playback()`.
+                self.player_mixer_gen
+                    .store(self.mixer_gen.load(Ordering::Acquire), Ordering::Release);
+                None
             } else {
                 let sgen = self.seek_gen.load(Ordering::Acquire);
                 let paused = player_guard.as_ref().is_some_and(|pl| pl.is_paused());
@@ -1599,8 +1652,13 @@ impl AudioEngine {
         };
 
         if let Some(ref path) = src_snapshot.cached_path {
-            if let Ok((new_player, _, applied_seek, mgen)) =
-                self.build_player_from_file_at_offset(path, was_paused, resume_pos)
+            if let Ok((new_player, _, applied_seek, mgen)) = self
+                .build_player_from_file_at_offset_with_kind(
+                    path,
+                    was_paused,
+                    resume_pos,
+                    src_snapshot.is_local_file,
+                )
             {
                 let mut updated = src_snapshot.clone();
                 updated.base_offset_secs = applied_seek;
@@ -1621,6 +1679,36 @@ impl AudioEngine {
                 );
                 return;
             }
+        }
+
+        if src_snapshot.is_local_file || crate::local::is_local_track_id(src_snapshot.track_id) {
+            // Re-validate load_gen, active_load_gen, and seek_gen under `active -> player` so a
+            // stale reload failure never detaches a newer seek/track replacement.
+            let detached = {
+                let _active_guard = lock_unpoisoned(&self.active);
+                let mut player_guard = lock_unpoisoned(&self.player);
+                let live_mgen = self.mixer_gen.load(Ordering::Acquire);
+                let still_current = self.load_gen.load(Ordering::Acquire) == expected_load_gen
+                    && self.active_load_gen.load(Ordering::Acquire) == expected_load_gen
+                    && self.seek_gen.load(Ordering::Acquire) == expected_seek_gen;
+                if still_current {
+                    self.player_mixer_gen.store(live_mgen, Ordering::Release);
+                    self.ended_notified.store(false, Ordering::Release);
+                    Some(player_guard.take())
+                } else {
+                    None
+                }
+            };
+            if let Some(old_player) = detached {
+                if let Some(old) = old_player {
+                    old.stop();
+                }
+                self.emit_track_load_event(AppEvent::TrackLoadFailed {
+                    generation: expected_load_gen,
+                    error: "Local audio file could not be reopened on output device".to_string(),
+                });
+            }
+            return;
         }
 
         // Uncached live-streaming track: atomically advance `load_gen`, `active_load_gen`,
@@ -1655,9 +1743,24 @@ impl AudioEngine {
         initial_seek_secs: f64,
         volume: f32,
         rate_nudge_bits: Option<Arc<AtomicU32>>,
+        is_local: bool,
     ) -> Result<(ManagedPlayer, Option<f64>, f64, u64), CachedOpenError> {
-        let mut file = File::open(path).map_err(|e| map_cached_open_io_err(path, e))?;
-        let byte_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let mut file = if is_local {
+            crate::local::open_regular_file_safe(path, false)
+                .map_err(|e| map_cached_open_io_err(path, e))?
+        } else {
+            File::open(path).map_err(|e| map_cached_open_io_err(path, e))?
+        };
+        let meta = file.metadata().map_err(|e| {
+            CachedOpenError::Transient(format!("Failed to stat {}: {e}", path.display()))
+        })?;
+        if !meta.is_file() {
+            return Err(CachedOpenError::Transient(format!(
+                "Refusing to open non-regular audio path {}",
+                path.display()
+            )));
+        }
+        let byte_len = meta.len();
         let mut head = [0u8; 64];
         let n = file.read(&mut head).map_err(|e| {
             CachedOpenError::Transient(format!("Failed to read header of {}: {e}", path.display()))
@@ -1668,23 +1771,64 @@ impl AudioEngine {
 
         let opus = is_ogg_opus(&head[..n]);
         let (mixer, output_sr, mgen) = self.checkout_mixer();
-        let (player, dur, applied) = create_player_from_reader(
-            file,
-            byte_len,
-            true,
-            opus,
-            &mixer,
-            output_sr,
-            volume,
-            rate_nudge_bits,
-            initial_seek_secs,
-            self.eq_params.clone(),
-            self.time_pitch.clone(),
-            self.fx.clone(),
-            start_paused,
-        )
-        .map_err(classify_cached_decode_error)?;
+        let (player, dur, applied) = if is_local {
+            let (tracked, faulted) = IoErrorTracker::new(file);
+            let (mut p, d, a) = create_player_from_reader_with_prefetch(
+                tracked,
+                byte_len,
+                true,
+                opus,
+                true,
+                &mixer,
+                output_sr,
+                volume,
+                rate_nudge_bits,
+                initial_seek_secs,
+                self.eq_params.clone(),
+                self.time_pitch.clone(),
+                self.fx.clone(),
+                start_paused,
+            )
+            .map_err(classify_cached_decode_error)?;
+            p.set_io_faulted_tracker(faulted);
+            (p, d, a)
+        } else {
+            create_player_from_reader(
+                file,
+                byte_len,
+                true,
+                opus,
+                &mixer,
+                output_sr,
+                volume,
+                rate_nudge_bits,
+                initial_seek_secs,
+                self.eq_params.clone(),
+                self.time_pitch.clone(),
+                self.fx.clone(),
+                start_paused,
+            )
+            .map_err(classify_cached_decode_error)?
+        };
         Ok((player, dur, applied, mgen))
+    }
+
+    fn build_player_from_file_at_offset_with_kind(
+        &self,
+        path: &PathBuf,
+        start_paused: bool,
+        initial_seek_secs: f64,
+        is_local: bool,
+    ) -> Result<(ManagedPlayer, Option<f64>, f64, u64), CachedOpenError> {
+        let vol = perceptual_volume_gain(*lock_unpoisoned(&self.volume));
+        self.build_player_from_file_with_params(
+            path,
+            start_paused,
+            initial_seek_secs,
+            vol,
+            None,
+            is_local,
+        )
     }
 
     fn build_player_from_file_at_offset(
@@ -1693,8 +1837,7 @@ impl AudioEngine {
         start_paused: bool,
         initial_seek_secs: f64,
     ) -> Result<(ManagedPlayer, Option<f64>, f64, u64), CachedOpenError> {
-        let vol = perceptual_volume_gain(*lock_unpoisoned(&self.volume));
-        self.build_player_from_file_with_params(path, start_paused, initial_seek_secs, vol, None)
+        self.build_player_from_file_at_offset_with_kind(path, start_paused, initial_seek_secs, false)
     }
 
     pub fn has_device_error(&self) -> bool {
@@ -1931,8 +2074,11 @@ impl AudioEngine {
         self.cache.reset_estimated_bytes();
     }
 
-    /// Plays a track by ID cleanly from `req.start_offset_secs` (cached file first, else streaming `.part`).
-    pub fn play_track(&self, client: SoundCloudClient, req: PlayTrackRequest) -> u64 {
+    /// Plays a track by ID cleanly from `req.start_offset_secs` (local file or cached file first, else streaming `.part`).
+    pub fn play_track(&self, client: SoundCloudClient, mut req: PlayTrackRequest) -> u64 {
+        if req.local_path.is_none() && crate::local::is_local_track_id(req.track_id) {
+            req.local_path = self.local_paths.resolve(req.track_id);
+        }
         let start_secs = if req.start_offset_secs.is_finite() && req.start_offset_secs > 0.5 {
             req.start_offset_secs
         } else {
@@ -1993,10 +2139,94 @@ impl AudioEngine {
         let engine = self.clone();
         let fallback_duration = (req.duration_hint_ms as f64) / 1000.0;
 
+        let is_local_req =
+            req.local_path.is_some() || crate::local::is_local_track_id(req.track_id);
+        let local_path_req = req
+            .local_path
+            .clone()
+            .or_else(|| self.local_paths.resolve(req.track_id));
+
         self.rt.spawn(async move {
             engine.ensure_output_ready().await;
 
-            // 1. Fast cached path (opens File via 64 KB BufReader, zero full-track RAM).
+            // 0. Local Music Library path (strictly read-only: NEVER touches AudioCache,
+            //    NEVER removes user files, NEVER runs preview-poison check, NEVER hits SoundCloud).
+            if is_local_req {
+                let Some(local_path) = local_path_req else {
+                    engine.clear_loading_if(generation);
+                    engine.emit_track_load_event(AppEvent::TrackLoadFailed {
+                        generation,
+                        error: "Local audio file path is unavailable".to_string(),
+                    });
+                    return;
+                };
+                let engine_clone = engine.clone();
+                let path_clone = local_path.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    engine_clone.build_player_from_file_at_offset_with_kind(
+                        &path_clone,
+                        false,
+                        clean_start,
+                        true,
+                    )
+                })
+                .await
+                .map_err(|e| CachedOpenError::Transient(format!("Local audio decode join failed: {e}")))
+                .and_then(|r| r);
+
+                if engine.load_gen.load(Ordering::Acquire) != generation {
+                    if let Ok((p, _, _, _)) = res {
+                        p.stop();
+                    }
+                    engine.clear_loading_if(generation);
+                    return;
+                }
+                match res {
+                    Ok((player, decoded_dur, applied_seek, used_mgen)) => {
+                        let dur = decoded_dur
+                            .unwrap_or(fallback_duration)
+                            .max(fallback_duration);
+                        let quality = crate::local::stream_quality_for_local_path(&local_path);
+                        if engine.commit_player(
+                            generation,
+                            None,
+                            player,
+                            ActiveSource {
+                                track_id: req.track_id,
+                                cached_path: Some(local_path),
+                                is_local_file: true,
+                                part_path: None,
+                                duration_secs: dur,
+                                base_offset_secs: applied_seek,
+                                prefer_hq: req.prefer_hq,
+                                cache_limit_mb: req.cache_limit_mb,
+                                client: Some(client),
+                                live: None,
+                                live_reset_epoch: 0,
+                                download_cancel: None,
+                                download_abort: None,
+                            },
+                            applied_seek,
+                            used_mgen,
+                        ) {
+                            engine.emit_track_load_event(AppEvent::TrackLoadReady {
+                                generation,
+                                quality,
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        engine.clear_loading_if(generation);
+                        engine.emit_track_load_event(AppEvent::TrackLoadFailed {
+                            generation,
+                            error: err.into_message(),
+                        });
+                    }
+                }
+                return;
+            }
+
+            // 1. Fast cached path (opens File via 32 KB BufReader, zero full-track RAM).
             if let Some(cached) = engine.cache.resolve_valid_cached(req.track_id) {
                 let engine_clone = engine.clone();
                 let path_clone = cached.clone();
@@ -2034,6 +2264,7 @@ impl AudioEngine {
                                 ActiveSource {
                                     track_id: req.track_id,
                                     cached_path: Some(cached),
+                                    is_local_file: false,
                                     part_path: None,
                                     duration_secs: dur,
                                     base_offset_secs: applied_seek,
@@ -2247,16 +2478,28 @@ impl AudioEngine {
                 return;
             }
 
-            // Path A: Full file cached on disk -> seek pre-append on blocking pool (never Player::try_seek!).
-            let resolved_cache = src
-                .cached_path
-                .clone()
-                .or_else(|| engine.cache.resolve_valid_cached(src.track_id));
+            // Path A: Local user file OR full SoundCloud file cached on disk -> seek pre-append.
+            let is_local_seek =
+                src.is_local_file || crate::local::is_local_track_id(src.track_id);
+            let resolved_cache = if is_local_seek {
+                src.cached_path
+                    .clone()
+                    .or_else(|| engine.local_paths.resolve(src.track_id))
+            } else {
+                src.cached_path
+                    .clone()
+                    .or_else(|| engine.cache.resolve_valid_cached(src.track_id))
+            };
             if let Some(path) = resolved_cache {
                 let eng = engine.clone();
                 let path_c = path.clone();
                 let built = tokio::task::spawn_blocking(move || {
-                    eng.build_player_from_file_at_offset(&path_c, was_paused, clamped)
+                    eng.build_player_from_file_at_offset_with_kind(
+                        &path_c,
+                        was_paused,
+                        clamped,
+                        is_local_seek,
+                    )
                 })
                 .await
                 .map_err(|e| CachedOpenError::Transient(format!("Cached seek join error: {e}")))
@@ -2278,6 +2521,7 @@ impl AudioEngine {
                             ActiveSource {
                                 track_id: src.track_id,
                                 cached_path: Some(path),
+                                is_local_file: is_local_seek,
                                 part_path: None,
                                 duration_secs: src.duration_secs,
                                 base_offset_secs: applied_seek,
@@ -2298,40 +2542,75 @@ impl AudioEngine {
                         }
                         return;
                     }
-                    Err(err) => match decide_cached_seek_failure(&err) {
-                        CachedSeekFailureAction::PreserveLocal => {
-                            // Transient OS/runtime error (e.g., AV lock or thread spawn failure):
-                            // keep the cached file and active local player intact and restore the
-                            // committed player's position clock instead of tearing down into Path B.
-                            {
+                    Err(err) => {
+                        if is_local_seek {
+                            // Never delete a user local file or fall through to SoundCloud HTTP.
+                            let report_failure = {
                                 let _active_guard = lock_unpoisoned(&engine.active);
-                                if engine.seek_still_valid(sgen, expected_load_gen) {
+                                let still_valid = engine.seek_still_valid(sgen, expected_load_gen);
+                                if still_valid {
                                     *lock_unpoisoned(&engine.position_clock) = committed_clock;
                                 }
-                            }
+                                // Strict global lock order: `active` -> `player`.
+                                // No attached player means no watcher can report this failure later.
+                                still_valid && lock_unpoisoned(&engine.player).is_none()
+                            };
                             engine.clear_pending_seek(sgen);
-                            if !engine.window_hidden.load(Ordering::Acquire) {
+                            if matches!(err, CachedOpenError::NotFound(_)) || report_failure {
+                                engine.emit_track_load_event(AppEvent::TrackLoadFailed {
+                                    generation: expected_load_gen,
+                                    error: err.into_message(),
+                                });
+                            } else if !engine.window_hidden.load(Ordering::Acquire) {
                                 (engine.repaint_notify)();
                             }
                             return;
                         }
-                        CachedSeekFailureAction::FallbackStream { evict_cache } => {
-                            // Cache miss (`NotFound`, e.g., LRU eviction) or corrupt file:
-                            // clear stale `cached_path` and fall through to streaming Path B.
-                            if let Some(ref mut act) = *lock_unpoisoned(&engine.active) {
-                                if act.track_id == src.track_id {
-                                    act.cached_path = None;
+                        match decide_cached_seek_failure(&err) {
+                            CachedSeekFailureAction::PreserveLocal => {
+                                // Transient OS/runtime error (e.g., AV lock or thread spawn failure):
+                                // keep the cached file and active local player intact and restore the
+                                // committed player's position clock instead of tearing down into Path B.
+                                {
+                                    let _active_guard = lock_unpoisoned(&engine.active);
+                                    if engine.seek_still_valid(sgen, expected_load_gen) {
+                                        *lock_unpoisoned(&engine.position_clock) = committed_clock;
+                                    }
+                                }
+                                engine.clear_pending_seek(sgen);
+                                if !engine.window_hidden.load(Ordering::Acquire) {
+                                    (engine.repaint_notify)();
+                                }
+                                return;
+                            }
+                            CachedSeekFailureAction::FallbackStream { evict_cache } => {
+                                // Cache miss (`NotFound`, e.g., LRU eviction) or corrupt file:
+                                // clear stale `cached_path` and fall through to streaming Path B.
+                                if let Some(ref mut act) = *lock_unpoisoned(&engine.active) {
+                                    if act.track_id == src.track_id {
+                                        act.cached_path = None;
+                                    }
+                                }
+                                if evict_cache {
+                                    let _ = tokio::fs::remove_file(&path).await;
+                                    let _ = tokio::fs::remove_file(
+                                        engine.cache.quality_path(src.track_id),
+                                    )
+                                    .await;
                                 }
                             }
-                            if evict_cache {
-                                let _ = tokio::fs::remove_file(&path).await;
-                                let _ =
-                                    tokio::fs::remove_file(engine.cache.quality_path(src.track_id))
-                                        .await;
-                            }
                         }
-                    },
+                    }
                 }
+            }
+
+            if is_local_seek {
+                engine.clear_pending_seek(sgen);
+                engine.emit_track_load_event(AppEvent::TrackLoadFailed {
+                    generation: expected_load_gen,
+                    error: "Local audio file is unavailable".to_string(),
+                });
+                return;
             }
 
             // Path B: Uncached live track -> atomically claim the next `load_gen`
@@ -2676,6 +2955,7 @@ impl AudioEngine {
                                     ActiveSource {
                                         track_id,
                                         cached_path: None,
+                                        is_local_file: false,
                                         part_path: Some(part_path.clone()),
                                         duration_secs: dur,
                                         base_offset_secs: committed_origin,
@@ -2854,6 +3134,7 @@ impl AudioEngine {
                                 cached_path: outcome
                                     .is_complete_from_zero
                                     .then_some(final_path),
+                                is_local_file: false,
                                 part_path: (!outcome.is_complete_from_zero).then_some(part_path),
                                 duration_secs: dur,
                                 base_offset_secs: origin,
@@ -3599,8 +3880,11 @@ impl AudioEngine {
                     cancel: cancel.clone(),
                 };
             }
-            let active_cached_path =
-                active_cached.or_else(|| self.cache.resolve_valid_cached(active_id));
+            let active_cached_path = if crate::local::is_local_track_id(active_id) {
+                active_cached.or_else(|| self.local_paths.resolve(active_id))
+            } else {
+                active_cached.or_else(|| self.cache.resolve_valid_cached(active_id))
+            };
             self.spawn_prefetch_task(
                 hint,
                 active_dur,
@@ -3678,21 +3962,37 @@ impl AudioEngine {
                 return;
             }
 
-            // Offload synchronous cache FS probes off the single-worker Tokio runtime.
+            // Offload synchronous cache/local FS probes off the single-worker Tokio runtime.
+            let is_local_in =
+                hint.local_path.is_some() || crate::local::is_local_track_id(hint.track_id);
+            let local_in_path = hint
+                .local_path
+                .clone()
+                .or_else(|| engine.local_paths.resolve(hint.track_id));
             let probe_cache = engine.cache.clone();
             let probe_track_id = hint.track_id;
             let probe_prefer_hq = hint.prefer_hq;
             let Ok((mut in_cached_path, mut in_quality)) =
                 tokio::task::spawn_blocking(move || {
-                    let cached = probe_cache.resolve_valid_cached(probe_track_id);
-                    let quality = if cached.is_some() {
-                        probe_cache.read_quality(probe_track_id)
-                    } else if probe_prefer_hq {
-                        StreamQuality::Hq256
+                    if is_local_in {
+                        let valid_local = local_in_path
+                            .filter(|p| crate::local::is_safe_regular_audio_file(p));
+                        let quality = valid_local
+                            .as_deref()
+                            .map(crate::local::stream_quality_for_local_path)
+                            .unwrap_or(StreamQuality::LocalMp3);
+                        (valid_local, quality)
                     } else {
-                        StreamQuality::Standard
-                    };
-                    (cached, quality)
+                        let cached = probe_cache.resolve_valid_cached(probe_track_id);
+                        let quality = if cached.is_some() {
+                            probe_cache.read_quality(probe_track_id)
+                        } else if probe_prefer_hq {
+                            StreamQuality::Hq256
+                        } else {
+                            StreamQuality::Standard
+                        };
+                        (cached, quality)
+                    }
                 })
                 .await
             else {
@@ -3702,6 +4002,10 @@ impl AudioEngine {
             if engine.clear_prefetch_if_cancelled(&cancel)
                 || engine.load_gen.load(Ordering::Acquire) != expected_load_gen
             {
+                return;
+            }
+            if is_local_in && in_cached_path.is_none() {
+                engine.set_prefetch_failed_if_loading(&cancel, hint.track_id, hint.queue_index);
                 return;
             }
 
@@ -3981,6 +4285,7 @@ impl AudioEngine {
                                                 seek_to,
                                                 init_vol,
                                                 None,
+                                                false,
                                             )
                                             .map_err(CachedOpenError::into_message)
                                     })
@@ -4197,6 +4502,7 @@ impl AudioEngine {
             let source = ActiveSource {
                 track_id: hint.track_id,
                 cached_path: in_cached_path,
+                is_local_file: is_local_in,
                 part_path: in_part_path,
                 duration_secs: effective_in_dur,
                 base_offset_secs: plan.in_start_secs,
@@ -4316,11 +4622,19 @@ impl AudioEngine {
                 engine.discard_active_source(prep.source);
                 return;
             }
-            let cached = prep
-                .source
-                .cached_path
-                .clone()
-                .or_else(|| engine.cache.resolve_valid_cached(prep.hint.track_id));
+            let is_local_xfade =
+                prep.source.is_local_file || crate::local::is_local_track_id(prep.hint.track_id);
+            let cached = if is_local_xfade {
+                prep.source
+                    .cached_path
+                    .clone()
+                    .or_else(|| engine.local_paths.resolve(prep.hint.track_id))
+            } else {
+                prep.source
+                    .cached_path
+                    .clone()
+                    .or_else(|| engine.cache.resolve_valid_cached(prep.hint.track_id))
+            };
             let live_opt = prep.source.live.clone();
             let from_cache = cached.is_some();
             let prep_in_start_secs = prep.plan.in_start_secs;
@@ -4348,6 +4662,7 @@ impl AudioEngine {
                             in_start_secs,
                             0.0,
                             nudge_for_build,
+                            is_local_xfade,
                         )
                         .map_err(CachedOpenError::into_message)?;
                     Ok((p, d, a, used_mgen, None))
@@ -4389,6 +4704,7 @@ impl AudioEngine {
                                     prep_in_start_secs,
                                     0.0,
                                     nudge_for_build,
+                                    false,
                                 )
                                 .map_err(CachedOpenError::into_message)?;
                             Ok((p, d, a, used_mgen, None))
@@ -4447,20 +4763,22 @@ impl AudioEngine {
             let next_track_id = prep.hint.track_id;
             let next_dur = prep.source.duration_secs;
             let next_report_client = prep.source.client.clone();
-            if let Some(resolved_cache) = engine.cache.resolve_valid_cached(prep.hint.track_id) {
-                prep.source.cached_path = Some(resolved_cache);
-                if !used_growing_reader {
-                    if let Some(cancel) = prep.source.download_cancel.take() {
-                        cancel.store(true, Ordering::Release);
-                    }
-                    if let Some(abort) = prep.source.download_abort.take() {
-                        abort.abort();
-                    }
-                    if let Some(live) = prep.source.live.take() {
-                        live.abort();
-                    }
-                    if let Some(part) = prep.source.part_path.take() {
-                        engine.remove_part_file_with_retry(part);
+            if !is_local_xfade {
+                if let Some(resolved_cache) = engine.cache.resolve_valid_cached(prep.hint.track_id) {
+                    prep.source.cached_path = Some(resolved_cache);
+                    if !used_growing_reader {
+                        if let Some(cancel) = prep.source.download_cancel.take() {
+                            cancel.store(true, Ordering::Release);
+                        }
+                        if let Some(abort) = prep.source.download_abort.take() {
+                            abort.abort();
+                        }
+                        if let Some(live) = prep.source.live.take() {
+                            live.abort();
+                        }
+                        if let Some(part) = prep.source.part_path.take() {
+                            engine.remove_part_file_with_retry(part);
+                        }
                     }
                 }
             }

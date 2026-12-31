@@ -544,9 +544,16 @@ pub fn build_discover_shelves(
     let mut out: Vec<DiscoverShelf> = Vec::new();
 
     // Combine user listening signals: recent history first (freshest taste), then likes.
+    // Never seed remote SoundCloud Discover mixes with local filesystem tracks.
     let mut user_pool: Vec<Track> = Vec::with_capacity(recent_history.len() + likes.len());
-    user_pool.extend(recent_history.iter().take(40).cloned());
-    user_pool.extend(likes.iter().take(80).cloned());
+    user_pool.extend(
+        recent_history
+            .iter()
+            .filter(|t| !t.is_local())
+            .take(40)
+            .cloned(),
+    );
+    user_pool.extend(likes.iter().filter(|t| !t.is_local()).take(80).cloned());
 
     let has_native_personalized_tracks = native_shelves.iter().any(|sh| {
         sh.items

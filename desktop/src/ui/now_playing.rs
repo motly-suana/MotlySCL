@@ -262,7 +262,11 @@ fn render_now_playing_inner(ui: &mut Ui, mut props: NowPlayingProps<'_>) -> NowP
         }
 
         // Copy SoundCloud link subtle button tucked in header
-        if let Some(url) = props.current_track.and_then(|t| t.permalink_url.as_ref()) {
+        if let Some(url) = props
+            .current_track
+            .filter(|t| !t.is_local())
+            .and_then(|t| t.permalink_url.as_ref())
+        {
             let (cr, cresp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
             let cresp = cresp
                 .on_hover_cursor(CursorIcon::PointingHand)
@@ -1107,7 +1111,7 @@ fn render_queue_right_panel(
                 action.shuffle_queue = true;
             }
 
-            if props.enable_radio {
+            if props.enable_radio && !props.current_track.is_some_and(Track::is_local) {
                 ui.add_space(4.0);
                 if chip_toggle(ui, "Radio", false, props.accent).clicked() {
                     action.start_radio = true;
@@ -1143,7 +1147,7 @@ fn render_queue_right_panel(
                 if r.play_next {
                     action.play_next_track = Some(item.clone());
                 }
-                if r.toggle_like {
+                if r.toggle_like && !item.is_local() {
                     let (liked, _) = effective_track_like(item);
                     action.toggle_like = Some((item.id, !liked));
                 }
@@ -1156,10 +1160,10 @@ fn render_queue_right_panel(
                 if r.remove {
                     action.remove_queue_index = Some(i);
                 }
-                if r.copy_link {
+                if r.copy_link && !item.is_local() {
                     action.copy_link = item.permalink_url.clone();
                 }
-                if let Some(aid) = r.open_artist {
+                if let Some(aid) = r.open_artist.filter(|_| !item.is_local()) {
                     action.open_artist = Some(aid);
                 }
             }
@@ -1546,7 +1550,10 @@ fn paint_np_transport(
         action.next = true;
     }
 
-    // Heart (far right, crimson-pink filled when liked — matches Image 1!)
+    // Heart (far right, crimson-pink filled when liked; SoundCloud tracks only)
+    if track.is_local() {
+        return;
+    }
     let (liked, likes_count) = effective_track_like(track);
     let heart_c = pos2(rect.right() - 16.0, cy);
     let heart_r = Rect::from_center_size(heart_c, Vec2::splat(32.0));

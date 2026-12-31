@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
 // SPDX-License-Identifier: GPL-3.0-only
 
+pub mod folder_picker;
 pub mod font_mmap;
 #[cfg(target_os = "macos")]
 pub mod macos_app;
@@ -72,6 +73,62 @@ pub(crate) const fn unix_o_nofollow() -> i32 {
         target_os = "openbsd",
         target_os = "netbsd",
         target_os = "dragonfly"
+    )))]
+    {
+        0
+    }
+}
+
+/// Platform `O_NONBLOCK` open flag without requiring a direct `libc` crate dependency.
+/// Used when opening user-controlled local paths on Unix so swapped FIFOs never block
+/// before post-open `file.metadata()?.is_file()` verification runs.
+#[cfg(unix)]
+pub(crate) const fn unix_o_nonblock() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0004
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "riscv64",
+            target_arch = "s390x"
+        )
+    ))]
+    {
+        0x0800
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "arm",
+                target_arch = "aarch64",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "riscv64",
+                target_arch = "s390x"
+            )
+        )
     )))]
     {
         0

@@ -38,6 +38,9 @@ use crate::ui::discover_shelf::{
 };
 use crate::ui::feed_view::render_following_view;
 use crate::ui::icons::{paint_lucide, LUCIDE_REFRESH, LUCIDE_SEARCH, LUCIDE_X};
+use crate::ui::local_view::{
+    render_local_view, LocalFilterCache, LocalViewAction, LocalViewProps,
+};
 use crate::ui::now_playing::{render_now_playing, NowPlayingAction, NowPlayingProps};
 use crate::ui::player_bar::FLOATING_BAR_CLEARANCE;
 use crate::ui::profile_view::{
@@ -162,6 +165,13 @@ pub struct MainViewProps<'a> {
     pub likes_has_more: bool,
     pub likes_busy: bool,
     pub likes_error: Option<&'a str>,
+    pub local_tracks: &'a [Track],
+    pub local_tracks_rev: u64,
+    pub local_filter: &'a mut String,
+    pub local_filter_cache: &'a mut LocalFilterCache,
+    pub local_path_input: &'a mut String,
+    pub local_scan_busy: bool,
+    pub local_picker_open: bool,
     pub playlists: &'a [Playlist],
     pub selected_playlist: Option<&'a Playlist>,
     pub can_delete_selected_playlist: bool,
@@ -231,6 +241,7 @@ pub struct MainViewAction {
     pub open_artist: Option<crate::ui::artist_links::ArtistTarget>,
     pub copy_track_link: Option<String>,
     pub profile: ProfileViewAction,
+    pub local: LocalViewAction,
     pub now_playing: NowPlayingAction,
     pub settings: SettingsAction,
 }
@@ -646,6 +657,40 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                     lang,
                     &mut action,
                 ),
+                NavTab::Local => {
+                    let mut la = render_local_view(
+                        &mut body,
+                        LocalViewProps {
+                            dirs: &props.config.local_music_dirs,
+                            tracks: props.local_tracks,
+                            tracks_rev: props.local_tracks_rev,
+                            filter: props.local_filter,
+                            filter_cache: props.local_filter_cache,
+                            path_input: props.local_path_input,
+                            scan_busy: props.local_scan_busy,
+                            picker_open: props.local_picker_open,
+                            current_id,
+                            is_playing,
+                            active_pos_secs: position_secs,
+                            compact,
+                            track_layout: &mut props.config.track_layout,
+                            artwork: props.artwork,
+                            waveform: props.waveform,
+                            accent: props.accent,
+                            time: props.time,
+                            lang,
+                        },
+                    );
+                    if la.layout_changed {
+                        action.track_layout_changed = true;
+                    }
+                    let track_actions = std::mem::take(&mut la.track);
+                    action.apply_track_list(track_actions);
+                    if let Some(idx) = la.remove_track_index {
+                        action.remove_list_track = Some(RemoveTrackTarget::Local(idx));
+                    }
+                    action.local = la;
+                }
                 NavTab::Likes => render_likes_tab(
                     &mut body,
                     props.user,
@@ -2288,14 +2333,14 @@ fn render_queue_tab(
                     if r.remove {
                         action.remove_list_track = Some(RemoveTrackTarget::RecentHistory(i));
                     }
-                    if r.toggle_like {
+                    if r.toggle_like && !t.is_local() {
                         let (liked, _) = effective_track_like(t);
                         action.toggle_like = Some((t.id, !liked));
                     }
-                    if r.copy_link {
+                    if r.copy_link && !t.is_local() {
                         action.copy_track_link = t.permalink_url.clone();
                     }
-                    if let Some(aid) = r.open_artist {
+                    if let Some(aid) = r.open_artist.filter(|_| !t.is_local()) {
                         action.open_artist = Some(aid);
                     }
                 }
@@ -2337,7 +2382,7 @@ fn render_queue_tab(
                 if r.play_next {
                     action.play_next_track = Some(t.clone());
                 }
-                if r.toggle_like {
+                if r.toggle_like && !t.is_local() {
                     let (liked, _) = effective_track_like(t);
                     action.toggle_like = Some((t.id, !liked));
                 }
@@ -2350,10 +2395,10 @@ fn render_queue_tab(
                 if r.remove {
                     action.remove_queue_index = Some(i);
                 }
-                if r.copy_link {
+                if r.copy_link && !t.is_local() {
                     action.copy_track_link = t.permalink_url.clone();
                 }
-                if let Some(aid) = r.open_artist {
+                if let Some(aid) = r.open_artist.filter(|_| !t.is_local()) {
                     action.open_artist = Some(aid);
                 }
             }
@@ -2377,7 +2422,7 @@ fn reset_vertical_scroll_if_needed(
     }
 }
 
-fn matches_filter(field: &str, needle_lower: &str, needle_ascii: bool) -> bool {
+pub(super) fn matches_filter(field: &str, needle_lower: &str, needle_ascii: bool) -> bool {
     if needle_ascii && field.is_ascii() {
         contains_ascii_icase(field, needle_lower)
     } else {

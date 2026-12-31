@@ -175,7 +175,9 @@ pub(crate) fn classify_window_restore_event(
         | WindowEvent::CursorMoved { .. }
         | WindowEvent::MouseInput { .. }
         | WindowEvent::MouseWheel { .. }
-        | WindowEvent::KeyboardInput { .. } => WindowRestoreTrigger::InputWhileParked,
+        | WindowEvent::KeyboardInput { .. }
+        | WindowEvent::HoveredFile(_)
+        | WindowEvent::DroppedFile(_) => WindowRestoreTrigger::InputWhileParked,
         _ => WindowRestoreTrigger::None,
     }
 }
@@ -203,7 +205,9 @@ pub(crate) fn should_wake_from_minimized_sleep(
         | WindowEvent::Occluded(false)
         | WindowEvent::MouseInput { .. }
         | WindowEvent::MouseWheel { .. }
-        | WindowEvent::KeyboardInput { .. } => true,
+        | WindowEvent::KeyboardInput { .. }
+        | WindowEvent::HoveredFile(_)
+        | WindowEvent::DroppedFile(_) => true,
         WindowEvent::CursorEntered { .. }
         | WindowEvent::CursorMoved { .. }
         | WindowEvent::ScaleFactorChanged { .. } => {

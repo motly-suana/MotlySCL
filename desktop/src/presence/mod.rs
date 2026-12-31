@@ -131,13 +131,25 @@ impl PresenceController {
         artwork_off: bool,
     ) {
         let next = PresenceSnapshot {
-            track: track.map(|t| PresenceTrack {
-                track_id: t.id,
-                title: t.title.clone(),
-                artist: t.artist.clone(),
-                duration_ms: t.duration_ms,
-                artwork_url: t.artwork_url.clone(),
-                permalink_url: t.permalink_url.clone(),
+            track: track.map(|t| {
+                let is_local = t.is_local();
+                let (title, artist) = if is_local && !t.local_has_real_tags {
+                    ("Local Library".to_string(), String::new())
+                } else {
+                    (t.title.clone(), t.artist.clone())
+                };
+                PresenceTrack {
+                    track_id: t.id,
+                    title,
+                    artist,
+                    duration_ms: t.duration_ms,
+                    artwork_url: if is_local { None } else { t.artwork_url.clone() },
+                    permalink_url: if is_local {
+                        None
+                    } else {
+                        t.permalink_url.clone()
+                    },
+                }
             }),
             is_playing,
             position_secs: position_secs.max(0.0),

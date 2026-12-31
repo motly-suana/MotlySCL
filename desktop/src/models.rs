@@ -74,6 +74,19 @@ pub struct Track {
     pub comment_count: u64,
     pub is_go_plus: bool,
     pub liked: bool,
+    /// Canonical path on local storage when this track belongs to the Local Music Library.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_path: Option<String>,
+    /// `true` when both title and artist were parsed from embedded tags (not filename fallback).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_has_real_tags: bool,
+}
+
+impl Track {
+    #[inline]
+    pub fn is_local(&self) -> bool {
+        self.local_path.is_some() || crate::local::is_local_track_id(self.id)
+    }
 }
 
 /// User or liked playlist summary + optionally loaded tracks.
@@ -154,6 +167,7 @@ pub enum NavTab {
     Discover,
     Following,
     Search,
+    Local,
     Likes,
     Playlists,
     Queue,
@@ -241,6 +255,11 @@ pub enum StreamQuality {
     SqOpus,
     Standard,
     Preview,
+    LocalFlac,
+    LocalWav,
+    LocalMp3,
+    LocalM4a,
+    LocalOpus,
 }
 
 impl StreamQuality {
@@ -252,15 +271,27 @@ impl StreamQuality {
             Self::SqOpus => "OPUS",
             Self::Standard => "SQ",
             Self::Preview => "PREVIEW 30S",
+            Self::LocalFlac => "FLAC",
+            Self::LocalWav => "WAV",
+            Self::LocalMp3 => "MP3",
+            Self::LocalM4a => "M4A",
+            Self::LocalOpus => "OPUS",
         }
     }
 
     pub fn is_hq(self) -> bool {
-        matches!(self, Self::Hq256 | Self::Hq160)
+        matches!(self, Self::Hq256 | Self::Hq160 | Self::LocalFlac | Self::LocalWav)
     }
 
     pub fn is_preview(self) -> bool {
         matches!(self, Self::Preview)
+    }
+
+    pub fn is_local(self) -> bool {
+        matches!(
+            self,
+            Self::LocalFlac | Self::LocalWav | Self::LocalMp3 | Self::LocalM4a | Self::LocalOpus
+        )
     }
 }
 
@@ -536,4 +567,16 @@ pub enum AppEvent {
     },
     AudioOutputError(String),
     AudioEnded,
+    LocalLibraryScanned {
+        scan_gen: u64,
+        result: crate::local::scanner::LocalScanResult,
+    },
+    LocalFolderPicked {
+        input_gen: u64,
+        path: Option<String>,
+    },
+    LocalDroppedBatchReady {
+        input_gen: u64,
+        result: crate::local::scanner::DroppedBatchResult,
+    },
 }

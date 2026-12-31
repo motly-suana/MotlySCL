@@ -239,17 +239,20 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
                     ui.close();
                 }
                 if let Some(track) = props.current_track {
-                    ui.separator();
-                    let (liked, _) = effective_track_like(track);
-                    let like_lbl = if liked { s.unlike_tip } else { s.like_tip };
-                    if ui.button(like_lbl).clicked() {
-                        action.toggle_like = Some((track.id, !liked));
-                        ui.close();
-                    }
-                    if let Some(url) = track.permalink_url.as_deref().filter(|u| !u.is_empty()) {
-                        if ui.button(s.ctx_copy_link).clicked() {
-                            action.copy_link = Some(url.to_string());
+                    if !track.is_local() {
+                        ui.separator();
+                        let (liked, _) = effective_track_like(track);
+                        let like_lbl = if liked { s.unlike_tip } else { s.like_tip };
+                        if ui.button(like_lbl).clicked() {
+                            action.toggle_like = Some((track.id, !liked));
                             ui.close();
+                        }
+                        if let Some(url) = track.permalink_url.as_deref().filter(|u| !u.is_empty())
+                        {
+                            if ui.button(s.ctx_copy_link).clicked() {
+                                action.copy_link = Some(url.to_string());
+                                ui.close();
+                            }
                         }
                     }
                 }
@@ -579,8 +582,8 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
                 right_x -= 28.0;
             }
 
-            // Heart (Like) right next to volume (matches Image 2!)
-            if let Some(track) = props.current_track {
+            // Heart (Like) right next to volume (SoundCloud tracks only)
+            if let Some(track) = props.current_track.filter(|t| !t.is_local()) {
                 if right_x - 14.0 >= right_floor {
                     let (liked, likes_count) = effective_track_like(track);
                     let heart_c = pos2(right_x, cy);

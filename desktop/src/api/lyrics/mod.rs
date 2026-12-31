@@ -255,6 +255,10 @@ pub struct LyricsLookupOptions {
     pub cache_dir: Option<PathBuf>,
     pub bypass_negative_cache: bool,
     pub write_epoch: Option<(Arc<AtomicU64>, u64)>,
+    /// Local audio path for offline sidecar `.lrc` lookup beside the track.
+    pub local_audio_path: Option<PathBuf>,
+    /// Skip remote online lyrics lookup (used for untagged local tracks to avoid leaking filenames).
+    pub skip_online_lookup: bool,
 }
 
 #[cfg(test)]

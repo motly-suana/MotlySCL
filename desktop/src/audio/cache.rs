@@ -851,6 +851,9 @@ impl AudioCache {
     }
 
     pub fn write_quality(&self, track_id: u64, quality: StreamQuality) {
+        if crate::local::is_local_track_id(track_id) || quality.is_local() {
+            return;
+        }
         let label = match quality {
             StreamQuality::Hq256 => "hq256",
             StreamQuality::Hq160 => "hq160",
@@ -858,6 +861,11 @@ impl AudioCache {
             StreamQuality::SqOpus => "opus",
             StreamQuality::Standard => "sq",
             StreamQuality::Preview => "preview",
+            StreamQuality::LocalFlac
+            | StreamQuality::LocalWav
+            | StreamQuality::LocalMp3
+            | StreamQuality::LocalM4a
+            | StreamQuality::LocalOpus => return,
         };
         if let Ok(mut f) = create_private_file(&self.quality_path(track_id)) {
             let _ = f.write_all(label.as_bytes());

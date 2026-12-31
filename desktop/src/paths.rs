@@ -61,6 +61,7 @@ pub struct AppPaths {
     pub audio_cache_dir: PathBuf,
     pub lyrics_cache_dir: PathBuf,
     pub library_cache_path: PathBuf,
+    pub local_library_path: PathBuf,
     pub logs_dir: PathBuf,
     pub crash_log_path: PathBuf,
     pub scope_key: String,
@@ -97,6 +98,7 @@ impl AppPaths {
         let audio_cache_dir = cache_dir.join("audio");
         let lyrics_cache_dir = cache_dir.join("lyrics_cache");
         let library_cache_path = cache_dir.join("library_cache.json");
+        let local_library_path = cache_dir.join("local_library.json");
         let logs_dir = data_dir.join("logs");
         let crash_log_path = logs_dir.join("crash.log");
         let scope_key = compute_scope_key(&data_dir, is_windows);
@@ -110,6 +112,7 @@ impl AppPaths {
             audio_cache_dir,
             lyrics_cache_dir,
             library_cache_path,
+            local_library_path,
             logs_dir,
             crash_log_path,
             scope_key,
@@ -129,6 +132,7 @@ impl AppPaths {
         let audio_cache_dir = cache_dir.join("audio");
         let lyrics_cache_dir = cache_dir.join("lyrics_cache");
         let library_cache_path = cache_dir.join("library_cache.json");
+        let local_library_path = cache_dir.join("local_library.json");
         let crash_log_path = logs_dir.join("crash.log");
         let scope_key = compute_scope_key(&data_dir, is_windows);
         Self {
@@ -141,6 +145,7 @@ impl AppPaths {
             audio_cache_dir,
             lyrics_cache_dir,
             library_cache_path,
+            local_library_path,
             logs_dir,
             crash_log_path,
             scope_key,
@@ -992,6 +997,7 @@ fn is_owned_temp_file(name: &str) -> bool {
         "listening_stats.json",
         "imported_playlists.json",
         "library_cache.json",
+        "local_library.json",
     ];
 
     if name.starts_with(".secrets.key.tmp.")
@@ -1190,6 +1196,11 @@ fn purge_all_app_data_with_policy(
         remove_file_if_exists(&paths.library_cache_path, &mut report);
         remove_file_if_exists(
             &paths.library_cache_path.with_extension("json.bak"),
+            &mut report,
+        );
+        remove_file_if_exists(&paths.local_library_path, &mut report);
+        remove_file_if_exists(
+            &paths.local_library_path.with_extension("json.bak"),
             &mut report,
         );
         if paths.cache_dir != paths.data_dir {

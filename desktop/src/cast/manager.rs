@@ -487,9 +487,104 @@ impl CastManager {
             let meta = CastTrackMeta {
                 title: req.title.clone(),
                 artist: req.artist.clone(),
-                artwork_url: req.artwork_url.clone(),
+                artwork_url: req
+                    .artwork_url
+                    .clone()
+                    .filter(|u| !u.starts_with(crate::local::LOCAL_ART_PREFIX)),
                 duration_secs: dur_secs,
             };
+
+            // 0. Local filesystem track fast path (strictly read-only, pinned descriptor,
+            //    never touches AudioCache and never falls through to SoundCloud HTTP).
+            if let Some(local_path) = req.local_path.clone() {
+                let probe = tokio::task::spawn_blocking(move || {
+                    let mut file = crate::local::open_regular_file_safe(&local_path, false).ok()?;
+                    let len = file.metadata().ok().map(|m| m.len());
+                    let fmt = sniff_file_format_from_file(&mut file).ok()?;
+                    let quality = crate::local::stream_quality_for_local_path(&local_path);
+                    let pinned = crate::cast::relay::PinnedLocalFile::new(file);
+                    Some((local_path, fmt, len, quality, pinned))
+                })
+                .await
+                .ok()
+                .flatten();
+
+                if !still_active() {
+                    return;
+                }
+                if let Some((path, fmt, len, quality, pinned)) = probe {
+                    let rel_path = {
+                        let mut st = lock_unpoisoned(&snap);
+                        if st.active_gen != gen || cancel.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let rel = relay.set_entry(RelayEntry {
+                            gen,
+                            track_id: req.track_id,
+                            path,
+                            live: None,
+                            format: fmt,
+                            known_len: len,
+                            owns_part: false,
+                            pinned_file: Some(pinned),
+                        });
+                        st.ready_quality = Some(quality);
+                        rel
+                    };
+                    let media_url = format_lan_media_url(lan_ip, relay.port(), &rel_path);
+                    if !still_active() {
+                        return;
+                    }
+                    let _ = cmd_tx.send(CastSessionCmd::Load {
+                        gen,
+                        media_url,
+                        format: fmt,
+                        meta,
+                        start_secs: start_secs.max(0.0),
+                    });
+                    (emit_track)(AppEvent::TrackLoadReady {
+                        generation: gen,
+                        quality,
+                    });
+                } else {
+                    {
+                        let mut st = lock_unpoisoned(&snap);
+                        if st.active_gen == gen {
+                            st.loading_gen = 0;
+                            st.has_track = false;
+                            st.is_playing = false;
+                            st.has_ever_played = false;
+                            st.ready_quality = None;
+                            // Ordered inside `snap` lock so `Stop` precedes any newer `Load`.
+                            let _ = cmd_tx.send(CastSessionCmd::Stop);
+                        }
+                    }
+                    (emit_track)(AppEvent::TrackLoadFailed {
+                        generation: gen,
+                        error: "Local audio file is missing or unreadable".to_string(),
+                    });
+                }
+                return;
+            }
+
+            if crate::local::is_local_track_id(req.track_id) {
+                {
+                    let mut st = lock_unpoisoned(&snap);
+                    if st.active_gen == gen {
+                        st.loading_gen = 0;
+                        st.has_track = false;
+                        st.is_playing = false;
+                        st.has_ever_played = false;
+                        st.ready_quality = None;
+                        let _ = cmd_tx.send(CastSessionCmd::Stop);
+                    }
+                }
+                (emit_track)(AppEvent::TrackLoadFailed {
+                    generation: gen,
+                    error: "Local audio file path is unavailable".to_string(),
+                });
+                return;
+            }
 
             // 1. Fast path: already cached on disk (run sync FS probe off the 1-worker async thread).
             let probe_cache = cache.clone();
@@ -517,6 +612,8 @@ impl CastManager {
                     live: None,
                     format: fmt,
                     known_len: len,
+                    owns_part: false,
+                    pinned_file: None,
                 });
                 let media_url = format_lan_media_url(lan_ip, relay.port(), &rel_path);
                 let _ = cmd_tx.send(CastSessionCmd::Load {
@@ -727,6 +824,8 @@ impl CastManager {
                 live: Some(live.clone()),
                 format: fmt,
                 known_len,
+                owns_part: true,
+                pinned_file: None,
             });
             let media_url = format_lan_media_url(lan_ip, relay.port(), &rel_path);
             let _ = cmd_tx.send(CastSessionCmd::Load {
@@ -971,14 +1070,38 @@ impl CastManager {
     }
 }
 
-fn sniff_file_format(path: &Path) -> CastAudioFormat {
-    let mut buf = [0u8; 16];
-    if let Ok(mut f) = File::open(path) {
-        if let Ok(n) = f.read(&mut buf) {
-            return sniff_audio_format(&buf[..n]);
+fn sniff_file_format_from_file(f: &mut File) -> std::io::Result<CastAudioFormat> {
+    use std::io::{Seek as _, SeekFrom};
+    let mut buf = [0u8; 64];
+    let n = f.read(&mut buf)?;
+    // Handle ID3v2-wrapped FLAC where the tag exceeds 64 bytes (including ID3v2.4 footer).
+    if n >= 10 && &buf[0..3] == b"ID3" {
+        let tag_sz = (((buf[6] & 0x7F) as u64) << 21)
+            | (((buf[7] & 0x7F) as u64) << 14)
+            | (((buf[8] & 0x7F) as u64) << 7)
+            | ((buf[9] & 0x7F) as u64);
+        let footer = if buf[3] == 4 && (buf[5] & 0x10) != 0 {
+            10u64
+        } else {
+            0u64
+        };
+        let after = 10u64.saturating_add(tag_sz).saturating_add(footer);
+        if after > 60 && f.seek(SeekFrom::Start(after)).is_ok() {
+            let mut magic = [0u8; 4];
+            if f.read_exact(&mut magic).is_ok() && &magic == b"fLaC" {
+                let _ = f.seek(SeekFrom::Start(0));
+                return Ok(sniff_audio_format(&magic));
+            }
         }
     }
-    sniff_audio_format(&[])
+    let _ = f.seek(SeekFrom::Start(0));
+    Ok(sniff_audio_format(&buf[..n]))
+}
+
+fn sniff_file_format(path: &Path) -> CastAudioFormat {
+    File::open(path)
+        .and_then(|mut f| sniff_file_format_from_file(&mut f))
+        .unwrap_or_else(|_| sniff_audio_format(&[]))
 }
 
 fn abort_cast_session_load(rt: &tokio::runtime::Handle, sess: &ActiveCastSession) {
@@ -1194,6 +1317,9 @@ async fn run_google_cast_session(
                         break;
                     }
                     CastSessionCmd::Load { gen, ref media_url, format, ref meta, start_secs } => {
+                        if lock_unpoisoned(&snap).active_gen != gen {
+                            continue;
+                        }
                         if let Some(ref tid) = transport_id {
                             let payload = build_load_payload(
                                 next_req(),
@@ -1292,96 +1418,136 @@ async fn run_google_cast_session(
                         let _ = GoogleCastTransport::send_json(&mut writer, &tid, NS_CONNECTION, build_connect_payload()).await;
                         transport_id = Some(tid.clone());
                         if let Some(CastSessionCmd::Load { gen, media_url, format, meta, start_secs }) = pending_load.take() {
-                            let payload = build_load_payload(
-                                next_req(),
-                                &media_url,
-                                format.content_type,
-                                &meta,
-                                start_secs,
-                                true,
-                            );
-                            match GoogleCastTransport::send_json(&mut writer, &tid, NS_MEDIA, payload).await {
-                                Ok(()) => {
-                                    {
-                                        let mut st = lock_unpoisoned(&snap);
-                                        if st.active_gen == gen {
-                                            st.loading_gen = 0;
+                            if lock_unpoisoned(&snap).active_gen == gen {
+                                let payload = build_load_payload(
+                                    next_req(),
+                                    &media_url,
+                                    format.content_type,
+                                    &meta,
+                                    start_secs,
+                                    true,
+                                );
+                                match GoogleCastTransport::send_json(&mut writer, &tid, NS_MEDIA, payload).await {
+                                    Ok(()) => {
+                                        {
+                                            let mut st = lock_unpoisoned(&snap);
+                                            if st.active_gen == gen {
+                                                st.loading_gen = 0;
+                                            }
                                         }
+                                        (emit_track)(AppEvent::TrackBuffering {
+                                            generation: gen,
+                                            buffering: false,
+                                        });
+                                        firewall_deadline = Some(Instant::now() + FIREWALL_HINT_DELAY);
                                     }
-                                    (emit_track)(AppEvent::TrackBuffering {
-                                        generation: gen,
-                                        buffering: false,
-                                    });
-                                    firewall_deadline = Some(Instant::now() + FIREWALL_HINT_DELAY);
-                                }
-                                Err(err) => {
-                                    {
-                                        let mut st = lock_unpoisoned(&snap);
-                                        if st.active_gen == gen {
-                                            st.loading_gen = 0;
+                                    Err(err) => {
+                                        {
+                                            let mut st = lock_unpoisoned(&snap);
+                                            if st.active_gen == gen {
+                                                st.loading_gen = 0;
+                                                st.has_track = false;
+                                                st.is_playing = false;
+                                                st.has_ever_played = false;
+                                                st.ready_quality = None;
+                                            }
                                         }
+                                        (emit_track)(AppEvent::TrackBuffering {
+                                            generation: gen,
+                                            buffering: false,
+                                        });
+                                        (emit_track)(AppEvent::TrackLoadFailed {
+                                            generation: gen,
+                                            error: err,
+                                        });
                                     }
-                                    (emit_track)(AppEvent::TrackBuffering {
-                                        generation: gen,
-                                        buffering: false,
-                                    });
-                                    (emit_track)(AppEvent::TrackLoadFailed {
-                                        generation: gen,
-                                        error: err,
-                                    });
                                 }
                             }
                         }
                     }
                 }
-                if upd.load_failed
-                    && !relay.first_fetch_seen()
-                    && !firewall_hinted.swap(true, Ordering::AcqRel)
-                {
-                    let _ = event_tx.send(AppEvent::CastFirewallHint);
-                    (repaint)();
+                if upd.load_failed {
+                    let fault_gen = {
+                        let mut st = lock_unpoisoned(&snap);
+                        if st.has_track
+                            && st.loading_gen == 0
+                            && st.ended_emitted_for_gen != st.active_gen
+                            && relay.read_faulted_for(st.active_gen)
+                        {
+                            st.ended_emitted_for_gen = st.active_gen;
+                            st.has_track = false;
+                            st.is_playing = false;
+                            st.has_ever_played = false;
+                            st.ready_quality = None;
+                            Some(st.active_gen)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(fg) = fault_gen {
+                        relay.clear_entry_if_gen(fg);
+                        (emit_track)(AppEvent::TrackLoadFailed {
+                            generation: fg,
+                            error: "Local audio file read interrupted".to_string(),
+                        });
+                    } else if !relay.first_fetch_seen()
+                        && !firewall_hinted.swap(true, Ordering::AcqRel)
+                    {
+                        let _ = event_tx.send(AppEvent::CastFirewallHint);
+                        (repaint)();
+                    }
                 }
                 if upd.has_media_status {
                     if let Some(msid) = upd.media_session_id {
                         media_session_id = Some(msid);
                     }
                     let mut emit_ended = false;
+                    let mut emit_read_fault_gen: Option<u64> = None;
                     let mut deferred_ready: Option<(u64, StreamQuality)> = None;
                     {
                         let mut st = lock_unpoisoned(&snap);
-                        let now = Instant::now();
-                        let seek_frozen = st.pending_seek_until.is_some_and(|u| now < u);
-                        if let Some(ct) = upd.current_time {
-                            if !seek_frozen {
-                                st.position_secs = ct.max(0.0);
-                                st.last_sync = now;
-                            }
-                        }
-                        if let Some(dur) = upd.duration.filter(|&d| d > 1.0) {
-                            st.duration_secs = dur;
-                        }
-                        match upd.player_state {
-                            Some(CastPlayerState::Playing) => {
-                                deferred_ready = st.mark_playing_and_take_deferred_ready(Some(now));
-                            }
-                            Some(CastPlayerState::Paused) => {
-                                st.is_playing = false;
-                                st.last_sync = now;
-                            }
-                            Some(CastPlayerState::Buffering) => {}
-                            Some(CastPlayerState::Idle) => {
-                                st.is_playing = false;
-                                st.last_sync = now;
-                                if upd.idle_reason.as_deref() == Some("FINISHED")
-                                    && st.has_track
-                                    && st.has_ever_played
-                                    && st.ended_emitted_for_gen != st.active_gen
-                                {
-                                    st.ended_emitted_for_gen = st.active_gen;
-                                    emit_ended = true;
+                        if st.has_track && st.loading_gen == 0 {
+                            let now = Instant::now();
+                            let seek_frozen = st.pending_seek_until.is_some_and(|u| now < u);
+                            if let Some(ct) = upd.current_time {
+                                if !seek_frozen {
+                                    st.position_secs = ct.max(0.0);
+                                    st.last_sync = now;
                                 }
                             }
-                            None => {}
+                            if let Some(dur) = upd.duration.filter(|&d| d > 1.0) {
+                                st.duration_secs = dur;
+                            }
+                            match upd.player_state {
+                                Some(CastPlayerState::Playing) => {
+                                    deferred_ready =
+                                        st.mark_playing_and_take_deferred_ready(Some(now));
+                                }
+                                Some(CastPlayerState::Paused) => {
+                                    st.is_playing = false;
+                                    st.last_sync = now;
+                                }
+                                Some(CastPlayerState::Buffering) => {}
+                                Some(CastPlayerState::Idle) => {
+                                    st.is_playing = false;
+                                    st.last_sync = now;
+                                    if st.ended_emitted_for_gen != st.active_gen {
+                                        if relay.read_faulted_for(st.active_gen) {
+                                            st.ended_emitted_for_gen = st.active_gen;
+                                            st.has_track = false;
+                                            st.has_ever_played = false;
+                                            st.ready_quality = None;
+                                            emit_read_fault_gen = Some(st.active_gen);
+                                        } else if upd.idle_reason.as_deref() == Some("FINISHED")
+                                            && st.has_ever_played
+                                        {
+                                            st.ended_emitted_for_gen = st.active_gen;
+                                            emit_ended = true;
+                                        }
+                                    }
+                                }
+                                None => {}
+                            }
                         }
                     }
                     if let Some((ready_gen, quality)) = deferred_ready {
@@ -1390,7 +1556,13 @@ async fn run_google_cast_session(
                             quality,
                         });
                     }
-                    if emit_ended {
+                    if let Some(fault_gen) = emit_read_fault_gen {
+                        relay.clear_entry_if_gen(fault_gen);
+                        (emit_track)(AppEvent::TrackLoadFailed {
+                            generation: fault_gen,
+                            error: "Local audio file read interrupted".to_string(),
+                        });
+                    } else if emit_ended {
                         (on_ended)();
                     }
                 }
@@ -1497,8 +1669,23 @@ async fn run_dlna_session(
                         break;
                     }
                     CastSessionCmd::Load { gen, media_url, format, meta, start_secs } => {
+                        if lock_unpoisoned(&snap).active_gen != gen {
+                            continue;
+                        }
                         if let Err(err) = dlna.set_av_transport_uri(&media_url, &meta, format).await {
-                            lock_unpoisoned(&snap).loading_gen = 0;
+                            let still_current = {
+                                let mut st = lock_unpoisoned(&snap);
+                                if st.active_gen == gen {
+                                    st.loading_gen = 0;
+                                    st.has_track = false;
+                                    st.is_playing = false;
+                                    st.has_ever_played = false;
+                                    st.ready_quality = None;
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
                             (emit_track)(AppEvent::TrackBuffering {
                                 generation: gen,
                                 buffering: false,
@@ -1507,10 +1694,28 @@ async fn run_dlna_session(
                                 generation: gen,
                                 error: err,
                             });
+                            if still_current {
+                                relay.clear_entry_if_gen(gen);
+                                let _ =
+                                    tokio::time::timeout(Duration::from_millis(800), dlna.stop())
+                                        .await;
+                            }
                             continue;
                         }
                         if let Err(err) = dlna.play().await {
-                            lock_unpoisoned(&snap).loading_gen = 0;
+                            let still_current = {
+                                let mut st = lock_unpoisoned(&snap);
+                                if st.active_gen == gen {
+                                    st.loading_gen = 0;
+                                    st.has_track = false;
+                                    st.is_playing = false;
+                                    st.has_ever_played = false;
+                                    st.ready_quality = None;
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
                             (emit_track)(AppEvent::TrackBuffering {
                                 generation: gen,
                                 buffering: false,
@@ -1519,6 +1724,12 @@ async fn run_dlna_session(
                                 generation: gen,
                                 error: err,
                             });
+                            if still_current {
+                                relay.clear_entry_if_gen(gen);
+                                let _ =
+                                    tokio::time::timeout(Duration::from_millis(800), dlna.stop())
+                                        .await;
+                            }
                             continue;
                         }
                         if start_secs > 1.0 {
@@ -1600,43 +1811,52 @@ async fn run_dlna_session(
 
                     let mut deferred_ready: Option<(u64, StreamQuality)> = None;
                     let mut emit_ended = false;
+                    let mut emit_read_fault_gen: Option<u64> = None;
                     {
                         let mut st = lock_unpoisoned(&snap);
-                        let now = Instant::now();
-                        let seek_frozen = st.pending_seek_until.is_some_and(|u| now < u);
-                        if let Some(info) = pos_info {
-                            if !seek_frozen {
-                                st.position_secs = info.rel_time_secs;
-                                st.last_sync = now;
-                            }
-                            if let Some(dur) = info.duration_secs.filter(|&d| d > 1.0) {
-                                st.duration_secs = dur;
-                            }
-                        }
-                        match t_state {
-                            DlnaTransportState::Playing => {
-                                // `pos_info` already updated `last_sync` when present; pass `None`
-                                // so polls without fresh position data preserve interpolation.
-                                deferred_ready = st.mark_playing_and_take_deferred_ready(None);
-                            }
-                            DlnaTransportState::Paused => {
-                                st.is_playing = false;
-                                st.last_sync = now;
-                            }
-                            DlnaTransportState::Stopped | DlnaTransportState::NoMedia => {
-                                st.is_playing = false;
-                                st.last_sync = now;
-                                if st.has_track
-                                    && st.has_ever_played
-                                    && !seek_frozen
-                                    && relay.first_fetch_seen()
-                                    && st.ended_emitted_for_gen != st.active_gen
-                                {
-                                    st.ended_emitted_for_gen = st.active_gen;
-                                    emit_ended = true;
+                        if st.has_track && st.loading_gen == 0 {
+                            let now = Instant::now();
+                            let seek_frozen = st.pending_seek_until.is_some_and(|u| now < u);
+                            if let Some(info) = pos_info {
+                                if !seek_frozen {
+                                    st.position_secs = info.rel_time_secs;
+                                    st.last_sync = now;
+                                }
+                                if let Some(dur) = info.duration_secs.filter(|&d| d > 1.0) {
+                                    st.duration_secs = dur;
                                 }
                             }
-                            DlnaTransportState::Transitioning | DlnaTransportState::Unknown => {}
+                            match t_state {
+                                DlnaTransportState::Playing => {
+                                    // `pos_info` already updated `last_sync` when present; pass `None`
+                                    // so polls without fresh position data preserve interpolation.
+                                    deferred_ready = st.mark_playing_and_take_deferred_ready(None);
+                                }
+                                DlnaTransportState::Paused => {
+                                    st.is_playing = false;
+                                    st.last_sync = now;
+                                }
+                                DlnaTransportState::Stopped | DlnaTransportState::NoMedia => {
+                                    st.is_playing = false;
+                                    st.last_sync = now;
+                                    if st.ended_emitted_for_gen != st.active_gen {
+                                        if relay.read_faulted_for(st.active_gen) {
+                                            st.ended_emitted_for_gen = st.active_gen;
+                                            st.has_track = false;
+                                            st.has_ever_played = false;
+                                            st.ready_quality = None;
+                                            emit_read_fault_gen = Some(st.active_gen);
+                                        } else if st.has_ever_played
+                                            && !seek_frozen
+                                            && relay.first_fetch_seen()
+                                        {
+                                            st.ended_emitted_for_gen = st.active_gen;
+                                            emit_ended = true;
+                                        }
+                                    }
+                                }
+                                DlnaTransportState::Transitioning | DlnaTransportState::Unknown => {}
+                            }
                         }
                     }
                     if let Some((ready_gen, quality)) = deferred_ready {
@@ -1645,7 +1865,13 @@ async fn run_dlna_session(
                             quality,
                         });
                     }
-                    if emit_ended {
+                    if let Some(fault_gen) = emit_read_fault_gen {
+                        relay.clear_entry_if_gen(fault_gen);
+                        (emit_track)(AppEvent::TrackLoadFailed {
+                            generation: fault_gen,
+                            error: "Local audio file read interrupted".to_string(),
+                        });
+                    } else if emit_ended {
                         (on_ended)();
                     }
             }

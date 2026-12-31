@@ -218,14 +218,20 @@ fn parse_lrc_voice_and_bg_tags(raw: &str) -> (&str, Option<u8>, bool) {
     (rest, singer, is_background)
 }
 
+/// Upper bound on total expanded lyric bytes (`text` + word spans) produced by a single
+/// `parse_lrc` call so crafted multi-timestamp lines cannot amplify a 512 KiB file into
+/// hundreds of megabytes of cloned strings.
+const MAX_EXPANDED_LRC_BYTES: usize = 2 * 1024 * 1024;
+
 /// Parses `[mm:ss.xx]` (including multi-tag lines `[00:12.00][01:24.00]Text`, Enhanced LRC
 /// word-timed `<mm:ss.xx>word` lines, explicit duet/backing tags `v1:`/`[v2]`/`[bg:...]`,
 /// and standard `[offset:+/-ms]` shift tags) into sorted `LyricLine`s.
 pub fn parse_lrc(lrc: &str) -> Vec<LyricLine> {
     let mut out = Vec::new();
+    let mut total_copied_bytes: usize = 0;
     let mut offset_ms = 0.0_f64;
     for line in lrc.lines() {
-        if out.len() >= MAX_PARSED_LYRIC_LINES {
+        if out.len() >= MAX_PARSED_LYRIC_LINES || total_copied_bytes >= MAX_EXPANDED_LRC_BYTES {
             break;
         }
         let mut rest = line.trim();
@@ -256,10 +262,18 @@ pub fn parse_lrc(lrc: &str) -> Vec<LyricLine> {
         let (body, singer, is_background) = parse_lrc_voice_and_bg_tags(rest);
         let (text, words) = parse_enhanced_lrc_words(body);
         if !timestamps.is_empty() && !text.is_empty() {
+            let per_entry_bytes = text
+                .len()
+                .saturating_add(words.iter().map(|w| w.text.len()).sum::<usize>());
             for t in timestamps {
                 if out.len() >= MAX_PARSED_LYRIC_LINES {
                     break;
                 }
+                if total_copied_bytes.saturating_add(per_entry_bytes) > MAX_EXPANDED_LRC_BYTES {
+                    total_copied_bytes = MAX_EXPANDED_LRC_BYTES;
+                    break;
+                }
+                total_copied_bytes = total_copied_bytes.saturating_add(per_entry_bytes);
                 out.push(LyricLine {
                     time_secs: t,
                     end_secs: None,

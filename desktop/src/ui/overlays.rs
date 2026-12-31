@@ -768,14 +768,14 @@ pub fn render_queue_drawer(ctx: &egui::Context, props: QueueDrawerProps<'_>) -> 
                                 if r.remove {
                                     act.remove_recent_index = Some(i);
                                 }
-                                if r.toggle_like {
+                                if r.toggle_like && !t.is_local() {
                                     let (liked, _) = effective_track_like(t);
                                     act.toggle_like = Some((t.id, !liked));
                                 }
-                                if r.copy_link {
+                                if r.copy_link && !t.is_local() {
                                     act.copy_link = t.permalink_url.clone();
                                 }
-                                if let Some(aid) = r.open_artist {
+                                if let Some(aid) = r.open_artist.filter(|_| !t.is_local()) {
                                     act.open_artist = Some(aid);
                                 }
                             }
@@ -844,14 +844,14 @@ pub fn render_queue_drawer(ctx: &egui::Context, props: QueueDrawerProps<'_>) -> 
                             if r.remove {
                                 act.remove_queue_index = Some(i);
                             }
-                            if r.toggle_like {
+                            if r.toggle_like && !t.is_local() {
                                 let (liked, _) = effective_track_like(t);
                                 act.toggle_like = Some((t.id, !liked));
                             }
-                            if r.copy_link {
+                            if r.copy_link && !t.is_local() {
                                 act.copy_link = t.permalink_url.clone();
                             }
-                            if let Some(aid) = r.open_artist {
+                            if let Some(aid) = r.open_artist.filter(|_| !t.is_local()) {
                                 act.open_artist = Some(aid);
                             }
                         }

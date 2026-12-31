@@ -243,7 +243,7 @@ impl NotificationController {
         let clean_body = sanitize_notification_text(artist, MAX_BODY_CHARS);
         let art = artwork_url
             .map(str::trim)
-            .filter(|u| !u.is_empty())
+            .filter(|u| !u.is_empty() && !u.starts_with(crate::local::LOCAL_ART_PREFIX))
             .map(str::to_string);
 
         self.enqueue(PendingNotification {

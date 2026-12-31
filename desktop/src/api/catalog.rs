@@ -426,6 +426,9 @@ pub fn compact_artwork_url(url: Option<&str>) -> Option<Cow<'_, str>> {
     if raw.is_empty() {
         return None;
     }
+    if raw.starts_with(crate::local::LOCAL_ART_PREFIX) {
+        return Some(Cow::Borrowed(raw));
+    }
     for size in [
         "-original.",
         "-t500x500.",
@@ -445,6 +448,9 @@ pub fn compact_artwork_url(url: Option<&str>) -> Option<Cow<'_, str>> {
 }
 
 pub(crate) fn map_raw_track(raw: RawTrackDto, force_liked: bool) -> Option<Track> {
+    if raw.id == 0 || crate::local::is_local_track_id(raw.id) {
+        return None;
+    }
     let title = normalize_nfc(raw.title.as_deref()?);
     if title.is_empty() {
         return None;
@@ -558,6 +564,8 @@ pub(crate) fn map_raw_track(raw: RawTrackDto, force_liked: bool) -> Option<Track
         comment_count: raw.comment_count.unwrap_or(0),
         is_go_plus,
         liked: force_liked || raw.user_favorite,
+        local_path: None,
+        local_has_real_tags: false,
     })
 }
 
@@ -799,6 +807,9 @@ impl SoundCloudClient {
         track_id: u64,
         liked: bool,
     ) -> Result<(), String> {
+        if track_id == 0 || crate::local::is_local_track_id(track_id) {
+            return Err("Cannot like local tracks".to_string());
+        }
         if let Some(tok) = self.oauth_token_value().await {
             let url = format!("{SC_API_V2}/users/{user_id}/track_likes/{track_id}");
             let method = if liked { Method::PUT } else { Method::DELETE };
@@ -1035,6 +1046,9 @@ impl SoundCloudClient {
         track_id: u64,
         limit: usize,
     ) -> Result<Vec<Track>, String> {
+        if track_id == 0 || crate::local::is_local_track_id(track_id) {
+            return Ok(Vec::new());
+        }
         let url = format!(
             "{SC_API_V2}/tracks/{track_id}/related?limit={}&access=playable,preview,blocked",
             limit.clamp(10, 40)

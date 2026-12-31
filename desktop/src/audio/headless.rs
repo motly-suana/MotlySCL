@@ -141,6 +141,7 @@ pub fn compute_next_track_hint(
         prefer_hq,
         cache_limit_mb,
         client: client.clone(),
+        local_path: next_track.local_path.as_ref().map(std::path::PathBuf::from),
     })
 }
 
@@ -1015,11 +1016,14 @@ fn play_index_locked(
         (track, g.prefer_hq, g.cache_limit_mb, hint, g.artwork_off)
     };
 
+    let media_art = (!track.is_local())
+        .then_some(track.artwork_url.as_deref())
+        .flatten();
     media.set_metadata(
         &track.title,
         &track.artist,
         track.duration_ms as f64 / 1000.0,
-        track.artwork_url.as_deref(),
+        media_art,
     );
     media.set_playback(true, 0.0);
     sync_tray(Some((track.title.clone(), track.artist.clone())), true);
@@ -1037,6 +1041,7 @@ fn play_index_locked(
             artist: track.artist.clone(),
             artwork_url: track.artwork_url.clone(),
             start_offset_secs: 0.0,
+            local_path: track.local_path.as_ref().map(std::path::PathBuf::from),
         },
     );
     audio.set_next_track_hint(next_hint);

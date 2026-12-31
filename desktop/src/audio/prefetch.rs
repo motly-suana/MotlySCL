@@ -22,9 +22,10 @@ use std::time::Duration;
 use rodio::source::SeekError;
 use rodio::Source;
 
-/// Power-of-two sample capacity (`16,384` samples = `64 KiB`, ~170 ms at 48 kHz stereo).
-const RING_CAP: usize = 16_384;
-const RING_MASK: usize = RING_CAP - 1;
+/// Default power-of-two sample capacity (`16,384` samples = `64 KiB`, ~170 ms at 48 kHz stereo).
+const MIN_RING_CAP: usize = 16_384;
+/// Upper bound for Hi-Res / multichannel local FLAC & WAV (`65,536` samples = `256 KiB`).
+const MAX_RING_CAP: usize = 65_536;
 const PRODUCER_BATCH_SAMPLES: usize = 256;
 const DEFAULT_PRESEED_FRAMES: usize = 512;
 const ACTIVE_SLEEP_MS: u64 = 15;
@@ -35,8 +36,25 @@ const RESUME_PREFILL_MS: usize = 20;
 
 const MAX_HOLD_CHANNELS: usize = 8;
 
+/// Computes a power-of-two ring capacity (64 KiB..=256 KiB) targeting ~170 ms of audio
+/// plus a proportional producer poll sleep so 192 kHz / multichannel FLAC & WAV never starve.
+fn compute_ring_tuning(sample_rate: u32, ch_count: usize) -> (usize, u64) {
+    let target_samples = (sample_rate as usize)
+        .saturating_mul(ch_count.max(1))
+        .saturating_mul(170)
+        / 1000;
+    let cap = target_samples
+        .next_power_of_two()
+        .clamp(MIN_RING_CAP, MAX_RING_CAP);
+    let ring_ms = (cap / ch_count.max(1)) as u64 * 1000 / u64::from(sample_rate.max(8_000));
+    let sleep_ms = (ring_ms / 4).clamp(2, ACTIVE_SLEEP_MS);
+    (cap, sleep_ms)
+}
+
 struct PrefetchRing {
     slots: Box<[AtomicU32]>,
+    cap: usize,
+    mask: usize,
     write_idx: AtomicUsize,
     read_idx: AtomicUsize,
     eof: AtomicBool,
@@ -46,13 +64,16 @@ struct PrefetchRing {
 }
 
 impl PrefetchRing {
-    fn new() -> Self {
-        let slots: Box<[AtomicU32]> = (0..RING_CAP)
+    fn new(cap: usize) -> Self {
+        let cap = cap.next_power_of_two().clamp(MIN_RING_CAP, MAX_RING_CAP);
+        let slots: Box<[AtomicU32]> = (0..cap)
             .map(|_| AtomicU32::new(0))
             .collect::<Vec<_>>()
             .into_boxed_slice();
         Self {
             slots,
+            cap,
+            mask: cap - 1,
             write_idx: AtomicUsize::new(0),
             read_idx: AtomicUsize::new(0),
             eof: AtomicBool::new(false),
@@ -109,28 +130,30 @@ impl PcmPrefetchSource {
         let sample_rate = source.sample_rate();
         let total_duration = source.total_duration();
         let ch_count = channels.get().max(1) as usize;
-        if ch_count > RING_CAP {
+        let sr = sample_rate.get().max(8_000);
+        let (ring_cap, active_sleep_ms) = compute_ring_tuning(sr, ch_count);
+        if ch_count > ring_cap {
             return Err(format!(
                 "Audio stream channel count ({ch_count}) exceeds prefetch ring capacity"
             ));
         }
-        let sr = sample_rate.get().max(8_000);
 
-        let shared = Arc::new(PrefetchRing::new());
+        let shared = Arc::new(PrefetchRing::new(ring_cap));
+        let ring_mask = shared.mask;
 
         // Synchronously pre-seed a small initial burst off-thread so frame 0 plays
         // immediately without triggering a spurious startup underflow fade.
-        let max_preseed = (RING_CAP / 2 / ch_count)
+        let max_preseed = (ring_cap / 2 / ch_count)
             .max(1)
             .saturating_mul(ch_count)
-            .min(RING_CAP);
+            .min(ring_cap);
         let preseed_target = preseed_frames.saturating_mul(ch_count).min(max_preseed);
         let mut written = 0usize;
         let mut hit_eof = false;
         while written < preseed_target {
             match source.next() {
                 Some(sample) => {
-                    shared.slots[written & RING_MASK].store(sample.to_bits(), Ordering::Relaxed);
+                    shared.slots[written & ring_mask].store(sample.to_bits(), Ordering::Relaxed);
                     written += 1;
                 }
                 None => {
@@ -148,17 +171,17 @@ impl PcmPrefetchSource {
             std::thread::Builder::new()
                 .name("audio-prefetch".to_string())
                 .spawn(move || {
-                    run_producer(source, prod_shared, ch_count, written);
+                    run_producer(source, prod_shared, ch_count, written, active_sleep_ms);
                 })
                 .map_err(|e| format!("Failed to spawn audio-prefetch thread: {e}"))?;
         }
 
         let fade_frames = (UNDERFLOW_FADE_MS * 0.001 * sr as f32).round().max(16.0);
         let fade_step = (1.0 / fade_frames).clamp(1e-4, 0.25);
-        let max_thresh = (RING_CAP / 2 / ch_count)
+        let max_thresh = (ring_cap / 2 / ch_count)
             .max(1)
             .saturating_mul(ch_count)
-            .min(RING_CAP);
+            .min(ring_cap);
         let desired_thresh = (sr as usize * RESUME_PREFILL_MS / 1000)
             .max(1)
             .saturating_mul(ch_count);
@@ -183,10 +206,17 @@ impl PcmPrefetchSource {
     }
 }
 
-fn run_producer<S>(mut source: S, shared: Arc<PrefetchRing>, ch_count: usize, mut w: usize)
-where
+fn run_producer<S>(
+    mut source: S,
+    shared: Arc<PrefetchRing>,
+    ch_count: usize,
+    mut w: usize,
+    active_sleep_ms: u64,
+) where
     S: Source<Item = f32> + Send + 'static,
 {
+    let ring_cap = shared.cap;
+    let ring_mask = shared.mask;
     let batch_limit = (PRODUCER_BATCH_SAMPLES / ch_count).max(1) * ch_count;
     let mut last_r = shared.read_idx.load(Ordering::Acquire);
     let mut idle_ticks = 0u32;
@@ -194,7 +224,7 @@ where
     while !shared.stop.load(Ordering::Acquire) {
         let r = shared.read_idx.load(Ordering::Acquire);
         let used = w.wrapping_sub(r);
-        let free = RING_CAP.saturating_sub(used);
+        let free = ring_cap.saturating_sub(used);
 
         if free >= ch_count {
             let target = (free.min(batch_limit) / ch_count) * ch_count;
@@ -206,7 +236,7 @@ where
                 }
                 match source.next() {
                     Some(sample) => {
-                        shared.slots[w & RING_MASK].store(sample.to_bits(), Ordering::Relaxed);
+                        shared.slots[w & ring_mask].store(sample.to_bits(), Ordering::Relaxed);
                         w = w.wrapping_add(1);
                         produced += 1;
                     }
@@ -239,7 +269,7 @@ where
         let sleep_ms = if idle_ticks >= PAUSED_IDLE_TICKS {
             PAUSED_SLEEP_MS
         } else {
-            ACTIVE_SLEEP_MS
+            active_sleep_ms
         };
         let guard = shared
             .wake_lock
@@ -332,7 +362,7 @@ impl Iterator for PcmPrefetchSource {
 
         let out = if self.frame_from_ring {
             let raw = f32::from_bits(
-                self.shared.slots[self.local_read_idx & RING_MASK].load(Ordering::Relaxed),
+                self.shared.slots[self.local_read_idx & self.shared.mask].load(Ordering::Relaxed),
             );
             self.local_read_idx = self.local_read_idx.wrapping_add(1);
             if self.ch_idx < MAX_HOLD_CHANNELS {

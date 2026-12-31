@@ -310,6 +310,8 @@ pub fn build_demo(ctx: &egui::Context, artwork: &mut ArtworkCache) -> Option<Dem
             comment_count: 14 + (id % 95),
             is_go_plus: go,
             liked,
+            local_path: None,
+            local_has_real_tags: false,
         }
     };
 

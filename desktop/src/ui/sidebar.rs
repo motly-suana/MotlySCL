@@ -15,8 +15,9 @@ use crate::i18n::{tr, tracks_count, update_available_label, Language};
 use crate::models::{NavTab, Playlist, User};
 use crate::ui::display_text::display_tooltip;
 use crate::ui::icons::{
-    paint_app_icon, paint_heart, paint_lucide, LUCIDE_COMPASS, LUCIDE_MENU, LUCIDE_PLAYLISTS,
-    LUCIDE_QUEUE, LUCIDE_RSS, LUCIDE_SEARCH, LUCIDE_SETTINGS, LUCIDE_USER, LUCIDE_X,
+    paint_app_icon, paint_heart, paint_lucide, LUCIDE_COMPASS, LUCIDE_FOLDER, LUCIDE_MENU,
+    LUCIDE_PLAYLISTS, LUCIDE_QUEUE, LUCIDE_RSS, LUCIDE_SEARCH, LUCIDE_SETTINGS, LUCIDE_USER,
+    LUCIDE_X,
 };
 use crate::ui::theme::{
     anim_bool, backdrop_effects_enabled, bold, ease_out_cubic, glass, is_light_theme, lerp_color,
@@ -77,6 +78,7 @@ pub struct SidebarProps<'a> {
     pub search_busy: bool,
     pub playlists: &'a [Playlist],
     pub selected_playlist_id: Option<u64>,
+    pub local_count: usize,
     pub likes_count: usize,
     pub queue_count: usize,
     pub accent: Color32,
@@ -567,7 +569,7 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
                 Language::ChineseSimplified => "发现",
                 Language::English => "Discover",
             };
-            let mut nav_items: Vec<(NavTab, &str, Option<usize>)> = Vec::with_capacity(6);
+            let mut nav_items: Vec<(NavTab, &str, Option<usize>)> = Vec::with_capacity(7);
             if props.enable_discover {
                 nav_items.push((NavTab::Discover, discover_label, None));
             }
@@ -575,6 +577,11 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
                 nav_items.push((NavTab::Following, s.nav_following, None));
             }
             nav_items.push((NavTab::Search, s.nav_search, None));
+            nav_items.push((
+                NavTab::Local,
+                s.nav_local,
+                (props.local_count > 0).then_some(props.local_count),
+            ));
             nav_items.push((
                 NavTab::Likes,
                 s.nav_likes,
@@ -1233,6 +1240,14 @@ fn render_nav_row(
             ui.ctx(),
             ui.painter(),
             LUCIDE_SEARCH,
+            icon_center,
+            18.0,
+            icon_col,
+        ),
+        NavTab::Local => paint_lucide(
+            ui.ctx(),
+            ui.painter(),
+            LUCIDE_FOLDER,
             icon_center,
             18.0,
             icon_col,

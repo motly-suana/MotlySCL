@@ -85,6 +85,40 @@ const DLNA_GENERIC_PROFILE: &str =
 
 /// Infers audio MIME type, relay extension, and DLNA profile from header bytes.
 pub fn sniff_audio_format(prefix: &[u8]) -> CastAudioFormat {
+    // Check ID3v2-wrapped FLAC (very common from Mp3tag/EAC) before defaulting ID3 to MP3.
+    if prefix.starts_with(b"ID3") && prefix.len() >= 10 {
+        let tag_sz = (((prefix[6] & 0x7F) as usize) << 21)
+            | (((prefix[7] & 0x7F) as usize) << 14)
+            | (((prefix[8] & 0x7F) as usize) << 7)
+            | ((prefix[9] & 0x7F) as usize);
+        let footer = if prefix[3] == 4 && (prefix[5] & 0x10) != 0 {
+            10usize
+        } else {
+            0usize
+        };
+        let after_id3 = 10usize.saturating_add(tag_sz).saturating_add(footer);
+        if prefix.get(after_id3..after_id3 + 4) == Some(b"fLaC") {
+            return CastAudioFormat {
+                content_type: "audio/flac",
+                extension: "flac",
+                dlna_profile: DLNA_GENERIC_PROFILE,
+            };
+        }
+    }
+    if prefix.starts_with(b"fLaC") {
+        return CastAudioFormat {
+            content_type: "audio/flac",
+            extension: "flac",
+            dlna_profile: DLNA_GENERIC_PROFILE,
+        };
+    }
+    if prefix.len() >= 12 && &prefix[0..4] == b"RIFF" && &prefix[8..12] == b"WAVE" {
+        return CastAudioFormat {
+            content_type: "audio/wav",
+            extension: "wav",
+            dlna_profile: DLNA_GENERIC_PROFILE,
+        };
+    }
     if prefix.starts_with(b"ID3") {
         return CastAudioFormat {
             content_type: "audio/mpeg",
