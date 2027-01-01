@@ -1389,7 +1389,7 @@ impl<S: Source> TimePitchSource<S> {
         }
 
         {
-            let ring = self.resamp_ring.make_contiguous();
+            let ring = &self.resamp_ring;
             let t = self.resamp_pos.clamp(0.0, 1.0) as f32;
             for c in 0..ch {
                 let val = catmull_rom(ring[c], ring[ch + c], ring[2 * ch + c], ring[3 * ch + c], t);

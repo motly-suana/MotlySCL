@@ -396,9 +396,10 @@ impl AudioEngine {
             let mut pf = lock_unpoisoned(&self.prefetch);
             match &*pf {
                 PrefetchState::PreWarming { cancel, .. } => {
+                    // Keep `PreWarming` slot reserved until the worker finishes releasing or
+                    // re-queueing `prep`, preventing a race against `get_live().is_some()`.
                     cancel.store(true, Ordering::Release);
-                    *pf = PrefetchState::Idle;
-                    (true, false, None, true)
+                    (true, false, None, false)
                 }
                 PrefetchState::Armed(_) => {
                     if let PrefetchState::Armed(meta) =
@@ -783,6 +784,60 @@ impl AudioEngine {
             PrefetchState::PreWarming { ref cancel, .. } if Arc::ptr_eq(cancel, cancel_tok)
         ) {
             *pf = PrefetchState::Idle;
+        }
+    }
+
+    /// Either bounces `PrefetchState::PreWarming -> Ready` atomically under
+    /// `next_track_hint -> prefetch` (when cancelled solely by a speed change while the hint
+    /// and generations still match) OR discards `prep.source` strictly BEFORE releasing
+    /// `PreWarming -> Idle` so `LIVE_DOWNLOADS` unregisters before any watcher retry.
+    fn bounce_or_discard_prewarming(
+        &self,
+        prewarm_cancel: &Arc<AtomicBool>,
+        prep: PreparedNext,
+        my_tgen: u64,
+        expected_lgen: u64,
+        allow_bounce_to_ready: bool,
+    ) {
+        let gens_and_device_ok = self.transition_gen.load(Ordering::Acquire) == my_tgen
+            && self.load_gen.load(Ordering::Acquire) == expected_lgen
+            && !self.device_error.load(Ordering::Acquire);
+        if allow_bounce_to_ready && gens_and_device_ok {
+            let unused = {
+                let hint_guard = lock_unpoisoned(&self.next_track_hint);
+                let hint_still_matches = hint_guard.as_ref().is_some_and(|h| {
+                    h.track_id == prep.hint.track_id
+                        && h.queue_index == prep.hint.queue_index
+                        && (prep.source.cached_path.is_some() || h.prefer_hq == prep.hint.prefer_hq)
+                });
+                let mut pf = lock_unpoisoned(&self.prefetch);
+                let still_prewarming = matches!(
+                    &*pf,
+                    PrefetchState::PreWarming { cancel: cur, .. } if Arc::ptr_eq(cur, prewarm_cancel)
+                );
+                if still_prewarming
+                    && hint_still_matches
+                    && self.transition_gen.load(Ordering::Acquire) == my_tgen
+                    && self.load_gen.load(Ordering::Acquire) == expected_lgen
+                {
+                    *pf = PrefetchState::Ready(Box::new(prep));
+                    None
+                } else {
+                    Some(prep)
+                }
+            };
+            if let Some(discarded) = unused {
+                self.discard_active_source(discarded.source);
+                self.clear_prewarming_if_matches(prewarm_cancel);
+            } else {
+                self.wake_watcher();
+            }
+            return;
+        }
+        self.discard_active_source(prep.source);
+        self.clear_prewarming_if_matches(prewarm_cancel);
+        if gens_and_device_ok {
+            self.wake_watcher();
         }
     }
 
@@ -1607,8 +1662,13 @@ impl AudioEngine {
 
         self.rt.spawn(async move {
             if prewarm_cancel.load(Ordering::Acquire) {
-                engine.clear_prewarming_if_matches(&prewarm_cancel);
-                engine.discard_active_source(prep.source);
+                engine.bounce_or_discard_prewarming(
+                    &prewarm_cancel,
+                    prep,
+                    my_tgen,
+                    expected_lgen,
+                    true,
+                );
                 return;
             }
             let is_local_xfade =
@@ -1741,8 +1801,13 @@ impl AudioEngine {
                 echo_buf,
             }) = built
             else {
-                engine.clear_prewarming_if_matches(&prewarm_cancel);
-                engine.discard_active_source(prep.source);
+                engine.bounce_or_discard_prewarming(
+                    &prewarm_cancel,
+                    prep,
+                    my_tgen,
+                    expected_lgen,
+                    false,
+                );
                 return;
             };
 
@@ -1752,16 +1817,20 @@ impl AudioEngine {
                     .as_ref()
                     .is_some_and(|l| l.reset_epoch() != ep)
             });
-            if live_reset_stale
-                || prewarm_cancel.load(Ordering::Acquire)
-                || engine.transition_gen.load(Ordering::Acquire) != my_tgen
-                || engine.load_gen.load(Ordering::Acquire) != expected_lgen
-                || engine.device_error.load(Ordering::Acquire)
-            {
-                engine.clear_prewarming_if_matches(&prewarm_cancel);
+            let cancelled_by_reschedule = prewarm_cancel.load(Ordering::Acquire);
+            let gens_and_device_ok = engine.transition_gen.load(Ordering::Acquire) == my_tgen
+                && engine.load_gen.load(Ordering::Acquire) == expected_lgen
+                && !engine.device_error.load(Ordering::Acquire);
+            if live_reset_stale || cancelled_by_reschedule || !gens_and_device_ok {
                 drop(prepared);
                 drop(echo_buf);
-                engine.discard_active_source(prep.source);
+                engine.bounce_or_discard_prewarming(
+                    &prewarm_cancel,
+                    prep,
+                    my_tgen,
+                    expected_lgen,
+                    cancelled_by_reschedule && !live_reset_stale,
+                );
                 return;
             }
 
@@ -1801,17 +1870,27 @@ impl AudioEngine {
             // Obtain live DeckBusHandle strictly matching `used_mgen` so a same-sample-rate
             // device reconnect mid-prewarm never commits a stale `player_mixer_gen`.
             let Some(bus) = engine.current_deck_bus_for_mgen(used_mgen) else {
-                engine.clear_prewarming_if_matches(&prewarm_cancel);
                 drop(prepared);
                 drop(echo_buf);
-                engine.discard_active_source(prep.source);
+                engine.bounce_or_discard_prewarming(
+                    &prewarm_cancel,
+                    prep,
+                    my_tgen,
+                    expected_lgen,
+                    false,
+                );
                 return;
             };
             if bus.sample_rate() != output_sr {
-                engine.clear_prewarming_if_matches(&prewarm_cancel);
                 drop(prepared);
                 drop(echo_buf);
-                engine.discard_active_source(prep.source);
+                engine.bounce_or_discard_prewarming(
+                    &prewarm_cancel,
+                    prep,
+                    my_tgen,
+                    expected_lgen,
+                    false,
+                );
                 return;
             }
 
@@ -1892,7 +1971,13 @@ impl AudioEngine {
             };
             if let Some(m) = rejected_meta {
                 drop(armed_cmd);
-                engine.discard_active_source(m.prep.source);
+                engine.bounce_or_discard_prewarming(
+                    &prewarm_cancel,
+                    m.prep,
+                    my_tgen,
+                    expected_lgen,
+                    prewarm_cancel.load(Ordering::Acquire),
+                );
                 return;
             }
 

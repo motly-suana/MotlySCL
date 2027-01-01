@@ -303,8 +303,8 @@ impl TransitionSpec {
                 out_echo: flat0(),
             },
             MixPreset::Blend => Self {
-                // Classic DJ Bass Swap: both tracks share full mid/high smoothly while Low
-                // swaps decisively across the midpoint [0.42 .. 0.58] with zero bass mud.
+                // Classic DJ Bass Swap: balanced equal-power mid/high blend prevents vocal/hat
+                // buildup while Low swaps tightly across [0.45 .. 0.55] with punchy bass continuity.
                 preset,
                 out_cut_secs: None,
                 in_cut_secs: None,
@@ -315,7 +315,7 @@ impl TransitionSpec {
                 out_volume: AutomationCurve::from_points(
                     vec![
                         CurvePoint::new(0.0, 1.0),
-                        CurvePoint::new(0.65, 0.85),
+                        CurvePoint::new(0.50, 0.78),
                         CurvePoint::new(1.0, 0.0),
                     ],
                     0.0,
@@ -324,7 +324,7 @@ impl TransitionSpec {
                 in_volume: AutomationCurve::from_points(
                     vec![
                         CurvePoint::new(0.0, 0.0),
-                        CurvePoint::new(0.35, 0.85),
+                        CurvePoint::new(0.50, 0.78),
                         CurvePoint::new(1.0, 1.0),
                     ],
                     0.0,
@@ -333,8 +333,9 @@ impl TransitionSpec {
                 out_low: AutomationCurve::from_points(
                     vec![
                         CurvePoint::new(0.0, 1.0),
-                        CurvePoint::new(0.42, 0.95),
-                        CurvePoint::new(0.58, 0.0),
+                        CurvePoint::new(0.45, 0.96),
+                        CurvePoint::new(0.50, 0.68),
+                        CurvePoint::new(0.55, 0.0),
                         CurvePoint::new(1.0, 0.0),
                     ],
                     0.0,
@@ -343,7 +344,7 @@ impl TransitionSpec {
                 out_mid: AutomationCurve::from_points(
                     vec![
                         CurvePoint::new(0.0, 1.0),
-                        CurvePoint::new(0.55, 0.85),
+                        CurvePoint::new(0.50, 0.75),
                         CurvePoint::new(1.0, 0.25),
                     ],
                     0.0,
@@ -353,8 +354,9 @@ impl TransitionSpec {
                 in_low: AutomationCurve::from_points(
                     vec![
                         CurvePoint::new(0.0, 0.0),
-                        CurvePoint::new(0.42, 0.0),
-                        CurvePoint::new(0.58, 1.0),
+                        CurvePoint::new(0.45, 0.0),
+                        CurvePoint::new(0.50, 0.68),
+                        CurvePoint::new(0.55, 1.0),
                         CurvePoint::new(1.0, 1.0),
                     ],
                     0.0,
@@ -362,8 +364,8 @@ impl TransitionSpec {
                 ),
                 in_mid: AutomationCurve::from_points(
                     vec![
-                        CurvePoint::new(0.0, 0.35),
-                        CurvePoint::new(0.5, 0.90),
+                        CurvePoint::new(0.0, 0.30),
+                        CurvePoint::new(0.50, 0.75),
                         CurvePoint::new(1.0, 1.0),
                     ],
                     0.0,
@@ -387,7 +389,7 @@ impl TransitionSpec {
                 out_volume: AutomationCurve::from_points(
                     vec![
                         CurvePoint::new(0.0, 1.0),
-                        CurvePoint::new(0.75, 0.72),
+                        CurvePoint::new(0.75, 0.55),
                         CurvePoint::new(1.0, 0.0),
                     ],
                     0.0,
@@ -479,14 +481,24 @@ impl TransitionSpec {
                 out_low: flat1(),
                 out_mid: flat1(),
                 out_high: flat1(),
-                in_low: flat1(),
+                in_low: AutomationCurve::from_points(
+                    vec![
+                        CurvePoint::new(0.0, 0.0),
+                        CurvePoint::new(0.25, 0.12),
+                        CurvePoint::new(0.48, 1.0),
+                        CurvePoint::new(1.0, 1.0),
+                    ],
+                    0.0,
+                    1.2,
+                ),
                 in_mid: flat1(),
                 in_high: flat1(),
                 out_filter: AutomationCurve::from_points(
                     vec![
                         CurvePoint::new(0.0, 0.0),
-                        CurvePoint::new(0.50, 0.48),
-                        CurvePoint::new(1.0, 0.82),
+                        CurvePoint::new(0.28, 0.42),
+                        CurvePoint::new(0.60, 0.64),
+                        CurvePoint::new(1.0, 0.85),
                     ],
                     -1.0,
                     1.0,

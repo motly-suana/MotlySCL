@@ -30,11 +30,11 @@ const SEEK_FADE_MS: f32 = 6.0;
 const GAIN_SMOOTH_SECS: f64 = 0.004;
 const CEILING_GLIDE_SECS: f64 = 0.012;
 const LIMITER_EXIT_FADE_SECS: f32 = 0.015;
-const NORMAL_CEILING: f32 = 0.96;
-/// Worst-case equal-power crossfade ceiling (`0.68 * sqrt(2) = 0.962 < 1.0`, and with the
+const NORMAL_CEILING: f32 = 0.95;
+/// Worst-case equal-power crossfade ceiling (`0.67 * sqrt(2) = 0.948 < 1.0`, and with the
 /// adaptive soft-clamp cap `0.705 * sqrt(2) = 0.997 < 1.0` even on sample-0 simultaneous spikes).
-const CROSSFADE_CEILING: f32 = 0.68;
-const HARD_CAP: f32 = 0.995;
+const CROSSFADE_CEILING: f32 = 0.67;
+const HARD_CAP: f32 = 0.99;
 
 /// Even/odd seqlock coordinating off-thread UI/control parameter writes with bounded
 /// wait-free reads on the real-time audio callback thread (zero torn snapshots).
@@ -434,6 +434,8 @@ struct StereoSoftLimiter {
     env: f32,
     attack_a: f32,
     release_a: f32,
+    hold_samples: u32,
+    hold_counter: u32,
     ceiling_a: f32,
     ceiling: f32,
     target_ceiling: f32,
@@ -443,9 +445,11 @@ impl StereoSoftLimiter {
     fn new(sample_rate: u32) -> Self {
         let sr = sample_rate.max(8_000) as f64;
         let dc_r = (1.0 - (2.0 * PI * 10.0 / sr).clamp(1e-5, 0.02)) as f32;
-        // 0.5 ms fast attack catches kick transients; 65 ms smooth release avoids pumping.
-        let attack_a = (1.0 - (-1.0 / (0.0005 * sr)).exp()) as f32;
+        // 0.08 ms fast attack catches transients cleanly before soft-clip; 10 ms peak-hold +
+        // 65 ms smooth release eliminates 50–100 Hz bass intermodulation ripple on vocals.
+        let attack_a = (1.0 - (-1.0 / (0.00008 * sr)).exp()) as f32;
         let release_a = (1.0 - (-1.0 / (0.065 * sr)).exp()) as f32;
+        let hold_samples = (0.010 * sr).round().max(1.0) as u32;
         let ceiling_a = (1.0 - (-1.0 / (CEILING_GLIDE_SECS * sr)).exp()) as f32;
         Self {
             dc_r,
@@ -454,6 +458,8 @@ impl StereoSoftLimiter {
             env: 0.0,
             attack_a,
             release_a,
+            hold_samples,
+            hold_counter: 0,
             ceiling_a,
             ceiling: NORMAL_CEILING,
             target_ceiling: NORMAL_CEILING,
@@ -464,6 +470,7 @@ impl StereoSoftLimiter {
         self.dc_x = [0.0; 2];
         self.dc_y = [0.0; 2];
         self.env = 0.0;
+        self.hold_counter = 0;
     }
 
     fn reset(&mut self) {
@@ -504,11 +511,11 @@ impl StereoSoftLimiter {
             x
         } else {
             // Scale transient hard cap continuously with `knee` (`0.705` at `CROSSFADE_CEILING`
-            // -> `0.995` at `NORMAL_CEILING`) so simultaneous sample-0 spikes at crossfade
-            // midpoint (`t = 0.5`) never sum above `1.0` in `rodio::Mixer`.
+            // -> `0.990` at `NORMAL_CEILING`) giving +40% gentler knee curvature at crossfade
+            // midpoint while keeping `0.705 * sqrt(2) = 0.997 < 1.0` and `-0.09 dBFS` ISP margin.
             let frac = ((knee - CROSSFADE_CEILING) / (NORMAL_CEILING - CROSSFADE_CEILING))
                 .clamp(0.0, 1.0);
-            let cap = (knee + 0.025 + 0.010 * frac).min(HARD_CAP);
+            let cap = (knee + 0.035 + 0.005 * frac).min(HARD_CAP);
             let head = (cap - knee).max(0.005);
             let over = ax - knee;
             let comp = knee + head * (over / (over + head));
@@ -527,20 +534,24 @@ impl StereoSoftLimiter {
         self.dc_x[1] = r;
         self.dc_y[1] = dr;
 
-        // Smooth sample-rate-independent ceiling glide between normal (0.96) and crossfade (<=0.68).
-        self.ceiling += (self.target_ceiling - self.ceiling) * self.ceiling_a;
-        if (self.target_ceiling - self.ceiling).abs() < 1e-4 {
-            self.ceiling = self.target_ceiling;
+        // Smooth sample-rate-independent ceiling glide between normal (0.95) and crossfade (<=0.67).
+        if self.ceiling != self.target_ceiling {
+            self.ceiling += (self.target_ceiling - self.ceiling) * self.ceiling_a;
+            if (self.target_ceiling - self.ceiling).abs() < 1e-4 {
+                self.ceiling = self.target_ceiling;
+            }
         }
         let ceil = self.ceiling;
 
         let peak = dl.abs().max(dr.abs());
-        let a = if peak > self.env {
-            self.attack_a
+        if peak >= self.env {
+            self.env += self.attack_a * (peak - self.env);
+            self.hold_counter = self.hold_samples;
+        } else if self.hold_counter > 0 {
+            self.hold_counter -= 1;
         } else {
-            self.release_a
-        };
-        self.env += a * (peak - self.env);
+            self.env += self.release_a * (peak - self.env);
+        }
 
         // Stereo-linked gain reduction preserves centered vocal/stereo imaging under heavy bass.
         let gain = if self.env > ceil {
@@ -618,7 +629,7 @@ impl<S: Source> MasterFxSource<S> {
         let bass_enabled_hint = handles.bass_boost.is_active();
         let crossfade_active_cached = handles.crossfade_active.load(Ordering::Acquire);
         let deck_amplified_cached = handles.deck_amplified.load(Ordering::Acquire);
-        let eq_unclamped_cached = handles.eq_params.has_unclamped_boost();
+        let eq_unclamped_cached = handles.eq_params.has_positive_boost();
         let time_pitch_active_cached = !handles.time_pitch.is_passthrough();
         let bass = PunchyBassProcessor::new(handles.bass_boost.clone(), sample_rate);
         let (reverb_seen_ver, reverb_target) = handles.space_reverb.read_snapshot();
@@ -754,8 +765,8 @@ impl<S: Source> MasterFxSource<S> {
         }
         self.crossfade_active_cached = self.handles.crossfade_active.load(Ordering::Acquire);
         self.deck_amplified_cached = self.handles.deck_amplified.load(Ordering::Acquire);
-        if let Some(unclamped) = self.handles.eq_params.try_has_unclamped_boost() {
-            self.eq_unclamped_cached = unclamped;
+        if let Some(has_boost) = self.handles.eq_params.try_has_positive_boost() {
+            self.eq_unclamped_cached = has_boost;
         }
         self.time_pitch_active_cached = !self.handles.time_pitch.is_passthrough();
         self.limiter.set_crossfade_headroom(

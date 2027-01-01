@@ -157,7 +157,12 @@ impl EchoOutBuffer {
             self.lp_state = 0.0;
         }
 
-        let stored = (self.lp_state.clamp(-1.0, 1.0) * Q15_SCALE).round() as i16;
+        // Smooth Padé tanh tape saturation before Q15 storage eliminates harsh odd-harmonic
+        // clipping inside the feedback loop even when LUFS `static_gain` reaches +6 dB.
+        let u = self.lp_state.clamp(-3.0, 3.0);
+        let u2 = u * u;
+        let sat = (u * (27.0 + u2) / (27.0 + 9.0 * u2)) * 0.99;
+        let stored = (sat * Q15_SCALE).round() as i16;
         self.ring[self.write_pos] = stored;
         self.write_pos += 1;
         if self.write_pos >= len {
@@ -182,8 +187,9 @@ impl EchoOutBuffer {
             self.tail_frames_elapsed = self.tail_frames_elapsed.saturating_add(1);
         }
 
-        // Subtle opposite-channel width blend for stereo ping-pong spaciousness.
-        (wet_l * 0.85 + wet_r * 0.25, wet_r * 0.85 + wet_l * 0.25)
+        // Normalized opposite-channel width blend (`sum = 0.94 <= 1.0`) preserves wide stereo
+        // ping-pong spaciousness without overloading the dual-deck summer.
+        (wet_l * 0.72 + wet_r * 0.22, wet_r * 0.72 + wet_l * 0.22)
     }
 
     #[inline]
@@ -310,16 +316,20 @@ impl PerDeckDjStrip {
         let clean_l = if in_l.is_finite() { in_l } else { 0.0 };
         let clean_r = if in_r.is_finite() { in_r } else { 0.0 };
 
-        // Fast bit-exact passthrough when no DJ transition DSP is engaged.
+        // Fast passthrough when no DJ transition DSP is engaged (covers both unity gain and
+        // steady LUFS-normalized `static_gain != 1.0` playback after AutoMix transitions).
         if input_active
             && !ctrl.eq_active
             && self.eq_wet <= 0.0
             && !ctrl.filter_active
             && self.filter.is_bypassed(0.0)
             && self.echo.is_none()
-            && (self.cur_vol - 1.0).abs() <= 1e-5
         {
-            return (clean_l, clean_r);
+            return if (self.cur_vol - 1.0).abs() <= 1e-5 {
+                (clean_l, clean_r)
+            } else {
+                (clean_l * self.cur_vol, clean_r * self.cur_vol)
+            };
         }
 
         let (mut l, mut r) = if input_active {

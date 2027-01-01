@@ -111,8 +111,10 @@ pub enum DeckCmd {
     /// `last_cancel_epoch`, clearing any armed deck, restoring `expected_primary_deck_id` if
     /// promoted, flushing outgoing/echo, and retiring an unmatched primary only if it matches
     /// `target_armed_deck_id`). If `cancel_epoch` is `None` (targeted reschedule/recovery for a
-    /// specific `target_armed_deck_id = Some(b_id)`), touches ONLY `b_id` — leaving any newer
-    /// armed deck, active outgoing tail, or unrelated primary completely undisturbed.
+    /// specific `target_armed_deck_id = Some(b_id)`), bumps `cancel_epoch` on `SharedBusState`
+    /// (rejecting any late unpolled pre-cancel `ArmIncoming`), while on RT touching ONLY `b_id`
+    /// — leaving an already-latched different `self.armed`, active outgoing tail, or unrelated
+    /// primary intact.
     CancelTransition {
         expected_primary_deck_id: Option<u64>,
         target_armed_deck_id: Option<u64>,
@@ -451,14 +453,18 @@ impl DeckBusHandle {
     }
 
     /// Lock-free targeted cancel for rescheduling/recovering one specific armed deck without
-    /// bumping `cancel_epoch` or acquiring `reclaim_rx` mutexes (safe to enqueue before
-    /// publishing `PrefetchState::Ready` so FIFO ordering beats any subsequent `ArmIncoming`).
+    /// acquiring `reclaim_rx` mutexes (safe to enqueue before publishing `PrefetchState::Ready`
+    /// so FIFO ordering beats any subsequent `ArmIncoming`). Also bumps `cancel_epoch` so any
+    /// late unpolled pre-cancel `ArmIncoming` (such as an in-flight prewarm worker that published
+    /// `PrefetchState::Armed` but had not yet called `bus.arm_incoming()`) is deterministically
+    /// rejected, while preserving an already-latched `self.armed` with a different `deck_id`.
     /// Callers should invoke `drain_reclaimed()` after releasing their locks.
     pub fn cancel_transition_targeted_no_drain(
         &self,
         expected_primary_deck_id: Option<u64>,
         armed_deck_id: u64,
     ) {
+        self.state.cancel_epoch.fetch_add(1, Ordering::AcqRel);
         self.state.in_flight_cmds.fetch_add(1, Ordering::AcqRel);
         match self.cmd_tx.try_send(DeckCmd::CancelTransition {
             expected_primary_deck_id,
@@ -1334,16 +1340,19 @@ mod tests {
             "expected click-free 0.8 on frame 0, got ({l0}, {r0})"
         );
 
-        // Arm Deck B (trigger at frame 20), then immediately issue a targeted cancel for a
-        // different older deck id: Deck B must remain armed and launch cleanly at frame 20.
+        // Arm Deck B (trigger at frame 20) and poll 1 frame so RT latches `id_b` into `self.armed`,
+        // then issue a targeted cancel for a different older deck id: latched Deck B must remain
+        // armed and launch cleanly at frame 20, while any late unpolled `ArmIncoming` snapshotted
+        // before the targeted cancel is rejected.
         let stale_b = handle.alloc_deck_id();
+        let pre_cancel_epoch = handle.current_cancel_epoch();
         let id_b = handle.alloc_deck_id();
         let arm_b = handle.alloc_arm_id();
         handle
             .arm_incoming(Box::new(ArmedIncomingDeck {
                 arm_id: arm_b,
                 deck_id: id_b,
-                cancel_epoch: handle.current_cancel_epoch(),
+                cancel_epoch: pre_cancel_epoch,
                 source: Some(const_source(2, sr, 400, 0.25)),
                 trigger_at_out_frame: 20,
                 fade_frames: 100,
@@ -1354,10 +1363,29 @@ mod tests {
             }))
             .ok()
             .unwrap();
+        // Frame 1 latches `id_b` in RT before targeted cancel bumps `cancel_epoch`.
+        let _ = (bus.next().unwrap(), bus.next().unwrap());
+        assert!(handle.has_armed());
         handle.cancel_transition_targeted_no_drain(Some(id_a), stale_b);
+        let late_stale_arm = Box::new(ArmedIncomingDeck {
+            arm_id: handle.alloc_arm_id(),
+            deck_id: stale_b,
+            cancel_epoch: pre_cancel_epoch,
+            source: Some(const_source(2, sr, 100, 0.9)),
+            trigger_at_out_frame: 5,
+            fade_frames: 40,
+            lut: Some(Box::new(TransitionAutomationLut::equal_power(1.0))),
+            echo_buf: None,
+            in_nudge: None,
+            initial_in_nudge: 1.0,
+        });
+        assert!(
+            handle.arm_incoming(late_stale_arm).is_err(),
+            "late pre-cancel ArmIncoming must be rejected after targeted cancel"
+        );
 
-        // Advance to frame 19 (18 more frames) then sample frame 20 (transition launch frame 0).
-        for _ in 1..20 {
+        // Advance to frame 19 (frames 2..20) then sample frame 20 (transition launch frame 0).
+        for _ in 2..20 {
             let _ = (bus.next().unwrap(), bus.next().unwrap());
         }
         assert!(handle.has_armed());

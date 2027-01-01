@@ -218,7 +218,7 @@ impl Lr4ChannelState {
 
 /// Phase-aligned 3-band 4th-order Linkwitz-Riley (24 dB/oct) stereo DJ isolator crossover.
 ///
-/// Splits stereo input into `(low, mid, high)` around `low_mid_hz` (default `250 Hz`) and
+/// Splits stereo input into `(low, mid, high)` around `low_mid_hz` (default `200 Hz`) and
 /// `mid_high_hz` (default `4000 Hz`). An all-pass stage matched to `mid_high_hz` aligns the
 /// low band so `low + mid + high` sums to unity magnitude (`0.0 dB`) across the full spectrum.
 pub struct Lr4Crossover3Band {
@@ -232,7 +232,7 @@ pub struct Lr4Crossover3Band {
 }
 
 impl Lr4Crossover3Band {
-    pub const DEFAULT_LOW_MID_HZ: f64 = 250.0;
+    pub const DEFAULT_LOW_MID_HZ: f64 = 200.0;
     pub const DEFAULT_MID_HIGH_HZ: f64 = 4_000.0;
 
     pub fn new(sample_rate: u32, low_mid_hz: f64, mid_high_hz: f64) -> Self {
@@ -327,7 +327,7 @@ pub struct ResonantSweepFilter {
 
 impl ResonantSweepFilter {
     const BYPASS_EPS: f32 = 0.004;
-    const COEF_BLOCK_FRAMES: u32 = 32;
+    const COEF_BLOCK_FRAMES: u32 = 16;
 
     pub fn new(sample_rate: u32) -> Self {
         let rate = sample_rate.max(8_000) as f64;
@@ -384,7 +384,8 @@ impl ResonantSweepFilter {
         }
         self.last_mode_hpf = Some(is_hpf);
 
-        let q = (1.0 / SQRT_2) + 0.85 * f64::from(mag);
+        // Musical club Color-FX resonance (`Q <= 1.157`, peak <= +1.9 dB) avoids clipping hot masters.
+        let q = (1.0 / SQRT_2) + 0.45 * f64::from(mag);
         let nyq_cap = (self.rate * 0.43).min(18_000.0);
         if is_hpf {
             // 25 Hz -> 6.5 kHz exponential sweep
@@ -414,7 +415,15 @@ impl ResonantSweepFilter {
             return (in_l, in_r);
         }
 
-        self.cur_knob += (clean_target - self.cur_knob) * self.knob_alpha;
+        // Entering active sweep from full bypass: snap `cur_knob` directly to the initial target
+        // while `wet_mix` fades in over 12 ms so FilterSweep/Rise entries never zip across 18 kHz.
+        if self.wet_mix <= 0.0 && clean_target.abs() >= Self::BYPASS_EPS {
+            self.cur_knob = clean_target;
+            self.update_coefs();
+            self.frame_counter = 0;
+        } else {
+            self.cur_knob += (clean_target - self.cur_knob) * self.knob_alpha;
+        }
         let want_wet =
             clean_target.abs() >= Self::BYPASS_EPS || self.cur_knob.abs() >= Self::BYPASS_EPS;
         if want_wet {
