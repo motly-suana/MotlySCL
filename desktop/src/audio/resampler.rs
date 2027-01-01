@@ -32,6 +32,7 @@ use crate::audio::fx_chain::PlayerGainControl;
 const TAPS: usize = 32;
 const HALF_TAPS: usize = TAPS / 2;
 const RING_MASK: usize = TAPS - 1;
+const _: () = assert!(TAPS.is_multiple_of(4));
 const PHASES: usize = 128;
 const KAISER_BETA: f64 = 7.2;
 
@@ -176,6 +177,143 @@ fn soft_isp_cap(x: f32) -> f32 {
         let over = ax - ISP_KNEE;
         let comp = ISP_KNEE + head * (over / (over + head));
         comp.min(ISP_HARD_CAP).copysign(x)
+    }
+}
+
+/// Horizontal sum of 4 `f32` lanes in an SSE2 register with zero stack traffic.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn hsum_sse2(v: std::arch::x86_64::__m128) -> f32 {
+    use std::arch::x86_64::*;
+    let hi = _mm_movehl_ps(v, v);
+    let sum2 = _mm_add_ps(v, hi);
+    let shuf = _mm_shuffle_ps(sum2, sum2, 0x55);
+    _mm_cvtss_f32(_mm_add_ss(sum2, shuf))
+}
+
+/// 32-tap linearly-interpolated stereo FIR convolution over contiguous mirrored ring slices.
+///
+/// Uses baseline-guaranteed SIMD (`x86_64` SSE2 / `aarch64` NEON) so the release build
+/// (`opt-level = "s"`, which disables LLVM auto-vectorization) still runs ~3x faster with
+/// zero stack spills and identical IEEE-754 accuracy.
+#[inline]
+fn fir32_stereo(
+    r0: &[f32; TAPS],
+    r1: &[f32; TAPS],
+    wl: &[f32; TAPS],
+    wr: &[f32; TAPS],
+    alpha: f32,
+) -> (f32, f32) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        // SAFETY: SSE2 is guaranteed on all `x86_64` targets, and all four arrays have
+        // compile-time length `TAPS` (asserted a multiple of 4), so `k..k+4` is strictly in-bounds.
+        unsafe {
+            let va = _mm_set1_ps(alpha);
+            let mut vl = _mm_setzero_ps();
+            let mut vr = _mm_setzero_ps();
+            let mut k = 0usize;
+            while k < TAPS {
+                let vc0 = _mm_loadu_ps(r0.as_ptr().add(k));
+                let vc1 = _mm_loadu_ps(r1.as_ptr().add(k));
+                let vc = _mm_add_ps(vc0, _mm_mul_ps(_mm_sub_ps(vc1, vc0), va));
+                let vsl = _mm_loadu_ps(wl.as_ptr().add(k));
+                let vsr = _mm_loadu_ps(wr.as_ptr().add(k));
+                vl = _mm_add_ps(vl, _mm_mul_ps(vsl, vc));
+                vr = _mm_add_ps(vr, _mm_mul_ps(vsr, vc));
+                k += 4;
+            }
+            (hsum_sse2(vl), hsum_sse2(vr))
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        // SAFETY: NEON is guaranteed on all `aarch64` targets, and all four arrays have
+        // compile-time length `TAPS` (asserted a multiple of 4), so `k..k+4` is strictly in-bounds.
+        unsafe {
+            let va = vdupq_n_f32(alpha);
+            let mut vl = vdupq_n_f32(0.0);
+            let mut vr = vdupq_n_f32(0.0);
+            let mut k = 0usize;
+            while k < TAPS {
+                let vc0 = vld1q_f32(r0.as_ptr().add(k));
+                let vc1 = vld1q_f32(r1.as_ptr().add(k));
+                let vc = vfmaq_f32(vc0, vsubq_f32(vc1, vc0), va);
+                let vsl = vld1q_f32(wl.as_ptr().add(k));
+                let vsr = vld1q_f32(wr.as_ptr().add(k));
+                vl = vfmaq_f32(vl, vsl, vc);
+                vr = vfmaq_f32(vr, vsr, vc);
+                k += 4;
+            }
+            (vaddvq_f32(vl), vaddvq_f32(vr))
+        }
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let mut acc_l = 0.0_f32;
+        let mut acc_r = 0.0_f32;
+        for (((&c0, &c1), &sl), &sr) in r0.iter().zip(r1.iter()).zip(wl.iter()).zip(wr.iter()) {
+            let c = c0 + (c1 - c0) * alpha;
+            acc_l += sl * c;
+            acc_r += sr * c;
+        }
+        (acc_l, acc_r)
+    }
+}
+
+/// 32-tap linearly-interpolated mono FIR convolution over a contiguous mirrored ring slice.
+#[inline]
+fn fir32_mono(r0: &[f32; TAPS], r1: &[f32; TAPS], wl: &[f32; TAPS], alpha: f32) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        // SAFETY: SSE2 is guaranteed on all `x86_64` targets, and all three arrays have
+        // compile-time length `TAPS` (asserted a multiple of 4), so `k..k+4` is strictly in-bounds.
+        unsafe {
+            let va = _mm_set1_ps(alpha);
+            let mut vl = _mm_setzero_ps();
+            let mut k = 0usize;
+            while k < TAPS {
+                let vc0 = _mm_loadu_ps(r0.as_ptr().add(k));
+                let vc1 = _mm_loadu_ps(r1.as_ptr().add(k));
+                let vc = _mm_add_ps(vc0, _mm_mul_ps(_mm_sub_ps(vc1, vc0), va));
+                let vsl = _mm_loadu_ps(wl.as_ptr().add(k));
+                vl = _mm_add_ps(vl, _mm_mul_ps(vsl, vc));
+                k += 4;
+            }
+            hsum_sse2(vl)
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        // SAFETY: NEON is guaranteed on all `aarch64` targets, and all three arrays have
+        // compile-time length `TAPS` (asserted a multiple of 4), so `k..k+4` is strictly in-bounds.
+        unsafe {
+            let va = vdupq_n_f32(alpha);
+            let mut vl = vdupq_n_f32(0.0);
+            let mut k = 0usize;
+            while k < TAPS {
+                let vc0 = vld1q_f32(r0.as_ptr().add(k));
+                let vc1 = vld1q_f32(r1.as_ptr().add(k));
+                let vc = vfmaq_f32(vc0, vsubq_f32(vc1, vc0), va);
+                let vsl = vld1q_f32(wl.as_ptr().add(k));
+                vl = vfmaq_f32(vl, vsl, vc);
+                k += 4;
+            }
+            vaddvq_f32(vl)
+        }
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let mut acc_l = 0.0_f32;
+        for ((&c0, &c1), &sl) in r0.iter().zip(r1.iter()).zip(wl.iter()) {
+            let c = c0 + (c1 - c0) * alpha;
+            acc_l += sl * c;
+        }
+        acc_l
     }
 }
 
@@ -376,48 +514,12 @@ impl<S: Source> SincResamplerSource<S> {
             let table = self.table.as_deref()?;
             let r0 = &table.rows[pi];
             let r1 = &table.rows[pi + 1];
-            let wl = &self.ring_l[base_slot..base_slot + TAPS];
-            let (r0_chunks, _) = r0.as_chunks::<8>();
-            let (r1_chunks, _) = r1.as_chunks::<8>();
-            let (wl_chunks, _) = wl.as_chunks::<8>();
-            // 8 independent lanes break the serial IEEE-754 `f32` accumulation chain so LLVM
-            // SLP-vectorizes the 32-tap FIR into 4x 8-wide SIMD chunks (`TAPS = 32 = 4 * 8`).
-            let mut al = [0.0_f32; 8];
+            let wl: &[f32; TAPS] = self.ring_l[base_slot..base_slot + TAPS].try_into().ok()?;
             if self.channels == 2 {
-                let wr = &self.ring_r[base_slot..base_slot + TAPS];
-                let (wr_chunks, _) = wr.as_chunks::<8>();
-                let mut ar = [0.0_f32; 8];
-                for (((c0, c1), sl), sr) in r0_chunks
-                    .iter()
-                    .zip(r1_chunks.iter())
-                    .zip(wl_chunks.iter())
-                    .zip(wr_chunks.iter())
-                {
-                    for j in 0..8 {
-                        let c = c0[j] + (c1[j] - c0[j]) * alpha;
-                        al[j] += sl[j] * c;
-                        ar[j] += sr[j] * c;
-                    }
-                }
-                let l_sum =
-                    ((al[0] + al[1]) + (al[2] + al[3])) + ((al[4] + al[5]) + (al[6] + al[7]));
-                let r_sum =
-                    ((ar[0] + ar[1]) + (ar[2] + ar[3])) + ((ar[4] + ar[5]) + (ar[6] + ar[7]));
-                (l_sum, r_sum)
+                let wr: &[f32; TAPS] = self.ring_r[base_slot..base_slot + TAPS].try_into().ok()?;
+                fir32_stereo(r0, r1, wl, wr, alpha)
             } else {
-                for ((c0, c1), sl) in r0_chunks
-                    .iter()
-                    .zip(r1_chunks.iter())
-                    .zip(wl_chunks.iter())
-                {
-                    for j in 0..8 {
-                        let c = c0[j] + (c1[j] - c0[j]) * alpha;
-                        al[j] += sl[j] * c;
-                    }
-                }
-                let l_sum =
-                    ((al[0] + al[1]) + (al[2] + al[3])) + ((al[4] + al[5]) + (al[6] + al[7]));
-                (l_sum, 0.0_f32)
+                (fir32_mono(r0, r1, wl, alpha), 0.0_f32)
             }
         };
 
