@@ -267,6 +267,11 @@ impl MasterFxHandles {
     }
 
     #[inline]
+    fn master_reset_epoch_relaxed(&self) -> u64 {
+        self.master_reset_epoch.load(Ordering::Relaxed)
+    }
+
+    #[inline]
     fn crossfade_ceiling(&self) -> f32 {
         let val = f32::from_bits(self.crossfade_ceiling_bits.load(Ordering::Acquire));
         if val.is_finite() {
@@ -805,14 +810,13 @@ impl<S: Source> MasterFxSource<S> {
 
     #[inline]
     fn process_stereo_frame(&mut self, in_l: f32, in_r: f32, mono_agc: bool) -> (f32, f32) {
-        let reset_ep = self.handles.master_reset_epoch();
-        if reset_ep != self.seen_reset_epoch {
-            self.seen_reset_epoch = reset_ep;
+        if self.handles.master_reset_epoch_relaxed() != self.seen_reset_epoch {
+            self.seen_reset_epoch = self.handles.master_reset_epoch();
             self.reset_signal_state();
         } else if self.pending_reverb_clear {
             self.try_clear_reverb();
         }
-        if self.handles.bus_paused.load(Ordering::Acquire) {
+        if self.handles.bus_paused.load(Ordering::Relaxed) {
             if self.block_counter.is_multiple_of(BLOCK_FRAMES) {
                 self.flush_pending_reclaim();
             }

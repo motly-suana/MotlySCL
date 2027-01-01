@@ -64,7 +64,12 @@ async fn stream_existing_response(
             .get(reqwest::header::CONTENT_RANGE)
             .and_then(|v| v.to_str().ok())
             .and_then(|cr| {
-                let rest = cr.trim().strip_prefix("bytes ")?;
+                let trimmed = cr.trim();
+                let rest = trimmed
+                    .as_bytes()
+                    .get(..6)
+                    .is_some_and(|p| p.eq_ignore_ascii_case(b"bytes "))
+                    .then(|| &trimmed[6..])?;
                 let (range_part, total_part) = rest.split_once('/')?;
                 let (start_s, end_s) = range_part.split_once('-')?;
                 let start = start_s.trim().parse::<u64>().ok()?;
@@ -143,6 +148,11 @@ async fn consume_oauth_media_response(
     let is_hls = ct.contains("mpegurl") || final_url.to_ascii_lowercase().contains(".m3u8");
     if is_hls {
         drop(resp);
+        // Never re-hit the gateway URL via `sc.http` without `x-session-id` if the gateway
+        // served a direct 200 OK HLS playlist instead of redirecting to a signed CDN URL.
+        if direct_gateway_resume.is_some() {
+            return None;
+        }
         if let Ok((_, complete, hls_dur)) =
             stream_hls_from_offset(sc, &final_url, start_offset_secs, duration_hint_secs, sink)
                 .await
@@ -292,6 +302,9 @@ pub(crate) async fn try_stream_oauth_endpoint(
                         is_complete_from_zero: complete,
                         resolved_duration_secs: hls_dur,
                     });
+                }
+                if sink.is_aborted() {
+                    return None;
                 }
                 continue;
             }

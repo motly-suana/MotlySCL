@@ -317,6 +317,7 @@ pub struct ResonantSweepFilter {
     coefs: BiquadCoefs,
     state: [BiquadState; 2],
     cur_knob: f32,
+    last_coef_knob: f32,
     wet_mix: f32,
     mix_step: f32,
     knob_alpha: f32,
@@ -337,6 +338,7 @@ impl ResonantSweepFilter {
             coefs: IDENTITY,
             state: [BiquadState::default(); 2],
             cur_knob: 0.0,
+            last_coef_knob: f32::NAN,
             wet_mix: 0.0,
             mix_step,
             knob_alpha,
@@ -349,6 +351,7 @@ impl ResonantSweepFilter {
         self.state[0].reset();
         self.state[1].reset();
         self.cur_knob = 0.0;
+        self.last_coef_knob = f32::NAN;
         self.wet_mix = 0.0;
         self.last_mode_hpf = None;
         self.coefs = IDENTITY;
@@ -368,10 +371,16 @@ impl ResonantSweepFilter {
         if mag < Self::BYPASS_EPS {
             return;
         }
+        if (k - self.last_coef_knob).abs() < 1e-4 {
+            return;
+        }
+        self.last_coef_knob = k;
         let is_hpf = k > 0.0;
         if self.last_mode_hpf.is_some_and(|prev| prev != is_hpf) {
             self.state[0].reset();
             self.state[1].reset();
+            // Glide smoothly back in over 12 ms when crossing LPF <-> HPF across 0.0.
+            self.wet_mix = 0.0;
         }
         self.last_mode_hpf = Some(is_hpf);
 

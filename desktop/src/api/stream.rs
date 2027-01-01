@@ -627,16 +627,83 @@ async fn fetch_hls_aes_key(sc: &SoundCloudClient, key_url: &str) -> Result<[u8; 
     Ok(key)
 }
 
+async fn resolve_hls_aes_key(
+    sc: &SoundCloudClient,
+    uri: &str,
+    key_cache: &mut HashMap<String, [u8; 16]>,
+    sink: &dyn StreamSink,
+) -> Result<[u8; 16], String> {
+    const MAX_HLS_DISTINCT_KEYS: usize = 32;
+    if sink.is_aborted() {
+        return Err("Stream aborted".to_string());
+    }
+    if let Some(k) = key_cache.get(uri) {
+        return Ok(*k);
+    }
+    if key_cache.len() >= MAX_HLS_DISTINCT_KEYS {
+        return Err("HLS playlist exceeded distinct AES-128 key limit".to_string());
+    }
+    let k = fetch_hls_aes_key(sc, uri).await?;
+    key_cache.insert(uri.to_string(), k);
+    Ok(k)
+}
+
 fn parse_content_range_total(header_val: &str) -> Option<u64> {
     let slash = header_val.rfind('/')?;
     header_val[slash + 1..].trim().parse::<u64>().ok()
 }
 
-/// Parses the starting byte offset from `Content-Range: bytes START-END/TOTAL`.
+/// Parses the starting byte offset from `Content-Range: bytes START-END/TOTAL` (case-insensitive unit).
 fn parse_content_range_start(header_val: &str) -> Option<u64> {
-    let rest = header_val.trim().strip_prefix("bytes ")?;
+    let trimmed = header_val.trim();
+    if !trimmed
+        .as_bytes()
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"bytes "))
+    {
+        return None;
+    }
+    let rest = &trimmed[6..];
     let dash = rest.find('-')?;
     rest[..dash].trim().parse::<u64>().ok()
+}
+
+/// Scans progressive chunks for an ISO-BMFF `moov` atom, preserving a sliding 3-byte overlap
+/// tail so splits across arbitrarily small (1–2 byte) chunks are never missed.
+fn scan_moov_across_chunks(
+    moov_tail: &mut [u8; 3],
+    moov_tail_len: &mut usize,
+    data: &[u8],
+) -> bool {
+    if data.is_empty() {
+        return false;
+    }
+    if contains_subslice(data, b"moov") {
+        return true;
+    }
+    if *moov_tail_len > 0 {
+        let mut boundary = [0u8; 6];
+        boundary[..*moov_tail_len].copy_from_slice(&moov_tail[..*moov_tail_len]);
+        let take = (6 - *moov_tail_len).min(data.len());
+        boundary[*moov_tail_len..*moov_tail_len + take].copy_from_slice(&data[..take]);
+        if contains_subslice(&boundary[..*moov_tail_len + take], b"moov") {
+            return true;
+        }
+    }
+    if data.len() >= 3 {
+        moov_tail.copy_from_slice(&data[data.len() - 3..]);
+        *moov_tail_len = 3;
+    } else {
+        let combined = *moov_tail_len + data.len();
+        if combined > 3 {
+            let shift = combined - 3;
+            moov_tail.copy_within(shift..*moov_tail_len, 0);
+            *moov_tail_len -= shift;
+        }
+        moov_tail[*moov_tail_len..*moov_tail_len + data.len()].copy_from_slice(data);
+        *moov_tail_len += data.len();
+    }
+    false
 }
 
 /// Validates HLS playlist bounds, DRM directives, and preview rejection on both initial
@@ -678,36 +745,85 @@ fn validate_hls_playlist(
     Ok(total_dur)
 }
 
-/// Lightweight 128-bit streaming byte digest (two independent 64-bit FNV-1a lanes, 0 B heap)
+/// Lightweight 128-bit streaming byte digest (two independent 64-bit word-wide lanes, 0 B heap)
 /// used to verify that a `200 OK` continuation response serves the exact same prefix bytes
-/// already exposed on disk before appending its unseen tail.
+/// already exposed on disk before appending its unseen tail. Strictly invariant to chunk splits.
 #[derive(Clone, Copy)]
 struct StreamDigest128 {
     lane_a: u64,
     lane_b: u64,
+    tail: [u8; 8],
+    tail_len: usize,
+    total_len: u64,
 }
 
 impl StreamDigest128 {
+    const PRIME_A: u64 = 0x9e37_79b1_85eb_ca87;
+    const PRIME_B: u64 = 0xc2b2_ae3d_27d4_eb4f;
+
     const fn new() -> Self {
         Self {
             lane_a: 0xcbf2_9ce4_8422_2325,
             lane_b: 0x8422_2325_cbf2_9ce4,
+            tail: [0u8; 8],
+            tail_len: 0,
+            total_len: 0,
         }
     }
 
     #[inline]
-    fn update(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            let v = u64::from(b);
-            self.lane_a ^= v;
-            self.lane_a = self.lane_a.wrapping_mul(0x0000_0100_0000_01b3);
-            self.lane_b = self.lane_b.rotate_left(7) ^ v.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            self.lane_b = self.lane_b.wrapping_mul(0x0000_0100_0000_01b3);
+    fn mix_word(&mut self, word: u64) {
+        self.lane_a = (self.lane_a ^ word)
+            .wrapping_mul(Self::PRIME_A)
+            .rotate_left(27);
+        self.lane_b = (self.lane_b ^ word.rotate_left(19))
+            .wrapping_mul(Self::PRIME_B)
+            .rotate_left(31);
+        self.lane_a = self.lane_a.wrapping_add(self.lane_b);
+    }
+
+    #[inline]
+    fn update(&mut self, mut bytes: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(bytes.len() as u64);
+        if self.tail_len > 0 {
+            let need = 8 - self.tail_len;
+            if bytes.len() < need {
+                self.tail[self.tail_len..self.tail_len + bytes.len()].copy_from_slice(bytes);
+                self.tail_len += bytes.len();
+                return;
+            }
+            self.tail[self.tail_len..8].copy_from_slice(&bytes[..need]);
+            let word = u64::from_le_bytes(self.tail);
+            self.mix_word(word);
+            self.tail_len = 0;
+            bytes = &bytes[need..];
+        }
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            let word = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+            self.mix_word(word);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            self.tail[..rem.len()].copy_from_slice(rem);
+            self.tail_len = rem.len();
         }
     }
 
     #[inline]
-    const fn finish(self) -> (u64, u64) {
+    fn finish(mut self) -> (u64, u64) {
+        if self.tail_len > 0 {
+            let mut padded = [0u8; 8];
+            padded[..self.tail_len].copy_from_slice(&self.tail[..self.tail_len]);
+            self.mix_word(u64::from_le_bytes(padded));
+        }
+        self.mix_word(self.total_len);
+        self.lane_a ^= self.lane_a >> 33;
+        self.lane_a = self.lane_a.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        self.lane_a ^= self.lane_a >> 33;
+        self.lane_b ^= self.lane_b >> 33;
+        self.lane_b = self.lane_b.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        self.lane_b ^= self.lane_b >> 33;
         (self.lane_a, self.lane_b)
     }
 }
@@ -774,10 +890,14 @@ pub(crate) async fn stream_progressive_prefix_from_response(
     {
         return Err("Rejected 30s preview progressive stream".to_string());
     }
+    // RFC 9110 §13.1.5 requires a strong quoted ETag (`"..."`) in `If-Range` validators
+    // and forbids weak ETags (`W/"..."`).
     let etag = prefix_resp
         .headers()
         .get(ETAG)
         .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| s.starts_with('"') && s.ends_with('"') && s.len() >= 2)
         .map(str::to_string);
 
     sink.on_reset();
@@ -787,6 +907,8 @@ pub(crate) async fn stream_progressive_prefix_from_response(
     let mut received = 0u64;
     let mut written_digest = StreamDigest128::new();
     let mut header_checked = false;
+    let mut head_probe = [0u8; 8];
+    let mut head_probe_len = 0usize;
     let mut is_mp4 = ct.contains("mp4");
     let mut saw_moov = false;
     let mut moov_tail = [0u8; 3];
@@ -803,13 +925,23 @@ pub(crate) async fn stream_progressive_prefix_from_response(
         if chunk.is_empty() {
             continue;
         }
-        if !header_checked {
-            header_checked = true;
-            if !is_streamable_audio_prefix(&chunk) {
-                return Err("Progressive stream did not start with valid audio".to_string());
-            }
-            if chunk.get(4..8) == Some(b"ftyp") {
+        if head_probe_len < 8 {
+            let take = (8 - head_probe_len).min(chunk.len());
+            head_probe[head_probe_len..head_probe_len + take].copy_from_slice(&chunk[..take]);
+            head_probe_len += take;
+            if head_probe_len == 8 && &head_probe[4..8] == b"ftyp" {
                 is_mp4 = true;
+            }
+        }
+        if !header_checked && head_probe_len == 8 {
+            header_checked = true;
+            let probe_slice = if received == 0 && chunk.len() >= 8 {
+                &chunk[..]
+            } else {
+                &head_probe[..head_probe_len]
+            };
+            if !is_streamable_audio_prefix(probe_slice) {
+                return Err("Progressive stream did not start with valid audio".to_string());
             }
         }
         // Keep the full 768 KiB cap for MP4 streams throughout the prefix phase so detecting
@@ -832,21 +964,11 @@ pub(crate) async fn stream_progressive_prefix_from_response(
         };
         // Scan strictly the slice actually written to disk so a `moov` atom past `remaining_cap`
         // can never mark an incomplete prefix ready.
-        if is_mp4 && !saw_moov && !to_write.is_empty() {
-            if contains_subslice(to_write, b"moov") {
-                saw_moov = true;
-            } else if moov_tail_len > 0 {
-                let mut boundary = [0u8; 6];
-                boundary[..moov_tail_len].copy_from_slice(&moov_tail[..moov_tail_len]);
-                let take = (6 - moov_tail_len).min(to_write.len());
-                boundary[moov_tail_len..moov_tail_len + take].copy_from_slice(&to_write[..take]);
-                if contains_subslice(&boundary[..moov_tail_len + take], b"moov") {
-                    saw_moov = true;
-                }
-            }
-            let keep = to_write.len().min(3);
-            moov_tail[..keep].copy_from_slice(&to_write[to_write.len() - keep..]);
-            moov_tail_len = keep;
+        if is_mp4
+            && !saw_moov
+            && scan_moov_across_chunks(&mut moov_tail, &mut moov_tail_len, to_write)
+        {
+            saw_moov = true;
         }
         if !to_write.is_empty() {
             received += to_write.len() as u64;
@@ -863,6 +985,9 @@ pub(crate) async fn stream_progressive_prefix_from_response(
 
     if received == 0 {
         return Err("Empty progressive stream".to_string());
+    }
+    if !header_checked {
+        return Err("Progressive stream did not start with valid audio".to_string());
     }
     let finished_whole = total > 0 && received >= total;
     if finished_whole || (!hit_prefix_cap && total == 0 && status == StatusCode::OK) {
@@ -1219,6 +1344,16 @@ async fn stream_progressive_from_offset_inner(
                 if sink.is_aborted() {
                     return Err("Stream aborted".to_string());
                 }
+                if status.is_client_error()
+                    && !matches!(
+                        status,
+                        StatusCode::REQUEST_TIMEOUT
+                            | StatusCode::RANGE_NOT_SATISFIABLE
+                            | StatusCode::TOO_MANY_REQUESTS
+                    )
+                {
+                    return Err(format!("Progressive prefix HTTP {status}"));
+                }
             }
         }
 
@@ -1340,7 +1475,6 @@ async fn stream_hls_from_offset_inner(
         validate_hls_playlist(&playlist, allow_preview, expected_duration_secs, start_idx)?;
 
     // AES-128 keys are fetched lazily right before the init/segment that references them.
-    const MAX_HLS_DISTINCT_KEYS: usize = 32;
     let mut key_cache: HashMap<String, [u8; 16]> = HashMap::new();
 
     sink.on_reset();
@@ -1355,19 +1489,7 @@ async fn stream_hls_from_offset_inner(
     if let Some(ref init) = playlist.init_url {
         let mut init_data = fetch_segment_with_retry(&sc.http, init, MAX_HLS_SEGMENT_BYTES).await?;
         if let HlsKeyDirective::Aes128 { uri, iv } = &playlist.init_key {
-            if sink.is_aborted() {
-                return Err("Stream aborted".to_string());
-            }
-            let key = if let Some(k) = key_cache.get(uri) {
-                *k
-            } else {
-                if key_cache.len() >= MAX_HLS_DISTINCT_KEYS {
-                    return Err("HLS playlist exceeded distinct AES-128 key limit".to_string());
-                }
-                let k = fetch_hls_aes_key(sc, uri).await?;
-                key_cache.insert(uri.clone(), k);
-                k
-            };
+            let key = resolve_hls_aes_key(sc, uri, &mut key_cache, sink).await?;
             let computed_iv = segment_iv(*iv, playlist.media_sequence, 0);
             init_data = decrypt_aes128_cbc_pkcs7(&init_data, &key, &computed_iv)?;
         }
@@ -1383,19 +1505,7 @@ async fn stream_hls_from_offset_inner(
             fetch_segment_with_retry(&sc.http, &playlist.segments[0].url, MAX_HLS_SEGMENT_BYTES)
                 .await?;
         if let HlsKeyDirective::Aes128 { uri, iv } = &playlist.segments[0].key {
-            if sink.is_aborted() {
-                return Err("Stream aborted".to_string());
-            }
-            let key = if let Some(k) = key_cache.get(uri) {
-                *k
-            } else {
-                if key_cache.len() >= MAX_HLS_DISTINCT_KEYS {
-                    return Err("HLS playlist exceeded distinct AES-128 key limit".to_string());
-                }
-                let k = fetch_hls_aes_key(sc, uri).await?;
-                key_cache.insert(uri.clone(), k);
-                k
-            };
+            let key = resolve_hls_aes_key(sc, uri, &mut key_cache, sink).await?;
             seg0 = decrypt_aes128_cbc_pkcs7(
                 &seg0,
                 &key,
@@ -1465,6 +1575,9 @@ async fn stream_hls_from_offset_inner(
                     expected_duration_secs,
                     orig_idx,
                 )?;
+                if total_dur > 1.0 {
+                    sink.on_resolved_duration(total_dur);
+                }
                 playlist = fresh_pl;
                 next_idx = orig_idx + 1;
                 fetch_segment_with_retry(
@@ -1479,19 +1592,7 @@ async fn stream_hls_from_offset_inner(
         };
 
         if let HlsKeyDirective::Aes128 { uri, iv } = &playlist.segments[orig_idx].key {
-            if sink.is_aborted() {
-                return Err("Stream aborted".to_string());
-            }
-            let key = if let Some(k) = key_cache.get(uri) {
-                *k
-            } else {
-                if key_cache.len() >= MAX_HLS_DISTINCT_KEYS {
-                    return Err("HLS playlist exceeded distinct AES-128 key limit".to_string());
-                }
-                let k = fetch_hls_aes_key(sc, uri).await?;
-                key_cache.insert(uri.clone(), k);
-                k
-            };
+            let key = resolve_hls_aes_key(sc, uri, &mut key_cache, sink).await?;
             let computed_iv = segment_iv(*iv, playlist.media_sequence, orig_idx);
             segment = decrypt_aes128_cbc_pkcs7(&segment, &key, &computed_iv)?;
         }
@@ -2337,5 +2438,52 @@ seg1.m4s
         let mut mp4_drm = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp41".to_vec();
         mp4_drm.extend_from_slice(b"\x00\x00\x00\x10sinf\x00\x00\x00\x08tenc");
         assert!(!is_streamable_audio_prefix(&mp4_drm));
+    }
+
+    #[test]
+    fn stream_digest_128_is_chunk_split_invariant_and_length_sensitive() {
+        let payload: Vec<u8> = (0..131u8)
+            .map(|i| i.wrapping_mul(37).wrapping_add(11))
+            .collect();
+        let mut full = StreamDigest128::new();
+        full.update(&payload);
+        let expected = full.finish();
+
+        // Feed irregular chunk sizes (1, 2, 3, 5, 7, 13...) across 8-byte boundaries.
+        let mut split = StreamDigest128::new();
+        let mut pos = 0usize;
+        let sizes = [1usize, 2, 3, 5, 7, 1, 13, 4, 8, 9, 2];
+        let mut si = 0usize;
+        while pos < payload.len() {
+            let step = sizes[si % sizes.len()].min(payload.len() - pos);
+            split.update(&payload[pos..pos + step]);
+            pos += step;
+            si += 1;
+        }
+        assert_eq!(split.finish(), expected);
+
+        // Trailing zero byte must change the digest (length-sensitive).
+        let mut with_zero = StreamDigest128::new();
+        with_zero.update(&payload);
+        with_zero.update(&[0u8]);
+        assert_ne!(with_zero.finish(), expected);
+    }
+
+    #[test]
+    fn scan_moov_across_chunks_detects_tiny_1_byte_splits_and_case_insensitive_range() {
+        let mut tail = [0u8; 3];
+        let mut tail_len = 0usize;
+        assert!(!scan_moov_across_chunks(&mut tail, &mut tail_len, b"xxm"));
+        assert!(!scan_moov_across_chunks(&mut tail, &mut tail_len, b"o"));
+        assert!(!scan_moov_across_chunks(&mut tail, &mut tail_len, b"o"));
+        assert!(scan_moov_across_chunks(&mut tail, &mut tail_len, b"v"));
+
+        assert_eq!(parse_content_range_start("Bytes 0-524287/3000000"), Some(0));
+        assert_eq!(
+            parse_content_range_start("BYTES 1024-2047/4096"),
+            Some(1024)
+        );
+        assert_eq!(parse_content_range_start("items 0-10/20"), None);
+        assert_eq!(parse_content_range_start("01234\u{00e9}"), None);
     }
 }

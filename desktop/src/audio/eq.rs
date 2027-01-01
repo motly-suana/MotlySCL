@@ -240,8 +240,8 @@ impl EqParams {
     }
 
     #[inline]
-    pub(crate) fn is_bus_paused(&self) -> bool {
-        self.bus_paused.load(Ordering::Acquire)
+    pub(crate) fn is_bus_paused_relaxed(&self) -> bool {
+        self.bus_paused.load(Ordering::Relaxed)
     }
 
     #[inline]
@@ -252,6 +252,11 @@ impl EqParams {
     #[inline]
     pub(crate) fn reset_epoch(&self) -> u64 {
         self.reset_epoch.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn reset_epoch_relaxed(&self) -> u64 {
+        self.reset_epoch.load(Ordering::Relaxed)
     }
     pub fn set(&self, enabled: bool, gains: &Gains, no_clip: bool) {
         self.seq.write(|| {
@@ -423,20 +428,21 @@ impl EqFilter {
     #[inline]
     fn process(&mut self, sample: f32, channel: usize) -> f32 {
         if channel == 0 {
-            let ep = self.params.reset_epoch();
-            if ep != self.seen_reset_epoch {
-                self.seen_reset_epoch = ep;
+            if self.params.reset_epoch_relaxed() != self.seen_reset_epoch {
+                self.seen_reset_epoch = self.params.reset_epoch();
                 self.state.fill([[0.0; 2]; 10]);
             }
-        }
-        if self.params.is_bus_paused() {
-            if !self.was_paused {
-                self.state.fill([[0.0; 2]; 10]);
-                self.was_paused = true;
+            if self.params.is_bus_paused_relaxed() {
+                if !self.was_paused {
+                    self.state.fill([[0.0; 2]; 10]);
+                    self.was_paused = true;
+                }
+                return 0.0;
             }
+            self.was_paused = false;
+        } else if self.was_paused {
             return 0.0;
         }
-        self.was_paused = false;
         if !sample.is_finite() {
             if let Some(state) = self.state.get_mut(channel) {
                 *state = [[0.0; 2]; 10];

@@ -1014,18 +1014,30 @@ impl AudioEngine {
     }
 
     /// Ensures a single persistent `DjDeckBusSource` + Post-Mix Master Bus is mounted onto
-    /// the active `Mixer` for `expected_mgen`, returning any replaced old bus handle so the
-    /// caller shuts it down strictly outside `active -> player` locks.
-    fn ensure_deck_bus_for_mgen(&self, expected_mgen: u64) -> (DeckBusHandle, Option<DeckBusHandle>) {
+    /// the active `Mixer` for `expected_mgen`, returning any replaced old bus handle and the
+    /// mounted `live_mgen` so the caller shuts down the old bus strictly outside locks and
+    /// immediately wakes the watcher if a device switch bumped `live_mgen`.
+    fn ensure_deck_bus_for_mgen(
+        &self,
+        expected_mgen: u64,
+    ) -> (DeckBusHandle, Option<DeckBusHandle>, u64) {
         {
             let guard = lock_unpoisoned(&self.deck_bus);
             if let Some(ref att) = *guard {
                 if att.mixer_gen == expected_mgen {
-                    return (att.handle.clone(), None);
+                    return (att.handle.clone(), None, expected_mgen);
                 }
             }
         }
         let (mixer, out_sr, live_mgen) = self.checkout_mixer();
+        {
+            let guard = lock_unpoisoned(&self.deck_bus);
+            if let Some(ref att) = *guard {
+                if att.mixer_gen == live_mgen {
+                    return (att.handle.clone(), None, live_mgen);
+                }
+            }
+        }
         let vol = perceptual_volume_gain(*lock_unpoisoned(&self.volume));
         let new_handle = mount_deck_bus_on_mixer(
             &mixer,
@@ -1038,7 +1050,7 @@ impl AudioEngine {
             handle: new_handle.clone(),
             mixer_gen: live_mgen,
         });
-        (new_handle, old_att.map(|a| a.handle))
+        (new_handle, old_att.map(|a| a.handle), live_mgen)
     }
 
     fn detach_deck_bus(&self) {
@@ -1265,7 +1277,7 @@ impl AudioEngine {
                             let _ = engine.audio_tx.send(AudioThreadCmd::Reconnect);
                             suspend_heal_cooldown = Instant::now() + Duration::from_millis(500);
                         }
-                    } else if !engine.has_outgoing_or_armed() {
+                    } else if !playing || !engine.has_outgoing_or_armed() {
                         engine.maybe_idle_suspend(&mut idle_since, loop_wake_epoch);
                     }
 
@@ -1550,7 +1562,15 @@ impl AudioEngine {
         mixer_gen: u64,
         fallback_paused: Option<bool>,
     ) -> bool {
-        let (old_player, old_active, stale_part, wake_output, active_bus, replaced_bus) = {
+        let (
+            old_player,
+            old_active,
+            stale_part,
+            wake_output,
+            active_bus,
+            replaced_bus,
+            mgen_mismatched,
+        ) = {
             // Strict global lock order: `active` -> `player`. Re-verify `load_gen`
             // (and optional `seek_gen`) atomically under both locks so a stale load or
             // seek can never resurrect an older track or abort a newer download.
@@ -1586,7 +1606,8 @@ impl AudioEngine {
             // Mount or reuse the SINGLE persistent `DjDeckBusSource` + Post-Mix Master Bus
             // (`EqSource -> MasterFxSource`) for `mixer_gen`. Any replaced old bus is shut down
             // strictly outside `active -> player` locks below.
-            let (bus, replaced_bus) = self.ensure_deck_bus_for_mgen(mixer_gen);
+            let (bus, replaced_bus, live_mgen) = self.ensure_deck_bus_for_mgen(mixer_gen);
+            let mgen_mismatched = live_mgen != mixer_gen;
             let base_vol = perceptual_volume_gain(*lock_unpoisoned(&self.volume));
             bus.set_master_gain(base_vol);
             let deck_id = bus.alloc_deck_id();
@@ -1632,7 +1653,15 @@ impl AudioEngine {
             self.has_track.store(true, Ordering::Release);
             self.ended_notified.store(false, Ordering::Relaxed);
             self.clear_loading_if(generation);
-            (old_player, old_active, stale_part, wake_output, bus, replaced_bus)
+            (
+                old_player,
+                old_active,
+                stale_part,
+                wake_output,
+                bus,
+                replaced_bus,
+                mgen_mismatched,
+            )
         };
 
         // Run live-download aborts, old-bus shutdown, reclaimed drops, audio teardown, and
@@ -1672,6 +1701,10 @@ impl AudioEngine {
                 self.suppress_ended();
                 let _ = self.audio_tx.send(AudioThreadCmd::Reconnect);
             }
+            self.wake_watcher();
+        } else if mgen_mismatched {
+            // Wake `audio-watcher` immediately so `is_player_mixer_stale` rebuilds this deck at
+            // the new output device sample rate without waiting for the next poll interval.
             self.wake_watcher();
         }
         true
@@ -2344,6 +2377,10 @@ impl AudioEngine {
                             ho.source.base_offset_secs = applied_seek;
                             ho.source.live_reset_epoch = opened_epoch;
                             ho.source.client = Some(client.clone());
+                            if ho.source.cached_path.is_none() {
+                                ho.source.cached_path =
+                                    engine.cache.resolve_valid_cached(req.track_id);
+                            }
                             let quality = if live.is_preview() {
                                 StreamQuality::Preview
                             } else {

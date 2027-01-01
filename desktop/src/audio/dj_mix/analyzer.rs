@@ -153,9 +153,9 @@ pub fn analyze_source_rich(
     let frames_per_bin = ((sr as f64) * FRAME_SECS).round().max(32.0) as usize;
     let max_in_frames = ((sr as f64) * ANALYSIS_WINDOW_SECS).round() as usize;
 
-    let mut rms_frames = Vec::with_capacity(MAX_ANALYSIS_FRAMES.min(1420));
-    let mut lp_frames = Vec::with_capacity(MAX_ANALYSIS_FRAMES.min(1420));
-    let mut mid_frames = Vec::with_capacity(MAX_ANALYSIS_FRAMES.min(1420));
+    let cap = MAX_ANALYSIS_FRAMES.min(1420);
+    let mut rms_frames = Vec::with_capacity(cap);
+    let mut fused_onset = Vec::with_capacity(cap);
 
     // 1-pole LP @ 180 Hz (kick/bass) and 1-pole LP @ 2400 Hz (mid onset band = lp2400 - lp180)
     let alpha_low = 1.0 - (-TAU * 180.0 / sr as f64).exp();
@@ -168,8 +168,10 @@ pub fn analyze_source_rich(
     let mut k_active_frames = 0_u64;
     let mut bin_k_sq = 0.0_f64;
 
-    // 4x downsampled Goertzel chromagram accumulator (~4 KiB working slice)
+    // 4x downsampled Goertzel chromagram accumulator (~4 KiB working slice) with
+    // once-per-analysis Hann window & 36-semitone Goertzel coefficient LUTs (~5,900x fewer cos()).
     let ds_rate = sr as f64 / CHROMA_DOWNSAMPLE as f64;
+    let goertzel_lut = GoertzelChromaLut::new(ds_rate);
     let mut ds_acc = 0.0_f64;
     let mut ds_count = 0usize;
     let mut chroma_buf = Vec::with_capacity(CHROMA_WIN_LEN);
@@ -212,7 +214,8 @@ pub fn analyze_source_rich(
         sum_mid_sq += mid_band * mid_band;
 
         let (kl, kr) = k_weight.process_stereo(l, r);
-        bin_k_sq += 0.5 * (kl * kl + kr * kr);
+        // ITU-R BS.1770-4 stereo power sum (unit channel weights g_L = g_R = 1.0).
+        bin_k_sq += kl * kl + kr * kr;
 
         // Downsample 4x into Goertzel window for Camelot key detection
         ds_acc += mono;
@@ -222,7 +225,7 @@ pub fn analyze_source_rich(
             ds_acc = 0.0;
             ds_count = 0;
             if chroma_buf.len() == CHROMA_WIN_LEN {
-                if accumulate_goertzel_chroma(&chroma_buf, ds_rate, &mut chroma_totals) {
+                if goertzel_lut.accumulate(&mut chroma_buf, &mut chroma_totals) {
                     chroma_windows += 1;
                 }
                 chroma_buf.clear();
@@ -234,8 +237,10 @@ pub fn analyze_source_rich(
         if bin_count >= frames_per_bin {
             let inv = 1.0 / bin_count as f64;
             rms_frames.push((sum_sq * inv).sqrt() as f32);
-            lp_frames.push((sum_lp_sq * inv).sqrt() as f32);
-            mid_frames.push((sum_mid_sq * inv).sqrt() as f32);
+            // Fuse kick-dominant low band (75%) + mid onset band (25%) directly without 2 extra Vecs.
+            let lo = (sum_lp_sq * inv).sqrt() as f32;
+            let mid = (sum_mid_sq * inv).sqrt() as f32;
+            fused_onset.push(lo * 0.75 + mid * 0.25);
             let mean_k = bin_k_sq * inv;
             if mean_k >= LUFS_GATE_MEAN_SQ {
                 k_sq_sum += mean_k;
@@ -251,12 +256,6 @@ pub fn analyze_source_rich(
 
     if rms_frames.len() < 80 {
         return None;
-    }
-
-    // Fuse kick-dominant low band (75%) + mid onset band (25%) for sharper beat grid on acoustic/pop tracks
-    let mut fused_onset = Vec::with_capacity(lp_frames.len());
-    for (&lo, &mid) in lp_frames.iter().zip(mid_frames.iter()) {
-        fused_onset.push(lo * 0.75 + mid * 0.25);
     }
 
     let beat = analyze_envelope_frames(
@@ -290,40 +289,68 @@ pub fn analyze_source_rich(
     })
 }
 
-/// Evaluates 36 Goertzel pitch bins (`C2..=B4`, folded into 12 pitch classes) on a single
-/// Hann-windowed downsampled block. Returns `false` if block energy is below noise floor.
-fn accumulate_goertzel_chroma(block: &[f32], sample_rate: f64, chroma: &mut [f64; 12]) -> bool {
-    let n = block.len();
-    if n < 64 || sample_rate < 2_000.0 {
-        return false;
-    }
-    let energy: f64 = block.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
-    if energy / (n as f64) < 1e-5 {
-        return false;
+/// Precomputed Hann window + 36-semitone (`C2..=B4`) Goertzel coefficients for one
+/// `analyze_source_rich` pass (0 heap, ~4.3 KiB stack, ~5,900x fewer `cos()` calls).
+struct GoertzelChromaLut {
+    hann: [f32; CHROMA_WIN_LEN],
+    coeffs: [Option<(usize, f64)>; 36],
+    valid: bool,
+}
+
+impl GoertzelChromaLut {
+    fn new(sample_rate: f64) -> Self {
+        let mut hann = [0.0_f32; CHROMA_WIN_LEN];
+        let inv_n_minus_1 = 1.0 / (CHROMA_WIN_LEN - 1) as f64;
+        for (i, slot) in hann.iter_mut().enumerate() {
+            *slot = (0.5 - 0.5 * (TAU * i as f64 * inv_n_minus_1).cos()) as f32;
+        }
+        let valid = sample_rate >= 2_000.0;
+        let mut coeffs = [None; 36];
+        if valid {
+            for (idx, slot) in coeffs.iter_mut().enumerate() {
+                let midi = 36u32 + idx as u32;
+                let freq = 440.0 * 2.0_f64.powf((midi as f64 - 69.0) / 12.0);
+                if freq < sample_rate * 0.45 {
+                    let omega = TAU * freq / sample_rate;
+                    *slot = Some(((midi % 12) as usize, 2.0 * omega.cos()));
+                }
+            }
+        }
+        Self {
+            hann,
+            coeffs,
+            valid,
+        }
     }
 
-    // 36 semitones: MIDI 36 (C2 = 65.41 Hz) through MIDI 71 (B4 = 493.88 Hz)
-    let inv_n_minus_1 = 1.0 / (n - 1) as f64;
-    for midi in 36u32..72u32 {
-        let freq = 440.0 * 2.0_f64.powf((midi as f64 - 69.0) / 12.0);
-        if freq >= sample_rate * 0.45 {
-            continue;
+    /// Evaluates 36 Goertzel pitch bins (`C2..=B4`, folded into 12 pitch classes) on a single
+    /// downsampled block in-place. Returns `false` if block energy is below noise floor.
+    fn accumulate(&self, block: &mut [f32], chroma: &mut [f64; 12]) -> bool {
+        let n = block.len();
+        if !self.valid || n != CHROMA_WIN_LEN {
+            return false;
         }
-        let omega = TAU * freq / sample_rate;
-        let coeff = 2.0 * omega.cos();
-        let mut s_prev = 0.0_f64;
-        let mut s_prev2 = 0.0_f64;
-        for (i, &sample) in block.iter().enumerate() {
-            let win = 0.5 - 0.5 * (TAU * i as f64 * inv_n_minus_1).cos();
-            let s = f64::from(sample) * win + coeff * s_prev - s_prev2;
-            s_prev2 = s_prev;
-            s_prev = s;
+        let energy: f64 = block.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+        if energy / (n as f64) < 1e-5 {
+            return false;
         }
-        let power = (s_prev * s_prev + s_prev2 * s_prev2 - coeff * s_prev * s_prev2).max(0.0);
-        let pc = (midi % 12) as usize;
-        chroma[pc] += power.sqrt();
+        // Apply Hann window ONCE per window instead of 36x inside the pitch loop.
+        for (sample, &w) in block.iter_mut().zip(self.hann.iter()) {
+            *sample *= w;
+        }
+        for &(pc, coeff) in self.coeffs.iter().flatten() {
+            let mut s_prev = 0.0_f64;
+            let mut s_prev2 = 0.0_f64;
+            for &sample in block.iter() {
+                let s = f64::from(sample) + coeff * s_prev - s_prev2;
+                s_prev2 = s_prev;
+                s_prev = s;
+            }
+            let power = (s_prev * s_prev + s_prev2 * s_prev2 - coeff * s_prev * s_prev2).max(0.0);
+            chroma[pc] += power.sqrt();
+        }
+        true
     }
-    true
 }
 
 /// Correlates a 12-bin chroma histogram against Krumhansl-Schmuckler Major & Minor templates,
@@ -444,12 +471,25 @@ pub fn analyze_wave_macro_envelope(bars: &[u8], duration_secs: f64) -> WaveMacro
         return WaveMacroCue::default();
     }
     let n = bars.len();
-    // Median body amplitude over middle 60% of the track
+    // O(N) zero-heap histogram median over middle 60% of the track
     let mid_start = n / 5;
     let mid_end = (n * 4) / 5;
-    let mut mid_vals: Vec<u8> = bars[mid_start..mid_end].to_vec();
-    mid_vals.sort_unstable();
-    let median = f32::from(mid_vals[mid_vals.len() / 2]) / 255.0;
+    let mid_slice = &bars[mid_start..mid_end];
+    let mut hist = [0u32; 256];
+    for &b in mid_slice {
+        hist[usize::from(b)] += 1;
+    }
+    let target_rank = (mid_slice.len() / 2) as u32;
+    let mut acc = 0u32;
+    let mut median_u8 = 0u8;
+    for (val, &cnt) in hist.iter().enumerate() {
+        acc += cnt;
+        if acc > target_rank {
+            median_u8 = val as u8;
+            break;
+        }
+    }
+    let median = f32::from(median_u8) / 255.0;
     if median < 0.05 {
         return WaveMacroCue::default();
     }

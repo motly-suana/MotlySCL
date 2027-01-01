@@ -132,6 +132,7 @@ impl AudioEngine {
         if prev != enabled {
             self.transition_gen.fetch_add(1, Ordering::AcqRel);
             self.clear_prefetch();
+            self.wake_watcher();
         }
     }
 
@@ -369,56 +370,64 @@ impl AudioEngine {
     /// watcher immediately re-arms Deck B with an updated `trigger_at_out_frame` matching
     /// the new song-position rate (while keeping Pause clock freeze behavior untouched).
     pub(super) fn reschedule_armed_for_speed_change(&self) {
-        let displaced = {
+        // Snapshot player/bus BEFORE acquiring `next_track_hint -> prefetch` to avoid nesting
+        // locks across domains; `cancel_transition_targeted_no_drain` is strictly lock-free.
+        let expected_primary = lock_unpoisoned(&self.player)
+            .as_ref()
+            .and_then(ManagedPlayer::deck_id);
+        let bus = self.current_deck_bus();
+        let (notify_load_gen, bus_signalled, discarded, wake_needed) = {
+            let hint_guard = lock_unpoisoned(&self.next_track_hint);
             let mut pf = lock_unpoisoned(&self.prefetch);
             match &*pf {
                 PrefetchState::PreWarming { cancel, .. } => {
                     cancel.store(true, Ordering::Release);
                     *pf = PrefetchState::Idle;
-                    None
+                    (true, false, None, true)
                 }
                 PrefetchState::Armed(_) => {
                     if let PrefetchState::Armed(meta) =
                         std::mem::replace(&mut *pf, PrefetchState::Idle)
                     {
-                        Some(meta)
+                        // Enqueue targeted cancel BEFORE publishing `PrefetchState::Ready` so
+                        // FIFO command ordering guarantees RT cancels `meta.deck_id` before any
+                        // subsequent watcher re-arm, while never exposing a transient `Idle`.
+                        if let Some(ref b) = bus {
+                            b.cancel_transition_targeted_no_drain(expected_primary, meta.deck_id);
+                        }
+                        let hint_still_matches = hint_guard.as_ref().is_some_and(|h| {
+                            h.track_id == meta.prep.hint.track_id
+                                && h.queue_index == meta.prep.hint.queue_index
+                        });
+                        let gens_still_valid = self.transition_gen.load(Ordering::Acquire)
+                            == meta.my_tgen
+                            && self.load_gen.load(Ordering::Acquire) == meta.expected_lgen;
+                        if hint_still_matches && gens_still_valid {
+                            *pf = PrefetchState::Ready(Box::new(meta.prep));
+                            (false, true, None, true)
+                        } else {
+                            (false, true, Some(meta.prep), false)
+                        }
                     } else {
-                        None
+                        (false, false, None, false)
                     }
                 }
-                _ => None,
+                _ => (false, false, None, false),
             }
         };
-        if let Some(meta) = displaced {
-            let expected_primary = lock_unpoisoned(&self.player)
-                .as_ref()
-                .and_then(ManagedPlayer::deck_id);
-            if let Some(bus) = self.current_deck_bus() {
-                bus.cancel_transition(expected_primary, Some(meta.deck_id));
+        if notify_load_gen {
+            self.load_gen_notify.notify_waiters();
+        }
+        if bus_signalled {
+            if let Some(ref b) = bus {
+                b.drain_reclaimed();
             }
-            let discarded = {
-                let hint_guard = lock_unpoisoned(&self.next_track_hint);
-                let hint_still_matches = hint_guard.as_ref().is_some_and(|h| {
-                    h.track_id == meta.prep.hint.track_id
-                        && h.queue_index == meta.prep.hint.queue_index
-                });
-                let gens_still_valid = self.transition_gen.load(Ordering::Acquire) == meta.my_tgen
-                    && self.load_gen.load(Ordering::Acquire) == meta.expected_lgen;
-                if hint_still_matches && gens_still_valid {
-                    let mut pf = lock_unpoisoned(&self.prefetch);
-                    if matches!(*pf, PrefetchState::Idle) {
-                        *pf = PrefetchState::Ready(Box::new(meta.prep));
-                        None
-                    } else {
-                        Some(meta.prep)
-                    }
-                } else {
-                    Some(meta.prep)
-                }
-            };
-            if let Some(unused) = discarded {
-                self.discard_active_source(unused.source);
-            }
+        }
+        if let Some(unused) = discarded {
+            self.discard_active_source(unused.source);
+        }
+        if wake_needed {
+            self.wake_watcher();
         }
     }
 
@@ -553,10 +562,12 @@ impl AudioEngine {
                 None
             };
             let Some(next_gen) = bumped else {
+                let expected_primary = player_guard.as_ref().and_then(ManagedPlayer::deck_id);
                 drop(player_guard);
                 drop(active_guard);
-                // Stop the already-promoted orphaned Deck B on the bus before deleting its `.part`.
-                bus.stop_if_deck(deck_id);
+                // Restore Deck A if Deck B promoted on RT right before a settings/reset race,
+                // or retire orphaned Deck B cleanly without killing a newer unrelated primary.
+                bus.cancel_transition(expected_primary, Some(deck_id));
                 self.discard_active_source(meta.prep.source);
                 return false;
             };
@@ -755,15 +766,25 @@ impl AudioEngine {
         }
     }
 
-    fn clear_prefetch_if_cancelled(&self, cancel: &Arc<AtomicBool>) -> bool {
-        if cancel.load(Ordering::Acquire) {
-            let mut pf = lock_unpoisoned(&self.prefetch);
-            if matches!(
-                &*pf,
-                PrefetchState::Loading { cancel: cur, .. } if Arc::ptr_eq(cur, cancel)
-            ) {
-                *pf = PrefetchState::Idle;
-            }
+    fn clear_loading_if_matches(&self, cancel: &Arc<AtomicBool>) {
+        let mut pf = lock_unpoisoned(&self.prefetch);
+        if matches!(
+            &*pf,
+            PrefetchState::Loading { cancel: cur, .. } if Arc::ptr_eq(cur, cancel)
+        ) {
+            *pf = PrefetchState::Idle;
+        }
+    }
+
+    fn clear_prefetch_if_cancelled_or_stale(
+        &self,
+        cancel: &Arc<AtomicBool>,
+        expected_load_gen: u64,
+    ) -> bool {
+        if cancel.load(Ordering::Acquire)
+            || self.load_gen.load(Ordering::Acquire) != expected_load_gen
+        {
+            self.clear_loading_if_matches(cancel);
             return true;
         }
         false
@@ -809,9 +830,7 @@ impl AudioEngine {
         let custom_spec = lock_unpoisoned(&self.next_transition_override).clone();
 
         self.rt.spawn(async move {
-            if engine.clear_prefetch_if_cancelled(&cancel)
-                || engine.load_gen.load(Ordering::Acquire) != expected_load_gen
-            {
+            if engine.clear_prefetch_if_cancelled_or_stale(&cancel, expected_load_gen) {
                 gate.cancel();
                 return;
             }
@@ -852,9 +871,7 @@ impl AudioEngine {
                 engine.set_prefetch_failed_if_loading(&cancel, hint.track_id, hint.queue_index);
                 return;
             };
-            if engine.clear_prefetch_if_cancelled(&cancel)
-                || engine.load_gen.load(Ordering::Acquire) != expected_load_gen
-            {
+            if engine.clear_prefetch_if_cancelled_or_stale(&cancel, expected_load_gen) {
                 gate.cancel();
                 return;
             }
@@ -898,9 +915,7 @@ impl AudioEngine {
                     engine.set_prefetch_failed_if_loading(&cancel, hint.track_id, hint.queue_index);
                     return;
                 };
-                if engine.clear_prefetch_if_cancelled(&cancel)
-                    || engine.load_gen.load(Ordering::Acquire) != expected_load_gen
-                {
+                if engine.clear_prefetch_if_cancelled_or_stale(&cancel, expected_load_gen) {
                     gate.cancel();
                     drop(dl_sink);
                     drop(live_guard);
@@ -1058,8 +1073,15 @@ impl AudioEngine {
                             };
 
                             if complete {
-                                let mut stale_armed_recovery = None;
-                                {
+                                // Snapshot player/bus BEFORE locking `next_track_hint -> dl_prefetch`
+                                // so stale-arm recovery transitions `Armed -> Ready` atomically
+                                // without ever exposing a transient `Idle` state.
+                                let expected_primary = lock_unpoisoned(&dl_engine.player)
+                                    .as_ref()
+                                    .and_then(ManagedPlayer::deck_id);
+                                let bus = dl_engine.current_deck_bus();
+                                let (bus_signalled, discarded, wake_needed) = {
+                                    let hint_guard = lock_unpoisoned(&dl_engine.next_track_hint);
                                     let mut pf = lock_unpoisoned(&dl_prefetch);
                                     match *pf {
                                         PrefetchState::Ready(ref mut prep)
@@ -1074,6 +1096,7 @@ impl AudioEngine {
                                             prep.source.live_reset_epoch = 0;
                                             prep.source.download_abort = None;
                                             prep.source.prefetch_gate = None;
+                                            (false, None, false)
                                         }
                                         PrefetchState::Armed(ref mut meta)
                                             if meta.prep.hint.track_id == dl_track_id
@@ -1095,65 +1118,58 @@ impl AudioEngine {
                                                 if let PrefetchState::Armed(stale_meta) =
                                                     std::mem::replace(&mut *pf, PrefetchState::Idle)
                                                 {
-                                                    // Keep `PrefetchState::Idle` until the stale
-                                                    // arm is cancelled on the bus outside locks so
-                                                    // the watcher cannot re-arm prematurely.
-                                                    stale_armed_recovery = Some((
-                                                        Box::new(stale_meta.prep),
-                                                        stale_meta.deck_id,
-                                                        stale_meta.my_tgen,
-                                                        stale_meta.expected_lgen,
-                                                    ));
+                                                    if let Some(ref b) = bus {
+                                                        b.cancel_transition_targeted_no_drain(
+                                                            expected_primary,
+                                                            stale_meta.deck_id,
+                                                        );
+                                                    }
+                                                    let hint_still_matches =
+                                                        hint_guard.as_ref().is_some_and(|h| {
+                                                            h.track_id
+                                                                == stale_meta.prep.hint.track_id
+                                                                && h.queue_index
+                                                                    == stale_meta
+                                                                        .prep
+                                                                        .hint
+                                                                        .queue_index
+                                                        });
+                                                    let gens_still_valid = dl_engine
+                                                        .transition_gen
+                                                        .load(Ordering::Acquire)
+                                                        == stale_meta.my_tgen
+                                                        && dl_engine
+                                                            .load_gen
+                                                            .load(Ordering::Acquire)
+                                                            == stale_meta.expected_lgen;
+                                                    if hint_still_matches && gens_still_valid {
+                                                        *pf = PrefetchState::Ready(Box::new(
+                                                            stale_meta.prep,
+                                                        ));
+                                                        (true, None, true)
+                                                    } else {
+                                                        (true, Some(stale_meta.prep), false)
+                                                    }
+                                                } else {
+                                                    (false, None, false)
                                                 }
+                                            } else {
+                                                (false, None, false)
                                             }
                                         }
-                                        _ => {}
+                                        _ => (false, None, false),
+                                    }
+                                };
+                                if bus_signalled {
+                                    if let Some(ref b) = bus {
+                                        b.drain_reclaimed();
                                     }
                                 }
-                                if let Some((prep, stale_deck_id, my_tgen, expected_lgen)) =
-                                    stale_armed_recovery
-                                {
-                                    let expected_primary = lock_unpoisoned(&dl_engine.player)
-                                        .as_ref()
-                                        .and_then(ManagedPlayer::deck_id);
-                                    if let Some(bus) = dl_engine.current_deck_bus() {
-                                        bus.cancel_transition(
-                                            expected_primary,
-                                            Some(stale_deck_id),
-                                        );
-                                    }
-                                    let discarded = {
-                                        // Hold `next_track_hint` across `dl_prefetch` (strict
-                                        // `next_track_hint -> prefetch` order) and also verify
-                                        // `transition_gen` / `load_gen` so a concurrent settings
-                                        // change or track load invalidates recovery cleanly.
-                                        let hint_guard =
-                                            lock_unpoisoned(&dl_engine.next_track_hint);
-                                        let hint_still_matches =
-                                            hint_guard.as_ref().is_some_and(|h| {
-                                                h.track_id == prep.hint.track_id
-                                                    && h.queue_index == prep.hint.queue_index
-                                            });
-                                        let gens_still_valid =
-                                            dl_engine.transition_gen.load(Ordering::Acquire)
-                                                == my_tgen
-                                                && dl_engine.load_gen.load(Ordering::Acquire)
-                                                    == expected_lgen;
-                                        if hint_still_matches && gens_still_valid {
-                                            let mut pf = lock_unpoisoned(&dl_prefetch);
-                                            if matches!(*pf, PrefetchState::Idle) {
-                                                *pf = PrefetchState::Ready(prep);
-                                                None
-                                            } else {
-                                                Some(prep)
-                                            }
-                                        } else {
-                                            Some(prep)
-                                        }
-                                    };
-                                    if let Some(unused) = discarded {
-                                        dl_engine.discard_active_source(unused.source);
-                                    }
+                                if let Some(unused) = discarded {
+                                    dl_engine.discard_active_source(unused.source);
+                                }
+                                if wake_needed {
+                                    dl_engine.wake_watcher();
                                 }
                                 tokio::task::spawn_blocking(move || {
                                     let mut protected = [dl_track_id, dl_track_id];
@@ -1294,7 +1310,7 @@ impl AudioEngine {
                         live_ref.abort();
                         dl_task.abort();
                         engine.remove_part_file_with_retry(part_path);
-                        let _ = engine.clear_prefetch_if_cancelled(&cancel);
+                        engine.clear_loading_if_matches(&cancel);
                         return;
                     }
                     let cur_written = live_ref.written();
@@ -1382,9 +1398,7 @@ impl AudioEngine {
                 }
             }
 
-            if engine.clear_prefetch_if_cancelled(&cancel)
-                || engine.load_gen.load(Ordering::Acquire) != expected_load_gen
-            {
+            if engine.clear_prefetch_if_cancelled_or_stale(&cancel, expected_load_gen) {
                 if let Some(g) = in_gate {
                     g.cancel();
                 }
@@ -1480,6 +1494,9 @@ impl AudioEngine {
                 || cancel.load(Ordering::Acquire)
                 || engine.load_gen.load(Ordering::Acquire) != expected_load_gen
             {
+                if still_matching_loading {
+                    *pf = PrefetchState::Idle;
+                }
                 drop(pf);
                 if let Some(g) = in_gate {
                     g.cancel();

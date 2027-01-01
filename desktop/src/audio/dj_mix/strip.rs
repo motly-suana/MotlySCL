@@ -128,8 +128,16 @@ impl EchoOutBuffer {
         if len < 2 {
             return (0.0, 0.0);
         }
-        let rd_l = (self.write_pos + len - self.delay_l) % len;
-        let rd_r = (self.write_pos + len - self.delay_r) % len;
+        let rd_l = if self.write_pos >= self.delay_l {
+            self.write_pos - self.delay_l
+        } else {
+            self.write_pos + len - self.delay_l
+        };
+        let rd_r = if self.write_pos >= self.delay_r {
+            self.write_pos - self.delay_r
+        } else {
+            self.write_pos + len - self.delay_r
+        };
         let wet_l = f32::from(self.ring[rd_l]) * Q15_INV;
         let wet_r = f32::from(self.ring[rd_r]) * Q15_INV;
 
@@ -245,7 +253,7 @@ impl PerDeckDjStrip {
             ),
             filter: ResonantSweepFilter::new(sr),
             echo: None,
-            cur_vol: initial_vol.clamp(0.0, 2.0),
+            cur_vol: initial_vol.clamp(0.0, 2.5),
             vol_alpha,
             eq_wet: 0.0,
             eq_wet_step,
@@ -267,7 +275,7 @@ impl PerDeckDjStrip {
         if let Some(ref mut e) = self.echo {
             e.clear();
         }
-        self.cur_vol = initial_vol.clamp(0.0, 2.0);
+        self.cur_vol = initial_vol.clamp(0.0, 2.5);
     }
 
     #[inline]
@@ -351,7 +359,9 @@ impl PerDeckDjStrip {
         let dry_r = r * self.cur_vol;
 
         if let Some(ref mut echo) = self.echo {
-            let (el, er) = echo.process_stereo(l, r, ctrl.echo_send, input_active);
+            let static_g = ctrl.static_gain.clamp(0.0, 2.5);
+            let (el, er) =
+                echo.process_stereo(l * static_g, r * static_g, ctrl.echo_send, input_active);
             (dry_l + el, dry_r + er)
         } else {
             (dry_l, dry_r)
