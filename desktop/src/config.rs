@@ -873,6 +873,12 @@ pub struct AppConfig {
     pub transition_mode: TransitionMode,
     #[serde(default = "default_transition_secs")]
     pub transition_secs: f32,
+    /// Preserve musical key (WSOLA key-lock) during AutoMix ±6% beat-matching (ON by default; OFF in Ultra-Lite).
+    #[serde(default = "default_true")]
+    pub automix_key_lock: bool,
+    /// Pre-warm the opening ~22s / 512–768 KiB of the next track for instant handover even when transitions are Off (ON by default; OFF in Ultra-Lite).
+    #[serde(default = "default_true")]
+    pub enable_partial_prefetch: bool,
     #[serde(default)]
     pub normalize_volume: bool,
     #[serde(default)]
@@ -1038,6 +1044,8 @@ struct LegacyFeatureFlags {
     enable_radio: Option<bool>,
     enable_miniplayer: Option<bool>,
     enable_playlist_import: Option<bool>,
+    automix_key_lock: Option<bool>,
+    enable_partial_prefetch: Option<bool>,
 }
 
 impl AppConfig {
@@ -1077,6 +1085,8 @@ impl AppConfig {
         self.enable_space_reverb = false;
         self.enable_speed_pitch = false;
         self.enable_transitions = false;
+        self.automix_key_lock = false;
+        self.enable_partial_prefetch = false;
         self.enable_normalization = false;
         self.enable_discover = false;
         self.enable_following_feed = false;
@@ -1101,6 +1111,8 @@ impl AppConfig {
         self.enable_space_reverb = true;
         self.enable_speed_pitch = true;
         self.enable_transitions = true;
+        self.automix_key_lock = true;
+        self.enable_partial_prefetch = true;
         self.enable_normalization = true;
         self.enable_discover = true;
         self.enable_following_feed = true;
@@ -1114,6 +1126,10 @@ impl AppConfig {
         self.enable_bookmarks = true;
     }
 
+    /// Counts the 20 UI-visible performance switches disabled for the Ultra-Lite badge
+    /// (`PERF_FEATURE_COUNT = 20`). `automix_key_lock` and `enable_partial_prefetch` are
+    /// toggled alongside Ultra-Lite/Restore (and migrated off for saved Ultra-Lite profiles)
+    /// without changing the 20-switch UI counter.
     pub fn disabled_feature_count(&self) -> usize {
         [
             !self.enable_backdrop_effects,
@@ -1197,6 +1213,8 @@ impl Default for AppConfig {
             custom_eq_presets: Vec::new(),
             transition_mode: TransitionMode::AutoMix,
             transition_secs: 5.0,
+            automix_key_lock: true,
+            enable_partial_prefetch: true,
             normalize_volume: false,
             bass_boost: BassBoostConfig::default(),
             space_reverb: SpaceReverbConfig::default(),
@@ -1633,6 +1651,17 @@ impl AppConfig {
                 }
                 if legacy.enable_playlist_import.is_none() {
                     cfg.enable_playlist_import = false;
+                }
+            }
+            // Preserve Ultra-Lite silence/zero-background-download behavior when migrating an
+            // older Ultra-Lite config.json that predates `enable_partial_prefetch` and
+            // `automix_key_lock`, while leaving explicitly stored values untouched.
+            if cfg.is_ultra_lite() {
+                if legacy.automix_key_lock.is_none() {
+                    cfg.automix_key_lock = false;
+                }
+                if legacy.enable_partial_prefetch.is_none() {
+                    cfg.enable_partial_prefetch = false;
                 }
             }
         }
@@ -3637,5 +3666,47 @@ mod tests {
         let obj_val: AppConfig = serde_json::from_str(r#"{"linux_renderer":{"mode":"software"}}"#)
             .expect("fallback on object linux_renderer");
         assert_eq!(obj_val.linux_renderer, LinuxRenderer::OpenGl);
+    }
+
+    #[test]
+    fn automix_key_lock_and_partial_prefetch_default_on_and_disable_in_ultra_lite() {
+        let mut cfg = AppConfig::default();
+        assert!(cfg.automix_key_lock);
+        assert!(cfg.enable_partial_prefetch);
+        assert_eq!(cfg.disabled_feature_count(), 0);
+
+        cfg.apply_ultra_lite();
+        assert!(!cfg.automix_key_lock);
+        assert!(!cfg.enable_partial_prefetch);
+        assert!(cfg.is_ultra_lite());
+        assert_eq!(cfg.disabled_feature_count(), PERF_FEATURE_COUNT);
+
+        cfg.restore_all_features();
+        assert!(cfg.automix_key_lock);
+        assert!(cfg.enable_partial_prefetch);
+        assert_eq!(cfg.disabled_feature_count(), 0);
+
+        // Legacy Ultra-Lite JSON without the two new keys keeps both disabled on migration.
+        let mut ul = AppConfig::default();
+        ul.apply_ultra_lite();
+        let mut val = serde_json::to_value(&ul).expect("serialize ultra-lite");
+        if let Some(obj) = val.as_object_mut() {
+            obj.remove("automix_key_lock");
+            obj.remove("enable_partial_prefetch");
+        }
+        let migrated =
+            AppConfig::parse_from_str(&val.to_string()).expect("migrate legacy ultra-lite");
+        assert!(migrated.is_ultra_lite());
+        assert!(!migrated.automix_key_lock);
+        assert!(!migrated.enable_partial_prefetch);
+
+        // Explicit opt-in on an Ultra-Lite profile is preserved verbatim.
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("enable_partial_prefetch".to_string(), serde_json::Value::Bool(true));
+        }
+        let explicit =
+            AppConfig::parse_from_str(&val.to_string()).expect("preserve explicit override");
+        assert!(explicit.enable_partial_prefetch);
+        assert!(!explicit.automix_key_lock);
     }
 }

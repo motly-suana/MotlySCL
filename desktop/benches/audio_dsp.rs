@@ -18,6 +18,7 @@
 #[allow(dead_code, unused_imports, clippy::all)]
 mod audio {
     pub mod bass_boost;
+    pub mod biquad;
     pub mod eq;
     pub mod fx_chain;
     pub mod loudness;

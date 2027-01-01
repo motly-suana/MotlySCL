@@ -9,14 +9,16 @@
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use reqwest::header::{CONTENT_TYPE, LOCATION};
+use reqwest::header::{CONTENT_TYPE, LOCATION, RANGE};
 use url::Url;
 
 use crate::api::stream::{
-    is_preview_url, is_streamable_audio_prefix, stream_hls_from_offset,
-    stream_progressive_from_offset, OffsetStreamOutcome, StreamSink,
+    is_preview_url, is_streamable_audio_prefix, parse_content_range_bounds,
+    stream_hls_from_offset, stream_progressive_from_offset,
+    stream_progressive_prefix_from_response, OffsetStreamOutcome, StreamSink,
 };
 use crate::api::SoundCloudClient;
+use crate::audio::partial_prefetch::PARTIAL_PREFETCH_PROG_BYTES;
 use crate::models::StreamQuality;
 
 const MIN_FULL_MP3_PREVIEW_THRESHOLD_BYTES: u64 = 550_000;
@@ -54,6 +56,20 @@ async fn stream_existing_response(
     let url_str = resp.url().to_string();
     if is_preview_url(&url_str) {
         return Err("Rejected 30s preview stream URL".to_string());
+    }
+    // Never finalize a truncated 206 Range slice as a complete track in the full-stream path.
+    if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+        let covers_whole = resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_content_range_bounds)
+            .is_some_and(|(start, end, total)| {
+                start == 0 && total > 0 && end.saturating_add(1) == total
+            });
+        if !covers_whole {
+            return Err("Rejected incomplete 206 response in full-stream fallback".to_string());
+        }
     }
     let is_mpeg = is_mpeg_response(&resp, &url_str);
     let total = resp.content_length().unwrap_or(0);
@@ -104,11 +120,14 @@ async fn consume_oauth_media_response(
     start_offset_secs: f64,
     duration_hint_secs: f64,
     sink: &dyn StreamSink,
+    direct_gateway_resume: Option<(&str, &str)>,
 ) -> Option<OffsetStreamOutcome> {
     let final_url = resp.url().to_string();
     if is_preview_url(&final_url) {
         return None;
     }
+    let resolved_quality = infer_oauth_stream_quality(&final_url, detected_quality);
+    sink.on_stream_quality(resolved_quality);
     let ct = resp
         .headers()
         .get(CONTENT_TYPE)
@@ -118,24 +137,67 @@ async fn consume_oauth_media_response(
     let is_hls = ct.contains("mpegurl") || final_url.to_ascii_lowercase().contains(".m3u8");
     if is_hls {
         drop(resp);
+        // Never re-hit the gateway URL via `sc.http` without `x-session-id` if the gateway
+        // served a direct 200 OK HLS playlist instead of redirecting to a signed CDN URL.
+        if direct_gateway_resume.is_some() {
+            return None;
+        }
         if let Ok((_, complete, hls_dur)) =
             stream_hls_from_offset(sc, &final_url, start_offset_secs, duration_hint_secs, sink)
                 .await
         {
             return Some(OffsetStreamOutcome {
-                quality: detected_quality,
+                quality: resolved_quality,
                 is_complete_from_zero: complete,
                 resolved_duration_secs: hls_dur,
             });
         }
         return None;
     }
+    // Apply the partial-prefetch prefix-and-resume path both while the gate is holding AND
+    // whenever a bounded `Range` request returned `206 Partial Content` (even if the gate was
+    // just promoted to `RELEASED` while the response was in flight, so the 512 KiB slice resumes
+    // seamlessly instead of falling into `stream_existing_response`).
+    if start_offset_secs <= 0.5
+        && (resp.status() == reqwest::StatusCode::PARTIAL_CONTENT
+            || sink.prefetch_gate().is_some_and(|g| g.is_holding()))
+    {
+        if let Some(gate) = sink.prefetch_gate().filter(|g| !g.is_cancelled()) {
+            let (resume_client, resume_url, auth_hdr) = match direct_gateway_resume {
+                Some((gw_url, sid)) => (
+                    sc.no_redirect_http_ref(),
+                    Some(gw_url),
+                    Some(("x-session-id", sid)),
+                ),
+                None => (&sc.http, None, None),
+            };
+            if let Ok((_, complete)) = stream_progressive_prefix_from_response(
+                resume_client,
+                resp,
+                duration_hint_secs,
+                sink,
+                false,
+                gate,
+                resume_url,
+                auth_hdr,
+            )
+            .await
+            {
+                return Some(OffsetStreamOutcome {
+                    quality: resolved_quality,
+                    is_complete_from_zero: complete,
+                    resolved_duration_secs: None,
+                });
+            }
+            return None;
+        }
+    }
     if stream_existing_response(resp, duration_hint_secs, sink)
         .await
         .is_ok()
     {
         return Some(OffsetStreamOutcome {
-            quality: detected_quality,
+            quality: resolved_quality,
             is_complete_from_zero: true,
             resolved_duration_secs: None,
         });
@@ -214,6 +276,7 @@ pub(crate) async fn try_stream_oauth_endpoint(
             }
             let detected_quality = infer_oauth_stream_quality(&target_url, *default_quality);
             if target_url.to_ascii_lowercase().contains(".m3u8") {
+                sink.on_stream_quality(detected_quality);
                 if let Ok((_, complete, hls_dur)) = stream_hls_from_offset(
                     sc,
                     &target_url,
@@ -229,13 +292,13 @@ pub(crate) async fn try_stream_oauth_endpoint(
                         resolved_duration_secs: hls_dur,
                     });
                 }
+                if sink.is_aborted() {
+                    return None;
+                }
                 continue;
             }
-            // A mid-track seek on a progressive (non-HLS) redirect
-            // must issue a Range request instead of re-downloading
-            // the whole file from byte 0; the helper degrades to a
-            // full download when the server ignores Range.
             if start_offset_secs > 0.5 {
+                sink.on_stream_quality(detected_quality);
                 if let Ok((_, complete)) = stream_progressive_from_offset(
                     &sc.http,
                     &target_url,
@@ -251,9 +314,23 @@ pub(crate) async fn try_stream_oauth_endpoint(
                         resolved_duration_secs: None,
                     });
                 }
+                if sink.is_aborted() {
+                    return None;
+                }
                 continue;
             }
-            if let Ok(media_resp) = sc.http.get(&target_url).send().await {
+            // For gated offset-0 redirects, send a 512 KiB Range GET and inspect `Content-Type`
+            // via `consume_oauth_media_response` so HLS playlists without `.m3u8` still route to
+            // `stream_hls_from_offset`, while progressive audio uses the gated prefix-and-resume path.
+            let media_req = if sink.prefetch_gate().is_some_and(|g| g.is_holding()) {
+                sc.http.get(&target_url).header(
+                    RANGE,
+                    format!("bytes=0-{}", PARTIAL_PREFETCH_PROG_BYTES - 1),
+                )
+            } else {
+                sc.http.get(&target_url)
+            };
+            if let Ok(media_resp) = media_req.send().await {
                 if media_resp.status().is_success() {
                     if let Some(outcome) = consume_oauth_media_response(
                         sc,
@@ -262,10 +339,14 @@ pub(crate) async fn try_stream_oauth_endpoint(
                         start_offset_secs,
                         duration_hint_secs,
                         sink,
+                        None,
                     )
                     .await
                     {
                         return Some(outcome);
+                    }
+                    if sink.is_aborted() {
+                        return None;
                     }
                 }
             }
@@ -282,6 +363,7 @@ pub(crate) async fn try_stream_oauth_endpoint(
                 start_offset_secs,
                 duration_hint_secs,
                 sink,
+                Some((&url, &sid)),
             )
             .await
             {

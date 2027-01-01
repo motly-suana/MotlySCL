@@ -10,7 +10,7 @@
 
 use std::f64::consts::PI;
 use std::num::NonZero;
-use std::sync::atomic::{fence, AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -30,11 +30,16 @@ const SEEK_FADE_MS: f32 = 6.0;
 const GAIN_SMOOTH_SECS: f64 = 0.004;
 const CEILING_GLIDE_SECS: f64 = 0.012;
 const LIMITER_EXIT_FADE_SECS: f32 = 0.015;
-const NORMAL_CEILING: f32 = 0.96;
-/// Worst-case equal-power crossfade ceiling (`0.68 * sqrt(2) = 0.962 < 1.0`, and with the
+const LOOKAHEAD_SECS: f64 = 0.002;
+const MAX_LOOKAHEAD_FRAMES: usize = 384; // 2.0 ms up to 192 kHz (96 frames @ 48 kHz)
+const LOOKAHEAD_RING_CAP: usize = MAX_LOOKAHEAD_FRAMES + 2;
+/// Normal mastering ceiling (`-0.49 dBFS`) giving clean headroom before OS DAC mixers.
+const NORMAL_CEILING: f32 = 0.945;
+/// Worst-case equal-power crossfade ceiling (`0.67 * sqrt(2) = 0.948 < 1.0`, and with the
 /// adaptive soft-clamp cap `0.705 * sqrt(2) = 0.997 < 1.0` even on sample-0 simultaneous spikes).
-const CROSSFADE_CEILING: f32 = 0.68;
-const HARD_CAP: f32 = 0.995;
+const CROSSFADE_CEILING: f32 = 0.67;
+/// Inter-Sample Peak (ISP) safe hard cap (`-0.22 dBFS`) preventing DAC reconstruction clipping.
+const HARD_CAP: f32 = 0.975;
 
 /// Even/odd seqlock coordinating off-thread UI/control parameter writes with bounded
 /// wait-free reads on the real-time audio callback thread (zero torn snapshots).
@@ -170,6 +175,11 @@ pub struct MasterFxHandles {
     pub pitch_reclaimer: Arc<PitchBufferReclaimer>,
     pub reverb_needs_supply: Arc<AtomicBool>,
     pub crossfade_active: Arc<AtomicBool>,
+    /// `true` while the active primary deck retains loudness compensation above unity (`> 1.001`),
+    /// keeping the Master Soft Limiter engaged after a transition completes so boosted peaks never clip.
+    pub deck_amplified: Arc<AtomicBool>,
+    pub bus_paused: Arc<AtomicBool>,
+    master_reset_epoch: Arc<AtomicU64>,
     crossfade_ceiling_bits: Arc<AtomicU32>,
     /// Co-owned `(sample_rate, ReverbSlot)` entries for currently alive `<= 2ch` sources.
     /// Touched strictly off the audio thread so `Drop` never calls `free()` on RT threads,
@@ -193,6 +203,9 @@ impl Default for MasterFxHandles {
             pitch_reclaimer: Arc::new(PitchBufferReclaimer::new()),
             reverb_needs_supply: Arc::new(AtomicBool::new(false)),
             crossfade_active: Arc::new(AtomicBool::new(false)),
+            deck_amplified: Arc::new(AtomicBool::new(false)),
+            bus_paused: Arc::new(AtomicBool::new(false)),
+            master_reset_epoch: Arc::new(AtomicU64::new(0)),
             crossfade_ceiling_bits: Arc::new(AtomicU32::new(CROSSFADE_CEILING.to_bits())),
             live_reverb_slots: Arc::new(Mutex::new(Vec::new())),
             live_pitch_slots: Arc::new(Mutex::new(Vec::new())),
@@ -212,6 +225,7 @@ impl MasterFxHandles {
     /// Dynamically scales crossfade headroom to `NORMAL_CEILING / (out_gain + in_gain)`
     /// clamped to `[CROSSFADE_CEILING, NORMAL_CEILING]`, preventing both mixer sum clipping
     /// around `t = 0.5` and an audible level dip at `t = 0.0` / `t = 1.0`.
+    #[allow(dead_code)]
     pub fn set_crossfade_ceiling_for_gains(&self, out_gain: f32, in_gain: f32) {
         let sum = (out_gain.max(0.0) + in_gain.max(0.0)).max(1.0);
         let ceiling = if sum.is_finite() {
@@ -227,6 +241,39 @@ impl MasterFxHandles {
     pub fn reset_crossfade_ceiling(&self) {
         self.crossfade_ceiling_bits
             .store(CROSSFADE_CEILING.to_bits(), Ordering::Release);
+    }
+
+    /// Sets post-mix Master Bus limiter ceiling to full `NORMAL_CEILING` (`0.96`): when
+    /// `DjDeckBusSource` sums Deck A + Deck B upstream of this single `MasterFxSource`, the
+    /// soft limiter guards the true summed output directly without crushing the midpoint to `0.68`.
+    pub fn set_post_mix_crossfade_ceiling(&self) {
+        self.crossfade_ceiling_bits
+            .store(NORMAL_CEILING.to_bits(), Ordering::Release);
+    }
+
+    /// Freezes or unfreezes the complete post-mix Master Bus (`EqSource` + `MasterFxSource` +
+    /// `SpaceReverb`) cleanly on Pause so wet reverb tails stop immediately without advancing.
+    pub fn set_bus_paused(&self, paused: bool) {
+        self.bus_paused.store(paused, Ordering::Release);
+        self.eq_params.set_bus_paused(paused);
+    }
+
+    /// Requests a lock-free RT signal-state reset across the shared Master Bus (`EqSource`,
+    /// `LoudnessAgc`, `PunchyBassProcessor`, `SpaceReverb`, `StereoSoftLimiter`) on manual track
+    /// replacement, stop, or seek — while leaving intentional dual-deck crossfades continuous.
+    pub fn request_master_signal_reset(&self) {
+        self.eq_params.request_signal_reset();
+        self.master_reset_epoch.fetch_add(1, Ordering::Release);
+    }
+
+    #[inline]
+    fn master_reset_epoch(&self) -> u64 {
+        self.master_reset_epoch.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn master_reset_epoch_relaxed(&self) -> u64 {
+        self.master_reset_epoch.load(Ordering::Relaxed)
     }
 
     #[inline]
@@ -383,15 +430,40 @@ impl MasterFxHandles {
     }
 }
 
-/// Stereo-linked soft peak limiter + 10 Hz DC blocker preventing clipping/crackle when
-/// EQ, Punchy Bass Boost, Space Reverb, Freeze, and Crossfade stack together.
+/// Zero-allocation 2.0 ms lookahead stereo-linked soft limiter + dual-stage program-dependent
+/// release + 10 Hz DC blocker preventing clipping, transient crackle, and bass pumping when
+/// AutoMix, EQ, Punchy Bass Boost, Space Reverb, and Freeze stack together.
 struct StereoSoftLimiter {
     dc_r: f32,
+    det_dc_x: [f32; 2],
+    det_dc_y: [f32; 2],
     dc_x: [f32; 2],
     dc_y: [f32; 2],
-    env: f32,
-    attack_a: f32,
-    release_a: f32,
+    // Inline fixed-capacity 2.0 ms lookahead audio ring & O(1) amortized sliding-window peak deque
+    // (0 B heap allocation, 0 malloc/free on the real-time audio callback thread).
+    ring_l: [f32; LOOKAHEAD_RING_CAP],
+    ring_r: [f32; LOOKAHEAD_RING_CAP],
+    write_pos: usize,
+    valid_frames: usize,
+    lookahead_frames: usize,
+    cur_delay: f32,
+    delay_step: f32,
+    dq_seq: [u32; LOOKAHEAD_RING_CAP],
+    dq_val: [f32; LOOKAHEAD_RING_CAP],
+    dq_head: usize,
+    dq_len: usize,
+    sample_seq: u32,
+    // Dual-stage program-dependent envelope: fast transient tracker (30 ms release) paired with
+    // slow sustained-energy tracker (135 ms release) so isolated hits recover invisibly while
+    // sustained 40–60 Hz sub-bass stays rock-steady without pumping.
+    env_fast: f32,
+    env_slow: f32,
+    attack_fast_a: f32,
+    release_fast_a: f32,
+    attack_slow_a: f32,
+    release_slow_a: f32,
+    hold_samples: u32,
+    hold_counter: u32,
     ceiling_a: f32,
     ceiling: f32,
     target_ceiling: f32,
@@ -401,27 +473,72 @@ impl StereoSoftLimiter {
     fn new(sample_rate: u32) -> Self {
         let sr = sample_rate.max(8_000) as f64;
         let dc_r = (1.0 - (2.0 * PI * 10.0 / sr).clamp(1e-5, 0.02)) as f32;
-        // 0.5 ms fast attack catches kick transients; 65 ms smooth release avoids pumping.
-        let attack_a = (1.0 - (-1.0 / (0.0005 * sr)).exp()) as f32;
-        let release_a = (1.0 - (-1.0 / (0.065 * sr)).exp()) as f32;
+        let lookahead_frames =
+            ((LOOKAHEAD_SECS * sr).round() as usize).clamp(16, MAX_LOOKAHEAD_FRAMES);
+        let exit_frames = (f64::from(LIMITER_EXIT_FADE_SECS) * sr).round().max(16.0);
+        let delay_step = (lookahead_frames as f64 / exit_frames).clamp(0.01, 2.0) as f32;
+        // 0.5 ms fast lookahead attack reaches >98% of peak across the 2.0 ms lookahead window
+        // before the delayed transient exits; 4 ms hold + 30 ms fast release recovers quickly on
+        // isolated snare/kick hits, while 25 ms slow attack / 135 ms slow release stabilizes sub-bass.
+        let attack_fast_a = (1.0 - (-1.0 / (0.0005 * sr)).exp()) as f32;
+        let release_fast_a = (1.0 - (-1.0 / (0.030 * sr)).exp()) as f32;
+        let attack_slow_a = (1.0 - (-1.0 / (0.025 * sr)).exp()) as f32;
+        let release_slow_a = (1.0 - (-1.0 / (0.135 * sr)).exp()) as f32;
+        let hold_samples = (0.004 * sr).round().max(1.0) as u32;
         let ceiling_a = (1.0 - (-1.0 / (CEILING_GLIDE_SECS * sr)).exp()) as f32;
         Self {
             dc_r,
+            det_dc_x: [0.0; 2],
+            det_dc_y: [0.0; 2],
             dc_x: [0.0; 2],
             dc_y: [0.0; 2],
-            env: 0.0,
-            attack_a,
-            release_a,
+            ring_l: [0.0; LOOKAHEAD_RING_CAP],
+            ring_r: [0.0; LOOKAHEAD_RING_CAP],
+            write_pos: 0,
+            valid_frames: 0,
+            lookahead_frames,
+            cur_delay: 0.0,
+            delay_step,
+            dq_seq: [0; LOOKAHEAD_RING_CAP],
+            dq_val: [0.0; LOOKAHEAD_RING_CAP],
+            dq_head: 0,
+            dq_len: 0,
+            sample_seq: 0,
+            env_fast: 0.0,
+            env_slow: 0.0,
+            attack_fast_a,
+            release_fast_a,
+            attack_slow_a,
+            release_slow_a,
+            hold_samples,
+            hold_counter: 0,
             ceiling_a,
             ceiling: NORMAL_CEILING,
             target_ceiling: NORMAL_CEILING,
         }
     }
 
+    fn snap_lookahead_active(&mut self) {
+        self.cur_delay = self.lookahead_frames as f32;
+        self.valid_frames = self.lookahead_frames + 1;
+    }
+
     fn reset_filters(&mut self) {
+        self.det_dc_x = [0.0; 2];
+        self.det_dc_y = [0.0; 2];
         self.dc_x = [0.0; 2];
         self.dc_y = [0.0; 2];
-        self.env = 0.0;
+        self.ring_l.fill(0.0);
+        self.ring_r.fill(0.0);
+        self.write_pos = 0;
+        self.valid_frames = 0;
+        self.cur_delay = 0.0;
+        self.dq_head = 0;
+        self.dq_len = 0;
+        self.sample_seq = 0;
+        self.env_fast = 0.0;
+        self.env_slow = 0.0;
+        self.hold_counter = 0;
     }
 
     fn reset(&mut self) {
@@ -441,18 +558,69 @@ impl StereoSoftLimiter {
     /// has not finished releasing to unity, preventing an audible step jump when entering bypass.
     #[inline]
     fn is_settling(&self) -> bool {
-        (self.ceiling - NORMAL_CEILING).abs() > 0.001 || self.env > self.ceiling
+        (self.ceiling - NORMAL_CEILING).abs() > 0.001
+            || self.env_fast > self.ceiling
+            || self.env_slow > self.ceiling
+    }
+
+    #[inline]
+    fn is_delay_zero(&self) -> bool {
+        self.cur_delay <= 1e-4
     }
 
     fn flush_denormals(&mut self) {
-        for v in self.dc_x.iter_mut().chain(self.dc_y.iter_mut()) {
+        for v in self
+            .det_dc_x
+            .iter_mut()
+            .chain(self.det_dc_y.iter_mut())
+            .chain(self.dc_x.iter_mut())
+            .chain(self.dc_y.iter_mut())
+        {
             if v.abs() < 1e-20 {
                 *v = 0.0;
             }
         }
-        if self.env < 1e-12 {
-            self.env = 0.0;
+        if self.env_fast < 1e-12 {
+            self.env_fast = 0.0;
         }
+        if self.env_slow < 1e-12 {
+            self.env_slow = 0.0;
+        }
+    }
+
+    #[inline]
+    fn push_lookahead_peak(&mut self, val: f32) -> f32 {
+        let seq = self.sample_seq;
+        self.sample_seq = self.sample_seq.wrapping_add(1);
+        let win = self.lookahead_frames.max(1) as u32;
+        while self.dq_len > 0 && seq.wrapping_sub(self.dq_seq[self.dq_head]) >= win {
+            self.dq_head += 1;
+            if self.dq_head >= LOOKAHEAD_RING_CAP {
+                self.dq_head = 0;
+            }
+            self.dq_len -= 1;
+        }
+        while self.dq_len > 0 {
+            let mut back = self.dq_head + self.dq_len - 1;
+            if back >= LOOKAHEAD_RING_CAP {
+                back -= LOOKAHEAD_RING_CAP;
+            }
+            if self.dq_val[back] <= val {
+                self.dq_len -= 1;
+            } else {
+                break;
+            }
+        }
+        if self.dq_len < LOOKAHEAD_RING_CAP {
+            let mut tail = self.dq_head + self.dq_len;
+            if tail >= LOOKAHEAD_RING_CAP {
+                tail -= LOOKAHEAD_RING_CAP;
+            }
+            self.dq_seq[tail] = seq;
+            self.dq_val[tail] = val;
+            self.dq_len += 1;
+        }
+        self.dq_val[self.dq_head]
     }
 
     #[inline]
@@ -462,11 +630,11 @@ impl StereoSoftLimiter {
             x
         } else {
             // Scale transient hard cap continuously with `knee` (`0.705` at `CROSSFADE_CEILING`
-            // -> `0.995` at `NORMAL_CEILING`) so simultaneous sample-0 spikes at crossfade
-            // midpoint (`t = 0.5`) never sum above `1.0` in `rodio::Mixer`.
+            // -> `0.975` (`HARD_CAP`, `-0.22 dBFS` ISP margin) at `NORMAL_CEILING`), keeping
+            // `0.705 * sqrt(2) = 0.997 < 1.0` at equal-power midpoint.
             let frac = ((knee - CROSSFADE_CEILING) / (NORMAL_CEILING - CROSSFADE_CEILING))
                 .clamp(0.0, 1.0);
-            let cap = (knee + 0.025 + 0.010 * frac).min(HARD_CAP);
+            let cap = (knee + 0.035 - 0.005 * frac).min(HARD_CAP);
             let head = (cap - knee).max(0.005);
             let over = ax - knee;
             let comp = knee + head * (over / (over + head));
@@ -474,35 +642,116 @@ impl StereoSoftLimiter {
         }
     }
 
+    /// Processes `(l, r)` through the 2.0 ms lookahead ring and returns
+    /// `(delayed_dry_l, delayed_dry_r, lim_l, lim_r)` aligned at the exact same delay `cur_delay`
+    /// so exit blending never comb-filters. `target_delay_ratio` glides `cur_delay` smoothly
+    /// between `0.0` (bit-exact bypass) and `1.0` (full 2.0 ms lookahead).
     #[inline]
-    fn process_stereo(&mut self, l: f32, r: f32) -> (f32, f32) {
-        // 1-pole DC blocker keeps asymmetric bass warmth and long FDN tails centered.
-        let dl = l - self.dc_x[0] + self.dc_r * self.dc_y[0];
-        self.dc_x[0] = l;
+    fn process_stereo(
+        &mut self,
+        l: f32,
+        r: f32,
+        target_delay_ratio: f32,
+    ) -> (f32, f32, f32, f32) {
+        // 1. Store raw incoming frame into zero-alloc lookahead ring and feed DC-blocked
+        //    detector peak into the O(1) sliding-window maximum deque.
+        self.ring_l[self.write_pos] = l;
+        self.ring_r[self.write_pos] = r;
+        if self.valid_frames <= self.lookahead_frames {
+            self.valid_frames += 1;
+        }
+
+        let det_dl = l - self.det_dc_x[0] + self.dc_r * self.det_dc_y[0];
+        self.det_dc_x[0] = l;
+        self.det_dc_y[0] = det_dl;
+        let det_dr = r - self.det_dc_x[1] + self.dc_r * self.det_dc_y[1];
+        self.det_dc_x[1] = r;
+        self.det_dc_y[1] = det_dr;
+
+        let win_peak = self.push_lookahead_peak(det_dl.abs().max(det_dr.abs()));
+
+        // 2. Smoothly glide lookahead delay between 0.0 (bypass) and `lookahead_frames` (active)
+        //    without clicks, gaps, or reading unpopulated zeros when engaging mid-stream.
+        let max_valid_delay = self.valid_frames.saturating_sub(1).min(self.lookahead_frames) as f32;
+        let target_delay =
+            (target_delay_ratio.clamp(0.0, 1.0) * self.lookahead_frames as f32).min(max_valid_delay);
+        if self.cur_delay < target_delay {
+            self.cur_delay = (self.cur_delay + self.delay_step).min(target_delay);
+        } else if self.cur_delay > target_delay {
+            self.cur_delay = (self.cur_delay - self.delay_step).max(target_delay);
+        }
+
+        let (del_l, del_r) = if self.cur_delay <= 1e-4 {
+            (l, r)
+        } else {
+            let d = self.cur_delay.clamp(0.0, self.lookahead_frames as f32);
+            let d_int = d as usize;
+            let frac = d - d_int as f32;
+            let idx0 = if self.write_pos >= d_int {
+                self.write_pos - d_int
+            } else {
+                self.write_pos + LOOKAHEAD_RING_CAP - d_int
+            };
+            if frac <= 1e-5 {
+                (self.ring_l[idx0], self.ring_r[idx0])
+            } else {
+                let idx1 = if idx0 == 0 {
+                    LOOKAHEAD_RING_CAP - 1
+                } else {
+                    idx0 - 1
+                };
+                (
+                    self.ring_l[idx0] + (self.ring_l[idx1] - self.ring_l[idx0]) * frac,
+                    self.ring_r[idx0] + (self.ring_r[idx1] - self.ring_r[idx0]) * frac,
+                )
+            }
+        };
+
+        self.write_pos += 1;
+        if self.write_pos >= LOOKAHEAD_RING_CAP {
+            self.write_pos = 0;
+        }
+
+        // 3. 1-pole DC blocker on delayed output keeps asymmetric warmth & FDN tails centered.
+        let dl = del_l - self.dc_x[0] + self.dc_r * self.dc_y[0];
+        self.dc_x[0] = del_l;
         self.dc_y[0] = dl;
 
-        let dr = r - self.dc_x[1] + self.dc_r * self.dc_y[1];
-        self.dc_x[1] = r;
+        let dr = del_r - self.dc_x[1] + self.dc_r * self.dc_y[1];
+        self.dc_x[1] = del_r;
         self.dc_y[1] = dr;
 
-        // Smooth sample-rate-independent ceiling glide between normal (0.96) and crossfade (<=0.68).
-        self.ceiling += (self.target_ceiling - self.ceiling) * self.ceiling_a;
-        if (self.target_ceiling - self.ceiling).abs() < 1e-4 {
-            self.ceiling = self.target_ceiling;
+        // 4. Smooth sample-rate-independent ceiling glide between normal (0.945) and crossfade (<=0.67).
+        if self.ceiling != self.target_ceiling {
+            self.ceiling += (self.target_ceiling - self.ceiling) * self.ceiling_a;
+            if (self.target_ceiling - self.ceiling).abs() < 1e-4 {
+                self.ceiling = self.target_ceiling;
+            }
         }
         let ceil = self.ceiling;
 
-        let peak = dl.abs().max(dr.abs());
-        let a = if peak > self.env {
-            self.attack_a
+        // 5. Dual-stage program-dependent envelope tracking on lookahead peak.
+        let delayed_peak = dl.abs().max(dr.abs());
+        let peak = win_peak.max(delayed_peak);
+        if peak >= self.env_fast {
+            self.env_fast += self.attack_fast_a * (peak - self.env_fast);
+            self.hold_counter = self.hold_samples;
+        } else if self.hold_counter > 0 {
+            self.hold_counter -= 1;
         } else {
-            self.release_a
-        };
-        self.env += a * (peak - self.env);
+            self.env_fast += self.release_fast_a * (peak - self.env_fast);
+        }
+        if peak >= self.env_slow {
+            self.env_slow += self.attack_slow_a * (peak - self.env_slow);
+        } else {
+            self.env_slow += self.release_slow_a * (peak - self.env_slow);
+        }
 
-        // Stereo-linked gain reduction preserves centered vocal/stereo imaging under heavy bass.
-        let gain = if self.env > ceil {
-            (ceil / self.env).clamp(0.10, 1.0)
+        // Ensure current exiting sample never overshoots into hard clipping even during ramp-in,
+        // with uncapped reduction down to -40 dB (0.01) for extreme stacked AutoMix + FX peaks.
+        let eff_env = self.env_fast.max(self.env_slow).max(delayed_peak);
+        let gain = if eff_env > ceil {
+            (ceil / eff_env).clamp(0.01, 1.0)
         } else {
             1.0
         };
@@ -510,6 +759,8 @@ impl StereoSoftLimiter {
         let out_l = Self::soft_clamp(dl * gain, ceil);
         let out_r = Self::soft_clamp(dr * gain, ceil);
         (
+            if del_l.is_finite() { del_l } else { 0.0 },
+            if del_r.is_finite() { del_r } else { 0.0 },
             if out_l.is_finite() { out_l } else { 0.0 },
             if out_r.is_finite() { out_r } else { 0.0 },
         )
@@ -527,6 +778,7 @@ pub struct MasterFxSource<S: Source> {
     loudness_agc: LoudnessAgc,
     bass_enabled_hint: bool,
     crossfade_active_cached: bool,
+    deck_amplified_cached: bool,
     eq_unclamped_cached: bool,
     time_pitch_active_cached: bool,
     limiter_active: bool,
@@ -549,6 +801,8 @@ pub struct MasterFxSource<S: Source> {
     multi_ch_idx: usize,
     multi_frame_ramp: f32,
     block_counter: u32,
+    seen_reset_epoch: u64,
+    pending_reverb_clear: bool,
 }
 
 impl<S: Source> MasterFxSource<S> {
@@ -572,7 +826,8 @@ impl<S: Source> MasterFxSource<S> {
         let loudness_enabled = handles.loudness.is_enabled();
         let bass_enabled_hint = handles.bass_boost.is_active();
         let crossfade_active_cached = handles.crossfade_active.load(Ordering::Acquire);
-        let eq_unclamped_cached = handles.eq_params.has_unclamped_boost();
+        let deck_amplified_cached = handles.deck_amplified.load(Ordering::Acquire);
+        let eq_unclamped_cached = handles.eq_params.has_positive_boost();
         let time_pitch_active_cached = !handles.time_pitch.is_passthrough();
         let bass = PunchyBassProcessor::new(handles.bass_boost.clone(), sample_rate);
         let (reverb_seen_ver, reverb_target) = handles.space_reverb.read_snapshot();
@@ -599,8 +854,12 @@ impl<S: Source> MasterFxSource<S> {
             || bass_enabled_hint
             || reverb_attached
             || crossfade_active_cached
+            || deck_amplified_cached
             || eq_unclamped_cached
             || time_pitch_active_cached;
+        if limiter_active {
+            limiter.snap_lookahead_active();
+        }
         let limiter_mix = if limiter_active { 1.0 } else { 0.0 };
         let limiter_mix_step =
             (1.0 / (LIMITER_EXIT_FADE_SECS * sample_rate as f32)).clamp(1e-5, 0.05);
@@ -613,6 +872,7 @@ impl<S: Source> MasterFxSource<S> {
         // Mono & stereo both advance `LoudnessAgc` once per audio frame (stereo-linked),
         // while rare >2ch fallback advances once per sample.
         let agc_steps_per_frame = if supports_stereo_fx { 1 } else { channels };
+        let seen_reset_epoch = handles.master_reset_epoch();
 
         Self {
             inner,
@@ -626,6 +886,7 @@ impl<S: Source> MasterFxSource<S> {
             ),
             bass_enabled_hint,
             crossfade_active_cached,
+            deck_amplified_cached,
             eq_unclamped_cached,
             time_pitch_active_cached,
             limiter_active,
@@ -648,7 +909,33 @@ impl<S: Source> MasterFxSource<S> {
             multi_ch_idx: 0,
             multi_frame_ramp: 1.0,
             block_counter: 0,
+            seen_reset_epoch,
+            pending_reverb_clear: false,
         }
+    }
+
+    fn try_clear_reverb(&mut self) {
+        if !self.reverb_attached {
+            self.pending_reverb_clear = false;
+            return;
+        }
+        if let Ok(mut guard) = self.reverb_slot.try_lock() {
+            if let Some(ref mut rev) = *guard {
+                rev.clear();
+            } else {
+                self.reverb_attached = false;
+            }
+            self.pending_reverb_clear = false;
+        } else {
+            self.pending_reverb_clear = true;
+        }
+    }
+
+    fn reset_signal_state(&mut self) {
+        self.loudness_agc.reset();
+        self.bass.reset();
+        self.limiter.reset();
+        self.try_clear_reverb();
     }
 
     #[cfg(test)]
@@ -678,8 +965,9 @@ impl<S: Source> MasterFxSource<S> {
             self.bass_enabled_hint = bass_active;
         }
         self.crossfade_active_cached = self.handles.crossfade_active.load(Ordering::Acquire);
-        if let Some(unclamped) = self.handles.eq_params.try_has_unclamped_boost() {
-            self.eq_unclamped_cached = unclamped;
+        self.deck_amplified_cached = self.handles.deck_amplified.load(Ordering::Acquire);
+        if let Some(has_boost) = self.handles.eq_params.try_has_positive_boost() {
+            self.eq_unclamped_cached = has_boost;
         }
         self.time_pitch_active_cached = !self.handles.time_pitch.is_passthrough();
         self.limiter.set_crossfade_headroom(
@@ -734,6 +1022,19 @@ impl<S: Source> MasterFxSource<S> {
 
     #[inline]
     fn process_stereo_frame(&mut self, in_l: f32, in_r: f32, mono_agc: bool) -> (f32, f32) {
+        if self.handles.master_reset_epoch_relaxed() != self.seen_reset_epoch {
+            self.seen_reset_epoch = self.handles.master_reset_epoch();
+            self.reset_signal_state();
+        } else if self.pending_reverb_clear {
+            self.try_clear_reverb();
+        }
+        if self.handles.bus_paused.load(Ordering::Relaxed) {
+            if self.block_counter.is_multiple_of(BLOCK_FRAMES) {
+                self.flush_pending_reclaim();
+            }
+            self.block_counter = self.block_counter.wrapping_add(1);
+            return (0.0, 0.0);
+        }
         if self.block_counter.is_multiple_of(BLOCK_FRAMES) {
             self.sync_block();
         }
@@ -759,6 +1060,7 @@ impl<S: Source> MasterFxSource<S> {
         let any_stage_fx = loudness_running || bass_might_run || self.reverb_attached;
         let want_limiter = any_stage_fx
             || self.crossfade_active_cached
+            || self.deck_amplified_cached
             || self.eq_unclamped_cached
             || self.time_pitch_active_cached;
         if want_limiter {
@@ -780,15 +1082,17 @@ impl<S: Source> MasterFxSource<S> {
 
         let (mut l, mut r) = (in_l, in_r);
 
-        // Stage 1: Smart Volume Normalization AGC with 25 ms click-free toggle ramp & hold gate.
-        // Mono advances once per sample; stereo runs stereo-linked once per frame (exact L/R balance).
+        // Stage 1: Smart Volume Normalization AGC (K-weighted, held during dual-deck crossfade)
+        // with 25 ms click-free toggle ramp & hold gate.
         if loudness_running {
             if mono_agc {
                 let s = self.loudness_agc.process_sample(l);
                 l = s;
                 r = s;
             } else {
-                (l, r) = self.loudness_agc.process_stereo(l, r);
+                (l, r) = self
+                    .loudness_agc
+                    .process_stereo(l, r, self.crossfade_active_cached);
             }
         }
 
@@ -822,6 +1126,7 @@ impl<S: Source> MasterFxSource<S> {
                     let still_want_limiter = loudness_running
                         || bass_might_run
                         || self.crossfade_active_cached
+                        || self.deck_amplified_cached
                         || self.eq_unclamped_cached
                         || self.time_pitch_active_cached;
                     if !still_want_limiter
@@ -838,24 +1143,26 @@ impl<S: Source> MasterFxSource<S> {
             }
         }
 
-        // Stage 4: Master DC Blocker + Stereo-Linked Soft Limiter (protects EQ + Bass + Reverb
-        // and Crossfade headroom). Before re-entering bypass, glides ceiling/GR back to unity
-        // AND crossfades the DC-blocked output smoothly into dry audio over 15 ms so even
-        // sustained 20 Hz sub-bass never clicks on exit.
+        // Stage 4: Master 2.0 ms Lookahead DC Blocker + Stereo-Linked Soft Limiter (protects
+        // AutoMix, EQ, Bass, Reverb, and Crossfade headroom). Before re-entering bypass, glides
+        // ceiling/GR back to unity AND simultaneously glides lookahead delay & DC-blocker blend
+        // back to 0.0 over 15 ms with phase-aligned dry audio (zero clicks, zero comb-filtering).
         if self.limiter_active {
-            let (dry_l, dry_r) = (l, r);
-            let (lim_l, lim_r) = self.limiter.process_stereo(dry_l, dry_r);
-            if !want_limiter && !self.limiter.is_settling() {
+            let exiting = !want_limiter && !self.limiter.is_settling();
+            if exiting {
                 self.limiter_mix = (self.limiter_mix - self.limiter_mix_step).max(0.0);
             }
+            let target_delay_ratio = if exiting { self.limiter_mix } else { 1.0 };
+            let (del_l, del_r, lim_l, lim_r) =
+                self.limiter.process_stereo(l, r, target_delay_ratio);
             if self.limiter_mix >= 0.9999 {
                 l = lim_l;
                 r = lim_r;
             } else {
                 let m = self.limiter_mix;
-                l = (dry_l + (lim_l - dry_l) * m).clamp(-HARD_CAP, HARD_CAP);
-                r = (dry_r + (lim_r - dry_r) * m).clamp(-HARD_CAP, HARD_CAP);
-                if !want_limiter && m <= 0.0 {
+                l = StereoSoftLimiter::soft_clamp(del_l + (lim_l - del_l) * m, NORMAL_CEILING);
+                r = StereoSoftLimiter::soft_clamp(del_r + (lim_r - del_r) * m, NORMAL_CEILING);
+                if !want_limiter && m <= 0.0 && self.limiter.is_delay_zero() {
                     self.limiter.reset();
                     self.limiter_active = false;
                 }
@@ -947,7 +1254,7 @@ impl<S: Source> Iterator for MasterFxSource<S> {
                 return Some(0.0);
             }
             if self.loudness_agc.is_active() {
-                s = LoudnessAgc::soft_limit(self.loudness_agc.process_sample(s));
+                s = LoudnessAgc::soft_limit(self.loudness_agc.process_sample_unweighted(s));
             }
             if (self.cur_gain - 1.0).abs() > 1e-6 || (self.target_gain - 1.0).abs() > 1e-6 {
                 self.cur_gain += (self.target_gain - self.cur_gain) * self.gain_alpha;
@@ -1162,11 +1469,12 @@ mod tests {
 
         let mut expected_agc = LoudnessAgc::new(48_000, 1);
         let mut expected_lim = StereoSoftLimiter::new(48_000);
+        expected_lim.snap_lookahead_active();
         let expected: Vec<f32> = data
             .iter()
             .map(|&s| {
                 let n = expected_agc.process_sample(s);
-                expected_lim.process_stereo(n, n).0
+                expected_lim.process_stereo(n, n, 1.0).2
             })
             .collect();
 
@@ -1399,7 +1707,7 @@ mod tests {
         let mut cut_gains = [0.0_f32; 10];
         cut_gains[0] = -4.0;
         handles_cut.eq_params.set(true, &cut_gains, false);
-        assert!(!handles_cut.eq_params.has_unclamped_boost());
+        assert_eq!(handles_cut.eq_params.try_has_positive_boost(), Some(false));
         let probe = vec![0.25_f32, -0.5, 0.75, -0.125];
         let out_cut: Vec<f32> = MasterFxSource::new(
             SamplesBuffer::new(nz!(2), nz!(48_000), probe.clone()),
@@ -1408,10 +1716,18 @@ mod tests {
         .collect();
         assert_eq!(out_cut, probe);
 
-        // Case B: EQ enabled with positive boost and `no_clip = false` => limiter protects > 1.0 peaks.
+        // Case B: EQ enabled with positive boost (both `no_clip = false` and `no_clip = true`)
+        // reports `try_has_positive_boost() == Some(true)` and engages master limiter protection.
+        let handles_noclip = MasterFxHandles::default();
+        handles_noclip.eq_params.set(true, &PRESETS[1].1, true);
+        assert_eq!(
+            handles_noclip.eq_params.try_has_positive_boost(),
+            Some(true)
+        );
+
         let handles_hot = MasterFxHandles::default();
         handles_hot.eq_params.set(true, &PRESETS[1].1, false);
-        assert!(handles_hot.eq_params.has_unclamped_boost());
+        assert_eq!(handles_hot.eq_params.try_has_positive_boost(), Some(true));
 
         let data = stereo_sine(62.5, 0.85, 24_000);
         let eq_src = EqSource::new(
@@ -1424,6 +1740,30 @@ mod tests {
             peak <= HARD_CAP + 1e-5,
             "unclamped EQ boost exceeded master limiter cap: peak={peak}"
         );
+    }
+
+    #[test]
+    fn lookahead_limiter_catches_extreme_stacked_transient_without_exceeding_isp_cap() {
+        let mut lim = StereoSoftLimiter::new(48_000);
+        lim.snap_lookahead_active();
+        // 256 frames of quiet baseline followed by a sudden 12.0x stacked AutoMix+EQ+Bass burst.
+        let mut peak = 0.0_f32;
+        for k in 0..600 {
+            let x = if (256..320).contains(&k) { 12.0_f32 } else { 0.05_f32 };
+            let (_, _, out_l, out_r) = lim.process_stereo(x, -x, 1.0);
+            assert!(out_l.is_finite() && out_r.is_finite());
+            peak = peak.max(out_l.abs()).max(out_r.abs());
+        }
+        assert!(
+            peak <= NORMAL_CEILING + 0.005,
+            "lookahead limiter should catch sudden 12x transient smoothly before soft_clamp: peak={peak:.4}"
+        );
+        // Reset must flush lookahead ring completely (zero leaked burst samples).
+        lim.reset();
+        for _ in 0..128 {
+            let (dl, dr, ol, or) = lim.process_stereo(0.0, 0.0, 1.0);
+            assert_eq!((dl, dr, ol, or), (0.0, 0.0, 0.0, 0.0));
+        }
     }
 
     #[test]

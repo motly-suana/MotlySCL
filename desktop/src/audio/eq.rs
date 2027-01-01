@@ -9,7 +9,7 @@
 
 use std::f64::consts::PI;
 use std::num::NonZero;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -216,6 +216,10 @@ pub struct EqParams {
     enabled: AtomicBool,
     no_clip: AtomicBool,
     gains: [AtomicU32; 10],
+    headroom_48k: AtomicU32,
+    headroom_44k: AtomicU32,
+    bus_paused: AtomicBool,
+    reset_epoch: AtomicU64,
 }
 
 impl Default for EqParams {
@@ -225,67 +229,118 @@ impl Default for EqParams {
             enabled: AtomicBool::new(false),
             no_clip: AtomicBool::new(true),
             gains: std::array::from_fn(|_| AtomicU32::new(0.0f32.to_bits())),
+            headroom_48k: AtomicU32::new(0.0f32.to_bits()),
+            headroom_44k: AtomicU32::new(0.0f32.to_bits()),
+            bus_paused: AtomicBool::new(false),
+            reset_epoch: AtomicU64::new(0),
         }
     }
 }
 
 impl EqParams {
+    #[inline]
+    pub(crate) fn set_bus_paused(&self, paused: bool) {
+        self.bus_paused.store(paused, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn is_bus_paused_relaxed(&self) -> bool {
+        self.bus_paused.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn request_signal_reset(&self) {
+        self.reset_epoch.fetch_add(1, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn reset_epoch(&self) -> u64 {
+        self.reset_epoch.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn reset_epoch_relaxed(&self) -> u64 {
+        self.reset_epoch.load(Ordering::Relaxed)
+    }
+
     pub fn set(&self, enabled: bool, gains: &Gains, no_clip: bool) {
+        let clean_gains: Gains = std::array::from_fn(|i| {
+            let g = gains[i];
+            if g.is_finite() {
+                g.clamp(-MAX_DB, MAX_DB)
+            } else {
+                0.0
+            }
+        });
+        // Precompute headroom off the real-time audio thread BEFORE entering the seqlock write
+        // window so EQ drags never run 81× `sin()` / 810 divisions on the audio callback.
+        let (hr48, hr44) = if enabled && no_clip {
+            (
+                headroom_db(&clean_gains, 48_000.0),
+                headroom_db(&clean_gains, 44_100.0),
+            )
+        } else {
+            (0.0, 0.0)
+        };
         self.seq.write(|| {
             self.enabled.store(enabled, Ordering::Relaxed);
             self.no_clip.store(no_clip, Ordering::Relaxed);
-            for (slot, &g) in self.gains.iter().zip(gains.iter()) {
-                let clean = if g.is_finite() {
-                    g.clamp(-MAX_DB, MAX_DB)
-                } else {
-                    0.0
-                };
+            for (slot, &clean) in self.gains.iter().zip(clean_gains.iter()) {
                 slot.store(clean.to_bits(), Ordering::Relaxed);
             }
+            self.headroom_48k.store(hr48.to_bits(), Ordering::Relaxed);
+            self.headroom_44k.store(hr44.to_bits(), Ordering::Relaxed);
         });
     }
 
     #[inline]
-    fn load_fields_relaxed(&self) -> (Gains, bool) {
+    fn load_fields_relaxed(&self) -> (Gains, bool, f32, f32) {
         let on = self.enabled.load(Ordering::Relaxed);
         let no_clip = self.no_clip.load(Ordering::Relaxed);
-        let gains = if on {
-            std::array::from_fn(|i| f32::from_bits(self.gains[i].load(Ordering::Relaxed)))
+        if on {
+            let gains =
+                std::array::from_fn(|i| f32::from_bits(self.gains[i].load(Ordering::Relaxed)));
+            let hr48 = f32::from_bits(self.headroom_48k.load(Ordering::Relaxed));
+            let hr44 = f32::from_bits(self.headroom_44k.load(Ordering::Relaxed));
+            (gains, no_clip, hr48, hr44)
         } else {
-            [0.0; 10]
-        };
-        (gains, no_clip)
+            ([0.0; 10], no_clip, 0.0, 0.0)
+        }
     }
 
     /// Lock-free wait-free bounded seqlock read for the real-time audio callback.
     #[inline]
-    fn try_read_snapshot(&self) -> Option<(u32, Gains, bool)> {
+    fn try_read_snapshot_full(&self) -> Option<(u32, Gains, bool, f32, f32)> {
         self.seq
             .try_read(|| self.load_fields_relaxed())
-            .map(|(v, (g, nc))| (v, g, nc))
+            .map(|(v, (g, nc, h48, h44))| (v, g, nc, h48, h44))
     }
 
     pub fn is_active(&self) -> bool {
         self.read_snapshot().1.iter().any(|&g| g.abs() > 0.05)
     }
 
-    /// Wait-free RT-safe check returning `None` if a UI write is concurrently in progress
-    /// so the caller retains its prior consistent state for one 64-frame block.
+    /// Wait-free RT-safe check returning `Some(true)` when EQ applies any positive band boost
+    /// (`> 0.05 dB`), so `MasterFxSource` engages `StereoSoftLimiter` against minimum-phase
+    /// transient overshoot even when `no_clip = true` (cut-only/flat EQ stays bit-exact bypass).
     #[inline]
-    pub(crate) fn try_has_unclamped_boost(&self) -> Option<bool> {
-        self.try_read_snapshot()
-            .map(|(_, gains, no_clip)| !no_clip && gains.iter().any(|&g| g > 0.05))
+    pub(crate) fn try_has_positive_boost(&self) -> Option<bool> {
+        self.try_read_snapshot_full()
+            .map(|(_, gains, _, _, _)| gains.iter().any(|&g| g > 0.05))
     }
 
-    /// Returns `true` when EQ is enabled, auto-headroom (`no_clip`) is disabled, and at least
-    /// one band applies a positive boost (`> 0.05 dB`) that could push peaks above `0 dBFS`.
-    pub fn has_unclamped_boost(&self) -> bool {
-        let (_, gains, no_clip) = self.read_snapshot();
-        !no_clip && gains.iter().any(|&g| g > 0.05)
+    /// Blocking-consistent counterpart of [`Self::try_has_positive_boost`] for `MasterFxSource` init.
+    pub(crate) fn has_positive_boost(&self) -> bool {
+        self.read_snapshot().1.iter().any(|&g| g > 0.05)
+    }
+
+    fn read_snapshot_full(&self) -> (u32, Gains, bool, f32, f32) {
+        let (v, (g, nc, h48, h44)) = self.seq.read_consistent(|| self.load_fields_relaxed());
+        (v, g, nc, h48, h44)
     }
 
     fn read_snapshot(&self) -> (u32, Gains, bool) {
-        let (v, (g, nc)) = self.seq.read_consistent(|| self.load_fields_relaxed());
+        let (v, g, nc, _, _) = self.read_snapshot_full();
         (v, g, nc)
     }
 }
@@ -294,55 +349,124 @@ struct EqFilter {
     params: Arc<EqParams>,
     rate: f64,
     seen_ver: u32,
+    seen_reset_epoch: u64,
     target_gains: Gains,
     cur_gains: Gains,
     target_pre: f32,
     cur_pre: f32,
     pre_linear: f64,
+    pre_step: f64,
+    pre_target_lin: f64,
+    pre_ramp_rem: u32,
     coefs: [Coefs; 10],
-    state: Vec<[[f64; 2]; 10]>,
+    /// Zero-heap inline stereo filter state for 1ch/2ch (the 99.9% path).
+    state_stereo: [[[f64; 2]; 10]; 2],
+    /// Overflow channels (`ch >= 2`) only allocated for surround (>2ch) streams.
+    state_extra: Vec<[[f64; 2]; 10]>,
+    active_mask: u16,
     frame: u32,
     active: bool,
+    was_paused: bool,
 }
 
 impl EqFilter {
+    #[inline]
+    fn resolve_headroom(rate: f64, gains: &Gains, no_clip: bool, hr48: f32, hr44: f32) -> f32 {
+        if !no_clip {
+            0.0
+        } else if (rate - 48_000.0).abs() < 1.0 {
+            hr48
+        } else if (rate - 44_100.0).abs() < 1.0 {
+            hr44
+        } else {
+            headroom_db(gains, rate)
+        }
+    }
+
+    #[inline]
+    fn rebuild_active_mask(&mut self) {
+        let mut mask = 0u16;
+        for i in 0..10 {
+            let mut band_active = self.cur_gains[i] != 0.0
+                || self.state_stereo[0][i][0] != 0.0
+                || self.state_stereo[0][i][1] != 0.0
+                || self.state_stereo[1][i][0] != 0.0
+                || self.state_stereo[1][i][1] != 0.0;
+            if !band_active {
+                for ch in &self.state_extra {
+                    if ch[i][0] != 0.0 || ch[i][1] != 0.0 {
+                        band_active = true;
+                        break;
+                    }
+                }
+            }
+            if band_active {
+                mask |= 1u16 << i;
+            }
+        }
+        self.active_mask = mask;
+    }
+
+    #[inline]
+    fn step_pre_ramp(&mut self) {
+        if self.pre_ramp_rem > 0 {
+            self.pre_ramp_rem -= 1;
+            if self.pre_ramp_rem == 0 {
+                self.pre_linear = self.pre_target_lin;
+                self.pre_step = 0.0;
+            } else {
+                self.pre_linear += self.pre_step;
+            }
+        }
+    }
+
     fn new(params: Arc<EqParams>, rate: u32, channels: u16) -> Self {
         let rate_f = rate.max(8_000) as f64;
-        let (ver, gains, no_clip) = params.read_snapshot();
-        let pre = if no_clip {
-            headroom_db(&gains, rate_f)
-        } else {
-            0.0
-        };
+        let seen_reset_epoch = params.reset_epoch();
+        let (ver, gains, no_clip, hr48, hr44) = params.read_snapshot_full();
+        let pre = Self::resolve_headroom(rate_f, &gains, no_clip, hr48, hr44);
         let coefs = std::array::from_fn(|i| design(i, gains[i], rate_f));
         let active = gains.iter().any(|g| g.abs() > 0.001) || pre.abs() > 0.001;
-        Self {
+        let pre_linear = 10f64.powf(pre as f64 / 20.0);
+        let extra_ch = (channels as usize).saturating_sub(2);
+        let mut filter = Self {
             params,
             rate: rate_f,
             seen_ver: ver,
+            seen_reset_epoch,
             target_gains: gains,
             cur_gains: gains,
             target_pre: pre,
             cur_pre: pre,
-            pre_linear: 10f64.powf(pre as f64 / 20.0),
+            pre_linear,
+            pre_step: 0.0,
+            pre_target_lin: pre_linear,
+            pre_ramp_rem: 0,
             coefs,
-            state: vec![[[0.0; 2]; 10]; channels.max(1) as usize],
+            state_stereo: [[[0.0; 2]; 10]; 2],
+            state_extra: if extra_ch > 0 {
+                vec![[[0.0; 2]; 10]; extra_ch]
+            } else {
+                Vec::new()
+            },
+            active_mask: 0,
             frame: 0,
             active,
-        }
+            was_paused: false,
+        };
+        filter.rebuild_active_mask();
+        filter
     }
 
     fn update_block(&mut self) {
         let ver = self.params.seq.version();
         if ver != self.seen_ver {
-            if let Some((new_ver, gains, no_clip)) = self.params.try_read_snapshot() {
+            if let Some((new_ver, gains, no_clip, hr48, hr44)) =
+                self.params.try_read_snapshot_full()
+            {
                 self.seen_ver = new_ver;
                 self.target_gains = gains;
-                self.target_pre = if no_clip {
-                    headroom_db(&gains, self.rate)
-                } else {
-                    0.0
-                };
+                self.target_pre = Self::resolve_headroom(self.rate, &gains, no_clip, hr48, hr44);
                 self.active = true;
             }
         }
@@ -367,16 +491,28 @@ impl EqFilter {
         let pre_diff = self.target_pre - self.cur_pre;
         if pre_diff.abs() > 0.01 {
             self.cur_pre += pre_diff * GLIDE_ALPHA;
-            self.pre_linear = 10f64.powf(self.cur_pre as f64 / 20.0);
+            let next_lin = 10f64.powf(self.cur_pre as f64 / 20.0);
+            self.pre_target_lin = next_lin;
+            self.pre_step = (next_lin - self.pre_linear) / f64::from(BLOCK_FRAMES);
+            self.pre_ramp_rem = BLOCK_FRAMES;
             moving = true;
         } else if self.cur_pre != self.target_pre {
             self.cur_pre = self.target_pre;
-            self.pre_linear = 10f64.powf(self.cur_pre as f64 / 20.0);
+            let next_lin = 10f64.powf(self.cur_pre as f64 / 20.0);
+            self.pre_target_lin = next_lin;
+            self.pre_step = (next_lin - self.pre_linear) / f64::from(BLOCK_FRAMES);
+            self.pre_ramp_rem = BLOCK_FRAMES;
         }
 
         // Flush denormals and check if flat filters have rung out so we can bypass completely.
         let mut ringing = false;
-        for d in self.state.iter_mut().flatten().flatten() {
+        for d in self
+            .state_stereo
+            .iter_mut()
+            .chain(self.state_extra.iter_mut())
+            .flatten()
+            .flatten()
+        {
             if d.abs() < 1e-20 {
                 *d = 0.0;
             }
@@ -385,17 +521,110 @@ impl EqFilter {
             }
         }
 
-        if !moving && !ringing && self.cur_pre == 0.0 && self.cur_gains.iter().all(|g| *g == 0.0) {
+        if !moving
+            && !ringing
+            && self.pre_ramp_rem == 0
+            && self.cur_pre == 0.0
+            && self.cur_gains.iter().all(|g| *g == 0.0)
+        {
             self.active = false;
             self.pre_linear = 1.0;
-            self.state.fill([[0.0; 2]; 10]);
+            self.pre_target_lin = 1.0;
+            self.pre_step = 0.0;
+            self.active_mask = 0;
+            self.reset_state();
+        } else {
+            self.rebuild_active_mask();
+        }
+    }
+
+    #[inline]
+    fn process_stereo_frame(&mut self, in_l: f32, in_r: f32) -> (f32, f32) {
+        if self.params.reset_epoch_relaxed() != self.seen_reset_epoch {
+            self.seen_reset_epoch = self.params.reset_epoch();
+            self.reset_state();
+        }
+        if self.params.is_bus_paused_relaxed() {
+            if !self.was_paused {
+                self.reset_state();
+                self.was_paused = true;
+            }
+            return (0.0, 0.0);
+        }
+        self.was_paused = false;
+
+        if !in_l.is_finite() || !in_r.is_finite() {
+            self.state_stereo = [[[0.0; 2]; 10]; 2];
+            return (0.0, 0.0);
+        }
+        if self.frame.is_multiple_of(BLOCK_FRAMES) {
+            self.update_block();
+        }
+        self.frame = self.frame.wrapping_add(1);
+        if !self.active {
+            return (in_l, in_r);
+        }
+        self.step_pre_ramp();
+
+        let mut xl = f64::from(in_l) * self.pre_linear;
+        let mut xr = f64::from(in_r) * self.pre_linear;
+        let mut mask = self.active_mask;
+        let [st_l, st_r] = &mut self.state_stereo;
+        while mask != 0 {
+            let i = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let c = self.coefs[i];
+
+            let dl = &mut st_l[i];
+            let yl = c.b0 * xl + dl[0];
+            dl[0] = c.b1 * xl - c.a1 * yl + dl[1];
+            dl[1] = c.b2 * xl - c.a2 * yl;
+            xl = yl;
+
+            let dr = &mut st_r[i];
+            let yr = c.b0 * xr + dr[0];
+            dr[0] = c.b1 * xr - c.a1 * yr + dr[1];
+            dr[1] = c.b2 * xr - c.a2 * yr;
+            xr = yr;
+        }
+        let yl = xl as f32;
+        let yr = xr as f32;
+        if !yl.is_finite() || !yr.is_finite() {
+            self.state_stereo = [[[0.0; 2]; 10]; 2];
+            return (0.0, 0.0);
+        }
+        (yl, yr)
+    }
+
+    #[inline]
+    fn channel_state_mut(&mut self, channel: usize) -> Option<&mut [[f64; 2]; 10]> {
+        if channel < 2 {
+            Some(&mut self.state_stereo[channel])
+        } else {
+            self.state_extra.get_mut(channel - 2)
         }
     }
 
     #[inline]
     fn process(&mut self, sample: f32, channel: usize) -> f32 {
+        if channel == 0 {
+            if self.params.reset_epoch_relaxed() != self.seen_reset_epoch {
+                self.seen_reset_epoch = self.params.reset_epoch();
+                self.reset_state();
+            }
+            if self.params.is_bus_paused_relaxed() {
+                if !self.was_paused {
+                    self.reset_state();
+                    self.was_paused = true;
+                }
+                return 0.0;
+            }
+            self.was_paused = false;
+        } else if self.was_paused {
+            return 0.0;
+        }
         if !sample.is_finite() {
-            if let Some(state) = self.state.get_mut(channel) {
+            if let Some(state) = self.channel_state_mut(channel) {
                 *state = [[0.0; 2]; 10];
             }
             return 0.0;
@@ -405,18 +634,29 @@ impl EqFilter {
                 self.update_block();
             }
             self.frame = self.frame.wrapping_add(1);
+            if self.active {
+                self.step_pre_ramp();
+            }
         }
         if !self.active {
             return sample;
         }
-        let Some(state) = self.state.get_mut(channel) else {
+        let pre_linear = self.pre_linear;
+        let mut mask = self.active_mask;
+        let coefs = &self.coefs;
+        let state = if channel < 2 {
+            &mut self.state_stereo[channel]
+        } else if let Some(s) = self.state_extra.get_mut(channel - 2) {
+            s
+        } else {
             return sample;
         };
-        let mut x = sample as f64 * self.pre_linear;
-        for ((c, d), &g) in self.coefs.iter().zip(state.iter_mut()).zip(&self.cur_gains) {
-            if g == 0.0 && d[0] == 0.0 && d[1] == 0.0 {
-                continue;
-            }
+        let mut x = f64::from(sample) * pre_linear;
+        while mask != 0 {
+            let i = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let c = coefs[i];
+            let d = &mut state[i];
             let y = c.b0 * x + d[0];
             d[0] = c.b1 * x - c.a1 * y + d[1];
             d[1] = c.b2 * x - c.a2 * y;
@@ -431,7 +671,8 @@ impl EqFilter {
     }
 
     fn reset_state(&mut self) {
-        self.state.fill([[0.0; 2]; 10]);
+        self.state_stereo = [[[0.0; 2]; 10]; 2];
+        self.state_extra.fill([[0.0; 2]; 10]);
     }
 }
 
@@ -441,6 +682,7 @@ pub struct EqSource<S: Source> {
     eq: EqFilter,
     channels: usize,
     ch_idx: usize,
+    pending_right: Option<f32>,
 }
 
 impl<S: Source> EqSource<S> {
@@ -453,6 +695,7 @@ impl<S: Source> EqSource<S> {
             eq,
             channels: channels.max(1) as usize,
             ch_idx: 0,
+            pending_right: None,
         }
     }
 }
@@ -462,6 +705,16 @@ impl<S: Source> Iterator for EqSource<S> {
 
     #[inline]
     fn next(&mut self) -> Option<f32> {
+        if self.channels == 2 {
+            if let Some(r) = self.pending_right.take() {
+                return Some(r);
+            }
+            let in_l = self.inner.next()?;
+            let in_r = self.inner.next().unwrap_or(0.0);
+            let (out_l, out_r) = self.eq.process_stereo_frame(in_l, in_r);
+            self.pending_right = Some(out_r);
+            return Some(out_l);
+        }
         let s = self.inner.next()?;
         let ch = self.ch_idx;
         self.ch_idx += 1;
@@ -493,6 +746,7 @@ impl<S: Source> Source for EqSource<S> {
         let res = self.inner.try_seek(pos);
         if res.is_ok() {
             self.ch_idx = 0;
+            self.pending_right = None;
             self.eq.reset_state();
         }
         res

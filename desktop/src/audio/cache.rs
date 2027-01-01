@@ -11,6 +11,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::api::stream::StreamSink;
+use crate::audio::partial_prefetch::PrefetchGate;
 use crate::models::StreamQuality;
 
 const MIN_AUDIO_SIZE: u64 = 8192;
@@ -134,6 +135,7 @@ pub struct LiveDownload {
     resolved_duration_ms: AtomicU64,
     complete_from_zero: AtomicBool,
     is_preview: AtomicBool,
+    stream_quality_code: AtomicU8,
     lock: Mutex<()>,
     cv: Condvar,
     async_notify: tokio::sync::Notify,
@@ -174,6 +176,40 @@ impl LiveDownload {
 
     pub fn is_preview(&self) -> bool {
         self.is_preview.load(Ordering::Acquire)
+    }
+
+    pub fn set_stream_quality(&self, quality: StreamQuality) {
+        let code = match quality {
+            StreamQuality::Hq256 => 1,
+            StreamQuality::Hq160 => 2,
+            StreamQuality::SqMp3 => 3,
+            StreamQuality::SqOpus => 4,
+            StreamQuality::Standard => 5,
+            StreamQuality::Preview => 6,
+            StreamQuality::LocalFlac => 7,
+            StreamQuality::LocalWav => 8,
+            StreamQuality::LocalMp3 => 9,
+            StreamQuality::LocalM4a => 10,
+            StreamQuality::LocalOpus => 11,
+        };
+        self.stream_quality_code.store(code, Ordering::Release);
+    }
+
+    pub fn stream_quality(&self) -> Option<StreamQuality> {
+        match self.stream_quality_code.load(Ordering::Acquire) {
+            1 => Some(StreamQuality::Hq256),
+            2 => Some(StreamQuality::Hq160),
+            3 => Some(StreamQuality::SqMp3),
+            4 => Some(StreamQuality::SqOpus),
+            5 => Some(StreamQuality::Standard),
+            6 => Some(StreamQuality::Preview),
+            7 => Some(StreamQuality::LocalFlac),
+            8 => Some(StreamQuality::LocalWav),
+            9 => Some(StreamQuality::LocalMp3),
+            10 => Some(StreamQuality::LocalM4a),
+            11 => Some(StreamQuality::LocalOpus),
+            _ => None,
+        }
     }
 
     /// Switches this live download into 30-second preview mode, replacing any prior full-track duration hint.
@@ -333,6 +369,7 @@ pub fn register_live(track_id: u64, part_path: PathBuf) -> LiveGuard {
         resolved_duration_ms: AtomicU64::new(0),
         complete_from_zero: AtomicBool::new(true),
         is_preview: AtomicBool::new(false),
+        stream_quality_code: AtomicU8::new(0),
         lock: Mutex::new(()),
         cv: Condvar::new(),
         async_notify: tokio::sync::Notify::new(),
@@ -482,9 +519,9 @@ impl Seek for GrowingReader {
             ));
         }
         self.check_not_reset()?;
-        let target = match to {
-            SeekFrom::Start(p) => p as i64,
-            SeekFrom::Current(delta) => self.pos as i64 + delta,
+        let target: i128 = match to {
+            SeekFrom::Start(p) => i128::from(p),
+            SeekFrom::Current(delta) => i128::from(self.pos) + i128::from(delta),
             SeekFrom::End(delta) => {
                 // Never block up to 25s waiting for u64::MAX on an unknown-length HLS stream.
                 let total = self.live.total();
@@ -498,13 +535,13 @@ impl Seek for GrowingReader {
                         "live stream length unknown",
                     ));
                 };
-                known as i64 + delta
+                i128::from(known) + i128::from(delta)
             }
         };
-        if target < 0 {
+        if target < 0 || target > i128::from(u64::MAX) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "seek before start of stream",
+                "seek target out of range",
             ));
         }
         let target_u64 = target as u64;
@@ -527,6 +564,7 @@ pub struct DiskStreamSink {
     live: Arc<LiveDownload>,
     written_bytes: AtomicU64,
     sniff: Mutex<([u8; AUDIO_SNIFF_LEN], usize)>,
+    prefetch_gate: Option<Arc<PrefetchGate>>,
 }
 
 /// Hard safety cap on a single downloaded audio stream (`512 MiB` — accommodates
@@ -576,6 +614,14 @@ fn tighten_private_file_perms(path: &Path) {
 
 impl DiskStreamSink {
     pub fn create(part_path: PathBuf, live: Arc<LiveDownload>) -> Result<Self, String> {
+        Self::create_with_gate(part_path, live, None)
+    }
+
+    pub fn create_with_gate(
+        part_path: PathBuf,
+        live: Arc<LiveDownload>,
+        prefetch_gate: Option<Arc<PrefetchGate>>,
+    ) -> Result<Self, String> {
         if let Some(parent) = part_path.parent() {
             create_private_dir_all(parent)
                 .map_err(|e| format!("Failed to create cache dir: {e}"))?;
@@ -591,6 +637,7 @@ impl DiskStreamSink {
             live,
             written_bytes: AtomicU64::new(0),
             sniff: Mutex::new(([0u8; AUDIO_SNIFF_LEN], 0)),
+            prefetch_gate,
         })
     }
 
@@ -634,7 +681,7 @@ impl DiskStreamSink {
                 .fetch_add(tail_flushed, Ordering::AcqRel);
             self.live.add_written(tail_flushed);
         }
-        if self.live.is_aborted() {
+        if self.is_aborted() {
             if remove_on_err {
                 let _ = fs::remove_file(&self.part_path);
             }
@@ -651,6 +698,31 @@ impl DiskStreamSink {
         Ok(size)
     }
 
+    /// Stages `self.part_path` into a sibling temporary file and atomically renames it into
+    /// `final_path` so mid-copy disk-full (`ENOSPC`) or permission errors never leave a truncated
+    /// `.audio` file behind in the cache.
+    fn stage_part_to_final(&self, final_path: &Path) -> Result<(), String> {
+        static COPY_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = COPY_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = final_path.with_extension(format!(
+            "audio.tmp.{}.{}",
+            std::process::id(),
+            seq
+        ));
+        if let Err(e) = fs::hard_link(&self.part_path, &tmp)
+            .or_else(|_| fs::copy(&self.part_path, &tmp).map(|_| ()))
+        {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("Failed to stage cached track: {e}"));
+        }
+        tighten_private_file_perms(&tmp);
+        if let Err(e) = fs::rename(&tmp, final_path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("Failed to commit staged cached track: {e}"));
+        }
+        Ok(())
+    }
+
     /// Commits the completed `.part` payload to `final_path` WITHOUT removing `part_path` yet,
     /// using a zero-copy hard link (falling back to staged atomic rename) so concurrent readers
     /// such as a Cast HTTP relay can keep reading `part_path` until the caller publishes
@@ -659,24 +731,7 @@ impl DiskStreamSink {
         let size = self.flush_and_validate_part(false)?;
         if !is_valid_cached_file(final_path) && fs::hard_link(&self.part_path, final_path).is_err()
         {
-            static COPY_SEQ: AtomicU64 = AtomicU64::new(0);
-            let seq = COPY_SEQ.fetch_add(1, Ordering::Relaxed);
-            let tmp = final_path.with_extension(format!(
-                "audio.tmp.{}.{}",
-                std::process::id(),
-                seq
-            ));
-            if let Err(e) = fs::hard_link(&self.part_path, &tmp)
-                .or_else(|_| fs::copy(&self.part_path, &tmp).map(|_| ()))
-            {
-                let _ = fs::remove_file(&tmp);
-                return Err(format!("Failed to stage cached track: {e}"));
-            }
-            tighten_private_file_perms(&tmp);
-            if let Err(e) = fs::rename(&tmp, final_path) {
-                let _ = fs::remove_file(&tmp);
-                return Err(format!("Failed to commit staged cached track: {e}"));
-            }
+            self.stage_part_to_final(final_path)?;
         }
         tighten_private_file_perms(final_path);
         mark_used(final_path);
@@ -691,10 +746,13 @@ impl DiskStreamSink {
         }
         if fs::rename(&self.part_path, final_path).is_err() {
             // If an active GrowingReader on Windows still holds `part_path` open, create a
-            // zero-copy NTFS hard link first instead of duplicating the entire 5–20 MB file.
+            // zero-copy NTFS hard link first, falling back to staged atomic rename (never direct
+            // non-atomic copy into `final_path`).
             if fs::hard_link(&self.part_path, final_path).is_err() {
-                fs::copy(&self.part_path, final_path)
-                    .map_err(|e| format!("Failed to commit cached track: {e}"))?;
+                if let Err(e) = self.stage_part_to_final(final_path) {
+                    let _ = fs::remove_file(&self.part_path);
+                    return Err(e);
+                }
             }
             let _ = fs::remove_file(&self.part_path);
         }
@@ -721,12 +779,28 @@ impl StreamSink for DiskStreamSink {
         self.live.set_preview_mode(duration_secs);
     }
 
+    fn on_stream_quality(&self, quality: StreamQuality) {
+        self.live.set_stream_quality(quality);
+    }
+
     fn is_aborted(&self) -> bool {
         self.live.is_aborted()
+            || self
+                .prefetch_gate
+                .as_ref()
+                .is_some_and(|g| g.is_cancelled())
+    }
+
+    fn prefetch_gate(&self) -> Option<&PrefetchGate> {
+        self.prefetch_gate.as_deref()
+    }
+
+    fn flush_prefix(&self) -> Result<(), String> {
+        self.flush_remaining()
     }
 
     fn on_reset(&self) {
-        if self.live.is_aborted() {
+        if self.is_aborted() {
             return;
         }
         let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
@@ -753,7 +827,7 @@ impl StreamSink for DiskStreamSink {
     }
 
     fn on_chunk(&self, bytes: &[u8]) -> Result<(), String> {
-        if self.live.is_aborted() {
+        if self.is_aborted() {
             return Err("Stream aborted".to_string());
         }
         if bytes.is_empty() {

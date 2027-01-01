@@ -8,12 +8,9 @@
 //! tempo/phase, align beats gently via pitch-fader speed ratio (`<= 6%`), and fall back
 //! cleanly to equal-power crossfades when confidence or tempo compatibility is low.
 
+#[cfg(test)]
 use std::f32::consts::FRAC_PI_2;
-use std::path::Path;
 
-use rodio::Source;
-
-use crate::audio::decode::open_analysis_source;
 use crate::config::TransitionMode;
 
 pub const MIN_TRACK_SECS_FOR_TRANSITION: f64 = 20.0;
@@ -21,14 +18,12 @@ pub const MIN_TRANSITION_SECS: f32 = 1.5;
 pub const MAX_TRANSITION_SECS: f32 = 12.0;
 
 const FRAME_SECS: f32 = 0.01;
-const ANALYSIS_WINDOW_SECS: f64 = 14.0;
-const MAX_FRAMES: usize = 1_600;
 const LAG_MIN_FRAMES: usize = 34; // ~176.5 BPM
 const LAG_MAX_FRAMES: usize = 92; // ~65.2 BPM
 const MIN_BEAT_CONFIDENCE: f32 = 0.35;
-const MAX_TEMPO_NUDGE: f32 = 0.06;
+pub const MAX_TEMPO_NUDGE: f32 = 0.06;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct TrackBeatProfile {
     pub bpm: Option<f32>,
     pub confidence: f32,
@@ -47,6 +42,7 @@ pub struct TransitionPlan {
 }
 
 /// Equal-power crossfade gains `(out_gain, in_gain)` satisfying `out^2 + in^2 == 1.0`.
+#[cfg(test)]
 #[inline]
 pub fn equal_power_gains(t: f32) -> (f32, f32) {
     let t = t.clamp(0.0, 1.0);
@@ -65,85 +61,6 @@ pub fn smoothstep(t: f32) -> f32 {
 pub fn glide_speed_ratio(start_ratio: f32, t: f32) -> f32 {
     let s = smoothstep(t);
     start_ratio + (1.0 - start_ratio) * s
-}
-
-/// Analyzes up to the first 14 seconds of `path` to find intro silence & beat grid.
-pub fn analyze_head_profile(path: &Path) -> Option<TrackBeatProfile> {
-    let source = open_analysis_source(path, 0.0)?;
-    Some(analyze_source_window(source, 0.0, ANALYSIS_WINDOW_SECS, true))
-}
-
-/// Analyzes up to the last 14 seconds of `path` to find outro silence & beat grid.
-pub fn analyze_tail_profile(path: &Path, duration_secs: f64) -> Option<TrackBeatProfile> {
-    if !duration_secs.is_finite() || duration_secs < MIN_TRACK_SECS_FOR_TRANSITION {
-        return None;
-    }
-    let start_secs = (duration_secs - ANALYSIS_WINDOW_SECS).max(0.0);
-    let window_secs = (duration_secs - start_secs).min(ANALYSIS_WINDOW_SECS);
-    let source = open_analysis_source(path, start_secs)?;
-    Some(analyze_source_window(source, start_secs, window_secs, false))
-}
-
-fn analyze_source_window(
-    mut source: Box<dyn Source<Item = f32> + Send>,
-    window_start_secs: f64,
-    window_secs: f64,
-    is_head: bool,
-) -> TrackBeatProfile {
-    let channels = source.channels().get().max(1) as usize;
-    let sample_rate = source.sample_rate().get().max(8_000) as f32;
-    let samples_per_frame = ((sample_rate * FRAME_SECS).round() as usize).max(16);
-    let max_frames = ((window_secs * 100.0).ceil() as usize).clamp(1, MAX_FRAMES);
-
-    // 1-pole low-pass (<180 Hz) coefficient to isolate kick/bass energy cleanly.
-    let rc_alpha = (1.0 - (-2.0 * std::f32::consts::PI * 180.0 / sample_rate).exp()).clamp(0.005, 0.5);
-    let mut lp_state = 0.0f32;
-
-    let mut rms_frames = Vec::with_capacity(max_frames.min(1400));
-    let mut lp_frames = Vec::with_capacity(max_frames.min(1400));
-
-    let inv_ch = 1.0 / channels as f32;
-    while rms_frames.len() < max_frames {
-        let mut sum_sq = 0.0f32;
-        let mut lp_sq = 0.0f32;
-        let mut count = 0usize;
-
-        for _ in 0..samples_per_frame {
-            let mut mono = 0.0f32;
-            let mut ended = false;
-            for ch in 0..channels {
-                match source.next() {
-                    Some(s) => mono += s,
-                    None => {
-                        if ch == 0 {
-                            ended = true;
-                        }
-                        break;
-                    }
-                }
-            }
-            if ended {
-                break;
-            }
-            mono *= inv_ch;
-            if !mono.is_finite() {
-                mono = 0.0;
-            }
-            lp_state += rc_alpha * (mono - lp_state);
-            sum_sq += mono * mono;
-            lp_sq += lp_state * lp_state;
-            count += 1;
-        }
-
-        if count == 0 {
-            break;
-        }
-        let inv_n = 1.0 / count as f32;
-        rms_frames.push((sum_sq * inv_n).sqrt());
-        lp_frames.push((lp_sq * inv_n).sqrt());
-    }
-
-    analyze_envelope_frames(&rms_frames, &lp_frames, window_start_secs as f32, is_head)
 }
 
 /// Extracts silence boundary and dominant BPM/phase from precomputed 10 ms RMS frames.
@@ -210,6 +127,7 @@ pub fn analyze_envelope_frames(
         flux[i] = (lp_rms[i] - lp_rms[i - 1]).max(0.0);
     }
 
+    let mut raw_scores = [0.0f32; LAG_MAX_FRAMES + 1];
     let mut best_lag = 0usize;
     let mut best_raw = 0.0f32;
     let mut best_weighted = 0.0f32;
@@ -226,6 +144,7 @@ pub fn analyze_envelope_frames(
             acc += flux[i] * flux[i - lag];
         }
         let raw = acc / overlap as f32;
+        raw_scores[lag] = raw;
         score_sum += raw;
         lag_count += 1;
 
@@ -261,17 +180,42 @@ pub fn analyze_envelope_frames(
         };
     }
 
-    let bpm = (60.0 / (best_lag as f32 * FRAME_SECS)).clamp(BPM_MIN_SAFE, BPM_MAX_SAFE);
+    // 3-point parabolic interpolation around `best_lag` removes the 10 ms frame quantization
+    // grid (e.g. resolving 128.0 BPM = 46.875 frames instead of snapping to 47 -> 127.66 BPM).
+    let refined_lag = if best_lag > LAG_MIN_FRAMES && best_lag < LAG_MAX_FRAMES {
+        let y_prev = raw_scores[best_lag - 1];
+        let y_curr = raw_scores[best_lag];
+        let y_next = raw_scores[best_lag + 1];
+        let denom = 2.0 * (y_prev - 2.0 * y_curr + y_next);
+        if denom < -1e-12 {
+            let delta = ((y_prev - y_next) / denom).clamp(-0.5, 0.5);
+            (best_lag as f32 + delta).max(LAG_MIN_FRAMES as f32)
+        } else {
+            best_lag as f32
+        }
+    } else {
+        best_lag as f32
+    };
 
-    // Find strongest beat phase within [0..best_lag].
-    let mut best_phase = 0usize;
-    let mut best_phase_score = -1.0f32;
-    for phase in 0..best_lag {
-        let mut sum = 0.0f32;
-        let mut idx = phase;
-        while idx < n {
+    let bpm = (60.0 / (refined_lag * FRAME_SECS)).clamp(BPM_MIN_SAFE, BPM_MAX_SAFE);
+
+    // Find strongest beat phase within [0..ceil(refined_lag)] at 0.5-frame (5 ms) resolution,
+    // stepping along the fractional `refined_lag` grid so phase never drifts across a 14 s
+    // window at non-integer tempos (e.g. 128 BPM -> 46.875 frames).
+    let mut best_phase = 0.0_f32;
+    let mut best_phase_score = -1.0_f32;
+    let phase_steps = ((refined_lag * 2.0).ceil() as usize).clamp(1, n.saturating_mul(2));
+    for p2 in 0..phase_steps {
+        let phase = p2 as f32 * 0.5;
+        let mut sum = 0.0_f32;
+        let mut step = 0usize;
+        loop {
+            let idx = (phase + step as f32 * refined_lag).round() as usize;
+            if idx >= n {
+                break;
+            }
             sum += flux[idx];
-            idx += best_lag;
+            step += 1;
         }
         if sum > best_phase_score {
             best_phase_score = sum;
@@ -279,30 +223,37 @@ pub fn analyze_envelope_frames(
         }
     }
 
-    let anchor_idx = if is_head {
-        let mut k = content_edge_idx / best_lag;
-        let mut idx = k * best_lag + best_phase;
-        if idx < content_edge_idx {
-            k += 1;
-            idx = k * best_lag + best_phase;
+    let anchor_secs = if is_head {
+        let edge = content_edge_idx as f32;
+        // Allow up to 1.5 frames (15 ms) leading tolerance so a kick whose rising flux edge
+        // sits right at `content_edge_idx` is anchored cleanly instead of skipping a full beat.
+        let mut k = ((edge - 1.5 - best_phase) / refined_lag).ceil().max(0.0);
+        let mut pos = best_phase + k * refined_lag;
+        if pos < edge - 1.5 {
+            k += 1.0;
+            pos = best_phase + k * refined_lag;
         }
-        if idx > content_edge_idx + best_lag || idx >= n {
-            content_edge_idx
+        let clamped_pos = pos.max(edge);
+        if clamped_pos > edge + refined_lag || clamped_pos >= n as f32 {
+            content_edge_secs
         } else {
-            idx
+            window_start_secs + clamped_pos * FRAME_SECS
         }
     } else {
-        let mut idx = best_phase;
-        while idx + best_lag <= content_edge_idx {
-            idx += best_lag;
-        }
-        idx.min(content_edge_idx)
+        let edge = content_edge_idx as f32;
+        let pos = if edge >= best_phase {
+            let k = ((edge - best_phase) / refined_lag).floor();
+            (best_phase + k * refined_lag).min(edge)
+        } else {
+            edge
+        };
+        window_start_secs + pos * FRAME_SECS
     };
 
     TrackBeatProfile {
         bpm: Some(bpm),
         confidence,
-        anchor_secs: window_start_secs + anchor_idx as f32 * FRAME_SECS,
+        anchor_secs,
         content_edge_secs,
     }
 }
@@ -466,6 +417,47 @@ mod tests {
         assert!(profile.confidence >= MIN_BEAT_CONFIDENCE);
         assert!((profile.content_edge_secs - 1.5).abs() <= 0.05);
         assert!((profile.anchor_secs - 1.5).abs() <= 0.05);
+    }
+
+    #[test]
+    fn parabolic_lag_interpolation_resolves_non_integer_128_bpm_accurately() {
+        // 128.0 BPM -> 46.875 frames at 10 ms/frame. Integer lag quantization snaps to 47
+        // (127.66 BPM) or 46 (130.43 BPM); parabolic interpolation should land within ±0.25 BPM
+        // and lock the downbeat anchor accurately across a 14 s window.
+        let len = 1400usize;
+        let period = 60.0_f32 / (128.0 * FRAME_SECS); // 46.875
+        let first_beat = 150.0_f32;
+        let mut rms = vec![0.0_f32; len];
+        let mut lp = vec![0.0_f32; len];
+        for i in 150..len {
+            rms[i] = 0.25;
+            lp[i] = 0.10;
+        }
+        let mut pos = first_beat;
+        while pos < (len - 3) as f32 {
+            let c = pos.round() as usize;
+            let start = c.saturating_sub(2).max(150);
+            let end = (c + 4).min(len);
+            for j in start..end {
+                let d = (j as f32 - pos) / 0.85_f32;
+                let amp = (-0.5_f32 * d * d).exp();
+                lp[j] += 0.80 * amp;
+                rms[j] += 0.55 * amp;
+            }
+            pos += period;
+        }
+        let profile = analyze_envelope_frames(&rms, &lp, 0.0, true);
+        let bpm = profile.bpm.expect("128 BPM should be detected");
+        assert!(
+            (bpm - 128.0).abs() <= 0.25,
+            "expected parabolic BPM near 128.0, got {bpm}"
+        );
+        assert!(profile.confidence >= MIN_BEAT_CONFIDENCE);
+        assert!(
+            (profile.anchor_secs - 1.50).abs() <= 0.03,
+            "expected anchor near 1.50s, got {}",
+            profile.anchor_secs
+        );
     }
 
     #[test]

@@ -772,6 +772,8 @@ impl MotlyApp {
             window_hidden.clone(),
             wake_ui.clone(),
         );
+        audio.set_automix_key_lock(config.enable_transitions && config.automix_key_lock);
+        audio.set_partial_prefetch_enabled(config.enable_partial_prefetch);
         if config.enable_transitions {
             audio.set_transition_config(config.transition_mode, config.transition_secs);
         } else {
@@ -1395,8 +1397,9 @@ impl MotlyApp {
     }
 
     fn sync_headless_inner(&self, mirror_queue: bool) {
-        let transitions_enabled =
-            self.config.enable_transitions && self.config.transition_mode != TransitionMode::Off;
+        let prefetch_hint_enabled = (self.config.enable_transitions
+            && self.config.transition_mode != TransitionMode::Off)
+            || self.config.enable_partial_prefetch;
         if mirror_queue {
             self.headless.sync_from_ui(
                 Arc::clone(&self.queue),
@@ -1408,7 +1411,7 @@ impl MotlyApp {
                 self.consecutive_unplayable_skips,
                 self.config.prefer_hq,
                 self.config.audio_cache_limit_mb,
-                transitions_enabled,
+                prefetch_hint_enabled,
                 self.active_load_gen,
                 self.active_playback_id,
                 self.is_buffering,
@@ -1417,7 +1420,7 @@ impl MotlyApp {
                 self.config.enable_playback_progress,
             );
         }
-        let hint = if transitions_enabled {
+        let hint = if prefetch_hint_enabled {
             compute_next_track_hint(
                 self.queue.as_slice(),
                 self.queue_index,
@@ -2246,6 +2249,10 @@ impl MotlyApp {
             self.audio.set_pitch_semitones(0.0);
         }
 
+        self.audio
+            .set_automix_key_lock(self.config.enable_transitions && self.config.automix_key_lock);
+        self.audio
+            .set_partial_prefetch_enabled(self.config.enable_partial_prefetch);
         if self.config.enable_transitions {
             self.audio
                 .set_transition_config(self.config.transition_mode, self.config.transition_secs);
