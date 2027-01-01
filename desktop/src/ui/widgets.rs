@@ -28,8 +28,9 @@ use crate::ui::artist_links::{
 };
 use crate::ui::display_text::{display_rich_text, display_text, display_tooltip, elided_text};
 use crate::ui::icons::{
-    paint_heart, paint_heart_scaled, paint_lucide, paint_music_placeholder, paint_pause,
-    paint_play, LUCIDE_AUDIO_LINES, LUCIDE_LAYOUT_GRID, LUCIDE_LIST, LUCIDE_PLUS, LUCIDE_X,
+    paint_heart, paint_heart_scaled, paint_lucide, paint_music_placeholder,
+    paint_music_placeholder_smooth, paint_pause, paint_play, LUCIDE_AUDIO_LINES,
+    LUCIDE_LAYOUT_GRID, LUCIDE_LIST, LUCIDE_PLUS, LUCIDE_X,
 };
 use crate::ui::profile_view::format_compact_count;
 use crate::ui::theme::{
@@ -941,7 +942,38 @@ pub fn paint_artwork_hero_on(
             return;
         }
     }
-    paint_music_placeholder(ctx, painter, rect, cr);
+    paint_music_placeholder_smooth(ctx, painter, rect, cr);
+}
+
+/// Snaps `base_rect` to physical pixels before scaling symmetrically around its snapped center
+/// so animated pills stay pixel-crisp at rest (`scale == 1.0`) and never jump ±0.5 px on Frame 1
+/// or settle when rendered with `RectShape::with_round_to_pixels(false)`.
+pub(crate) fn scaled_snapped_rect(base_rect: Rect, ppp: f32, scale: f32) -> Rect {
+    let safe_ppp = if ppp.is_finite() && ppp > 0.0 {
+        ppp
+    } else {
+        1.0
+    };
+    let safe_scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let snapped = Rect::from_min_max(
+        pos2(
+            (base_rect.min.x * safe_ppp).round() / safe_ppp,
+            (base_rect.min.y * safe_ppp).round() / safe_ppp,
+        ),
+        pos2(
+            (base_rect.max.x * safe_ppp).round() / safe_ppp,
+            (base_rect.max.y * safe_ppp).round() / safe_ppp,
+        ),
+    );
+    if (safe_scale - 1.0).abs() <= 1e-4 {
+        snapped
+    } else {
+        Rect::from_center_size(snapped.center(), snapped.size() * safe_scale)
+    }
 }
 
 pub fn paint_spinner(painter: &Painter, center: Pos2, radius: f32, time: f64, color: Color32) {
@@ -1318,8 +1350,8 @@ pub fn pill_button_with_galley_enabled(
     } else {
         1.0
     };
-    let rect = Rect::from_center_size(base_rect.center(), base_rect.size() * sc);
-    let r = (rect.height() * 0.5).round() as u8;
+    let rect = scaled_snapped_rect(base_rect, ui.ctx().pixels_per_point(), sc);
+    let pill_cr = CornerRadius::same(u8::MAX);
     let fill = if primary {
         if enabled {
             let hover_target = if fg == Color32::WHITE {
@@ -1343,15 +1375,13 @@ pub fn pill_button_with_galley_enabled(
     } else {
         ui_text_muted()
     };
-    let round_to_pixels = (sc - 1.0).abs() <= 1e-3;
     ui.painter().add(
-        egui::epaint::RectShape::filled(rect, CornerRadius::same(r), fill)
-            .with_round_to_pixels(round_to_pixels),
+        egui::epaint::RectShape::filled(rect, pill_cr, fill).with_round_to_pixels(false),
     );
     ui.painter().add(
         egui::epaint::RectShape::stroke(
             rect,
-            CornerRadius::same(r),
+            pill_cr,
             Stroke::new(
                 1.0_f32,
                 if primary {
@@ -1362,7 +1392,7 @@ pub fn pill_button_with_galley_enabled(
             ),
             StrokeKind::Inside,
         )
-        .with_round_to_pixels(round_to_pixels),
+        .with_round_to_pixels(false),
     );
     ui.painter()
         .galley(rect.center() - galley.size() * 0.5, galley, fg_final);
@@ -1947,7 +1977,7 @@ pub fn track_row_with_repost(
                 ui.ctx(),
                 ui.painter(),
                 like_center,
-                15.0,
+                14.0,
                 heart_sz,
                 liked,
                 heart_col,
@@ -3459,5 +3489,28 @@ mod tests {
         assert!(!should_animate_artwork_fade(true, true));
         assert!(!should_animate_artwork_fade(false, false));
         assert!(!should_animate_artwork_fade(false, true));
+    }
+
+    #[test]
+    fn scaled_snapped_rect_is_pixel_exact_at_rest_and_continuous_on_frame_one() {
+        for &ppp in &[1.0_f32, 1.25, 1.5, 2.0] {
+            let base = Rect::from_min_size(pos2(100.43, 50.37), vec2(120.0, 32.0));
+            let rest = scaled_snapped_rect(base, ppp, 1.0);
+            for edge in [rest.min.x, rest.min.y, rest.max.x, rest.max.y] {
+                let px = edge * ppp;
+                assert!(
+                    (px - px.round()).abs() < 1e-4,
+                    "rest pill edge {edge} not pixel-aligned at ppp={ppp}"
+                );
+            }
+            // Frame-1 tiny hover increment must expand strictly outward around the exact snapped
+            // center with zero ±0.5 px jump.
+            let f1 = scaled_snapped_rect(base, ppp, 1.002);
+            assert!(f1.min.x < rest.min.x);
+            assert!(f1.max.x > rest.max.x);
+            assert!((f1.center().x - rest.center().x).abs() < 1e-5);
+            assert!((f1.center().y - rest.center().y).abs() < 1e-5);
+            assert!((f1.width() - rest.width() * 1.002).abs() < 1e-4);
+        }
     }
 }

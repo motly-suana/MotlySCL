@@ -783,12 +783,39 @@ pub fn paint_music_placeholder(
     rect: Rect,
     cr: egui::CornerRadius,
 ) {
-    painter.rect_filled(rect, cr, Color32::from_rgb(26, 26, 34));
-    painter.rect_stroke(
-        rect,
-        cr,
-        egui::Stroke::new(0.8_f32, crate::ui::theme::glass(0.09)),
-        egui::StrokeKind::Inside,
+    paint_music_placeholder_styled(ctx, painter, rect, cr, true);
+}
+
+/// Paints the music placeholder with subpixel-smooth edges (`with_round_to_pixels(false)`),
+/// matching animated hero artwork during hover, breathing, and open/close flight.
+pub fn paint_music_placeholder_smooth(
+    ctx: &egui::Context,
+    painter: &Painter,
+    rect: Rect,
+    cr: egui::CornerRadius,
+) {
+    paint_music_placeholder_styled(ctx, painter, rect, cr, false);
+}
+
+fn paint_music_placeholder_styled(
+    ctx: &egui::Context,
+    painter: &Painter,
+    rect: Rect,
+    cr: egui::CornerRadius,
+    round_to_pixels: bool,
+) {
+    painter.add(
+        egui::epaint::RectShape::filled(rect, cr, Color32::from_rgb(26, 26, 34))
+            .with_round_to_pixels(round_to_pixels),
+    );
+    painter.add(
+        egui::epaint::RectShape::stroke(
+            rect,
+            cr,
+            egui::Stroke::new(0.8_f32, crate::ui::theme::glass(0.09)),
+            egui::StrokeKind::Inside,
+        )
+        .with_round_to_pixels(round_to_pixels),
     );
     let icon_sz = quantize_placeholder_icon_size(rect.width().min(rect.height()) * 0.42);
     paint_lucide(

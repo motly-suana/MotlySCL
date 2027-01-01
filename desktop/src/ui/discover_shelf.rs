@@ -20,7 +20,7 @@ use crate::ui::theme::{
     spring_scale, ui_text_muted, ui_text_primary, ui_text_secondary, with_alpha,
 };
 use crate::ui::widgets::{
-    paint_artwork_alpha, paint_liquid_glass_card, soft_shadow, text_elided,
+    paint_artwork_alpha, paint_liquid_glass_card, scaled_snapped_rect, soft_shadow, text_elided,
 };
 
 pub const SHELF_CARD_W: f32 = 156.0;
@@ -490,23 +490,28 @@ pub fn render_daily_mix_hero(
         play_resp.hovered(),
         play_resp.is_pointer_button_down_on(),
     );
-    let play_r = Rect::from_center_size(play_base.center(), play_base.size() * psc);
+    let ppp = ui.ctx().pixels_per_point();
+    let rest_play_r = scaled_snapped_rect(play_base, ppp, 1.0);
+    let play_r = scaled_snapped_rect(play_base, ppp, psc);
     ui.painter().add(
         egui::epaint::RectShape::filled(
             play_r,
-            CornerRadius::same(16),
+            CornerRadius::same(u8::MAX),
             lerp_color(accent, Color32::WHITE, 0.12 * ph),
         )
-        .with_round_to_pixels((psc - 1.0).abs() <= 1e-3),
+        .with_round_to_pixels(false),
     );
     paint_play(
         ui.painter(),
-        pos2(play_r.left() + 17.0, play_r.center().y),
+        pos2(rest_play_r.left() + 17.0, rest_play_r.center().y),
         5.4,
         Color32::WHITE,
     );
     ui.painter().galley(
-        pos2(play_r.left() + 28.0, play_r.center().y - play_g.size().y * 0.5),
+        pos2(
+            rest_play_r.left() + 28.0,
+            rest_play_r.center().y - play_g.size().y * 0.5,
+        ),
         play_g,
         Color32::WHITE,
     );
