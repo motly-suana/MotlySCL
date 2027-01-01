@@ -953,7 +953,7 @@ pub fn paint_spinner(painter: &Painter, center: Pos2, radius: f32, time: f64, co
     painter.add(Shape::line(pts, Stroke::new(2.2_f32, color)));
 }
 
-fn shape_elided_galley(
+pub(crate) fn shape_elided_galley(
     ctx: &egui::Context,
     text: &str,
     font: FontId,

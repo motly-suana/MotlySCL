@@ -9,7 +9,6 @@ use egui::{pos2, vec2, Color32, CornerRadius, CursorIcon, Rect, Sense, Stroke, S
 
 use crate::config::{AccentMode, AppConfig, BackdropStyle, CloseBehavior, ThemePreset};
 use crate::i18n::{brightness_label, tr, Language};
-use crate::ui::display_text::elided_text;
 use crate::ui::settings::primitives::{
     accent_ink, contrasting_fg, render_gpu_fallback_hint, section_card, segmented_control,
     setting_toggle_row, settings_choice_btn, with_slider_width, RADIUS_GROUP, RADIUS_MICRO,
@@ -20,7 +19,7 @@ use crate::ui::theme::{
     anim_bool, bold, ease_out_cubic, glass, is_light_theme, lerp_color, regular, resolve_accent,
     semibold, ui_text_primary, ui_text_secondary, with_alpha, ACCENT,
 };
-use crate::ui::widgets::{card_divider, horizontal_bar_row};
+use crate::ui::widgets::{card_divider, horizontal_bar_row, shape_elided_galley};
 
 pub fn render_appearance_tab(
     ui: &mut Ui,
@@ -593,9 +592,7 @@ fn theme_swatch_card(
     let final_galley = if label_galley.size().x <= max_lbl_w {
         label_galley
     } else {
-        let elided = elided_text(ui.ctx(), preset.label(lang), &name_font, max_lbl_w).into_owned();
-        ui.painter()
-            .layout_no_wrap(elided, name_font, Color32::PLACEHOLDER)
+        shape_elided_galley(ui.ctx(), preset.label(lang), name_font, max_lbl_w)
     };
     let lx = (rect.center().x - final_galley.size().x * 0.5).max(rect.left() + 3.0);
     ui.painter()

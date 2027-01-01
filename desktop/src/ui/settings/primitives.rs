@@ -13,14 +13,13 @@ use egui::{
 
 use crate::config::ThemePreset;
 use crate::i18n::Language;
-use crate::ui::display_text::elided_text;
 use crate::ui::icons::{paint_lucide, LUCIDE_COPY};
 use crate::ui::theme::{
     active_theme, anim_bool, backdrop_effects_enabled, ease_out_cubic, glass, is_light_theme,
     lerp_color, regular, semibold, ui_text_muted, ui_text_primary, ui_text_secondary, with_alpha,
     AMBER_PREVIEW, ERROR_RED, GREEN_GO,
 };
-use crate::ui::widgets::{add_inline_text_edit, toggle_switch};
+use crate::ui::widgets::{add_inline_text_edit, shape_elided_galley, toggle_switch};
 
 /// Unified 3-tier Settings geometry scale (eliminates 12+ mismatched radii).
 pub const RADIUS_GROUP: u8 = 10;
@@ -501,10 +500,7 @@ pub fn settings_choice_btn_enabled(
         .layout_no_wrap(label.to_string(), font.clone(), Color32::PLACEHOLDER);
     let clipped = galley.size().x > max_text_w;
     if clipped {
-        let elided = elided_text(ui.ctx(), label, &font, max_text_w).into_owned();
-        galley = ui
-            .painter()
-            .layout_no_wrap(elided, font, Color32::PLACEHOLDER);
+        galley = shape_elided_galley(ui.ctx(), label, font, max_text_w);
     }
     let sz = vec2((galley.size().x + 18.0).min(container_w), 27.0);
     let sense = if enabled {
@@ -527,8 +523,16 @@ pub fn settings_choice_btn_enabled(
     let (bg, border, fg) = if enabled {
         choice_chip_colors(selected, h, accent)
     } else {
-        let (bg0, bd0, _) = choice_chip_colors(false, 0.0, accent);
-        (bg0, bd0, ui_text_muted())
+        let (bg0, bd0, fg0) = choice_chip_colors(selected, 0.0, accent);
+        (
+            bg0.linear_multiply(0.55),
+            bd0.linear_multiply(0.55),
+            if selected {
+                fg0.linear_multiply(0.6)
+            } else {
+                ui_text_muted()
+            },
+        )
     };
 
     ui.painter()

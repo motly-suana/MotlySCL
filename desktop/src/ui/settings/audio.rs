@@ -40,7 +40,13 @@ pub fn render_audio_tab(
             |ui| {
                 ui.set_min_height(SETTINGS_CTRL_H);
                 ui.spacing_mut().item_spacing.x = 8.0;
-                let current_label = config.output_device.as_deref().unwrap_or(s.system_default);
+                // Own the selected device label so the nested ComboBox callback can mutate
+                // `config.output_device` without overlapping immutable borrows (E0502).
+                let current_label = config
+                    .output_device
+                    .as_deref()
+                    .unwrap_or(s.system_default)
+                    .to_owned();
                 // Bound the ComboBox inside a `combo_w`-wide child UI with `.truncate()` and
                 // `interact_size.y = SETTINGS_CTRL_H` so long device names elide cleanly without
                 // pushing or overlapping the Refresh button and both match exact `30px` height.

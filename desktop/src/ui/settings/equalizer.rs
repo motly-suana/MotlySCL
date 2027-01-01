@@ -101,7 +101,6 @@ pub fn render_equalizer_tab(
             let avail = ui.available_width().max(140.0);
             let save_btn_w = measure_settings_button_width(ui, s.eq_save_preset, true);
             let (inline_save, box_w) = resolve_input_row_box_width(avail, save_btn_w + 10.0, 140.0);
-            let can_save = !eq_preset_name.trim().is_empty();
             let save_clicked = if inline_save {
                 ui.allocate_ui_with_layout(
                     vec2(avail, SETTINGS_CTRL_H),
@@ -116,6 +115,7 @@ pub fn render_equalizer_tab(
                             box_w,
                             accent,
                         );
+                        let can_save = !eq_preset_name.trim().is_empty();
                         settings_button_enabled(ui, s.eq_save_preset, true, accent, can_save)
                             .clicked()
                             || (can_save
@@ -133,6 +133,7 @@ pub fn render_equalizer_tab(
                     box_w,
                     accent,
                 );
+                let can_save = !eq_preset_name.trim().is_empty();
                 let enter_save = can_save
                     && edit.lost_focus()
                     && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -142,7 +143,9 @@ pub fn render_equalizer_tab(
             };
             if save_clicked {
                 let name = eq_preset_name.trim().to_string();
-                if name_taken(&name) {
+                if name.is_empty() {
+                    // Guard against empty preset creation if input was cleared mid-frame.
+                } else if name_taken(&name) {
                     action.eq_preset_name_taken = true;
                 } else {
                     let gains = config.eq_gains;
