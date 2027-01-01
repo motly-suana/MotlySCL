@@ -876,8 +876,9 @@ pub struct SpaceReverbState {
     // Pre-delay stereo ring buffers
     pre_l: DelayLine,
     pre_r: DelayLine,
-    // Input tone shaping (Low Cut HPF & High Cut LPF)
+    // Input tone shaping (24 dB/oct Low Cut HPF cascade & 12 dB/oct High Cut LPF)
     in_hp: [Biquad2; 2],
+    in_hp2: [Biquad2; 2],
     in_lp: [Biquad2; 2],
     // 4-stage stereo Schroeder allpass diffusers
     diff_l: [AllpassLine; 4],
@@ -903,9 +904,11 @@ pub struct SpaceReverbState {
     fdn_delays: [f32; 8],
     er_delays_l: [usize; 8],
     er_delays_r: [usize; 8],
-    // LFO modulation phases (quadrature pairs across the 8 FDN lines)
-    lfo_phase: f32,
-    lfo_inc: f32,
+    // Coupled quadrature LFO oscillator across the 8 FDN lines (0 trig calls in hot loop)
+    lfo_sin: f32,
+    lfo_cos: f32,
+    lfo_sin_inc: f32,
+    lfo_cos_inc: f32,
     mod_swing_samples: f32,
     // Sidechain duck peak envelope follower
     duck_env: f32,
@@ -952,6 +955,7 @@ impl SpaceReverbState {
             pre_l: DelayLine::new(pre_cap),
             pre_r: DelayLine::new(pre_cap),
             in_hp: [Biquad2::default(); 2],
+            in_hp2: [Biquad2::default(); 2],
             in_lp: [Biquad2::default(); 2],
             diff_l,
             diff_r,
@@ -973,8 +977,10 @@ impl SpaceReverbState {
             fdn_delays: [1000.0; 8],
             er_delays_l: [100; 8],
             er_delays_r: [120; 8],
-            lfo_phase: 0.0,
-            lfo_inc: 0.0,
+            lfo_sin: 0.0,
+            lfo_cos: 1.0,
+            lfo_sin_inc: 0.0,
+            lfo_cos_inc: 1.0,
             mod_swing_samples: 0.0,
             duck_env: 0.0,
             duck_attack_a: 0.01,
@@ -1054,6 +1060,8 @@ impl SpaceReverbState {
         self.pre_r.clear();
         self.in_hp[0].reset();
         self.in_hp[1].reset();
+        self.in_hp2[0].reset();
+        self.in_hp2[1].reset();
         self.in_lp[0].reset();
         self.in_lp[1].reset();
         for i in 0..4 {
@@ -1070,6 +1078,8 @@ impl SpaceReverbState {
         self.dc_x = [0.0; 8];
         self.dc_y = [0.0; 8];
         self.duck_env = 0.0;
+        self.lfo_sin = 0.0;
+        self.lfo_cos = 1.0;
         self.freeze_mix = 0.0;
         self.freeze_stab_gain = 1.0;
         self.wet_fade = 0.0;
@@ -1097,6 +1107,8 @@ impl SpaceReverbState {
             self.in_low_cut_cached = self.cur.low_cut_hz;
             self.in_hp[0].set_highpass(self.cur.low_cut_hz as f64, sr);
             self.in_hp[1].set_highpass(self.cur.low_cut_hz as f64, sr);
+            self.in_hp2[0].set_highpass(self.cur.low_cut_hz as f64, sr);
+            self.in_hp2[1].set_highpass(self.cur.low_cut_hz as f64, sr);
         }
         if (self.in_high_cut_cached - self.cur.high_cut_hz).abs() > 2.0 {
             self.in_high_cut_cached = self.cur.high_cut_hz;
@@ -1108,7 +1120,9 @@ impl SpaceReverbState {
     fn recompute_mod(&mut self) {
         let sr = self.sample_rate as f32;
         // Modulation rate & peak swing in samples (<= 1.6 ms prevents audible pitch warble).
-        self.lfo_inc = TAU * self.cur.mod_rate_hz / sr;
+        let (s_inc, c_inc) = (TAU * self.cur.mod_rate_hz / sr).sin_cos();
+        self.lfo_sin_inc = s_inc;
+        self.lfo_cos_inc = c_inc;
         self.mod_swing_samples = self.cur.mod_depth * MAX_MOD_SWING_MS * 0.001 * sr;
     }
 
@@ -1213,8 +1227,20 @@ impl SpaceReverbState {
         // Flush subnormals every 64 frames to avoid x86 denormal CPU spikes.
         self.in_hp[0].flush_denormals();
         self.in_hp[1].flush_denormals();
+        self.in_hp2[0].flush_denormals();
+        self.in_hp2[1].flush_denormals();
         self.in_lp[0].flush_denormals();
         self.in_lp[1].flush_denormals();
+        // Keep coupled quadrature LFO locked to exact unit circle every 64 frames (1 Newton step).
+        let norm_sq = self.lfo_sin * self.lfo_sin + self.lfo_cos * self.lfo_cos;
+        if norm_sq > 1e-6 {
+            let inv = 1.5 - 0.5 * norm_sq;
+            self.lfo_sin *= inv;
+            self.lfo_cos *= inv;
+        } else {
+            self.lfo_sin = 0.0;
+            self.lfo_cos = 1.0;
+        }
         for i in 0..8 {
             if self.damp_low[i].abs() < DENORMAL_GUARD_F32 {
                 self.damp_low[i] = 0.0;
@@ -1300,10 +1326,12 @@ impl SpaceReverbState {
             (dry_l + guard, dry_r - guard)
         };
 
-        // 3. Input Low-Cut (keeps sub-bass dry) & High-Cut (prevents harsh sibilant splash).
+        // 3. Input 24 dB/oct Low-Cut (keeps boosted sub/kicks out of FDN tank) & High-Cut.
         let send_gain = 1.0 - self.freeze_mix;
-        let in_l = self.in_lp[0].process(self.in_hp[0].process(pd_l)) * send_gain;
-        let in_r = self.in_lp[1].process(self.in_hp[1].process(pd_r)) * send_gain;
+        let hp_l = self.in_hp2[0].process(self.in_hp[0].process(pd_l));
+        let hp_r = self.in_hp2[1].process(self.in_hp[1].process(pd_r));
+        let in_l = self.in_lp[0].process(hp_l) * send_gain;
+        let in_r = self.in_lp[1].process(hp_r) * send_gain;
 
         // 4. Early Reflections (8 stereo prime-spaced taps).
         self.er_l.write(in_l);
@@ -1326,23 +1354,20 @@ impl SpaceReverbState {
             }
         }
 
-        // 6. Advance quadrature LFO only when active and NOT frozen (frozen and static
-        //    `mod_depth <= 0.001` modes use exact integer taps with 0 dB interpolation loss).
+        // 6. Advance coupled quadrature LFO only when active and NOT frozen (0 trig calls in RT;
+        //    frozen and static `mod_depth <= 0.001` modes use exact integer taps with 0 dB loss).
         let frozen_unitary = self.freeze_mix >= 0.999;
         let use_int_fdn =
             frozen_unitary || (self.cur.mod_depth <= 0.001 && self.mod_swing_samples <= 0.001);
         let (lfo_sin, lfo_cos) = if use_int_fdn {
             (0.0_f32, 0.0_f32)
         } else {
-            self.lfo_phase += self.lfo_inc;
-            if self.lfo_phase >= TAU {
-                self.lfo_phase -= TAU;
-            }
+            let next_s = self.lfo_sin * self.lfo_cos_inc + self.lfo_cos * self.lfo_sin_inc;
+            let next_c = self.lfo_cos * self.lfo_cos_inc - self.lfo_sin * self.lfo_sin_inc;
+            self.lfo_sin = next_s;
+            self.lfo_cos = next_c;
             let active_swing = self.mod_swing_samples * (1.0 - self.freeze_mix);
-            (
-                self.lfo_phase.sin() * active_swing,
-                self.lfo_phase.cos() * active_swing,
-            )
+            (next_s * active_swing, next_c * active_swing)
         };
         let mod_offsets = [
             lfo_sin,

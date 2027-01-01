@@ -881,15 +881,17 @@ impl<S: Source> MasterFxSource<S> {
 
         let (mut l, mut r) = (in_l, in_r);
 
-        // Stage 1: Smart Volume Normalization AGC with 25 ms click-free toggle ramp & hold gate.
-        // Mono advances once per sample; stereo runs stereo-linked once per frame (exact L/R balance).
+        // Stage 1: Smart Volume Normalization AGC (K-weighted, held during dual-deck crossfade)
+        // with 25 ms click-free toggle ramp & hold gate.
         if loudness_running {
             if mono_agc {
                 let s = self.loudness_agc.process_sample(l);
                 l = s;
                 r = s;
             } else {
-                (l, r) = self.loudness_agc.process_stereo(l, r);
+                (l, r) = self
+                    .loudness_agc
+                    .process_stereo(l, r, self.crossfade_active_cached);
             }
         }
 

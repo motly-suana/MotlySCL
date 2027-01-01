@@ -173,7 +173,14 @@ struct SharedBusState {
     /// Latched `true` by the RT audio callback the instant an armed deck promotes to primary
     /// until `AudioEngine::on_deck_transition_started` swaps `self.player`, preventing a
     /// racing watcher tick from observing `primary_deck_id != old_deck_id` as spurious EOF.
+    /// `pending_transition_arm_id` / `pending_transition_deck_id` mirror the promoted deck so
+    /// `drain_events()` can synthesize `TransitionStarted` even if `event_tx` overflowed.
     pending_transition_commit: AtomicBool,
+    pending_transition_arm_id: AtomicU64,
+    pending_transition_deck_id: AtomicU64,
+    /// Single-writer (RT) seqlock counter for `(pending_transition_arm_id, pending_transition_deck_id)`:
+    /// odd while RT is publishing a new transition, even when quiescent. Prevents torn reads in `drain_events()`.
+    pending_transition_seq: AtomicU64,
     /// Number of state-mutating deck commands (`LoadPrimary`, `CancelTransition`, `ClearAll`)
     /// currently queued in `cmd_rx` awaiting RT application. Incremented before `try_send`,
     /// decremented on send error or in RT strictly AFTER applying the state transition, so
@@ -201,11 +208,25 @@ impl SharedBusState {
             has_armed: AtomicBool::new(false),
             cancel_epoch: AtomicU64::new(0),
             pending_transition_commit: AtomicBool::new(false),
+            pending_transition_arm_id: AtomicU64::new(0),
+            pending_transition_deck_id: AtomicU64::new(0),
+            pending_transition_seq: AtomicU64::new(0),
             in_flight_cmds: AtomicU64::new(0),
             has_pending_cmd: AtomicBool::new(false),
             next_deck_id: AtomicU64::new(1),
             next_arm_id: AtomicU64::new(1),
         }
+    }
+
+    /// Clears `pending_transition_commit` strictly BEFORE zeroing the mirrored IDs so any
+    /// concurrent `drain_events()` seqlock reader observing `still_pending == true` can never
+    /// observe half-zeroed IDs.
+    #[inline]
+    fn clear_pending_transition(&self) {
+        self.pending_transition_commit
+            .store(false, Ordering::Release);
+        self.pending_transition_arm_id.store(0, Ordering::Release);
+        self.pending_transition_deck_id.store(0, Ordering::Release);
     }
 }
 
@@ -360,9 +381,7 @@ impl DeckBusHandle {
     }
 
     pub fn clear_pending_transition_commit(&self) {
-        self.state
-            .pending_transition_commit
-            .store(false, Ordering::Release);
+        self.state.clear_pending_transition();
     }
 
     pub fn has_outgoing_or_tail(&self) -> bool {
@@ -383,10 +402,15 @@ impl DeckBusHandle {
         start_paused: bool,
         static_gain: f32,
     ) -> Result<(), DeckAudioSource> {
-        // Set pause state atomically before enqueueing so a `start_paused = true` deck never
-        // leaks a single audible frame, and restore `prev_paused` cleanly if enqueue fails.
-        let prev_paused = self.state.paused.swap(start_paused, Ordering::AcqRel);
-        self.fx.set_bus_paused(start_paused);
+        // When `start_paused = true`, pause BEFORE enqueueing so frame 0 can never leak.
+        // When `start_paused = false`, keep any prior pause intact until AFTER `LoadPrimary`
+        // + `has_pending_cmd` are published so RT applies `LoadPrimary` before unpausing
+        // (preventing a 1-frame leak from an old paused deck).
+        let prev_paused = start_paused.then(|| {
+            let prev = self.state.paused.swap(true, Ordering::AcqRel);
+            self.fx.set_bus_paused(true);
+            prev
+        });
         self.state.in_flight_cmds.fetch_add(1, Ordering::AcqRel);
         match self.cmd_tx.try_send(DeckCmd::LoadPrimary {
             deck_id,
@@ -395,13 +419,19 @@ impl DeckBusHandle {
         }) {
             Ok(()) => {
                 self.state.has_pending_cmd.store(true, Ordering::Release);
+                if !start_paused {
+                    self.state.paused.store(false, Ordering::Release);
+                    self.fx.set_bus_paused(false);
+                }
                 Ok(())
             }
             Err(mpsc::TrySendError::Full(DeckCmd::LoadPrimary { source, .. }))
             | Err(mpsc::TrySendError::Disconnected(DeckCmd::LoadPrimary { source, .. })) => {
                 self.state.in_flight_cmds.fetch_sub(1, Ordering::AcqRel);
-                self.state.paused.store(prev_paused, Ordering::Release);
-                self.fx.set_bus_paused(prev_paused);
+                if let Some(prev) = prev_paused {
+                    self.state.paused.store(prev, Ordering::Release);
+                    self.fx.set_bus_paused(prev);
+                }
                 Err(source)
             }
             Err(_) => unreachable!(),
@@ -444,9 +474,7 @@ impl DeckBusHandle {
             Err(err) => {
                 self.state.in_flight_cmds.fetch_sub(1, Ordering::AcqRel);
                 if matches!(err, mpsc::TrySendError::Disconnected(_)) {
-                    self.state
-                        .pending_transition_commit
-                        .store(false, Ordering::Release);
+                    self.clear_pending_transition_commit();
                 }
             }
         }
@@ -475,9 +503,7 @@ impl DeckBusHandle {
             Err(err) => {
                 self.state.in_flight_cmds.fetch_sub(1, Ordering::AcqRel);
                 if matches!(err, mpsc::TrySendError::Disconnected(_)) {
-                    self.state
-                        .pending_transition_commit
-                        .store(false, Ordering::Release);
+                    self.clear_pending_transition_commit();
                 }
             }
         }
@@ -530,12 +556,45 @@ impl DeckBusHandle {
         }
     }
 
-    /// Drains pending RT events off-thread (never blocks).
+    /// Drains pending RT events off-thread (never blocks). If `event_tx` ever overflowed and
+    /// dropped `TransitionStarted` while `pending_transition_commit` remained latched, synthesizes
+    /// the missing commit event from `SharedBusState` so `audio-watcher` can never deadlock EOF.
     pub fn drain_events(&self) -> Vec<DeckEvent> {
         let mut out = Vec::new();
         if let Ok(rx) = self.event_rx.lock() {
             while let Ok(ev) = rx.try_recv() {
                 out.push(ev);
+            }
+        }
+        for _ in 0..3 {
+            let seq1 = self.state.pending_transition_seq.load(Ordering::Acquire);
+            if seq1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            if !self.state.pending_transition_commit.load(Ordering::Acquire) {
+                break;
+            }
+            let arm_id = self.state.pending_transition_arm_id.load(Ordering::Acquire);
+            let deck_id = self
+                .state
+                .pending_transition_deck_id
+                .load(Ordering::Acquire);
+            let still_pending = self.state.pending_transition_commit.load(Ordering::Acquire);
+            let seq2 = self.state.pending_transition_seq.load(Ordering::Acquire);
+            if seq1 == seq2 && still_pending && arm_id != 0 && deck_id != 0 {
+                if !out.iter().any(|ev| {
+                    matches!(
+                        *ev,
+                        DeckEvent::TransitionStarted {
+                            arm_id: a,
+                            deck_id: d
+                        } if a == arm_id && d == deck_id
+                    )
+                }) {
+                    out.push(DeckEvent::TransitionStarted { arm_id, deck_id });
+                }
+                break;
             }
         }
         out
@@ -688,9 +747,7 @@ impl DjDeckBusSource {
                     self.primary_strip.reset(clamped_gain);
                     self.primary = Some(slot);
                     self.sync_deck_amplified();
-                    self.state
-                        .pending_transition_commit
-                        .store(false, Ordering::Release);
+                    self.state.clear_pending_transition();
                     self.state
                         .primary_static_gain_bits
                         .store(clamped_gain.to_bits(), Ordering::Release);
@@ -788,9 +845,7 @@ impl DjDeckBusSource {
                     // Always clear `pending_transition_commit` strictly AFTER restore/retire
                     // (including when `expected_primary_deck_id` is `None`) before releasing
                     // the in-flight command guard.
-                    self.state
-                        .pending_transition_commit
-                        .store(false, Ordering::Release);
+                    self.state.clear_pending_transition();
                     self.state.in_flight_cmds.fetch_sub(1, Ordering::AcqRel);
                 }
                 Ok(DeckCmd::UpdateLiveLut {
@@ -831,9 +886,7 @@ impl DjDeckBusSource {
                         }
                         self.primary_strip.reset(1.0);
                         self.sync_deck_amplified();
-                        self.state
-                            .pending_transition_commit
-                            .store(false, Ordering::Release);
+                        self.state.clear_pending_transition();
                         self.state
                             .primary_static_gain_bits
                             .store(1.0_f32.to_bits(), Ordering::Release);
@@ -887,9 +940,24 @@ impl DjDeckBusSource {
         self.primary_strip
             .reset(initial_sample.in_vol * clamped_in_gain);
 
+        // Seqlock write protocol (single RT writer): odd = publishing, even = consistent snapshot.
+        let seq = self.state.pending_transition_seq.load(Ordering::Relaxed);
+        self.state
+            .pending_transition_seq
+            .store(seq.wrapping_add(1), Ordering::Release);
+        std::sync::atomic::fence(Ordering::Release);
+        self.state
+            .pending_transition_arm_id
+            .store(arm_id, Ordering::Release);
+        self.state
+            .pending_transition_deck_id
+            .store(deck_id, Ordering::Release);
         self.state
             .pending_transition_commit
             .store(true, Ordering::Release);
+        self.state
+            .pending_transition_seq
+            .store(seq.wrapping_add(2), Ordering::Release);
         self.state
             .primary_static_gain_bits
             .store(clamped_in_gain.to_bits(), Ordering::Release);
@@ -919,7 +987,7 @@ impl DjDeckBusSource {
         if self.state.shutdown.load(Ordering::Relaxed) {
             return None;
         }
-        if self.state.has_pending_cmd.load(Ordering::Relaxed)
+        if self.state.has_pending_cmd.load(Ordering::Acquire)
             && self.state.has_pending_cmd.swap(false, Ordering::Acquire)
         {
             self.poll_commands();
@@ -930,8 +998,22 @@ impl DjDeckBusSource {
         }
 
         // Freeze both decks, transition clock, and Echo-Out buffer instantaneously when paused.
-        if self.state.paused.load(Ordering::Relaxed) {
+        if self.state.paused.load(Ordering::Acquire) {
             return Some((0.0, 0.0));
+        }
+
+        // Linearizability guard for `load_primary(..., start_paused = false)`:
+        // `load_primary` publishes `has_pending_cmd = true` (Release) BEFORE clearing
+        // `paused = false` (Release). Observing `paused == false` (Acquire) above guarantees
+        // this second check sees `has_pending_cmd == true` and applies `LoadPrimary` before
+        // pulling even a single frame from an old paused deck (even on weak ARM64 ordering).
+        if self.state.has_pending_cmd.load(Ordering::Acquire)
+            && self.state.has_pending_cmd.swap(false, Ordering::Acquire)
+        {
+            self.poll_commands();
+            if self.state.paused.load(Ordering::Acquire) {
+                return Some((0.0, 0.0));
+            }
         }
 
         // Check sample-accurate trigger frame BEFORE pulling the next primary sample.
@@ -1410,5 +1492,58 @@ mod tests {
         let rd = bus.next().unwrap();
         assert_eq!((ld, rd), (0.0, 0.0));
         assert!(handle.is_primary_empty(id_d));
+    }
+
+    #[test]
+    fn drain_events_recovers_transition_started_when_event_queue_overflows() {
+        let sr = 48_000;
+        let fx = MasterFxHandles::default();
+        let gain = Arc::new(PlayerGainControl::new(1.0));
+        let (mut bus, handle) = DeckBusHandle::create(sr, gain, fx);
+
+        // Fill `event_tx` completely (cap = 32) to simulate a temporarily stalled watcher.
+        for i in 1..=(EVENT_CHANNEL_CAP as u64) {
+            let _ = bus
+                .event_tx
+                .try_send(DeckEvent::OutgoingFinished { arm_id: 9_000 + i });
+        }
+
+        let id_a = handle.alloc_deck_id();
+        handle
+            .load_primary(id_a, const_source(2, sr, 200, 0.4), false, 1.0)
+            .ok()
+            .unwrap();
+        let id_b = handle.alloc_deck_id();
+        let arm_b = handle.alloc_arm_id();
+        handle
+            .arm_incoming(Box::new(ArmedIncomingDeck {
+                arm_id: arm_b,
+                deck_id: id_b,
+                cancel_epoch: handle.current_cancel_epoch(),
+                source: Some(const_source(2, sr, 200, 0.8)),
+                trigger_at_out_frame: 2,
+                fade_frames: 40,
+                lut: Some(Box::new(TransitionAutomationLut::equal_power(1.0))),
+                echo_buf: None,
+                in_nudge: None,
+                initial_in_nudge: 1.0,
+            }))
+            .ok()
+            .unwrap();
+
+        // Trigger Deck B promotion while `event_tx` is full (`TransitionStarted` is dropped).
+        for _ in 0..4 {
+            let _ = (bus.next().unwrap(), bus.next().unwrap());
+        }
+        let events = handle.drain_events();
+        assert!(
+            events.contains(&DeckEvent::TransitionStarted {
+                arm_id: arm_b,
+                deck_id: id_b,
+            }),
+            "drain_events must synthesize TransitionStarted from SharedBusState on queue overflow"
+        );
+        handle.clear_pending_transition_commit();
+        assert!(handle.drain_events().is_empty());
     }
 }

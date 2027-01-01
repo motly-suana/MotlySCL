@@ -648,6 +648,26 @@ async fn resolve_hls_aes_key(
     Ok(k)
 }
 
+/// Parses `Content-Range: bytes START-END/TOTAL` (case-insensitive `bytes ` unit) into
+/// `(start, end, total)` when all three bounds are numeric.
+pub(super) fn parse_content_range_bounds(header_val: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = header_val.trim();
+    if !trimmed
+        .as_bytes()
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"bytes "))
+    {
+        return None;
+    }
+    let rest = &trimmed[6..];
+    let (range_part, total_part) = rest.split_once('/')?;
+    let (start_s, end_s) = range_part.split_once('-')?;
+    let start = start_s.trim().parse::<u64>().ok()?;
+    let end = end_s.trim().parse::<u64>().ok()?;
+    let total = total_part.trim().parse::<u64>().ok()?;
+    Some((start, end, total))
+}
+
 fn parse_content_range_total(header_val: &str) -> Option<u64> {
     let slash = header_val.rfind('/')?;
     header_val[slash + 1..].trim().parse::<u64>().ok()

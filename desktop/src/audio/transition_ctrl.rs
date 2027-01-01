@@ -1434,6 +1434,8 @@ impl AudioEngine {
                         res = &mut dl_task => {
                             match res {
                                 Ok(Ok(outcome)) => {
+                                    prefix_written_bytes =
+                                        gate.prefix_bytes().max(live_ref.written());
                                     dl_finished_ok = Some(outcome);
                                 }
                                 _ => {
@@ -1685,6 +1687,7 @@ impl AudioEngine {
                     .or_else(|| engine.cache.resolve_valid_cached(prep.hint.track_id))
             };
             let live_opt = prep.source.live.clone();
+            let part_path_opt = prep.source.part_path.clone();
             let from_cache = cached.is_some();
             let in_start_secs = prep.plan.in_start_secs;
             let initial_nudge = prep.plan.in_speed_ratio;
@@ -1767,6 +1770,20 @@ impl AudioEngine {
                         }
                         Err(e) => return Err(format!("Open prefetch stream failed: {e}")),
                     }
+                } else if let Some(ref part_path) = part_path_opt {
+                    // Completed non-cached `.part` file (e.g. Go+ 30s Preview that finished
+                    // downloading before handover without caching permanently).
+                    let (prep_src, mgen) = eng_build
+                        .build_deck_from_file_with_params(
+                            part_path,
+                            in_start_secs,
+                            nudge_for_build,
+                            use_key_lock,
+                            false,
+                        )
+                        .map_err(CachedOpenError::into_message)?;
+                    let (_, sr, _) = eng_build.checkout_mixer();
+                    (prep_src, mgen, sr, None)
                 } else {
                     return Err("No cached or streaming prefetch source".to_string());
                 };
@@ -1912,9 +1929,12 @@ impl AudioEngine {
             let wall_until_trigger = secs_until_trigger / speed;
             let trigger_at_out_frame =
                 cur_frames.saturating_add((wall_until_trigger * f64::from(output_sr)).round() as u64);
-            let fade_frames =
-                (f64::from(prep.plan.fade_secs.max(0.25)) * f64::from(output_sr)).round().max(1.0)
-                    as u64;
+            // Convert song-time fade duration to wall-time frames at current playback speed so
+            // Deck A never runs out of audio mid-crossfade when `speed > 1.0`.
+            let fade_frames = ((f64::from(prep.plan.fade_secs) / speed).max(0.25)
+                * f64::from(output_sr))
+            .round()
+            .max(1.0) as u64;
 
             let arm_id = bus.alloc_arm_id();
             let deck_id = bus.alloc_deck_id();

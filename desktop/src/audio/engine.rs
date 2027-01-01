@@ -1069,6 +1069,11 @@ impl AudioEngine {
             && started.elapsed() >= Duration::from_secs(AUDIO_IDLE_SUSPEND_SECS)
         {
             self.clear_prefetch();
+            // Reclaim any attached `SpaceReverbState` (301 KiB–1.20 MiB) on idle suspend;
+            // `MasterFxSource` lazily requests a fresh buffer off-RT with 35 ms fade-in on Play.
+            self.fx.reverb_needs_supply.store(false, Ordering::Release);
+            self.fx.reverb_exchange.drain_unused_supply();
+            self.fx.retire_paused_reverb_buffers();
             let _ = self.audio_tx.send(AudioThreadCmd::Suspend {
                 expected_wake_epoch: Some(expected_wake_epoch),
             });
@@ -2064,7 +2069,14 @@ impl AudioEngine {
         self.fx.reverb_exchange.drain_reclaimed();
         self.fx.pitch_reclaimer.drain_reclaimed();
         if self.fx.space_reverb.is_active() {
-            if self.fx.reverb_needs_supply.swap(false, Ordering::AcqRel)
+            if !self.any_player_running()
+                && (self.window_hidden.load(Ordering::Acquire)
+                    || self.device_suspended.load(Ordering::Acquire))
+            {
+                self.fx.reverb_needs_supply.store(false, Ordering::Release);
+                self.fx.reverb_exchange.drain_unused_supply();
+                self.fx.retire_paused_reverb_buffers();
+            } else if self.fx.reverb_needs_supply.swap(false, Ordering::AcqRel)
                 && self.has_track.load(Ordering::Acquire)
             {
                 // Single Post-Mix Master Bus => strictly 1 `SpaceReverbState` even during crossfade!
@@ -2415,6 +2427,56 @@ impl AudioEngine {
                         drop(prepared);
                     }
                     // Handover failed or raced reset: discard cleanly and fall through to cache/stream.
+                    engine.discard_active_source(ho.source);
+                } else if let Some(path_part) = ho.source.part_path.clone() {
+                    // Completed non-cached `.part` (e.g. Go+ 30s Preview that finished prefetch):
+                    // decode straight from the local `.part` file instead of discarding & re-fetching.
+                    let eng_part = engine.clone();
+                    let built = tokio::task::spawn_blocking(move || {
+                        eng_part
+                            .build_deck_from_file_at_offset(&path_part, clean_start)
+                            .map_err(CachedOpenError::into_message)
+                    })
+                    .await
+                    .map_err(|e| format!("Handover part decode join error: {e}"))
+                    .and_then(|r| r);
+
+                    if let Ok((prepared, used_mgen)) = built {
+                        if engine.load_gen.load(Ordering::Acquire) == generation {
+                            let applied_seek = prepared.applied_seek_secs;
+                            let is_preview = ho.quality == StreamQuality::Preview;
+                            let dur = if is_preview {
+                                prepared.duration_secs.unwrap_or(30.0)
+                            } else {
+                                prepared
+                                    .duration_secs
+                                    .unwrap_or(fallback_duration)
+                                    .max(fallback_duration)
+                                    .max(ho.source.duration_secs)
+                            };
+                            ho.source.duration_secs = dur;
+                            ho.source.base_offset_secs = applied_seek;
+                            ho.source.client = Some(client.clone());
+                            let quality = ho.quality;
+                            if engine.commit_deck(
+                                generation,
+                                None,
+                                prepared,
+                                false,
+                                ho.source,
+                                applied_seek,
+                                used_mgen,
+                            ) {
+                                engine.spawn_play_report(client, req.track_id, dur, generation, true);
+                                engine.emit_track_load_event(AppEvent::TrackLoadReady {
+                                    generation,
+                                    quality,
+                                });
+                            }
+                            return;
+                        }
+                        drop(prepared);
+                    }
                     engine.discard_active_source(ho.source);
                 } else {
                     // Already finalized into cache before click; drop handover metadata and use path 1.

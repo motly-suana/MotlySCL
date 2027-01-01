@@ -13,9 +13,9 @@ use reqwest::header::{CONTENT_TYPE, LOCATION, RANGE};
 use url::Url;
 
 use crate::api::stream::{
-    is_preview_url, is_streamable_audio_prefix, stream_hls_from_offset,
-    stream_progressive_from_offset, stream_progressive_prefix_from_response, OffsetStreamOutcome,
-    StreamSink,
+    is_preview_url, is_streamable_audio_prefix, parse_content_range_bounds,
+    stream_hls_from_offset, stream_progressive_from_offset,
+    stream_progressive_prefix_from_response, OffsetStreamOutcome, StreamSink,
 };
 use crate::api::SoundCloudClient;
 use crate::audio::partial_prefetch::PARTIAL_PREFETCH_PROG_BYTES;
@@ -63,21 +63,10 @@ async fn stream_existing_response(
             .headers()
             .get(reqwest::header::CONTENT_RANGE)
             .and_then(|v| v.to_str().ok())
-            .and_then(|cr| {
-                let trimmed = cr.trim();
-                let rest = trimmed
-                    .as_bytes()
-                    .get(..6)
-                    .is_some_and(|p| p.eq_ignore_ascii_case(b"bytes "))
-                    .then(|| &trimmed[6..])?;
-                let (range_part, total_part) = rest.split_once('/')?;
-                let (start_s, end_s) = range_part.split_once('-')?;
-                let start = start_s.trim().parse::<u64>().ok()?;
-                let end = end_s.trim().parse::<u64>().ok()?;
-                let total = total_part.trim().parse::<u64>().ok()?;
-                Some(start == 0 && total > 0 && end.saturating_add(1) == total)
-            })
-            .unwrap_or(false);
+            .and_then(parse_content_range_bounds)
+            .is_some_and(|(start, end, total)| {
+                start == 0 && total > 0 && end.saturating_add(1) == total
+            });
         if !covers_whole {
             return Err("Rejected incomplete 206 response in full-stream fallback".to_string());
         }

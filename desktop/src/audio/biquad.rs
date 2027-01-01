@@ -472,6 +472,20 @@ impl KWeightingFilter {
         }
     }
 
+    pub fn reset(&mut self) {
+        self.pre_st[0].reset();
+        self.pre_st[1].reset();
+        self.rlb_st[0].reset();
+        self.rlb_st[1].reset();
+    }
+
+    pub fn flush_denormals(&mut self) {
+        self.pre_st[0].flush_denormals();
+        self.pre_st[1].flush_denormals();
+        self.rlb_st[0].flush_denormals();
+        self.rlb_st[1].flush_denormals();
+    }
+
     #[inline]
     pub fn process_stereo(&mut self, l: f32, r: f32) -> (f64, f64) {
         let yl = self.rlb_st[0].process(

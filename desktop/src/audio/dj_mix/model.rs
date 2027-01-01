@@ -1,9 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
 // SPDX-License-Identifier: GPL-3.0-only
 
-// Public Edit DJ Mix / Smart AutoMix API consumed by PR 2 UI & unit tests.
-#![allow(dead_code)]
-
 use serde::{Deserialize, Serialize};
 
 /// Number of samples in each precompiled automation LUT (`t = i / 64.0`, `i in 0..=64`).
@@ -27,6 +24,7 @@ pub struct CamelotKey {
 
 impl CamelotKey {
     /// Constructs a validated Camelot key (`number` clamped into `1..=12`).
+    #[allow(dead_code)] // PR 2 Edit DJ Mix UI & persistence
     pub fn new(number: u8, is_major: bool) -> Self {
         let n = if number == 0 {
             12
@@ -57,6 +55,7 @@ impl CamelotKey {
     }
 
     /// Formats compact DJ label (`"8A"`, `"11B"`).
+    #[allow(dead_code)] // PR 2 Edit DJ Mix UI
     pub fn label(self) -> String {
         format!("{}{}", self.number, if self.is_major { 'B' } else { 'A' })
     }
@@ -81,6 +80,7 @@ impl CamelotKey {
     }
 
     /// `true` when two keys mix cleanly without dissonance (`distance <= 1`).
+    #[allow(dead_code)] // PR 2 Edit DJ Mix UI
     pub fn is_compatible(self, other: Self) -> bool {
         self.harmonic_distance(other) <= 1
     }
@@ -100,6 +100,7 @@ pub enum MixPreset {
 }
 
 impl MixPreset {
+    #[allow(dead_code)] // PR 2 Edit DJ Mix preset picker UI
     pub const ALL: [Self; 7] = [
         Self::Auto,
         Self::Fade,
@@ -836,6 +837,7 @@ fn clean_static_gain(gain: f32) -> f32 {
 }
 
 /// Compact (~48 B) cached musical/energy analysis profile for a single track (zero PCM retained).
+#[allow(dead_code)] // PR 2 playlist Smart Reorder & mix metadata cache
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct TrackMixMeta {
     pub bpm: Option<f32>,

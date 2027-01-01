@@ -910,17 +910,19 @@ where
         player.pause();
     }
     let gain = Arc::new(PlayerGainControl::new(volume));
-    let eq_src = EqSource::new(source, eq_params);
     let pitch_reclaim_tx = Some(fx_handles.pitch_reclaimer.sender());
     let has_rate_nudge = rate_nudge_bits.is_some();
+    // Run TimePitch BEFORE EqSource (matching `mount_deck_bus_on_mixer`) so 10-band EQ
+    // center frequencies stay anchored in true output pitch instead of shifting with speed/pitch.
     let pitch_src = TimePitchSource::with_nudge_and_reclaimer(
-        eq_src,
+        source,
         time_pitch,
         rate_nudge_bits,
         pitch_reclaim_tx,
     );
     fx_handles.register_pitch_slot(pitch_src.ola_slot(), has_rate_nudge);
-    let fx_src = MasterFxSource::with_gain_control(pitch_src, fx_handles, gain.clone());
+    let eq_src = EqSource::new(pitch_src, eq_params);
+    let fx_src = MasterFxSource::with_gain_control(eq_src, fx_handles, gain.clone());
     let resampled =
         SincResamplerSource::with_resume_control(fx_src, output_sample_rate, Some(gain.clone()));
     player.append(crate::audio::priority::AudioCallbackPrioritySource::new(

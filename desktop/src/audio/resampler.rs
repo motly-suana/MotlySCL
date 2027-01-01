@@ -181,18 +181,24 @@ fn soft_isp_cap(x: f32) -> f32 {
 
 /// Streaming Kaiser-windowed sinc resampler wrapping any `rodio::Source`.
 ///
-/// Uses a 256-byte inline circular frame buffer and a process-cached `Arc<SincTable>`
-/// (`strong_count >= 2`), so dropping on a real-time audio callback thread never calls
-/// `free()`. Also applies the per-player 6 ms resume micro fade-in at the final post-resampler
-/// output boundary so retained buffered frames (and `>2ch` streams) fade cleanly from `0.0`.
+/// Uses 512-byte inline planar mirrored frame buffers (`ring_l`/`ring_r`) and a process-cached
+/// `Arc<SincTable>` (`strong_count >= 2`), so dropping on a real-time audio callback thread never
+/// calls `free()` and the 32-tap FIR loop stays contiguous for SIMD auto-vectorization. Also
+/// applies the per-player 6 ms resume micro fade-in at the final post-resampler output boundary so
+/// retained buffered frames (and `>2ch` streams) fade cleanly from `0.0`.
 pub struct SincResamplerSource<S: Source> {
     inner: S,
     channels: usize,
     src_rate: u32,
     dst_rate: u32,
+    src_over_dst: f64,
     bypass: bool,
     table: Option<Arc<SincTable>>,
-    ring: [[f32; 2]; TAPS],
+    // Mirrored planar circular buffers: every frame written to `slot` is mirrored to `slot + TAPS`
+    // so the 32-tap inner convolution reads a contiguous `[base_slot..base_slot + TAPS]` slice
+    // with zero wrap-around masking.
+    ring_l: [f32; TAPS * 2],
+    ring_r: [f32; TAPS * 2],
     next_read_idx: u64,
     total_in_frames: Option<u64>,
     out_frame: u64,
@@ -230,6 +236,7 @@ impl<S: Source> SincResamplerSource<S> {
         } else {
             src_rate
         };
+        let src_over_dst = src_rate as f64 / dst_rate as f64;
         let bypass = src_rate == dst_rate || channels > 2;
         let table = if bypass {
             None
@@ -246,9 +253,11 @@ impl<S: Source> SincResamplerSource<S> {
             channels,
             src_rate,
             dst_rate,
+            src_over_dst,
             bypass,
             table,
-            ring: [[0.0; 2]; TAPS],
+            ring_l: [0.0; TAPS * 2],
+            ring_r: [0.0; TAPS * 2],
             next_read_idx: 0,
             total_in_frames: None,
             out_frame: 0,
@@ -292,7 +301,8 @@ impl<S: Source> SincResamplerSource<S> {
 
     #[inline]
     fn reset_history(&mut self) {
-        self.ring = [[0.0; 2]; TAPS];
+        self.ring_l = [0.0; TAPS * 2];
+        self.ring_r = [0.0; TAPS * 2];
         self.next_read_idx = 0;
         self.total_in_frames = None;
         self.out_frame = 0;
@@ -304,8 +314,12 @@ impl<S: Source> SincResamplerSource<S> {
     #[inline]
     fn pull_input_frame(&mut self) {
         let slot = (self.next_read_idx as usize) & RING_MASK;
+        let mirror = slot + TAPS;
         if self.total_in_frames.is_some() {
-            self.ring[slot] = [0.0, 0.0];
+            self.ring_l[slot] = 0.0;
+            self.ring_r[slot] = 0.0;
+            self.ring_l[mirror] = 0.0;
+            self.ring_r[mirror] = 0.0;
             self.next_read_idx += 1;
             return;
         }
@@ -317,12 +331,18 @@ impl<S: Source> SincResamplerSource<S> {
                 } else {
                     0.0
                 };
-                self.ring[slot] = [sl, sr];
+                self.ring_l[slot] = sl;
+                self.ring_r[slot] = sr;
+                self.ring_l[mirror] = sl;
+                self.ring_r[mirror] = sr;
                 self.next_read_idx += 1;
             }
             None => {
                 self.total_in_frames = Some(self.next_read_idx);
-                self.ring[slot] = [0.0, 0.0];
+                self.ring_l[slot] = 0.0;
+                self.ring_r[slot] = 0.0;
+                self.ring_l[mirror] = 0.0;
+                self.ring_r[mirror] = 0.0;
                 self.next_read_idx += 1;
             }
         }
@@ -330,7 +350,7 @@ impl<S: Source> SincResamplerSource<S> {
 
     #[inline]
     fn next_resampled_frame(&mut self) -> Option<(f32, f32)> {
-        let pos = (self.out_frame as f64) * (self.src_rate as f64) / (self.dst_rate as f64);
+        let pos = (self.out_frame as f64) * self.src_over_dst;
         if let Some(total) = self.total_in_frames {
             if pos >= total as f64 {
                 return None;
@@ -360,17 +380,23 @@ impl<S: Source> SincResamplerSource<S> {
             let table = self.table.as_deref()?;
             let r0 = &table.rows[pi];
             let r1 = &table.rows[pi + 1];
+            let wl = &self.ring_l[base_slot..base_slot + TAPS];
+            let wr = &self.ring_r[base_slot..base_slot + TAPS];
             if self.channels == 2 {
-                for (k, (&c0, &c1)) in r0.iter().zip(r1.iter()).enumerate() {
+                for (((&c0, &c1), &sl), &sr) in r0
+                    .iter()
+                    .zip(r1.iter())
+                    .zip(wl.iter())
+                    .zip(wr.iter())
+                {
                     let c = c0 + (c1 - c0) * alpha;
-                    let frame = self.ring[(base_slot + k) & RING_MASK];
-                    acc_l += frame[0] * c;
-                    acc_r += frame[1] * c;
+                    acc_l += sl * c;
+                    acc_r += sr * c;
                 }
             } else {
-                for (k, (&c0, &c1)) in r0.iter().zip(r1.iter()).enumerate() {
+                for ((&c0, &c1), &sl) in r0.iter().zip(r1.iter()).zip(wl.iter()) {
                     let c = c0 + (c1 - c0) * alpha;
-                    acc_l += self.ring[(base_slot + k) & RING_MASK][0] * c;
+                    acc_l += sl * c;
                 }
             }
         }

@@ -59,6 +59,7 @@ pub struct PrefetchGate {
     state: AtomicU8,
     prefix_ready: AtomicBool,
     prefix_bytes: AtomicU64,
+    #[cfg(test)]
     prefix_secs_bits: AtomicU64,
     prefix_notify: Notify,
     gate_notify: Notify,
@@ -76,6 +77,7 @@ impl PrefetchGate {
             state: AtomicU8::new(STATE_HOLDING),
             prefix_ready: AtomicBool::new(false),
             prefix_bytes: AtomicU64::new(0),
+            #[cfg(test)]
             prefix_secs_bits: AtomicU64::new(0.0_f64.to_bits()),
             prefix_notify: Notify::new(),
             gate_notify: Notify::new(),
@@ -87,7 +89,7 @@ impl PrefetchGate {
         self.state.load(Ordering::Acquire) == STATE_HOLDING
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     #[inline]
     pub fn is_released(&self) -> bool {
         self.state.load(Ordering::Acquire) == STATE_RELEASED
@@ -108,7 +110,7 @@ impl PrefetchGate {
         self.prefix_bytes.load(Ordering::Acquire)
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     #[inline]
     pub fn prefix_secs(&self) -> f64 {
         f64::from_bits(self.prefix_secs_bits.load(Ordering::Acquire))
@@ -116,11 +118,18 @@ impl PrefetchGate {
 
     /// Called by the stream downloader after flushing the opening prefix (`~22 s` / `512–768 KiB`)
     /// to disk and closing the active HTTP response body.
-    pub fn mark_prefix_ready(&self, bytes: u64, secs: f64) {
+    pub fn mark_prefix_ready(&self, bytes: u64, _secs: f64) {
         self.prefix_bytes.store(bytes, Ordering::Release);
-        let clean_secs = if secs.is_finite() { secs.max(0.0) } else { 0.0 };
-        self.prefix_secs_bits
-            .store(clean_secs.to_bits(), Ordering::Release);
+        #[cfg(test)]
+        {
+            let clean_secs = if _secs.is_finite() {
+                _secs.max(0.0)
+            } else {
+                0.0
+            };
+            self.prefix_secs_bits
+                .store(clean_secs.to_bits(), Ordering::Release);
+        }
         self.prefix_ready.store(true, Ordering::Release);
         self.prefix_notify.notify_waiters();
     }

@@ -93,7 +93,7 @@ impl EchoOutBuffer {
         })
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     #[inline]
     pub fn byte_len(&self) -> usize {
         self.ring.len() * std::mem::size_of::<i16>()
