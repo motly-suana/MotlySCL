@@ -7,7 +7,7 @@
 use std::sync::OnceLock;
 
 use egui::{
-    pos2, vec2, Color32, ColorImage, Id, Painter, Pos2, Rect, TextureHandle, TextureOptions, Vec2,
+    pos2, Color32, ColorImage, Id, Painter, Pos2, Rect, TextureHandle, TextureOptions, Vec2,
 };
 
 // ── Lucide 24×24 SVG paths (ISC license) ──────────────────────────────────────
@@ -21,6 +21,8 @@ pub const LUCIDE_SLIDERS: &str =
 pub const LUCIDE_SHUFFLE: &str = "M2 18h1.4c1.3 0 2.5-.6 3.3-1.7l6.1-8.6c.7-1.1 2-1.7 3.3-1.7H22M18 2l4 4-4 4M2 6h1.9c1.5 0 2.9.9 3.6 2.2M22 18h-5.9c-1.3 0-2.6-.7-3.3-1.8l-.5-.8M18 14l4 4-4 4";
 pub const LUCIDE_REPEAT: &str =
     "M17 2l4 4-4 4M3 11v-1a4 4 0 0 1 4-4h14M7 22l-4-4 4-4M21 13v1a4 4 0 0 1-4 4H3";
+const LUCIDE_REPEAT_1: &str =
+    "M17 2l4 4-4 4M3 11v-1a4 4 0 0 1 4-4h14M7 22l-4-4 4-4M21 13v1a4 4 0 0 1-4 4H3M11 10h1v4";
 pub const LUCIDE_SKIP_BACK: &str = "M19 20L9 12l10-8v16zM5 19V5";
 pub const LUCIDE_SKIP_FORWARD: &str = "M5 4l10 8-10 8V4zM19 5v14";
 pub const LUCIDE_VOLUME_HIGH: &str =
@@ -740,8 +742,8 @@ pub fn paint_app_icon(ctx: &egui::Context, painter: &Painter, rect: Rect, alpha:
     }
 }
 
-/// Paints Repeat-One with a single cached Lucide texture and fixed `"1"` font size so
-/// hover/press scaling stays smooth without rasterizing intermediate sizes into the font atlas.
+/// Paints Repeat-One as a single cached Lucide SVG texture (including the centered `"1"` stroke)
+/// so both the loop and numeral scale smoothly together with zero font-atlas lookups or churn.
 pub fn paint_repeat_one_scaled(
     ctx: &egui::Context,
     painter: &Painter,
@@ -753,17 +755,10 @@ pub fn paint_repeat_one_scaled(
     paint_lucide_scaled(
         ctx,
         painter,
-        LUCIDE_REPEAT,
+        LUCIDE_REPEAT_1,
         center,
         base_size,
         display_size,
-        color,
-    );
-    painter.text(
-        center + vec2(0.0, 0.5),
-        egui::Align2::CENTER_CENTER,
-        "1",
-        crate::ui::theme::bold((base_size * 0.44).max(7.5)),
         color,
     );
 }
@@ -895,7 +890,7 @@ mod tests {
     #[test]
     fn app_icon_decodes_caches_and_evicts_with_icon_cache() {
         let ctx = egui::Context::default();
-        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(24.0, 24.0));
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), Vec2::splat(24.0));
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 paint_app_icon(ctx, ui.painter(), rect, 1.0);
@@ -976,6 +971,21 @@ mod tests {
             keys.len()
         );
         clear_icon_cache(&ctx);
+    }
+
+    #[test]
+    fn repeat_one_icon_parses_loop_and_numeral_within_viewbox() {
+        let polys = flatten_paths(LUCIDE_REPEAT_1, false);
+        assert_eq!(polys.len(), 5, "expected 4 repeat loop subpaths + numeral 1");
+        for poly in &polys {
+            assert!(poly.len() >= 2);
+            for pt in poly {
+                assert!(
+                    (0.0..=24.0).contains(&pt[0]) && (0.0..=24.0).contains(&pt[1]),
+                    "repeat-1 point out of 24x24 viewBox: {pt:?}"
+                );
+            }
+        }
     }
 
     #[test]

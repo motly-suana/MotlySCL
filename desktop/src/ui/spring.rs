@@ -684,7 +684,7 @@ mod tests {
             pool.begin_frame();
             (sc, moving) = pool.step_hover(id, true, false, HERO_COVER_SCALE_SPEC, (t, dt));
             assert!(
-                sc >= 1.0 && sc <= HERO_COVER_SCALE_SPEC.hover_scale + 0.001,
+                (1.0..=HERO_COVER_SCALE_SPEC.hover_scale + 0.001).contains(&sc),
                 "critically-damped hero cover must not bounce above target: {sc}"
             );
             if !moving {

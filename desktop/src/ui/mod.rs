@@ -1448,7 +1448,6 @@ impl MotlyApp {
                 self.egui_ctx.clear_animations();
             }
             track_anim::clear();
-            spring::clear_ephemeral();
             let active_art = self
                 .current_track()
                 .and_then(|t| t.artwork_url.as_deref().or(t.artist_avatar_url.as_deref()))

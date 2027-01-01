@@ -497,7 +497,7 @@ pub fn render_daily_mix_hero(
             CornerRadius::same(16),
             lerp_color(accent, Color32::WHITE, 0.12 * ph),
         )
-        .with_round_to_pixels(false),
+        .with_round_to_pixels((psc - 1.0).abs() <= 1e-3),
     );
     paint_play(
         ui.painter(),
