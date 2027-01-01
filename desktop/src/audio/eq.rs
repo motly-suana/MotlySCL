@@ -336,6 +336,7 @@ impl EqParams {
 
     /// Returns `true` when EQ is enabled, auto-headroom (`no_clip`) is disabled, and at least
     /// one band applies a positive boost (`> 0.05 dB`) that could push peaks above `0 dBFS`.
+    #[cfg(test)]
     pub fn has_unclamped_boost(&self) -> bool {
         let (_, gains, no_clip) = self.read_snapshot();
         !no_clip && gains.iter().any(|&g| g > 0.05)
