@@ -601,7 +601,7 @@ fn render_unified_wide_stage(
             13.0
         };
         let meta_h = if layout.large_stage {
-            egui::lerp(58.0..=52.0, split_t)
+            58.0 - 6.0 * split_t
         } else {
             52.0
         };
