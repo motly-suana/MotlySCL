@@ -75,6 +75,7 @@ pub(super) enum PrefetchState {
     Loading {
         track_id: u64,
         queue_index: usize,
+        prefer_hq: bool,
         cancel: Arc<AtomicBool>,
         gate: Option<Arc<PrefetchGate>>,
     },
@@ -84,6 +85,7 @@ pub(super) enum PrefetchState {
     PreWarming {
         track_id: u64,
         queue_index: usize,
+        prefer_hq: bool,
         cancel: Arc<AtomicBool>,
     },
     /// Deck B is armed inside `DjDeckBusSource` awaiting `trigger_at_out_frame`.
@@ -91,6 +93,7 @@ pub(super) enum PrefetchState {
     Failed {
         track_id: u64,
         queue_index: usize,
+        prefer_hq: bool,
     },
 }
 
@@ -177,6 +180,7 @@ impl AudioEngine {
                     PrefetchState::Loading {
                         track_id,
                         queue_index,
+                        prefer_hq,
                         ..
                     },
                 )
@@ -185,6 +189,7 @@ impl AudioEngine {
                     PrefetchState::PreWarming {
                         track_id,
                         queue_index,
+                        prefer_hq,
                         ..
                     },
                 )
@@ -193,14 +198,23 @@ impl AudioEngine {
                     PrefetchState::Failed {
                         track_id,
                         queue_index,
+                        prefer_hq,
                     },
-                ) => *track_id == h.track_id && *queue_index == h.queue_index,
+                ) => {
+                    *track_id == h.track_id
+                        && *queue_index == h.queue_index
+                        && *prefer_hq == h.prefer_hq
+                }
                 (Some(h), PrefetchState::Ready(prep)) => {
-                    prep.hint.track_id == h.track_id && prep.hint.queue_index == h.queue_index
+                    prep.hint.track_id == h.track_id
+                        && prep.hint.queue_index == h.queue_index
+                        && (prep.source.cached_path.is_some() || prep.hint.prefer_hq == h.prefer_hq)
                 }
                 (Some(h), PrefetchState::Armed(meta)) => {
                     meta.prep.hint.track_id == h.track_id
                         && meta.prep.hint.queue_index == h.queue_index
+                        && (meta.prep.source.cached_path.is_some()
+                            || meta.prep.hint.prefer_hq == h.prefer_hq)
                 }
                 (None, PrefetchState::Idle) => true,
                 _ => false,
@@ -209,6 +223,7 @@ impl AudioEngine {
         if !matches_existing_prefetch {
             // Strictly 1 PartialPrefetchSlot: immediately cancel & delete old `.part` on hint change.
             self.clear_prefetch();
+            self.wake_watcher();
         }
     }
 
@@ -398,6 +413,8 @@ impl AudioEngine {
                         let hint_still_matches = hint_guard.as_ref().is_some_and(|h| {
                             h.track_id == meta.prep.hint.track_id
                                 && h.queue_index == meta.prep.hint.queue_index
+                                && (meta.prep.source.cached_path.is_some()
+                                    || h.prefer_hq == meta.prep.hint.prefer_hq)
                         });
                         let gens_still_valid = self.transition_gen.load(Ordering::Acquire)
                             == meta.my_tgen
@@ -685,11 +702,13 @@ impl AudioEngine {
                         let cancel = Arc::new(AtomicBool::new(false));
                         let track_id = prep.hint.track_id;
                         let queue_index = prep.hint.queue_index;
+                        let prefer_hq = prep.hint.prefer_hq;
                         match std::mem::replace(
                             &mut *pf,
                             PrefetchState::PreWarming {
                                 track_id,
                                 queue_index,
+                                prefer_hq,
                                 cancel: cancel.clone(),
                             },
                         ) {
@@ -734,6 +753,7 @@ impl AudioEngine {
                 *pf = PrefetchState::Loading {
                     track_id: hint.track_id,
                     queue_index: hint.queue_index,
+                    prefer_hq: hint.prefer_hq,
                     cancel: cancel.clone(),
                     gate: Some(gate.clone()),
                 };
@@ -795,6 +815,7 @@ impl AudioEngine {
         cancel: &Arc<AtomicBool>,
         track_id: u64,
         queue_index: usize,
+        prefer_hq: bool,
     ) {
         let mut pf = lock_unpoisoned(&self.prefetch);
         if matches!(
@@ -807,6 +828,7 @@ impl AudioEngine {
                 *pf = PrefetchState::Failed {
                     track_id,
                     queue_index,
+                    prefer_hq,
                 };
             }
         }
@@ -868,7 +890,12 @@ impl AudioEngine {
             .await
             else {
                 gate.cancel();
-                engine.set_prefetch_failed_if_loading(&cancel, hint.track_id, hint.queue_index);
+                engine.set_prefetch_failed_if_loading(
+                    &cancel,
+                    hint.track_id,
+                    hint.queue_index,
+                    hint.prefer_hq,
+                );
                 return;
             };
             if engine.clear_prefetch_if_cancelled_or_stale(&cancel, expected_load_gen) {
@@ -877,7 +904,12 @@ impl AudioEngine {
             }
             if is_local_in && in_cached_path.is_none() {
                 gate.cancel();
-                engine.set_prefetch_failed_if_loading(&cancel, hint.track_id, hint.queue_index);
+                engine.set_prefetch_failed_if_loading(
+                    &cancel,
+                    hint.track_id,
+                    hint.queue_index,
+                    hint.prefer_hq,
+                );
                 return;
             }
 
@@ -891,7 +923,12 @@ impl AudioEngine {
             if in_cached_path.is_none() {
                 if get_live(hint.track_id).is_some() {
                     gate.cancel();
-                    engine.set_prefetch_failed_if_loading(&cancel, hint.track_id, hint.queue_index);
+                    engine.set_prefetch_failed_if_loading(
+                        &cancel,
+                        hint.track_id,
+                        hint.queue_index,
+                        hint.prefer_hq,
+                    );
                     return;
                 }
                 let seq = engine.prefetch_part_seq.fetch_add(1, Ordering::Relaxed);
@@ -912,7 +949,12 @@ impl AudioEngine {
                     gate.cancel();
                     drop(live_guard);
                     engine.remove_part_file_with_retry(part_path);
-                    engine.set_prefetch_failed_if_loading(&cancel, hint.track_id, hint.queue_index);
+                    engine.set_prefetch_failed_if_loading(
+                        &cancel,
+                        hint.track_id,
+                        hint.queue_index,
+                        hint.prefer_hq,
+                    );
                     return;
                 };
                 if engine.clear_prefetch_if_cancelled_or_stale(&cancel, expected_load_gen) {
@@ -1365,7 +1407,12 @@ impl AudioEngine {
                     live_ref.abort();
                     dl_abort.abort();
                     engine.remove_part_file_with_retry(part_path);
-                    engine.set_prefetch_failed_if_loading(&cancel, hint.track_id, hint.queue_index);
+                    engine.set_prefetch_failed_if_loading(
+                        &cancel,
+                        hint.track_id,
+                        hint.queue_index,
+                        hint.prefer_hq,
+                    );
                     return;
                 }
 

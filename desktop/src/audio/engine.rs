@@ -2367,12 +2367,26 @@ impl AudioEngine {
                         let stale_epoch = live.reset_epoch() != opened_epoch;
                         if !stale_epoch && engine.load_gen.load(Ordering::Acquire) == generation {
                             let applied_seek = prepared.applied_seek_secs;
-                            let dur = prepared
-                                .duration_secs
-                                .unwrap_or(fallback_duration)
-                                .max(fallback_duration)
-                                .max(ho.source.duration_secs)
-                                .max(live.resolved_duration_secs().unwrap_or(0.0));
+                            let is_preview =
+                                live.is_preview() || ho.quality == StreamQuality::Preview;
+                            let quality = if is_preview {
+                                StreamQuality::Preview
+                            } else {
+                                ho.quality
+                            };
+                            let dur = if is_preview {
+                                prepared
+                                    .duration_secs
+                                    .or_else(|| live.resolved_duration_secs())
+                                    .unwrap_or(30.0)
+                            } else {
+                                prepared
+                                    .duration_secs
+                                    .unwrap_or(fallback_duration)
+                                    .max(fallback_duration)
+                                    .max(ho.source.duration_secs)
+                                    .max(live.resolved_duration_secs().unwrap_or(0.0))
+                            };
                             ho.source.duration_secs = dur;
                             ho.source.base_offset_secs = applied_seek;
                             ho.source.live_reset_epoch = opened_epoch;
@@ -2381,11 +2395,6 @@ impl AudioEngine {
                                 ho.source.cached_path =
                                     engine.cache.resolve_valid_cached(req.track_id);
                             }
-                            let quality = if live.is_preview() {
-                                StreamQuality::Preview
-                            } else {
-                                ho.quality
-                            };
                             if engine.commit_deck(
                                 generation,
                                 None,

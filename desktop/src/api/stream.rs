@@ -798,12 +798,10 @@ impl StreamDigest128 {
             self.tail_len = 0;
             bytes = &bytes[need..];
         }
-        let mut chunks = bytes.chunks_exact(8);
-        for c in &mut chunks {
-            let word = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
-            self.mix_word(word);
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &c in chunks {
+            self.mix_word(u64::from_le_bytes(c));
         }
-        let rem = chunks.remainder();
         if !rem.is_empty() {
             self.tail[..rem.len()].copy_from_slice(rem);
             self.tail_len = rem.len();
@@ -872,7 +870,7 @@ pub(crate) async fn stream_progressive_prefix_from_response(
         .unwrap_or("")
         .to_ascii_lowercase();
     let is_mpeg = ct.contains("mpeg") || ct.contains("mp3") || final_url.contains(".mp3");
-    let total = if server_supported_range {
+    let mut total = if server_supported_range {
         prefix_resp
             .headers()
             .get(CONTENT_RANGE)
@@ -1064,10 +1062,8 @@ pub(crate) async fn stream_progressive_prefix_from_response(
                 .get(CONTENT_RANGE)
                 .and_then(|v| v.to_str().ok());
             let start_matches = cr_header.and_then(parse_content_range_start) == Some(received);
-            let total_matches = total == 0
-                || cr_header
-                    .and_then(parse_content_range_total)
-                    .is_none_or(|t| t == total);
+            let cont_total = cr_header.and_then(parse_content_range_total);
+            let total_matches = total == 0 || cont_total.is_none_or(|t| t == total);
             if !total_matches {
                 return Err("Progressive resume Content-Range total mismatch".to_string());
             }
@@ -1075,6 +1071,11 @@ pub(crate) async fn stream_progressive_prefix_from_response(
                 last_resume_err = "Progressive resume Content-Range start mismatch".to_string();
                 use_range = false;
                 continue;
+            }
+            if total == 0 {
+                if let Some(t) = cont_total.filter(|&t| t > 0) {
+                    total = t;
+                }
             }
             let mut cont_body = cont_resp.bytes_stream();
             let mut read_failed = false;
@@ -1096,17 +1097,31 @@ pub(crate) async fn stream_progressive_prefix_from_response(
                     }
                 }
             }
-            if !read_failed && (total == 0 || received >= total) {
+            if !read_failed && total > 0 && received >= total {
                 return Ok((0.0, true));
             }
             if !read_failed {
-                last_resume_err = format!("Truncated progressive resume: {received}/{total}");
+                if total == 0 {
+                    // A `206` with unknown `/*` total cannot verify full-file completion:
+                    // fall back to `200 OK` skip-and-append so EOF proves completeness.
+                    last_resume_err =
+                        "Progressive resume 206 missing Content-Range total".to_string();
+                    use_range = false;
+                } else {
+                    last_resume_err = format!("Truncated progressive resume: {received}/{total}");
+                }
             }
             continue;
         }
         if cstatus == StatusCode::OK {
-            if total > 0 && cont_resp.content_length().is_some_and(|cl| cl != total) {
+            let cont_cl = cont_resp.content_length().filter(|&cl| cl > 0);
+            if total > 0 && cont_cl.is_some_and(|cl| cl != total) {
                 return Err("Progressive resume content length mismatch".to_string());
+            }
+            if total == 0 {
+                if let Some(cl) = cont_cl {
+                    total = cl;
+                }
             }
             let target_skip = received;
             let expected_digest = written_digest.finish();
@@ -1610,13 +1625,13 @@ async fn stream_hls_from_offset_inner(
         emitted_segs += 1;
         sink.on_chunk(&segment)?;
 
-        // Pause after opening prefix (~22 s or 768 KiB, >= 2 segments) while gated:
-        // flush `.part`, drop in-flight futures/sockets, and park until promoted or cancelled.
+        // Pause after opening prefix (~22 s across >= 2 segments, or immediately once
+        // `emitted_bytes >= 768 KiB` so oversized segments never pull an extra segment) while
+        // preserving intact HLS segment boundaries.
         if let Some(gate) = sink.prefetch_gate() {
             if gate.is_holding()
                 && next_idx < playlist.segments.len()
-                && emitted_segs >= 2
-                && (emitted_secs >= PARTIAL_PREFETCH_TARGET_SECS
+                && ((emitted_segs >= 2 && emitted_secs >= PARTIAL_PREFETCH_TARGET_SECS)
                     || emitted_bytes >= PARTIAL_PREFETCH_HLS_MAX_BYTES)
             {
                 inflight.clear();
