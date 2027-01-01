@@ -364,10 +364,7 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
         // Smooth animated zoom-up Now Playing sheet (keeps shared-element flying cover visible
         // all the way to < 1 px of the Player Bar avatar slot before handing off cleanly)
         if props.now_playing_open || props.now_playing_t > 0.004 {
-            let np_rect = Rect::from_min_max(
-                pos2(stage.left() + 14.0, stage.top() + 8.0),
-                pos2(stage.right() - 14.0, stage.bottom()),
-            );
+            let np_rect = crate::ui::now_playing::stage_rect_for_viewport(stage);
             let lyrics_sync_offset = props
                 .current_track
                 .map(|t| props.config.lyrics_offset_for(t.id))

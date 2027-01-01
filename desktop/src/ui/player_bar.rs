@@ -42,7 +42,8 @@ pub const PLAYER_BAR_HEIGHT: f32 = 86.0;
 pub const FLOATING_BAR_CLEARANCE: f32 = 104.0;
 const CAPSULE_HEIGHT: f32 = 68.0;
 const CAPSULE_BOTTOM_FLOAT: f32 = 14.0;
-const CAPSULE_MAX_WIDTH: f32 = 880.0;
+const CAPSULE_BASE_MAX_WIDTH: f32 = 880.0;
+const CAPSULE_MAX_WIDTH: f32 = 1140.0;
 pub const CAPSULE_ART_SIDE: f32 = 44.0;
 pub const CAPSULE_ART_RADIUS: f32 = 10.0;
 
@@ -61,10 +62,13 @@ pub fn compute_capsule_geometry(
     now_playing_t: f32,
 ) -> CapsuleGeometry {
     let np_t = now_playing_t.clamp(0.0, 1.0);
-    let region_left = content_left_x.clamp(screen.left(), screen.right() - 320.0);
+    let max_region_left = (screen.right() - 320.0).max(screen.left());
+    let region_left = content_left_x.clamp(screen.left(), max_region_left);
     let region_w = (screen.right() - region_left).max(320.0);
     let h_margin = 16.0;
-    let capsule_w = (region_w - h_margin * 2.0).clamp(300.0, CAPSULE_MAX_WIDTH);
+    let max_avail = (region_w - h_margin * 2.0).max(300.0);
+    let preferred_max = (region_w * 0.72).clamp(CAPSULE_BASE_MAX_WIDTH, CAPSULE_MAX_WIDTH);
+    let capsule_w = max_avail.min(preferred_max);
     let capsule_x = region_left + (region_w - capsule_w) * 0.5;
     let slide_down = np_t * 24.0;
     let capsule_y = (screen.bottom() - CAPSULE_HEIGHT - CAPSULE_BOTTOM_FLOAT + slide_down)
@@ -1506,6 +1510,23 @@ mod tests {
         assert_eq!(geom.art_rect.height(), CAPSULE_ART_SIDE);
         assert!(geom.dock.contains_rect(geom.art_rect));
         assert!(geom.art_rect.center().x < geom.dock.center().x);
+        assert!((geom.dock.width() - CAPSULE_BASE_MAX_WIDTH).abs() < 1e-4);
+
+        // On 1080p/1440p fullscreen viewports, the floating capsule expands smoothly up to
+        // `CAPSULE_MAX_WIDTH` so the inline seekbar and title have generous breathing room.
+        let full_hd = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+        let geom_fhd = compute_capsule_geometry(full_hd, 80.0, 0.0);
+        assert!((geom_fhd.dock.width() - CAPSULE_MAX_WIDTH).abs() < 1e-4);
+        assert!(geom_fhd.dock.contains_rect(geom_fhd.art_rect));
+
+        let qhd = Rect::from_min_size(pos2(0.0, 0.0), vec2(2560.0, 1440.0));
+        let geom_qhd = compute_capsule_geometry(qhd, 80.0, 0.0);
+        assert!((geom_qhd.dock.width() - CAPSULE_MAX_WIDTH).abs() < 1e-4);
+
+        // Degenerate narrow/transient resize frames (< 320 px) must never panic in clamp.
+        let tiny = Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 200.0));
+        let geom_tiny = compute_capsule_geometry(tiny, 80.0, 0.0);
+        assert!(geom_tiny.dock.width().is_finite() && geom_tiny.dock.width() >= 300.0);
     }
 
     #[test]

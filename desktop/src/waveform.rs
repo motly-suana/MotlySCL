@@ -5,7 +5,7 @@
 //!
 //! - **Zero idle overhead**: fetches strictly on demand when `TrackLayout::Wave` renders a
 //!   visible track card; `clear()` drops all entries on Tray hide / mode switch / logout.
-//! - **Tiny RAM ceiling**: 32 tracks × 256 `u8` bars = **8 KiB** total RAM, lazily building a
+//! - **Tiny RAM ceiling**: 32 tracks × 640 `u8` bars = **20 KiB** total RAM, lazily building a
 //!   zero-idle-pool (`pool_max_idle_per_host(0)`), no-redirect HTTPS client backed by
 //!   `crate::api::shared_rustls_client_config()` (zero duplicate TLS root stores or idle sockets).
 //!   Zero disk I/O; raw HTTP buffers and JSON samples are dropped immediately after downsampling.
@@ -23,7 +23,7 @@ use egui::Context;
 use serde::Deserialize;
 use tokio::sync::Semaphore;
 
-pub const WAVEFORM_BARS: usize = 256;
+pub const WAVEFORM_BARS: usize = 640;
 const WAVEFORM_LRU_CAPACITY: usize = 32;
 const WAVEFORM_RMS_WEIGHT: f64 = 0.65;
 const WAVEFORM_PEAK_WEIGHT: f64 = 0.35;
@@ -82,7 +82,7 @@ pub fn is_trusted_waveform_url(raw: &str) -> bool {
         && !path.contains("..")
 }
 
-/// Downsamples raw SoundCloud waveform samples (~1800 points) to `WAVEFORM_BARS` (`256`) `u8`
+/// Downsamples raw SoundCloud waveform samples (~1800 points) to `WAVEFORM_BARS` (`640`) `u8`
 /// bars using a **65% RMS + 35% peak** blend per bucket so short tracks stay punchy while
 /// long DJ sets (30–120 min) preserve clear intro / breakdown / drop dynamic contrast.
 pub fn downsample_waveform_samples(samples: &[f64]) -> [u8; WAVEFORM_BARS] {
@@ -403,7 +403,7 @@ mod tests {
         single_spike[502] = -50.0;
         let bars = downsample_waveform_samples(&single_spike);
         assert_eq!(bars.len(), WAVEFORM_BARS);
-        assert_eq!(WAVEFORM_BARS, 256);
+        assert_eq!(WAVEFORM_BARS, 640);
         let bucket_for = |sample_idx: usize, total: usize| {
             ((sample_idx + 1) * WAVEFORM_BARS - 1) / total
         };

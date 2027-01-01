@@ -25,7 +25,19 @@ use crate::config::ArtworkMode;
 pub const ARTWORK_LRU_CAPACITY: usize = 48;
 pub const THUMB_SIZE_LIST_PX: u32 = 96;
 pub const THUMB_SIZE_GRID_PX: u32 = 128;
-const HERO_SIZE_PX: u32 = 320;
+const HERO_SIZE_COMPACT_PX: u32 = 320;
+const HERO_SIZE_FULL_PX: u32 = 500;
+const HERO_HIGH_RES_THRESHOLD_PT: f32 = 380.0;
+
+/// Chooses compact `320×320` (`~400 KiB`) hero decoding for standard windows and crisp `500×500`
+/// (`~976 KiB`, matching SoundCloud `-t500x500`) strictly when displayed larger than `380 pt`.
+pub fn hero_decode_size_px(display_side_pt: f32) -> u32 {
+    if display_side_pt.is_finite() && display_side_pt > HERO_HIGH_RES_THRESHOLD_PT {
+        HERO_SIZE_FULL_PX
+    } else {
+        HERO_SIZE_COMPACT_PX
+    }
+}
 const OFFSCREEN_GRACE_FRAMES: u64 = 6;
 const MAX_CONCURRENT_DOWNLOADS: usize = 2;
 const MAX_INFLIGHT_DOWNLOADS: usize = 10;
@@ -35,10 +47,10 @@ const MAX_PALETTE_CACHE: usize = 160;
 const MAX_ARTWORK_BYTES: usize = 8 * 1024 * 1024;
 
 #[inline]
-fn mode_allows_fetch(mode_u8: u8, is_hero: bool) -> bool {
+fn mode_allows_fetch(mode_u8: u8, is_hero: bool, priority: bool) -> bool {
     match ArtworkMode::from_u8(mode_u8) {
         ArtworkMode::Full => true,
-        ArtworkMode::NowPlayingOnly => is_hero,
+        ArtworkMode::NowPlayingOnly => is_hero || priority,
         ArtworkMode::Off => false,
     }
 }
@@ -79,6 +91,8 @@ impl ArtworkPalette {
 struct LoadedArtwork {
     url: String,
     is_hero: bool,
+    priority: bool,
+    size_px: u32,
     fetch_gen: u64,
     hero_gen: u64,
     local_art_gen: u64,
@@ -105,20 +119,22 @@ struct ArtworkColorMeta {
 /// (`96×96` in List mode ≈ 36 KB/img, `128×128` in Grid/Wave mode ≈ 64 KB/img, ≤ ~3 MiB
 /// max even on wide multi-shelf Discover / Grid views) with buffered viewport eviction
 /// (keeps ~1 row above/below scroll area, drops scrolled-away textures) plus at most 1
-/// active `320×320` hero texture (≈ 400 KB) and a unified bounded color metadata LRU
-/// (`ArtworkColorMeta`: accent + 12-byte `ArtworkPalette`) for the moving Liquid Glass backdrop.
+/// active adaptive hero texture (`320×320` ≈ 400 KiB on normal windows, `500×500` ≈ 976 KiB on
+/// large/fullscreen stages, dropped to `0 B` on Now Playing close in all modes) and a unified
+/// bounded color metadata LRU (`ArtworkColorMeta`: accent + 12-byte `ArtworkPalette`) for the
+/// moving Liquid Glass backdrop.
 pub struct ArtworkCache {
     textures: lru::LruCache<String, CachedThumb>,
     /// Unified bounded LRU of extracted accent colors & palettes (single URL key per entry).
     color_meta: lru::LruCache<String, ArtworkColorMeta>,
-    hero: Option<(String, TextureHandle)>,
+    hero: Option<(String, u32, TextureHandle)>,
     /// Single-slot `64×64` Linear-Light pre-blurred cover (`16 KB`) for the active track's
     /// unified Kawarp backdrop across Library & Now Playing (zero per-row LRU growth).
     active_ambient: Option<(String, Arc<AmbientCover64>)>,
     /// Tracks the latest requested compact URL for `active_ambient` so out-of-order thumbnail
     /// completions never overwrite a newer track's or hero's backdrop cover.
     desired_ambient_compact: Option<String>,
-    hero_inflight: Option<String>,
+    hero_inflight: Option<(String, u32)>,
     inflight: HashSet<String>,
     failed: HashMap<String, Instant>,
     evict_scratch: Vec<String>,
@@ -207,14 +223,14 @@ impl ArtworkCache {
         if self
             .hero
             .as_ref()
-            .is_some_and(|(u, _)| u.starts_with(crate::local::LOCAL_ART_PREFIX))
+            .is_some_and(|(u, _, _)| u.starts_with(crate::local::LOCAL_ART_PREFIX))
         {
             self.hero = None;
         }
         if self
             .hero_inflight
-            .as_deref()
-            .is_some_and(|u| u.starts_with(crate::local::LOCAL_ART_PREFIX))
+            .as_ref()
+            .is_some_and(|(u, _)| u.starts_with(crate::local::LOCAL_ART_PREFIX))
         {
             self.hero_inflight = None;
         }
@@ -378,9 +394,10 @@ impl ArtworkCache {
         }
     }
 
-    /// Drops the `320×320` Now Playing hero texture (`~400 KB`) when the Now Playing sheet
-    /// closes while keeping the tiny single-slot `16 KB` `active_ambient` cover alive for
-    /// Library's unified static Kawarp backdrop (freed to `0 B` in [`Self::release_gpu_textures`]).
+    /// Drops the Now Playing hero texture (`320×320` or `500×500`) whenever the Now Playing sheet
+    /// closes in **any** artwork mode (including `NowPlayingOnly`), while keeping the tiny
+    /// single-slot `16 KB` `active_ambient` cover alive for Library's unified static Kawarp
+    /// backdrop (freed to `0 B` in [`Self::release_gpu_textures`]).
     pub fn release_hero(&mut self) -> bool {
         let had_hero = self.hero.take().is_some();
         if had_hero || self.hero_inflight.is_some() {
@@ -424,7 +441,11 @@ impl ArtworkCache {
                 if item.hero_gen != current_hero_gen {
                     continue;
                 }
-                if self.hero_inflight.as_deref() == Some(item.url.as_str()) {
+                if self
+                    .hero_inflight
+                    .as_ref()
+                    .is_some_and(|(u, sz)| u == &item.url && *sz == item.size_px)
+                {
                     self.hero_inflight = None;
                 }
                 if item.cancelled || self.mode == ArtworkMode::Off {
@@ -437,7 +458,7 @@ impl ArtworkCache {
                         color_img,
                         TextureOptions::LINEAR,
                     );
-                    self.hero = Some((item.url.clone(), handle));
+                    self.hero = Some((item.url.clone(), item.size_px, handle));
                     uploaded = uploaded.saturating_add(1);
                     if let Some(amb) = item.ambient_64 {
                         self.active_ambient = Some((item.url.clone(), amb));
@@ -456,7 +477,9 @@ impl ArtworkCache {
                 continue;
             }
             self.inflight.remove(&item.url);
-            if item.cancelled || self.mode != ArtworkMode::Full {
+            let thumb_allowed = self.mode == ArtworkMode::Full
+                || (self.mode == ArtworkMode::NowPlayingOnly && item.priority);
+            if item.cancelled || !thumb_allowed {
                 continue;
             }
             if let Some(color_img) = item.image {
@@ -467,6 +490,10 @@ impl ArtworkCache {
                     last_seen_frame: self.frame_seq,
                     loaded_at: Instant::now(),
                 };
+                if self.mode == ArtworkMode::NowPlayingOnly {
+                    // Strictly single-slot (`<= 1` `96×96` active track avatar = 36 KiB max).
+                    self.textures.clear();
+                }
                 if let Some((evicted_url, _)) = self.textures.push(item.url.clone(), entry) {
                     if evicted_url != item.url {
                         let drop_entry = if let Some(meta) = self.color_meta.peek_mut(&evicted_url)
@@ -590,7 +617,9 @@ impl ArtworkCache {
         raw_url: &str,
         priority: bool,
     ) -> Option<&TextureHandle> {
-        if self.mode != ArtworkMode::Full {
+        let allowed = self.mode == ArtworkMode::Full
+            || (self.mode == ArtworkMode::NowPlayingOnly && priority);
+        if !allowed {
             return None;
         }
         let url = compact_artwork_url(Some(raw_url))?;
@@ -612,45 +641,77 @@ impl ArtworkCache {
         if priority {
             self.desired_ambient_compact = Some(owned.clone());
         }
+        let decode_px = if self.mode == ArtworkMode::NowPlayingOnly {
+            // Cancel any superseded skipped-track fetches queued behind `hero_sem` so rapid
+            // track skipping in Ultra-Lite only downloads & decodes the current track's cover.
+            self.fetch_gen.fetch_add(1, Ordering::AcqRel);
+            self.inflight.clear();
+            THUMB_SIZE_LIST_PX
+        } else {
+            self.thumb_size_px
+        };
         self.inflight.insert(owned.clone());
-        self.spawn_fetch(ctx.clone(), owned, self.thumb_size_px, false, priority);
+        self.spawn_fetch(ctx.clone(), owned, decode_px, false, priority);
         None
     }
 
-    /// Returns a crisp `320×320` texture for the active Now Playing track (replacing any previous hero).
-    pub fn get_or_request_hero(&mut self, ctx: &Context, raw_url: &str) -> Option<&TextureHandle> {
+    /// Returns an adaptive hero texture (`320×320` for normal windows, `500×500` for large /
+    /// fullscreen stages), keeping any already-loaded compact hero visible while upgrading so
+    /// resizing into fullscreen never flashes blank.
+    pub fn get_or_request_hero_for_size(
+        &mut self,
+        ctx: &Context,
+        raw_url: &str,
+        target_px: u32,
+    ) -> Option<&TextureHandle> {
         if self.mode == ArtworkMode::Off {
             return None;
         }
-        let hero_url = hero_artwork_url(raw_url);
-        if self.hero.as_ref().is_some_and(|(u, _)| u == &hero_url) {
-            return self.hero.as_ref().map(|(_, h)| h);
-        }
-        if self.hero_inflight.as_deref() != Some(hero_url.as_str())
-            && !self.is_in_failed_cooldown(&hero_url)
-        {
-            self.hero_gen.fetch_add(1, Ordering::AcqRel);
-            self.hero_inflight = Some(hero_url.clone());
-            self.spawn_fetch(ctx.clone(), hero_url, HERO_SIZE_PX, true, true);
-        }
-        if self.mode == ArtworkMode::Full {
-            self.get_or_request_thumb(ctx, raw_url, true)
+        let desired_px = if target_px > HERO_SIZE_COMPACT_PX {
+            HERO_SIZE_FULL_PX
         } else {
-            None
+            HERO_SIZE_COMPACT_PX
+        };
+        let hero_url = hero_artwork_url(raw_url);
+        let have_same_url = self
+            .hero
+            .as_ref()
+            .is_some_and(|(u, _, _)| u == &hero_url);
+        let have_sufficient_res = self
+            .hero
+            .as_ref()
+            .is_some_and(|(u, sz, _)| u == &hero_url && *sz >= desired_px);
+        if have_sufficient_res {
+            return self.hero.as_ref().map(|(_, _, h)| h);
         }
+        let already_fetching = self
+            .hero_inflight
+            .as_ref()
+            .is_some_and(|(u, sz)| u == &hero_url && *sz >= desired_px);
+        if !already_fetching && !self.is_in_failed_cooldown(&hero_url) {
+            self.hero_gen.fetch_add(1, Ordering::AcqRel);
+            self.hero_inflight = Some((hero_url.clone(), desired_px));
+            self.spawn_fetch(ctx.clone(), hero_url, desired_px, true, true);
+        }
+        if have_same_url {
+            return self.hero.as_ref().map(|(_, _, h)| h);
+        }
+        self.get_or_request_thumb(ctx, raw_url, true)
     }
 
-    /// Returns a texture handle for the currently playing track in Player Bar / Miniplayer:
-    /// uses priority-scheduled thumbnail LRU in `Full` mode, reuses/fetches hero cover in
-    /// `NowPlayingOnly` mode, and returns `None` in `Off` mode.
+    /// Returns a lightweight thumbnail handle for the currently playing track in Player Bar /
+    /// Miniplayer: uses priority-scheduled thumbnail LRU in `Full` mode, a single-slot `96×96`
+    /// (`36 KiB`) active thumbnail in `NowPlayingOnly` mode (allowing `500×500` hero art to be
+    /// freed immediately when Now Playing closes), and returns `None` in `Off` mode.
     pub fn get_or_request_active_thumb(
         &mut self,
         ctx: &Context,
         raw_url: &str,
     ) -> Option<&TextureHandle> {
         match self.mode {
-            ArtworkMode::Full => self.get_or_request_thumb(ctx, raw_url, true),
-            ArtworkMode::NowPlayingOnly => self.get_or_request_hero(ctx, raw_url),
+            ArtworkMode::Full | ArtworkMode::NowPlayingOnly => {
+                self.get_or_request_thumb(ctx, raw_url, true)
+            }
             ArtworkMode::Off => None,
         }
     }
@@ -663,12 +724,13 @@ impl ArtworkCache {
         ctx: &Context,
         raw_url: &str,
         now_playing_open: bool,
+        hero_target_px: u32,
     ) {
         if self.mode == ArtworkMode::Off || self.window_hidden.load(Ordering::Acquire) {
             return;
         }
-        if now_playing_open || self.mode == ArtworkMode::NowPlayingOnly {
-            let _ = self.get_or_request_hero(ctx, raw_url);
+        if now_playing_open {
+            let _ = self.get_or_request_hero_for_size(ctx, raw_url, hero_target_px);
         } else {
             let _ = self.get_or_request_active_thumb(ctx, raw_url);
         }
@@ -736,8 +798,8 @@ impl ArtworkCache {
 
     /// Ensures the single-slot `64×64` Kawarp cover exists for the currently playing track
     /// even when its thumbnail was previously cached from a scrolling list (`priority = false`).
-    /// No-ops immediately once `active_ambient` matches `raw_url` or when Artwork is Off, and
-    /// routes `NowPlayingOnly` strictly through `get_or_request_hero` (zero cancelled loops).
+    /// Uses the compact `96×96` priority fetch in both `Full` and `NowPlayingOnly` modes so
+    /// closing Now Playing never needs to keep a `500×500` hero texture pinned in RAM.
     pub fn ensure_active_ambient(&mut self, ctx: &Context, raw_url: &str) {
         if self.mode == ArtworkMode::Off
             || self.window_hidden.load(Ordering::Acquire)
@@ -746,13 +808,12 @@ impl ArtworkCache {
             self.desired_ambient_compact = None;
             return;
         }
-        if self.mode == ArtworkMode::NowPlayingOnly {
-            self.desired_ambient_compact = None;
-            let _ = self.get_or_request_hero(ctx, raw_url);
-            return;
-        }
         let hero_url = hero_artwork_url(raw_url);
-        if self.hero_inflight.as_deref() == Some(hero_url.as_str()) {
+        if self
+            .hero_inflight
+            .as_ref()
+            .is_some_and(|(u, _)| u == &hero_url)
+        {
             self.desired_ambient_compact = None;
             return;
         }
@@ -765,8 +826,15 @@ impl ArtworkCache {
         if self.inflight.contains(&url) || self.is_in_failed_cooldown(&url) {
             return;
         }
+        let decode_px = if self.mode == ArtworkMode::NowPlayingOnly {
+            self.fetch_gen.fetch_add(1, Ordering::AcqRel);
+            self.inflight.clear();
+            THUMB_SIZE_LIST_PX
+        } else {
+            self.thumb_size_px
+        };
         self.inflight.insert(url.clone());
-        self.spawn_fetch(ctx.clone(), url, self.thumb_size_px, false, true);
+        self.spawn_fetch(ctx.clone(), url, decode_px, false, true);
     }
 
     fn spawn_fetch(&self, ctx: Context, url: String, size_px: u32, is_hero: bool, priority: bool) {
@@ -795,12 +863,14 @@ impl ArtworkCache {
                     || (is_local_url
                         && local_art_gen.load(Ordering::Acquire) != expected_local_gen)
                     || hidden.load(Ordering::Acquire)
-                    || !mode_allows_fetch(mode_atomic.load(Ordering::Acquire), is_hero)
+                    || !mode_allows_fetch(mode_atomic.load(Ordering::Acquire), is_hero, priority)
             };
             let send_cancelled = |url: String| {
                 let _ = tx.send(LoadedArtwork {
                     url,
                     is_hero,
+                    priority,
+                    size_px,
                     fetch_gen: expected_gen,
                     hero_gen: expected_hero_gen,
                     local_art_gen: expected_local_gen,
@@ -819,6 +889,8 @@ impl ArtworkCache {
                 let _ = tx.send(LoadedArtwork {
                     url,
                     is_hero,
+                    priority,
+                    size_px,
                     fetch_gen: expected_gen,
                     hero_gen: expected_hero_gen,
                     local_art_gen: expected_local_gen,
@@ -861,6 +933,8 @@ impl ArtworkCache {
                 let _ = tx.send(LoadedArtwork {
                     url,
                     is_hero,
+                    priority,
+                    size_px,
                     fetch_gen: expected_gen,
                     hero_gen: expected_hero_gen,
                     local_art_gen: expected_local_gen,
@@ -954,6 +1028,8 @@ impl ArtworkCache {
             let _ = tx.send(LoadedArtwork {
                 url,
                 is_hero,
+                priority,
+                size_px,
                 fetch_gen: expected_gen,
                 hero_gen: expected_hero_gen,
                 local_art_gen: expected_local_gen,
@@ -1004,7 +1080,7 @@ impl ArtworkCache {
             let hero_url = hero_artwork_url(raw_url);
             let amb = Arc::new(build_ambient_cover_64(&hero));
             let handle = ctx.load_texture(format!("hero:{hero_url}"), hero, TextureOptions::LINEAR);
-            self.hero = Some((hero_url.clone(), handle));
+            self.hero = Some((hero_url.clone(), HERO_SIZE_FULL_PX, handle));
             self.active_ambient = Some((hero_url.clone(), amb));
             self.color_meta.put(
                 hero_url,
@@ -1297,10 +1373,12 @@ mod tests {
         cache
             .inflight
             .insert("https://example.com/in.jpg".to_string());
-        cache.hero_inflight = Some("https://example.com/hero.jpg".to_string());
+        cache.hero_inflight = Some(("https://example.com/hero.jpg".to_string(), HERO_SIZE_COMPACT_PX));
         let _ = cache.tx.send(LoadedArtwork {
             url: "https://example.com/queued.jpg".to_string(),
             is_hero: false,
+            priority: false,
+            size_px: THUMB_SIZE_LIST_PX,
             fetch_gen: 0,
             hero_gen: 0,
             local_art_gen: 0,
@@ -1323,6 +1401,8 @@ mod tests {
         let _ = cache.tx.send(LoadedArtwork {
             url: "https://example.com/queued2.jpg".to_string(),
             is_hero: true,
+            priority: true,
+            size_px: HERO_SIZE_COMPACT_PX,
             fetch_gen: 0,
             hero_gen: 0,
             local_art_gen: 0,
@@ -1377,6 +1457,7 @@ mod tests {
             &ctx,
             "https://i1.sndcdn.com/artworks-999-large.jpg",
             true,
+            HERO_SIZE_COMPACT_PX,
         );
         assert!(cache.hero_inflight.is_none());
         assert!(cache.inflight.is_empty());
@@ -1495,7 +1576,7 @@ mod tests {
                 },
             );
         }
-        cache.hero = Some((active_key.clone(), mk("hero")));
+        cache.hero = Some((active_key.clone(), HERO_SIZE_FULL_PX, mk("hero")));
 
         // Without advancing frame_seq (paused/idle), evict_offscreen keeps all thumbs.
         cache.evict_offscreen(Some(active_raw));
@@ -1512,7 +1593,7 @@ mod tests {
         assert!(!cache.textures.contains(&hidden_b));
         assert!(cache.hero.is_some());
 
-        // Closing Now Playing drops the 320x320 hero texture while keeping the tiny 16 KB
+        // Closing Now Playing drops the 500x500 hero texture while keeping the tiny 16 KB
         // active_ambient cover alive for Library's unified Kawarp backdrop; hiding to Tray
         // (`release_gpu_textures`) releases active_ambient cleanly to 0 B.
         cache.active_ambient = Some((
@@ -1541,13 +1622,92 @@ mod tests {
         let hero = hero_artwork_url(raw);
         let compact = compact_artwork_url(Some(raw)).unwrap().into_owned();
 
-        // In NowPlayingOnly mode when hero recently failed, ensure_active_ambient must never
-        // enqueue a non-hero compact fetch (which would cancel & loop every frame).
+        // In NowPlayingOnly mode when compact thumb recently failed, ensure_active_ambient must
+        // respect cooldown without queueing a hero fetch or looping every frame.
         cache.set_mode(ArtworkMode::NowPlayingOnly);
-        cache.record_failed(hero.clone());
+        cache.record_failed(compact.clone());
         cache.ensure_active_ambient(&ctx, raw);
         assert!(cache.inflight.is_empty());
         assert!(cache.hero_inflight.is_none());
+
+        // NowPlayingOnly accepts strictly 1 active priority thumb (36 KiB) and drops older ones,
+        // while rejecting bulk non-priority thumbnails so Library/Miniplayer stay ultra-light.
+        let fg = cache.fetch_gen.load(Ordering::Acquire);
+        let mk_img = || Some(ColorImage::new([2, 2], vec![Color32::WHITE; 4]));
+        let _ = cache.tx.send(LoadedArtwork {
+            url: "https://i1.sndcdn.com/artworks-bulk-t200x200.jpg".to_string(),
+            is_hero: false,
+            priority: false,
+            size_px: THUMB_SIZE_LIST_PX,
+            fetch_gen: fg,
+            hero_gen: 0,
+            local_art_gen: 0,
+            cancelled: false,
+            image: mk_img(),
+            accent: None,
+            palette: None,
+            ambient_64: None,
+        });
+        let _ = cache.tx.send(LoadedArtwork {
+            url: "https://i1.sndcdn.com/artworks-a-t200x200.jpg".to_string(),
+            is_hero: false,
+            priority: true,
+            size_px: THUMB_SIZE_LIST_PX,
+            fetch_gen: fg,
+            hero_gen: 0,
+            local_art_gen: 0,
+            cancelled: false,
+            image: mk_img(),
+            accent: None,
+            palette: None,
+            ambient_64: None,
+        });
+        let _ = cache.tx.send(LoadedArtwork {
+            url: "https://i1.sndcdn.com/artworks-b-t200x200.jpg".to_string(),
+            is_hero: false,
+            priority: true,
+            size_px: THUMB_SIZE_LIST_PX,
+            fetch_gen: fg,
+            hero_gen: 0,
+            local_art_gen: 0,
+            cancelled: false,
+            image: mk_img(),
+            accent: None,
+            palette: None,
+            ambient_64: None,
+        });
+        assert_eq!(cache.drain_ready(&ctx), 2);
+        assert_eq!(cache.textures.len(), 1);
+        assert!(cache
+            .textures
+            .contains("https://i1.sndcdn.com/artworks-b-t200x200.jpg"));
+        assert!(!cache
+            .textures
+            .contains("https://i1.sndcdn.com/artworks-bulk-t200x200.jpg"));
+
+        // Adaptive hero resolution: <= 380 pt decodes compact 320px; > 380 pt decodes crisp 500px.
+        assert_eq!(hero_decode_size_px(338.0), HERO_SIZE_COMPACT_PX);
+        assert_eq!(hero_decode_size_px(380.0), HERO_SIZE_COMPACT_PX);
+        assert_eq!(hero_decode_size_px(440.0), HERO_SIZE_FULL_PX);
+        assert_eq!(hero_decode_size_px(500.0), HERO_SIZE_FULL_PX);
+        assert_eq!(hero_decode_size_px(f32::NAN), HERO_SIZE_COMPACT_PX);
+
+        // Rapid track skipping in NowPlayingOnly bumps fetch_gen and clears stale inflight slots
+        // so skipped tracks queued behind `hero_sem` abort instead of decoding ahead of current.
+        let gen_before_skip = cache.fetch_gen.load(Ordering::Acquire);
+        cache
+            .inflight
+            .insert("https://i1.sndcdn.com/artworks-old-t200x200.jpg".to_string());
+        let _ = cache.get_or_request_active_thumb(
+            &ctx,
+            "https://i1.sndcdn.com/artworks-skipped-new-large.jpg",
+        );
+        assert!(cache.fetch_gen.load(Ordering::Acquire) > gen_before_skip);
+        assert!(!cache
+            .inflight
+            .contains("https://i1.sndcdn.com/artworks-old-t200x200.jpg"));
+        assert_eq!(cache.inflight.len(), 1);
+        cache.release_gpu_textures();
 
         // Stable canonical key: compact -> hero upgrade for the same track keeps identical key.
         let cov = Arc::new(build_studio_mesh_64(ArtworkPalette::idle()));
@@ -1573,6 +1733,8 @@ mod tests {
         let _ = cache.tx.send(LoadedArtwork {
             url: other_compact,
             is_hero: false,
+            priority: true,
+            size_px: THUMB_SIZE_LIST_PX,
             fetch_gen: cache.fetch_gen.load(Ordering::Acquire),
             hero_gen: 0,
             local_art_gen: 0,
@@ -1707,6 +1869,8 @@ mod tests {
         let _ = cache.tx.send(LoadedArtwork {
             url: url.clone(),
             is_hero: false,
+            priority: false,
+            size_px: THUMB_SIZE_LIST_PX,
             fetch_gen: old_gen,
             hero_gen: 0,
             local_art_gen: 0,
