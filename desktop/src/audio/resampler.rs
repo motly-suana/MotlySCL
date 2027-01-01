@@ -189,7 +189,6 @@ fn soft_isp_cap(x: f32) -> f32 {
 pub struct SincResamplerSource<S: Source> {
     inner: S,
     channels: usize,
-    src_rate: u32,
     dst_rate: u32,
     src_over_dst: f64,
     bypass: bool,
@@ -251,7 +250,6 @@ impl<S: Source> SincResamplerSource<S> {
         Self {
             inner,
             channels,
-            src_rate,
             dst_rate,
             src_over_dst,
             bypass,
@@ -374,32 +372,54 @@ impl<S: Source> SincResamplerSource<S> {
         let alpha = (pf - pi as f64) as f32;
 
         let base_slot = (i0.wrapping_sub((HALF_TAPS - 1) as u64) as usize) & RING_MASK;
-        let mut acc_l = 0.0_f32;
-        let mut acc_r = 0.0_f32;
-        {
+        let (acc_l, acc_r) = {
             let table = self.table.as_deref()?;
             let r0 = &table.rows[pi];
             let r1 = &table.rows[pi + 1];
             let wl = &self.ring_l[base_slot..base_slot + TAPS];
-            let wr = &self.ring_r[base_slot..base_slot + TAPS];
+            let (r0_chunks, _) = r0.as_chunks::<8>();
+            let (r1_chunks, _) = r1.as_chunks::<8>();
+            let (wl_chunks, _) = wl.as_chunks::<8>();
+            // 8 independent lanes break the serial IEEE-754 `f32` accumulation chain so LLVM
+            // SLP-vectorizes the 32-tap FIR into 4x 8-wide SIMD chunks (`TAPS = 32 = 4 * 8`).
+            let mut al = [0.0_f32; 8];
             if self.channels == 2 {
-                for (((&c0, &c1), &sl), &sr) in r0
+                let wr = &self.ring_r[base_slot..base_slot + TAPS];
+                let (wr_chunks, _) = wr.as_chunks::<8>();
+                let mut ar = [0.0_f32; 8];
+                for (((c0, c1), sl), sr) in r0_chunks
                     .iter()
-                    .zip(r1.iter())
-                    .zip(wl.iter())
-                    .zip(wr.iter())
+                    .zip(r1_chunks.iter())
+                    .zip(wl_chunks.iter())
+                    .zip(wr_chunks.iter())
                 {
-                    let c = c0 + (c1 - c0) * alpha;
-                    acc_l += sl * c;
-                    acc_r += sr * c;
+                    for j in 0..8 {
+                        let c = c0[j] + (c1[j] - c0[j]) * alpha;
+                        al[j] += sl[j] * c;
+                        ar[j] += sr[j] * c;
+                    }
                 }
+                let l_sum =
+                    ((al[0] + al[1]) + (al[2] + al[3])) + ((al[4] + al[5]) + (al[6] + al[7]));
+                let r_sum =
+                    ((ar[0] + ar[1]) + (ar[2] + ar[3])) + ((ar[4] + ar[5]) + (ar[6] + ar[7]));
+                (l_sum, r_sum)
             } else {
-                for ((&c0, &c1), &sl) in r0.iter().zip(r1.iter()).zip(wl.iter()) {
-                    let c = c0 + (c1 - c0) * alpha;
-                    acc_l += sl * c;
+                for ((c0, c1), sl) in r0_chunks
+                    .iter()
+                    .zip(r1_chunks.iter())
+                    .zip(wl_chunks.iter())
+                {
+                    for j in 0..8 {
+                        let c = c0[j] + (c1[j] - c0[j]) * alpha;
+                        al[j] += sl[j] * c;
+                    }
                 }
+                let l_sum =
+                    ((al[0] + al[1]) + (al[2] + al[3])) + ((al[4] + al[5]) + (al[6] + al[7]));
+                (l_sum, 0.0_f32)
             }
-        }
+        };
 
         self.out_frame += 1;
         let mut out_l = soft_isp_cap(acc_l);
