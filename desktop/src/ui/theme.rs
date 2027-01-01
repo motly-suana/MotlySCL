@@ -251,6 +251,11 @@ pub fn spring_scale(ctx: &egui::Context, id: egui::Id, hovered: bool, pressed: b
     crate::ui::spring::spring_button_scale(ctx, id, hovered, pressed)
 }
 
+/// Subtle critically-damped hover/press spring scale for large hero artwork covers.
+pub fn spring_cover_scale(ctx: &egui::Context, id: egui::Id, hovered: bool, pressed: bool) -> f32 {
+    crate::ui::spring::spring_cover_scale(ctx, id, hovered, pressed)
+}
+
 pub fn regular(size: f32) -> FontId {
     FontId::new(size, FontFamily::Proportional)
 }

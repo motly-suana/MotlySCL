@@ -1691,6 +1691,7 @@ impl MotlyApp {
         lyrics_view::clear_lyrics_cache(ctx);
         ctx.clear_animations();
         track_anim::clear();
+        spring::clear_ephemeral();
         reset_fonts_for_sleep(ctx, &mut self.loaded_script_fonts);
         crate::platform::secrets::release_cached_store();
         if !self.profile_view_open {
@@ -3386,6 +3387,7 @@ impl NativeApp for MotlyApp {
             self.poll_deferred_sidebar_save(ctx);
             self.poll_deferred_trim(ctx, false, None);
             track_anim::prune();
+            spring::prune();
             if let Some(delay) = compute_miniplayer_repaint_delay_for(
                 mini_toast_active,
                 snap.is_playing,
@@ -5207,6 +5209,7 @@ impl NativeApp for MotlyApp {
         self.poll_deferred_sidebar_save(ctx);
         self.poll_deferred_trim(ctx, library_lists_visible, active_art_url);
         track_anim::prune();
+        spring::prune();
 
         // ── 6. Ultra-Low-CPU Frame Pacing ────────────────────────────────────
         // Never uses ControlFlow::Poll; idles at 0.0% CPU when paused or in System Tray.
@@ -5695,6 +5698,7 @@ impl MotlyApp {
         lyrics_view::clear_lyrics_cache(ctx);
         display_text::clear_wrapped_text_cache(ctx);
         track_anim::clear();
+        spring::clear_ephemeral();
         ctx.clear_animations();
         self.apply_ui_zoom(ctx, 1.0);
         if let Some(ref tray) = self.tray {

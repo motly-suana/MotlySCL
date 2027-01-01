@@ -21,10 +21,10 @@ use crate::i18n::{tr, Language};
 use crate::models::{RepeatMode, StreamQuality, Track};
 use crate::ui::artist_links::{render_artist_links, ArtistLinksStyle, ArtistTarget};
 use crate::ui::icons::{
-    paint_heart, paint_lucide, paint_pause, paint_play, paint_repeat_one, LUCIDE_BOOKMARK,
-    LUCIDE_CAST, LUCIDE_CHEVRON_DOWN, LUCIDE_CHEVRON_UP, LUCIDE_MIC, LUCIDE_PIP, LUCIDE_QUEUE,
-    LUCIDE_REPEAT, LUCIDE_SHUFFLE, LUCIDE_SKIP_BACK, LUCIDE_SKIP_FORWARD, LUCIDE_SLIDERS,
-    LUCIDE_VOLUME_HIGH, LUCIDE_VOLUME_LOW, LUCIDE_VOLUME_MUTE,
+    paint_heart_scaled, paint_lucide, paint_lucide_scaled, paint_pause_scaled, paint_play,
+    paint_repeat_one_scaled, LUCIDE_BOOKMARK, LUCIDE_CAST, LUCIDE_CHEVRON_DOWN, LUCIDE_CHEVRON_UP,
+    LUCIDE_MIC, LUCIDE_PIP, LUCIDE_QUEUE, LUCIDE_REPEAT, LUCIDE_SHUFFLE, LUCIDE_SKIP_BACK,
+    LUCIDE_SKIP_FORWARD, LUCIDE_SLIDERS, LUCIDE_VOLUME_HIGH, LUCIDE_VOLUME_LOW, LUCIDE_VOLUME_MUTE,
 };
 use crate::ui::theme::{
     anim_bool, bold, ease_out_cubic, format_duration_secs, glass, is_light_theme, lerp_color,
@@ -291,7 +291,9 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
                     props.shuffle,
                     props.accent,
                     bar_alpha,
-                    |c, p, pt, sz, col| paint_lucide(c, p, LUCIDE_SHUFFLE, pt, sz, col),
+                    |c, p, pt, base, sz, col| {
+                        paint_lucide_scaled(c, p, LUCIDE_SHUFFLE, pt, base, sz, col)
+                    },
                 ) {
                     action.toggle_shuffle = true;
                 }
@@ -308,7 +310,9 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
                 false,
                 props.accent,
                 bar_alpha,
-                |c, p, pt, sz, col| paint_lucide(c, p, LUCIDE_SKIP_BACK, pt, sz, col),
+                |c, p, pt, base, sz, col| {
+                    paint_lucide_scaled(c, p, LUCIDE_SKIP_BACK, pt, base, sz, col)
+                },
             ) {
                 action.prev = true;
             }
@@ -351,7 +355,7 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
             if props.buffering {
                 paint_spinner(ui.painter(), play_center, 8.0, props.time, props.accent);
             } else if props.snap.is_playing {
-                paint_pause(ui.painter(), play_center, 8.0 * play_sc, play_fg);
+                paint_pause_scaled(ui.painter(), play_center, 8.0, 8.0 * play_sc, play_fg);
             } else {
                 paint_play(
                     ui.painter(),
@@ -375,7 +379,9 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
                 false,
                 props.accent,
                 bar_alpha,
-                |c, p, pt, sz, col| paint_lucide(c, p, LUCIDE_SKIP_FORWARD, pt, sz, col),
+                |c, p, pt, base, sz, col| {
+                    paint_lucide_scaled(c, p, LUCIDE_SKIP_FORWARD, pt, base, sz, col)
+                },
             ) {
                 action.next = true;
             }
@@ -394,11 +400,11 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
                     rep_active,
                     props.accent,
                     bar_alpha,
-                    |c, p, pt, sz, col| {
+                    |c, p, pt, base, sz, col| {
                         if rep_one {
-                            paint_repeat_one(c, p, pt, sz, col);
+                            paint_repeat_one_scaled(c, p, pt, base, sz, col);
                         } else {
-                            paint_lucide(c, p, LUCIDE_REPEAT, pt, sz, col);
+                            paint_lucide_scaled(c, p, LUCIDE_REPEAT, pt, base, sz, col);
                         }
                     },
                 ) {
@@ -424,7 +430,9 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
                     props.queue_drawer_open || props.queue_open,
                     props.accent,
                     bar_alpha,
-                    |c, p, pt, sz, col| paint_lucide(c, p, LUCIDE_QUEUE, pt, sz, col),
+                    |c, p, pt, base, sz, col| {
+                        paint_lucide_scaled(c, p, LUCIDE_QUEUE, pt, base, sz, col)
+                    },
                 ) {
                     action.toggle_queue_drawer = true;
                 }
@@ -443,7 +451,9 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
                     props.lyrics_open,
                     props.accent,
                     bar_alpha,
-                    |c, p, pt, sz, col| paint_lucide(c, p, LUCIDE_MIC, pt, sz, col),
+                    |c, p, pt, base, sz, col| {
+                        paint_lucide_scaled(c, p, LUCIDE_MIC, pt, base, sz, col)
+                    },
                 ) {
                     action.toggle_lyrics = true;
                 }
@@ -466,7 +476,9 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
                     quick_active,
                     props.accent,
                     bar_alpha,
-                    |c, p, pt, sz, col| paint_lucide(c, p, LUCIDE_SLIDERS, pt, sz, col),
+                    |c, p, pt, base, sz, col| {
+                        paint_lucide_scaled(c, p, LUCIDE_SLIDERS, pt, base, sz, col)
+                    },
                 ) {
                     action.toggle_quick_audio = true;
                 }
@@ -493,7 +505,9 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
                     bm_active,
                     props.accent,
                     bar_alpha,
-                    |c, p, pt, sz, col| paint_lucide(c, p, LUCIDE_BOOKMARK, pt, sz, col),
+                    |c, p, pt, base, sz, col| {
+                        paint_lucide_scaled(c, p, LUCIDE_BOOKMARK, pt, base, sz, col)
+                    },
                 ) {
                     action.toggle_bookmarks_popover = true;
                 }
@@ -544,7 +558,9 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
                     cast_active,
                     cast_tint,
                     bar_alpha,
-                    |c, p, pt, sz, col| paint_lucide(c, p, LUCIDE_CAST, pt, sz, col),
+                    |c, p, pt, base, sz, col| {
+                        paint_lucide_scaled(c, p, LUCIDE_CAST, pt, base, sz, col)
+                    },
                 ) {
                     action.toggle_cast_popover = true;
                 }
@@ -575,7 +591,9 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
                     false,
                     props.accent,
                     bar_alpha,
-                    |c, p, pt, sz, col| paint_lucide(c, p, LUCIDE_PIP, pt, sz, col),
+                    |c, p, pt, base, sz, col| {
+                        paint_lucide_scaled(c, p, LUCIDE_PIP, pt, base, sz, col)
+                    },
                 ) {
                     action.toggle_miniplayer = true;
                 }
@@ -615,10 +633,11 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
                     } else {
                         lerp_color(ui_text_secondary(), ui_text_primary(), hh)
                     };
-                    paint_heart(
+                    paint_heart_scaled(
                         ctx,
                         ui.painter(),
                         heart_c,
+                        15.0,
                         15.0 * pop,
                         liked,
                         with_alpha(hcol, bar_alpha),
@@ -724,7 +743,9 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
                     false,
                     props.accent,
                     bar_alpha,
-                    |c, p, pt, sz, col| paint_lucide(c, p, vol_path, pt, sz, col),
+                    |c, p, pt, base, sz, col| {
+                        paint_lucide_scaled(c, p, vol_path, pt, base, sz, col)
+                    },
                 ) {
                     if *props.volume > 0.001 {
                         *props.muted_restore = Some(*props.volume);
@@ -1385,7 +1406,7 @@ fn transport_icon(
     active: bool,
     accent: Color32,
     alpha: f32,
-    draw: impl FnOnce(&egui::Context, &egui::Painter, egui::Pos2, f32, Color32),
+    draw: impl FnOnce(&egui::Context, &egui::Painter, egui::Pos2, f32, f32, Color32),
 ) -> bool {
     let rect = Rect::from_center_size(center, Vec2::splat(hit_size));
     let resp = ui
@@ -1411,7 +1432,7 @@ fn transport_icon(
         },
         alpha,
     );
-    draw(ui.ctx(), ui.painter(), center, icon_size * sc, col);
+    draw(ui.ctx(), ui.painter(), center, icon_size, icon_size * sc, col);
     if active {
         ui.painter().circle_filled(
             pos2(center.x, rect.bottom() - 1.5),

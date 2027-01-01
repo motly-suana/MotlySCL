@@ -7,7 +7,7 @@
 //! Automatically settles cleanly to the exact target with zero velocity and stops
 //! requesting repaints so the event loop stays at `0% CPU` when idle.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use egui::{Context, Id};
 
@@ -16,13 +16,199 @@ use crate::ui::theme::backdrop_effects_enabled;
 const MAX_DT_SECS: f32 = 0.05;
 const SUBSTEP_SECS: f32 = 1.0 / 120.0;
 
-thread_local! {
-    static SPRING_ACTIVE_THIS_FRAME: Cell<bool> = const { Cell::new(false) };
+/// Tuning parameters for an ephemeral hover/press scale spring.
+#[derive(Clone, Copy, Debug)]
+struct HoverSpringSpec {
+    hover_scale: f32,
+    press_scale: f32,
+    reduced_motion_press_scale: f32,
+    stiffness: f32,
+    damping: f32,
+    pos_eps: f32,
+    min_scale: f32,
+    max_scale: f32,
 }
 
-/// Resets the per-frame active-spring flag at the beginning of `MotlyApp::update`.
+/// Lively tactile spring for compact transport & action buttons.
+const BUTTON_SCALE_SPEC: HoverSpringSpec = HoverSpringSpec {
+    hover_scale: 1.07,
+    press_scale: 0.90,
+    reduced_motion_press_scale: 0.94,
+    stiffness: 460.0,
+    damping: 24.0,
+    pos_eps: 0.0015,
+    min_scale: 0.84,
+    max_scale: 1.14,
+};
+
+/// Gentle critically-damped Apple Music–style lift for the large Now Playing hero cover.
+const HERO_COVER_SCALE_SPEC: HoverSpringSpec = HoverSpringSpec {
+    hover_scale: 1.035,
+    press_scale: 0.97,
+    reduced_motion_press_scale: 0.98,
+    stiffness: 340.0,
+    damping: 36.5,
+    pos_eps: 0.0008,
+    min_scale: 0.94,
+    max_scale: 1.06,
+};
+
+#[derive(Clone, Copy, Debug)]
+struct HoverSpringSlot {
+    id: u64,
+    state: SpringState,
+    last_seen_frame: u64,
+}
+
+/// Flat zero-idle-allocation pool for ephemeral hover/press scale springs.
+///
+/// Retains `0 B` heap memory while resting (`slots.is_empty()` shrinks to capacity `0`) and
+/// immediately prunes slots whose widget unmounted mid-hover (tab switch, modal close, Tray).
+#[derive(Default)]
+struct HoverSpringPool {
+    frame: u64,
+    slots: Vec<HoverSpringSlot>,
+}
+
+impl HoverSpringPool {
+    fn begin_frame(&mut self) {
+        self.frame = self.frame.wrapping_add(1);
+    }
+
+    fn contains(&self, id: u64) -> bool {
+        self.slots.iter().any(|s| s.id == id)
+    }
+
+    fn remove(&mut self, id: u64) {
+        if let Some(idx) = self.slots.iter().position(|s| s.id == id) {
+            self.slots.swap_remove(idx);
+            self.maybe_shrink();
+        }
+    }
+
+    fn prune(&mut self) {
+        let cur_frame = self.frame;
+        self.slots.retain(|s| s.last_seen_frame == cur_frame);
+        self.maybe_shrink();
+    }
+
+    fn clear(&mut self) {
+        self.slots.clear();
+        self.slots.shrink_to_fit();
+    }
+
+    fn maybe_shrink(&mut self) {
+        if self.slots.is_empty() {
+            if self.slots.capacity() > 0 {
+                self.slots.shrink_to_fit();
+            }
+        } else if self.slots.capacity() > 16 && self.slots.capacity() > self.slots.len() * 4 {
+            self.slots.shrink_to_fit();
+        }
+    }
+
+    fn step_hover(
+        &mut self,
+        id: u64,
+        hovered: bool,
+        pressed: bool,
+        spec: HoverSpringSpec,
+        timing: (f64, f32),
+    ) -> (f32, bool) {
+        let (now, stable_dt) = timing;
+        let target = if pressed {
+            spec.press_scale
+        } else if hovered {
+            spec.hover_scale
+        } else {
+            1.0
+        };
+        let existing_idx = self.slots.iter().position(|s| s.id == id);
+        if !hovered && !pressed && existing_idx.is_none() {
+            return (1.0, false);
+        }
+
+        let vel_eps = (spec.pos_eps * 12.0).max(0.01);
+        let cur_frame = self.frame;
+        if let Some(idx) = existing_idx {
+            let slot = &mut self.slots[idx];
+            slot.last_seen_frame = cur_frame;
+            let raw_dt = (now - slot.state.last_time) as f32;
+            slot.state.last_time = now;
+            let at_target =
+                (slot.state.pos - target).abs() <= spec.pos_eps && slot.state.vel.abs() <= vel_eps;
+            let eff_dt = effective_spring_dt(raw_dt, stable_dt, at_target);
+            let moving = slot.state.step(
+                target,
+                eff_dt,
+                spec.stiffness,
+                spec.damping,
+                spec.pos_eps,
+                vel_eps,
+            );
+            let pos = slot.state.pos;
+            if !hovered && !pressed && !moving {
+                self.slots.swap_remove(idx);
+                self.maybe_shrink();
+                return (1.0, false);
+            }
+            (pos.clamp(spec.min_scale, spec.max_scale), moving)
+        } else {
+            // Seed from rest (`1.0`) so hovering an evicted widget ramps smoothly from Frame 0
+            // instead of snapping straight to `target`.
+            let mut state = SpringState::new(1.0, now);
+            let at_target = (1.0 - target).abs() <= spec.pos_eps;
+            let eff_dt = effective_spring_dt(0.0, stable_dt, at_target);
+            let moving = state.step(
+                target,
+                eff_dt,
+                spec.stiffness,
+                spec.damping,
+                spec.pos_eps,
+                vel_eps,
+            );
+            let pos = state.pos.clamp(spec.min_scale, spec.max_scale);
+            self.slots.push(HoverSpringSlot {
+                id,
+                state,
+                last_seen_frame: cur_frame,
+            });
+            (pos, moving)
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
+        self.slots.capacity()
+    }
+}
+
+thread_local! {
+    static SPRING_ACTIVE_THIS_FRAME: Cell<bool> = const { Cell::new(false) };
+    static HOVER_SPRING_POOL: RefCell<HoverSpringPool> = RefCell::new(HoverSpringPool::default());
+}
+
+/// Resets the per-frame active-spring flag and advances the hover-spring frame epoch
+/// at the beginning of `MotlyApp::update`.
 pub(crate) fn begin_frame() {
     SPRING_ACTIVE_THIS_FRAME.with(|flag| flag.set(false));
+    HOVER_SPRING_POOL.with(|pool| pool.borrow_mut().begin_frame());
+}
+
+/// Drops any hover-scale spring whose widget did not render during the current frame
+/// and frees backing capacity when empty (`0 B` idle RAM, zero unmount leaks).
+pub(crate) fn prune() {
+    HOVER_SPRING_POOL.with(|pool| pool.borrow_mut().prune());
+}
+
+/// Immediately clears all ephemeral hover-scale springs (e.g. tab leave, Tray sleep, Reset).
+pub(crate) fn clear_ephemeral() {
+    HOVER_SPRING_POOL.with(|pool| pool.borrow_mut().clear());
 }
 
 /// Marks a UI spring / transition active on the current frame so `runner.rs` preserves
@@ -236,36 +422,51 @@ pub fn overlay_open_spring(ctx: &Context, id_key: &'static str, open: bool) -> f
     .clamp(0.0, 1.0)
 }
 
-/// Tactile physical spring scale for Play/Pause and action buttons
-/// (gentle swell on hover, crisp press compression, lively spring-back on release).
-/// Ephemeral storage: never inserts state while resting at `1.0` and removes settled resting
-/// entries from `ctx.data` so long sessions accumulate zero idle button entries.
-pub fn spring_button_scale(ctx: &Context, id: Id, hovered: bool, pressed: bool) -> f32 {
+fn eval_hover_scale(
+    ctx: &Context,
+    id: Id,
+    hovered: bool,
+    pressed: bool,
+    spec: HoverSpringSpec,
+) -> f32 {
+    let key = id.value();
     if !backdrop_effects_enabled() {
-        return if pressed { 0.94 } else { 1.0 };
+        HOVER_SPRING_POOL.with(|pool| pool.borrow_mut().remove(key));
+        return if pressed {
+            spec.reduced_motion_press_scale
+        } else {
+            1.0
+        };
     }
-    let key = id.with("sp_v2");
-    let target = if pressed {
-        0.90
-    } else if hovered {
-        1.07
-    } else {
-        1.0
-    };
     if !hovered && !pressed {
-        let has_active = ctx.data(|d| d.get_temp::<SpringState>(key).is_some());
-        if !has_active {
+        let has_slot = HOVER_SPRING_POOL.with(|pool| pool.borrow().contains(key));
+        if !has_slot {
             return 1.0;
         }
     }
-    let (scale, vel) = spring_f32(ctx, key, target, 460.0, 24.0, 0.0015);
-    if !hovered && !pressed && (scale - 1.0).abs() <= 0.0015 && vel.abs() <= 0.02 {
-        ctx.data_mut(|d| {
-            d.remove_temp::<SpringState>(key);
-        });
-        return 1.0;
+    let timing = ctx.input(|i| (i.time, i.stable_dt));
+    let (scale, moving) = HOVER_SPRING_POOL.with(|pool| {
+        pool.borrow_mut()
+            .step_hover(key, hovered, pressed, spec, timing)
+    });
+    if moving {
+        mark_active();
+        ctx.request_repaint();
     }
-    scale.clamp(0.84, 1.14)
+    scale
+}
+
+/// Tactile physical spring scale for Play/Pause and action buttons
+/// (gentle swell on hover, crisp press compression, lively spring-back on release).
+/// Stored in [`HoverSpringPool`]: seeds from `1.0` on hover entry (zero Frame-0 snap),
+/// keeps `0 B` heap when resting, and prunes automatically if the widget unmounts mid-hover.
+pub fn spring_button_scale(ctx: &Context, id: Id, hovered: bool, pressed: bool) -> f32 {
+    eval_hover_scale(ctx, id, hovered, pressed, BUTTON_SCALE_SPEC)
+}
+
+/// Subtle Apple Music–style critically-damped hover/press spring for large Now Playing hero art.
+pub fn spring_cover_scale(ctx: &Context, id: Id, hovered: bool, pressed: bool) -> f32 {
+    eval_hover_scale(ctx, id, hovered, pressed, HERO_COVER_SCALE_SPEC)
 }
 
 #[cfg(test)]
@@ -396,5 +597,170 @@ mod tests {
         assert!(any_active_this_frame());
         begin_frame();
         assert!(!any_active_this_frame());
+    }
+
+    #[test]
+    fn hover_pool_ramps_from_rest_instead_of_snapping_and_reclaims_memory() {
+        let mut pool = HoverSpringPool::default();
+        let dt = 1.0_f32 / 60.0;
+        let id = 42_u64;
+
+        // Resting widget inserts zero state and retains 0 B heap capacity.
+        pool.begin_frame();
+        let (rest_sc, rest_moving) = pool.step_hover(id, false, false, BUTTON_SCALE_SPEC, (0.0, dt));
+        assert_eq!(rest_sc, 1.0);
+        assert!(!rest_moving);
+        assert_eq!(pool.len(), 0);
+        assert_eq!(pool.capacity(), 0);
+
+        // Hovering from an evicted/resting state MUST seed from 1.0 and ramp smoothly,
+        // never snapping straight to 1.07 on Frame 0.
+        pool.begin_frame();
+        let (f0, m0) = pool.step_hover(id, true, false, BUTTON_SCALE_SPEC, (5.0, dt));
+        assert!(m0, "hover entry must start animating and request repaints");
+        assert!(
+            f0 > 1.0 && f0 < 1.015,
+            "Frame 0 must ease gently from 1.0 instead of snapping to 1.07, got {f0}"
+        );
+        assert_eq!(pool.len(), 1);
+
+        // Converge to settled hover target (1.07) and stop requesting repaints (0% CPU).
+        let mut t = 5.0_f64;
+        let mut sc = f0;
+        let mut moving = m0;
+        for _ in 0..90 {
+            t += f64::from(dt);
+            pool.begin_frame();
+            (sc, moving) = pool.step_hover(id, true, false, BUTTON_SCALE_SPEC, (t, dt));
+            if !moving {
+                break;
+            }
+        }
+        assert!(!moving, "hover spring must settle cleanly");
+        assert!((sc - BUTTON_SCALE_SPEC.hover_scale).abs() < 0.002);
+
+        // Leave after a long idle pause (10s): stable_dt caps first frame, then settles and frees heap.
+        t += 10.0;
+        pool.begin_frame();
+        let (exit0, exit_m0) = pool.step_hover(id, false, false, BUTTON_SCALE_SPEC, (t, dt));
+        assert!(exit_m0);
+        assert!(
+            exit0 > 1.04 && exit0 < BUTTON_SCALE_SPEC.hover_scale,
+            "hover exit after idle pause must ramp smoothly, got {exit0}"
+        );
+        for _ in 0..90 {
+            t += f64::from(dt);
+            pool.begin_frame();
+            (sc, moving) = pool.step_hover(id, false, false, BUTTON_SCALE_SPEC, (t, dt));
+            if !moving {
+                break;
+            }
+        }
+        assert!(!moving);
+        assert_eq!(sc, 1.0);
+        assert_eq!(pool.len(), 0);
+        assert_eq!(pool.capacity(), 0);
+    }
+
+    #[test]
+    fn hero_cover_spring_converges_gently_to_1035_without_overshoot() {
+        let mut pool = HoverSpringPool::default();
+        let dt = 1.0_f32 / 60.0;
+        let id = 99_u64;
+
+        pool.begin_frame();
+        let (f0, m0) = pool.step_hover(id, true, false, HERO_COVER_SCALE_SPEC, (1.0, dt));
+        assert!(m0);
+        assert!(
+            f0 > 1.0 && f0 < 1.006,
+            "hero cover Frame 0 must lift subtly from 1.0, got {f0}"
+        );
+
+        let mut t = 1.0_f64;
+        let mut sc = f0;
+        let mut moving = m0;
+        for _ in 0..90 {
+            t += f64::from(dt);
+            pool.begin_frame();
+            (sc, moving) = pool.step_hover(id, true, false, HERO_COVER_SCALE_SPEC, (t, dt));
+            assert!(
+                (1.0..=HERO_COVER_SCALE_SPEC.hover_scale + 0.001).contains(&sc),
+                "critically-damped hero cover must not bounce above target: {sc}"
+            );
+            if !moving {
+                break;
+            }
+        }
+        assert!(!moving, "hero cover spring must settle cleanly");
+        assert!((sc - HERO_COVER_SCALE_SPEC.hover_scale).abs() <= HERO_COVER_SCALE_SPEC.pos_eps);
+    }
+
+    #[test]
+    fn hover_pool_prunes_unmounted_widgets_and_clear_ephemeral_frees_heap() {
+        let mut pool = HoverSpringPool::default();
+        let dt = 1.0_f32 / 60.0;
+
+        // Frame 1: widget hovered (active in pool).
+        pool.begin_frame();
+        let (_, moving) = pool.step_hover(7, true, false, BUTTON_SCALE_SPEC, (1.0, dt));
+        assert!(moving);
+        pool.prune();
+        assert_eq!(pool.len(), 1);
+
+        // Frame 2: widget unmounts mid-hover (never calls step_hover); prune frees immediately.
+        pool.begin_frame();
+        pool.prune();
+        assert_eq!(pool.len(), 0);
+        assert_eq!(pool.capacity(), 0);
+
+        // Explicit clear also drops slots and frees capacity immediately.
+        pool.begin_frame();
+        let _ = pool.step_hover(8, true, true, HERO_COVER_SCALE_SPEC, (2.0, dt));
+        assert_eq!(pool.len(), 1);
+        pool.clear();
+        assert_eq!(pool.len(), 0);
+        assert_eq!(pool.capacity(), 0);
+    }
+
+    #[test]
+    fn public_spring_cover_scale_marks_active_on_hover_entry_from_rest() {
+        clear_ephemeral();
+        let ctx = Context::default();
+        let id = Id::new("test_hero_cover_entry");
+
+        // Frame 1 at rest: no motion, not active.
+        let mut f0_scale = 0.0_f32;
+        let _ = ctx.run(
+            egui::RawInput {
+                time: Some(1.0),
+                ..Default::default()
+            },
+            |ctx| {
+                begin_frame();
+                let rest = spring_cover_scale(ctx, id, false, false);
+                assert_eq!(rest, 1.0);
+                assert!(!any_active_this_frame());
+                prune();
+            },
+        );
+
+        // Frame 2 pointer enters: ramps from 1.0 (never snaps to 1.035) and marks active.
+        let _ = ctx.run(
+            egui::RawInput {
+                time: Some(2.5),
+                ..Default::default()
+            },
+            |ctx| {
+                begin_frame();
+                f0_scale = spring_cover_scale(ctx, id, true, false);
+                assert!(any_active_this_frame());
+                prune();
+            },
+        );
+        assert!(
+            f0_scale > 1.0 && f0_scale < 1.006,
+            "expected smooth Frame-0 ramp from 1.0, got {f0_scale}"
+        );
+        clear_ephemeral();
     }
 }

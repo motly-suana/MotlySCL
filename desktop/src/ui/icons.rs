@@ -7,7 +7,7 @@
 use std::sync::OnceLock;
 
 use egui::{
-    pos2, vec2, Color32, ColorImage, Id, Painter, Pos2, Rect, TextureHandle, TextureOptions, Vec2,
+    pos2, Color32, ColorImage, Id, Painter, Pos2, Rect, TextureHandle, TextureOptions, Vec2,
 };
 
 // ── Lucide 24×24 SVG paths (ISC license) ──────────────────────────────────────
@@ -21,6 +21,8 @@ pub const LUCIDE_SLIDERS: &str =
 pub const LUCIDE_SHUFFLE: &str = "M2 18h1.4c1.3 0 2.5-.6 3.3-1.7l6.1-8.6c.7-1.1 2-1.7 3.3-1.7H22M18 2l4 4-4 4M2 6h1.9c1.5 0 2.9.9 3.6 2.2M22 18h-5.9c-1.3 0-2.6-.7-3.3-1.8l-.5-.8M18 14l4 4-4 4";
 pub const LUCIDE_REPEAT: &str =
     "M17 2l4 4-4 4M3 11v-1a4 4 0 0 1 4-4h14M7 22l-4-4 4-4M21 13v1a4 4 0 0 1-4 4H3";
+const LUCIDE_REPEAT_1: &str =
+    "M17 2l4 4-4 4M3 11v-1a4 4 0 0 1 4-4h14M7 22l-4-4 4-4M21 13v1a4 4 0 0 1-4 4H3M11 10h1v4";
 pub const LUCIDE_SKIP_BACK: &str = "M19 20L9 12l10-8v16zM5 19V5";
 pub const LUCIDE_SKIP_FORWARD: &str = "M5 4l10 8-10 8V4zM19 5v14";
 pub const LUCIDE_VOLUME_HIGH: &str =
@@ -455,6 +457,31 @@ pub fn clear_icon_cache(ctx: &egui::Context) {
     }
 }
 
+/// Computes an icon quad whose rest rect (`scale == 1.0`) snaps 1:1 to physical pixels,
+/// and scales symmetrically around that snapped center with zero Frame-1 jump when animated.
+fn scaled_icon_rect(center: Pos2, base_px: usize, ppp: f32, scale: f32) -> Rect {
+    let safe_ppp = if ppp.is_finite() && ppp > 0.0 {
+        ppp
+    } else {
+        1.0
+    };
+    let safe_scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let rest_side = base_px as f32 / safe_ppp;
+    let rest_min = ((center.to_vec2() * safe_ppp - Vec2::splat(base_px as f32 * 0.5)).round()
+        / safe_ppp)
+        .to_pos2();
+    if (safe_scale - 1.0).abs() <= 1e-4 {
+        Rect::from_min_size(rest_min, Vec2::splat(rest_side))
+    } else {
+        let rest_center = rest_min + Vec2::splat(rest_side * 0.5);
+        Rect::from_center_size(rest_center, Vec2::splat(rest_side * safe_scale))
+    }
+}
+
 /// Paints a razor-sharp cached Lucide 24×24 SVG icon centered at `center`.
 pub fn paint_lucide(
     ctx: &egui::Context,
@@ -464,9 +491,25 @@ pub fn paint_lucide(
     size: f32,
     color: Color32,
 ) {
+    paint_lucide_scaled(ctx, painter, d, center, size, size, color);
+}
+
+/// Renders a cached Lucide SVG texture rasterized once at `base_size` and drawn smoothly at
+/// `display_size`, avoiding per-frame texture cache churn and 2 px quantization stepping during
+/// hover/press spring animations.
+pub fn paint_lucide_scaled(
+    ctx: &egui::Context,
+    painter: &Painter,
+    d: &'static str,
+    center: Pos2,
+    base_size: f32,
+    display_size: f32,
+    color: Color32,
+) {
     let ppp = ctx.pixels_per_point();
     ensure_icon_cache_dpi(ctx, ppp);
-    let px = (((size * ppp) as usize + 1) & !1).clamp(12, 160);
+    let safe_base = base_size.max(1.0);
+    let px = (((safe_base * ppp) as usize + 1) & !1).clamp(12, 160);
     let key = Id::new(("motly_lucide", d.as_ptr() as usize, px));
     let tex = ctx
         .data(|data| data.get_temp::<TextureHandle>(key))
@@ -477,8 +520,8 @@ pub fn paint_lucide(
             record_icon_key(ctx, key);
             t
         });
-    let min = ((center.to_vec2() * ppp - Vec2::splat(px as f32 / 2.0)).round() / ppp).to_pos2();
-    let rect = Rect::from_min_size(min, Vec2::splat(px as f32 / ppp));
+    let scale = (display_size / safe_base).clamp(0.1, 4.0);
+    let rect = scaled_icon_rect(center, px, ppp, scale);
     painter.image(
         tex.id(),
         rect,
@@ -552,7 +595,8 @@ pub fn paint_heart_scaled(
 ) {
     let ppp = ctx.pixels_per_point();
     ensure_icon_cache_dpi(ctx, ppp);
-    let base_side = base_size * 1.25;
+    let safe_base = base_size.max(1.0);
+    let base_side = safe_base * 1.25;
     let px = (((base_side * ppp) as usize + 1) & !1).clamp(12, 160);
     let key = Id::new(("motly_heart", filled, px, (ppp * 100.0) as u32));
     let tex = ctx
@@ -564,14 +608,8 @@ pub fn paint_heart_scaled(
             record_icon_key(ctx, key);
             t
         });
-    let draw_side = if (display_size - base_size).abs() < 1e-3 {
-        px as f32 / ppp
-    } else {
-        display_size * 1.25
-    };
-    let min = ((center.to_vec2() * ppp - Vec2::splat(draw_side * ppp / 2.0)).round() / ppp)
-        .to_pos2();
-    let rect = Rect::from_min_size(min, Vec2::splat(draw_side));
+    let scale = (display_size / safe_base).clamp(0.1, 4.0);
+    let rect = scaled_icon_rect(center, px, ppp, scale);
     painter.image(
         tex.id(),
         rect,
@@ -591,21 +629,76 @@ pub fn paint_play(painter: &Painter, center: Pos2, radius: f32, color: Color32) 
     painter.add(egui::Shape::convex_polygon(pts, color, egui::Stroke::NONE));
 }
 
+/// Computes mirror-symmetric physical-pixel-aligned Pause bar rects at `scale == 1.0`,
+/// then scales smoothly around the snapped pivot when `display_radius != base_radius`.
+fn pause_bar_rects(
+    center: Pos2,
+    base_radius: f32,
+    display_radius: f32,
+    ppp: f32,
+) -> ([Rect; 2], egui::CornerRadius) {
+    let safe_ppp = if ppp.is_finite() && ppp > 0.0 {
+        ppp
+    } else {
+        1.0
+    };
+    let safe_base = base_radius.max(1.0);
+    let raw_scale = display_radius / safe_base;
+    let scale = if raw_scale.is_finite() && raw_scale > 0.0 {
+        raw_scale.clamp(0.1, 4.0)
+    } else {
+        1.0
+    };
+
+    let base_w = (safe_base * 0.44).max(2.6);
+    let base_h = safe_base * 1.44;
+    let base_inner_half = (safe_base * 0.44 - base_w * 0.5).max(0.5);
+
+    let cx_px = (center.x * safe_ppp).round();
+    let cy_px = (center.y * safe_ppp).round();
+    let bar_w_px = (base_w * safe_ppp).round().max(1.0);
+    let inner_half_px = (base_inner_half * safe_ppp).round().max(1.0);
+    let half_h_px = (base_h * 0.5 * safe_ppp).round().max(1.0);
+
+    let pivot = pos2(cx_px / safe_ppp, cy_px / safe_ppp);
+    let rest_w = bar_w_px / safe_ppp;
+    let w = rest_w * scale;
+    let inner = (inner_half_px / safe_ppp) * scale;
+    let half_h = (half_h_px / safe_ppp) * scale;
+
+    let left = Rect::from_min_max(
+        pos2(pivot.x - inner - w, pivot.y - half_h),
+        pos2(pivot.x - inner, pivot.y + half_h),
+    );
+    let right = Rect::from_min_max(
+        pos2(pivot.x + inner, pivot.y - half_h),
+        pos2(pivot.x + inner + w, pivot.y + half_h),
+    );
+    let cr = egui::CornerRadius::same((rest_w * 0.45).round().clamp(1.0, 255.0) as u8);
+    ([left, right], cr)
+}
+
 pub fn paint_pause(painter: &Painter, center: Pos2, radius: f32, color: Color32) {
-    let w = (radius * 0.44).max(2.6);
-    let h = radius * 1.44;
-    let gap = radius * 0.44;
-    let cr = egui::CornerRadius::same((w * 0.45).round() as u8);
-    painter.rect_filled(
-        Rect::from_center_size(pos2(center.x - gap, center.y), vec2(w, h)),
-        cr,
-        color,
+    paint_pause_scaled(painter, center, radius, radius, color);
+}
+
+/// Paints crisp pixel-aligned Pause bars at `base_radius` and scales smoothly around the
+/// snapped center when `display_radius != base_radius` without per-pixel rounding jitter.
+pub fn paint_pause_scaled(
+    painter: &Painter,
+    center: Pos2,
+    base_radius: f32,
+    display_radius: f32,
+    color: Color32,
+) {
+    let ([left, right], cr) = pause_bar_rects(
+        center,
+        base_radius,
+        display_radius,
+        painter.pixels_per_point(),
     );
-    painter.rect_filled(
-        Rect::from_center_size(pos2(center.x + gap, center.y), vec2(w, h)),
-        cr,
-        color,
-    );
+    painter.add(egui::epaint::RectShape::filled(left, cr, color).with_round_to_pixels(false));
+    painter.add(egui::epaint::RectShape::filled(right, cr, color).with_round_to_pixels(false));
 }
 
 /// Paints the bundled MotlySCL app icon (`APP_ICON_PNG`) into `rect`, caching a DPI-matched
@@ -649,19 +742,23 @@ pub fn paint_app_icon(ctx: &egui::Context, painter: &Painter, rect: Rect, alpha:
     }
 }
 
-pub fn paint_repeat_one(
+/// Paints Repeat-One as a single cached Lucide SVG texture (including the centered `"1"` stroke)
+/// so both the loop and numeral scale smoothly together with zero font-atlas lookups or churn.
+pub fn paint_repeat_one_scaled(
     ctx: &egui::Context,
     painter: &Painter,
     center: Pos2,
-    size: f32,
+    base_size: f32,
+    display_size: f32,
     color: Color32,
 ) {
-    paint_lucide(ctx, painter, LUCIDE_REPEAT, center, size, color);
-    painter.text(
-        center + vec2(0.0, 0.5),
-        egui::Align2::CENTER_CENTER,
-        "1",
-        crate::ui::theme::bold((size * 0.44).max(7.5)),
+    paint_lucide_scaled(
+        ctx,
+        painter,
+        LUCIDE_REPEAT_1,
+        center,
+        base_size,
+        display_size,
         color,
     );
 }
@@ -686,12 +783,39 @@ pub fn paint_music_placeholder(
     rect: Rect,
     cr: egui::CornerRadius,
 ) {
-    painter.rect_filled(rect, cr, Color32::from_rgb(26, 26, 34));
-    painter.rect_stroke(
-        rect,
-        cr,
-        egui::Stroke::new(0.8_f32, crate::ui::theme::glass(0.09)),
-        egui::StrokeKind::Inside,
+    paint_music_placeholder_styled(ctx, painter, rect, cr, true);
+}
+
+/// Paints the music placeholder with subpixel-smooth edges (`with_round_to_pixels(false)`),
+/// matching animated hero artwork during hover, breathing, and open/close flight.
+pub fn paint_music_placeholder_smooth(
+    ctx: &egui::Context,
+    painter: &Painter,
+    rect: Rect,
+    cr: egui::CornerRadius,
+) {
+    paint_music_placeholder_styled(ctx, painter, rect, cr, false);
+}
+
+fn paint_music_placeholder_styled(
+    ctx: &egui::Context,
+    painter: &Painter,
+    rect: Rect,
+    cr: egui::CornerRadius,
+    round_to_pixels: bool,
+) {
+    painter.add(
+        egui::epaint::RectShape::filled(rect, cr, Color32::from_rgb(26, 26, 34))
+            .with_round_to_pixels(round_to_pixels),
+    );
+    painter.add(
+        egui::epaint::RectShape::stroke(
+            rect,
+            cr,
+            egui::Stroke::new(0.8_f32, crate::ui::theme::glass(0.09)),
+            egui::StrokeKind::Inside,
+        )
+        .with_round_to_pixels(round_to_pixels),
     );
     let icon_sz = quantize_placeholder_icon_size(rect.width().min(rect.height()) * 0.42);
     paint_lucide(
@@ -793,7 +917,7 @@ mod tests {
     #[test]
     fn app_icon_decodes_caches_and_evicts_with_icon_cache() {
         let ctx = egui::Context::default();
-        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(24.0, 24.0));
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), Vec2::splat(24.0));
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 paint_app_icon(ctx, ui.painter(), rect, 1.0);
@@ -804,5 +928,127 @@ mod tests {
 
         clear_icon_cache(&ctx);
         assert!(ctx.data(|d| d.get_temp::<TextureHandle>(key)).is_none());
+    }
+
+    #[test]
+    fn scaled_icon_rect_is_pixel_exact_at_rest_and_continuous_symmetric_when_scaled() {
+        for &ppp in &[1.0_f32, 1.25, 1.5, 2.0] {
+            let center = pos2(101.3, 47.7);
+            let base_px = 18usize;
+            let rest = scaled_icon_rect(center, base_px, ppp, 1.0);
+            assert!((rest.min.x * ppp - (rest.min.x * ppp).round()).abs() < 1e-4);
+            assert!((rest.min.y * ppp - (rest.min.y * ppp).round()).abs() < 1e-4);
+            assert!((rest.width() * ppp - base_px as f32).abs() < 1e-4);
+
+            // Frame 1 tiny increment has zero discontinuity and preserves exact center.
+            let near = scaled_icon_rect(center, base_px, ppp, 1.001);
+            assert!((near.center().x - rest.center().x).abs() < 1e-5);
+            assert!((near.center().y - rest.center().y).abs() < 1e-5);
+            assert!((near.width() - rest.width() * 1.001).abs() < 1e-4);
+
+            // Monotonic symmetric expansion across typical spring hover range.
+            let mut prev_w = rest.width();
+            for step in 1..=14 {
+                let sc = 1.0 + step as f32 * 0.005;
+                let r = scaled_icon_rect(center, base_px, ppp, sc);
+                assert!(r.width() > prev_w);
+                assert!((r.center().x - rest.center().x).abs() < 1e-5);
+                assert!((r.center().y - rest.center().y).abs() < 1e-5);
+                prev_w = r.width();
+            }
+        }
+    }
+
+    #[test]
+    fn paint_lucide_and_heart_scaled_reuse_single_cached_texture_across_spring_range() {
+        let ctx = egui::Context::default();
+        let center = pos2(40.0, 40.0);
+        let scales = [0.90_f32, 0.95, 1.0, 1.02, 1.05, 1.07, 1.09];
+        for &sc in &scales {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    paint_lucide_scaled(
+                        ctx,
+                        ui.painter(),
+                        LUCIDE_SKIP_FORWARD,
+                        center,
+                        16.5,
+                        16.5 * sc,
+                        Color32::WHITE,
+                    );
+                    paint_heart_scaled(
+                        ctx,
+                        ui.painter(),
+                        center,
+                        15.0,
+                        15.0 * sc,
+                        true,
+                        Color32::WHITE,
+                    );
+                });
+            });
+        }
+        let keys = ctx
+            .data(|d| d.get_temp::<Vec<Id>>(Id::new("motly_icon_registry")))
+            .unwrap_or_default();
+        assert_eq!(
+            keys.len(),
+            2,
+            "expected exactly 1 Lucide + 1 Heart cached texture across all spring scales, got {}",
+            keys.len()
+        );
+        clear_icon_cache(&ctx);
+    }
+
+    #[test]
+    fn repeat_one_icon_parses_loop_and_numeral_within_viewbox() {
+        let polys = flatten_paths(LUCIDE_REPEAT_1, false);
+        assert_eq!(polys.len(), 5, "expected 4 repeat loop subpaths + numeral 1");
+        for poly in &polys {
+            assert!(poly.len() >= 2);
+            for pt in poly {
+                assert!(
+                    (0.0..=24.0).contains(&pt[0]) && (0.0..=24.0).contains(&pt[1]),
+                    "repeat-1 point out of 24x24 viewBox: {pt:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pause_bar_rects_align_to_physical_pixels_at_rest_and_scale_smoothly() {
+        for &ppp in &[1.0_f32, 1.25, 1.5, 2.0] {
+            for &base_r in &[6.8_f32, 8.0, 12.5] {
+                let center = pos2(63.4, 29.6);
+                let ([l0, r0], cr0) = pause_bar_rects(center, base_r, base_r, ppp);
+
+                // Every edge at rest lies cleanly on a physical pixel boundary.
+                for edge in [
+                    l0.min.x, l0.max.x, l0.min.y, l0.max.y, r0.min.x, r0.max.x, r0.min.y, r0.max.y,
+                ] {
+                    let px = edge * ppp;
+                    assert!(
+                        (px - px.round()).abs() < 1e-4,
+                        "rest pause edge {edge} not pixel-aligned at ppp={ppp}"
+                    );
+                }
+                // Equal bar widths and exact mirror symmetry around snapped center.
+                assert!((l0.width() - r0.width()).abs() < 1e-5);
+                let pivot_x = (l0.min.x + r0.max.x) * 0.5;
+                assert!(((l0.max.x + r0.min.x) * 0.5 - pivot_x).abs() < 1e-5);
+
+                // Smooth monotonic subpixel expansion with constant corner radius across spring.
+                let mut prev_w = l0.width();
+                for step in 1..=10 {
+                    let sc = 1.0 + step as f32 * 0.008;
+                    let ([ls, rs], crs) = pause_bar_rects(center, base_r, base_r * sc, ppp);
+                    assert_eq!(crs, cr0);
+                    assert!(ls.width() > prev_w);
+                    assert!((ls.width() - rs.width()).abs() < 1e-5);
+                    assert!(((ls.min.x + rs.max.x) * 0.5 - pivot_x).abs() < 1e-5);
+                    prev_w = ls.width();
+                }
+            }
+        }
     }
 }
