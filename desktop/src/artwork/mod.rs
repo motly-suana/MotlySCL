@@ -642,6 +642,10 @@ impl ArtworkCache {
             self.desired_ambient_compact = Some(owned.clone());
         }
         let decode_px = if self.mode == ArtworkMode::NowPlayingOnly {
+            // Cancel any superseded skipped-track fetches queued behind `hero_sem` so rapid
+            // track skipping in Ultra-Lite only downloads & decodes the current track's cover.
+            self.fetch_gen.fetch_add(1, Ordering::AcqRel);
+            self.inflight.clear();
             THUMB_SIZE_LIST_PX
         } else {
             self.thumb_size_px
@@ -823,6 +827,8 @@ impl ArtworkCache {
             return;
         }
         let decode_px = if self.mode == ArtworkMode::NowPlayingOnly {
+            self.fetch_gen.fetch_add(1, Ordering::AcqRel);
+            self.inflight.clear();
             THUMB_SIZE_LIST_PX
         } else {
             self.thumb_size_px
@@ -1685,6 +1691,23 @@ mod tests {
         assert_eq!(hero_decode_size_px(440.0), HERO_SIZE_FULL_PX);
         assert_eq!(hero_decode_size_px(500.0), HERO_SIZE_FULL_PX);
         assert_eq!(hero_decode_size_px(f32::NAN), HERO_SIZE_COMPACT_PX);
+
+        // Rapid track skipping in NowPlayingOnly bumps fetch_gen and clears stale inflight slots
+        // so skipped tracks queued behind `hero_sem` abort instead of decoding ahead of current.
+        let gen_before_skip = cache.fetch_gen.load(Ordering::Acquire);
+        cache
+            .inflight
+            .insert("https://i1.sndcdn.com/artworks-old-t200x200.jpg".to_string());
+        let _ = cache.get_or_request_active_thumb(
+            &ctx,
+            "https://i1.sndcdn.com/artworks-skipped-new-large.jpg",
+        );
+        assert!(cache.fetch_gen.load(Ordering::Acquire) > gen_before_skip);
+        assert!(!cache
+            .inflight
+            .contains("https://i1.sndcdn.com/artworks-old-t200x200.jpg"));
+        assert_eq!(cache.inflight.len(), 1);
+        cache.release_gpu_textures();
 
         // Stable canonical key: compact -> hero upgrade for the same track keeps identical key.
         let cov = Arc::new(build_studio_mesh_64(ArtworkPalette::idle()));

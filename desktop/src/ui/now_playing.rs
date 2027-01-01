@@ -377,6 +377,18 @@ struct WideStageLayout {
     large_stage: bool,
 }
 
+/// Computes the Now Playing sheet rect from the full window viewport (shared between
+/// `main_view::render_main_view` and `preferred_hero_target_px` so prefetch matches render 1:1).
+pub(crate) fn stage_rect_for_viewport(screen: Rect) -> Rect {
+    Rect::from_min_max(
+        pos2(screen.left() + 14.0, screen.top() + 8.0),
+        pos2(
+            (screen.right() - 14.0).max(screen.left() + 14.0),
+            screen.bottom().max(screen.top() + 8.0),
+        ),
+    )
+}
+
 /// Computes the exact hero cover decode resolution (`320` or `500` px) matching what
 /// Now Playing will render for `viewport`, preventing restore/config-apply double fetches.
 pub(crate) fn preferred_hero_target_px(viewport: Rect) -> u32 {
@@ -385,12 +397,13 @@ pub(crate) fn preferred_hero_target_px(viewport: Rect) -> u32 {
     if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
         return crate::artwork::hero_decode_size_px(0.0);
     }
-    let pad_x = if w < 700.0 { 16.0 } else { 40.0 };
+    let stage = stage_rect_for_viewport(viewport);
+    let pad_x = if stage.width() < 700.0 { 16.0 } else { 40.0 };
     let content = Rect::from_min_max(
-        pos2(viewport.left() + pad_x, viewport.top() + 52.0),
+        pos2(stage.left() + pad_x, stage.top() + 52.0),
         pos2(
-            (viewport.right() - pad_x).max(viewport.left() + pad_x),
-            (viewport.bottom() - 18.0).max(viewport.top() + 52.0),
+            (stage.right() - pad_x).max(stage.left() + pad_x),
+            (stage.bottom() - 18.0).max(stage.top() + 52.0),
         ),
     );
     let art_base = if content.width() >= 760.0 {
