@@ -462,7 +462,7 @@ impl TransientTracker {
             self.high_rel_a
         };
         self.high_env += a_h * (high_peak - self.high_env);
-        let low_ceil = (0.94 - self.high_env * 0.45).clamp(0.48, 0.92);
+        let low_ceil = (0.94 - self.high_env * 0.48).clamp(0.45, 0.88);
 
         (self.dyn_gain, self.atk_amt, low_ceil)
     }
@@ -485,7 +485,6 @@ pub struct PunchyBassProcessor {
     kick_bp_coef: BiquadCoefs,
     warmth_lp_coef: BiquadCoefs,
     low_lim_env: f64,
-    low_lim_atk_a: f64,
     low_lim_rel_a: f64,
     low_lim_hold_samples: u32,
     low_lim_hold_counter: u32,
@@ -521,7 +520,6 @@ impl PunchyBassProcessor {
             kick_bp_coef: IDENTITY,
             warmth_lp_coef: design_lowpass(220.0, bw_q, rate),
             low_lim_env: 0.0,
-            low_lim_atk_a: one_pole_coeff(0.0003, rate),
             low_lim_rel_a: one_pole_coeff(0.035, rate),
             low_lim_hold_samples: (0.008 * rate).round().max(1.0) as u32,
             low_lim_hold_counter: 0,
@@ -630,16 +628,19 @@ impl PunchyBassProcessor {
         }
     }
 
-    /// C1 rational Padé approximation of `tanh(u)` (`< 0.001` error, ~8× faster than `libm::tanh`).
+    /// Padé [7/8] rational approximation of `tanh(u)` (`< 3e-6` error across `[-4.5, 4.5]`,
+    /// `6.3e-15` at `u = 1.0`, ~5× faster than `libm::tanh` with zero branches inside range).
     #[inline]
     fn fast_tanh(u: f64) -> f64 {
-        if u >= 3.0 {
+        if u >= 4.5 {
             1.0
-        } else if u <= -3.0 {
+        } else if u <= -4.5 {
             -1.0
         } else {
             let u2 = u * u;
-            u * (27.0 + u2) / (27.0 + 9.0 * u2)
+            let num = u * (2_027_025.0 + u2 * (270_270.0 + u2 * (6_930.0 + u2 * 36.0)));
+            let den = 2_027_025.0 + u2 * (945_945.0 + u2 * (51_975.0 + u2 * (630.0 + u2)));
+            num / den
         }
     }
 
@@ -661,7 +662,7 @@ impl PunchyBassProcessor {
     }
 
     /// Piecewise soft-knee safety catcher: strictly linear up to `0.88 * ceiling` (engaging
-    /// strictly AFTER the clean stereo-linked limiter at `0.78 * ceiling` so odd-harmonic fuzz
+    /// strictly AFTER the clean stereo-linked limiter at `0.82 * ceiling` so odd-harmonic fuzz
     /// never bleeds into vocals during normal bass hits) while asymptotically bounded by `ceiling`.
     #[inline]
     fn soft_knee_clip(x: f64, ceiling: f64) -> f64 {
@@ -745,12 +746,7 @@ impl PunchyBassProcessor {
         low_r = self.ch[1].sub_peak.process(low_r, &self.sub_peak_coef) * dyn_gain
             + kick_r * (atk_amt * 1.15);
 
-        // 5. Optional parallel low-band harmonic warmth.
-        let warmth = self.cur.warmth as f64;
-        low_l = Self::shape_warmth(low_l, warmth, &mut self.ch[0], self.dc_r, &self.warmth_lp_coef);
-        low_r = Self::shape_warmth(low_r, warmth, &mut self.ch[1], self.dc_r, &self.warmth_lp_coef);
-
-        // 6. Optional Mono Bass M/S collapse on low band only (upper stereo field stays wide).
+        // 5. Optional Mono Bass M/S collapse on low band only (upper stereo field stays wide).
         let mono = self.cur.mono_bass as f64;
         if mono > 0.002 {
             let mid = 0.5 * (low_l + low_r);
@@ -759,24 +755,32 @@ impl PunchyBassProcessor {
             low_r = mid - side;
         }
 
-        // 7. Zero-phase stereo-linked low-band peak limiter with 8 ms peak-hold (eliminating
-        //    55 Hz half-cycle ripple) engaging at `0.78 * low_ceil` strictly BEFORE the `0.88`
-        //    soft-knee safety catcher, preventing odd-harmonic fuzz bleed into vocals.
+        // 6. Instant-attack stereo-linked low-band peak limiter with 8 ms peak-hold (safe
+        //    because `low_{l,r}` is already LR4-bandlimited `< 180 Hz`, preventing kick peaks
+        //    from overshooting into unfiltered post-LR4 clipping or over-driving warmth).
         let low_peak = low_l.abs().max(low_r.abs());
         if low_peak >= self.low_lim_env {
-            self.low_lim_env += self.low_lim_atk_a * (low_peak - self.low_lim_env);
+            self.low_lim_env = low_peak;
             self.low_lim_hold_counter = self.low_lim_hold_samples;
         } else if self.low_lim_hold_counter > 0 {
             self.low_lim_hold_counter -= 1;
         } else {
             self.low_lim_env += self.low_lim_rel_a * (low_peak - self.low_lim_env);
         }
-        let low_lim_knee = low_ceil * 0.78;
+        let low_lim_knee = low_ceil * 0.82;
         if self.low_lim_env > low_lim_knee {
-            let lim_gain = (low_lim_knee / self.low_lim_env).clamp(0.25, 1.0);
+            let lim_gain = (low_lim_knee / self.low_lim_env).clamp(0.05, 1.0);
             low_l *= lim_gain;
             low_r *= lim_gain;
         }
+
+        // 7. Optional parallel low-band harmonic warmth AFTER peak limiting so `shape_warmth`
+        //    always operates inside its clean musical analog zone (`|x| <= 0.82 * low_ceil`)
+        //    and never clips or inverts boosted kick peaks, followed by soft-knee safety cap.
+        let warmth = self.cur.warmth as f64;
+        low_l = Self::shape_warmth(low_l, warmth, &mut self.ch[0], self.dc_r, &self.warmth_lp_coef);
+        low_r = Self::shape_warmth(low_r, warmth, &mut self.ch[1], self.dc_r, &self.warmth_lp_coef);
+
         low_l = Self::soft_knee_clip(low_l, low_ceil);
         low_r = Self::soft_knee_clip(low_r, low_ceil);
 

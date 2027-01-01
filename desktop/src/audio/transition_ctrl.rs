@@ -1087,6 +1087,8 @@ impl AudioEngine {
                                 }
                                 Ok(true) => {}
                             }
+                            let is_preview_dl = outcome.quality == StreamQuality::Preview
+                                || dl_live_check.is_preview();
                             let resolved_dur = outcome
                                 .resolved_duration_secs
                                 .unwrap_or(0.0)
@@ -1126,7 +1128,13 @@ impl AudioEngine {
                                             meta.download_cancel = None;
                                             meta.download_abort = None;
                                             meta.prefetch_gate = None;
-                                            if resolved_dur > meta.duration_secs {
+                                            if is_preview_dl {
+                                                meta.duration_secs = if resolved_dur > 0.0 {
+                                                    resolved_dur
+                                                } else {
+                                                    30.0
+                                                };
+                                            } else if resolved_dur > meta.duration_secs {
                                                 meta.duration_secs = resolved_dur;
                                             }
                                             Some((
@@ -1157,9 +1165,21 @@ impl AudioEngine {
                                             act.download_cancel = None;
                                             act.download_abort = None;
                                             act.prefetch_gate = None;
-                                            if resolved_dur > act.duration_secs {
+                                            if is_preview_dl {
+                                                act.duration_secs = if resolved_dur > 0.0 {
+                                                    resolved_dur
+                                                } else {
+                                                    30.0
+                                                };
+                                            } else if resolved_dur > act.duration_secs {
                                                 act.duration_secs = resolved_dur;
                                             }
+                                        } else if matches_live && is_preview_dl {
+                                            act.duration_secs = if resolved_dur > 0.0 {
+                                                resolved_dur
+                                            } else {
+                                                30.0
+                                            };
                                         }
                                         None
                                     };
@@ -1335,7 +1355,11 @@ impl AudioEngine {
                                             };
                                             meta.base_offset_secs = origin;
                                             if let Some(d) = prepared.duration_secs {
-                                                meta.duration_secs = meta.duration_secs.max(d);
+                                                if is_preview_dl || live_for_err.is_preview() {
+                                                    meta.duration_secs = d;
+                                                } else {
+                                                    meta.duration_secs = meta.duration_secs.max(d);
+                                                }
                                             }
                                             let _ = rebuild_eng.commit_replacement_deck(
                                                 expected_lgen,
@@ -1446,10 +1470,14 @@ impl AudioEngine {
                         }
                         () = &mut live_notified => {}
                         () = tokio::time::sleep_until(stall_deadline) => {
-                            // If we already buffered >= 96 KiB before stalling, still usable;
-                            // otherwise fail cleanly so we never hang indefinitely.
+                            // If we already buffered enough for the active codec (48 KiB Opus /
+                            // 96 KiB MP3/AAC) before stalling, still usable; otherwise fail cleanly.
                             let w = live_ref.written();
-                            if w >= codec_ready_bytes(false) {
+                            let is_opus = matches!(
+                                live_ref.stream_quality(),
+                                Some(StreamQuality::SqOpus | StreamQuality::LocalOpus)
+                            );
+                            if w >= codec_ready_bytes(is_opus) {
                                 prefix_written_bytes = w;
                                 break;
                             }
@@ -1475,10 +1503,13 @@ impl AudioEngine {
 
                 if let Some(outcome) = dl_finished_ok {
                     in_quality = outcome.quality;
-                    if let Some(d) = outcome
+                    let resolved = outcome
                         .resolved_duration_secs
-                        .or_else(|| live_ref.resolved_duration_secs())
-                    {
+                        .or_else(|| live_ref.resolved_duration_secs());
+                    if in_quality == StreamQuality::Preview || live_ref.is_preview() {
+                        in_quality = StreamQuality::Preview;
+                        in_dur_secs = resolved.unwrap_or(30.0);
+                    } else if let Some(d) = resolved {
                         in_dur_secs = in_dur_secs.max(d);
                     }
                     if outcome.is_complete_from_zero {
@@ -1492,7 +1523,9 @@ impl AudioEngine {
                     } else if let Some(q) = live_ref.stream_quality() {
                         in_quality = q;
                     }
-                    if let Some(d) = live_ref.resolved_duration_secs() {
+                    if in_quality == StreamQuality::Preview {
+                        in_dur_secs = live_ref.resolved_duration_secs().unwrap_or(30.0);
+                    } else if let Some(d) = live_ref.resolved_duration_secs() {
                         in_dur_secs = in_dur_secs.max(d);
                     }
                     in_part_path = Some(part_path);
@@ -1856,7 +1889,13 @@ impl AudioEngine {
                 prep.source.live_reset_epoch = ep;
             }
             if let Some(d) = prepared.duration_secs {
-                prep.source.duration_secs = prep.source.duration_secs.max(d);
+                if prep.quality == StreamQuality::Preview
+                    || prep.source.live.as_ref().is_some_and(|l| l.is_preview())
+                {
+                    prep.source.duration_secs = d;
+                } else {
+                    prep.source.duration_secs = prep.source.duration_secs.max(d);
+                }
             }
             if !is_local_xfade {
                 if let Some(resolved_cache) = engine.cache.resolve_valid_cached(prep.hint.track_id)

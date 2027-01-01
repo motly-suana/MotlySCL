@@ -194,6 +194,16 @@ impl LoudnessAgc {
         }
     }
 
+    /// Unweighted per-sample AGC for rare `>2ch` interleaved fallback streams so distinct
+    /// channels never cross-contaminate the stereo K-weighting biquad state.
+    #[inline]
+    pub(crate) fn process_sample_unweighted(&mut self, s: f32) -> f32 {
+        match self.advance_gain(s * s, false) {
+            Some(eff_gain) => s * eff_gain,
+            None => s,
+        }
+    }
+
     /// Stereo-linked K-weighted frame processing: measures ITU-R BS.1770 K-weighted L/R
     /// mean-square power once per frame so sub-bass 40–90 Hz never crushes vocals, freezes
     /// smoothly when `hold == true` (active crossfade), and preserves exact L/R balance.

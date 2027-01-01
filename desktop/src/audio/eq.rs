@@ -334,14 +334,6 @@ impl EqParams {
         self.read_snapshot().1.iter().any(|&g| g > 0.05)
     }
 
-    /// Returns `true` when EQ is enabled, auto-headroom (`no_clip`) is disabled, and at least
-    /// one band applies a positive boost (`> 0.05 dB`) that could push peaks above `0 dBFS`.
-    #[cfg(test)]
-    pub fn has_unclamped_boost(&self) -> bool {
-        let (_, gains, no_clip) = self.read_snapshot();
-        !no_clip && gains.iter().any(|&g| g > 0.05)
-    }
-
     fn read_snapshot_full(&self) -> (u32, Gains, bool, f32, f32) {
         let (v, (g, nc, h48, h44)) = self.seq.read_consistent(|| self.load_fields_relaxed());
         (v, g, nc, h48, h44)

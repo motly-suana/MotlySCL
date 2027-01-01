@@ -167,9 +167,13 @@ struct SharedBusState {
     primary_static_gain_bits: AtomicU32,
     has_outgoing_or_tail: AtomicBool,
     has_armed: AtomicBool,
-    /// Monotonic cancellation epoch bumped on every `cancel_transition` so a stale
-    /// `ArmIncoming` racing after cancellation is deterministically rejected.
+    /// Monotonic cancellation epoch bumped on every `cancel_transition` / targeted cancel
+    /// so a stale `ArmIncoming` racing after cancellation is deterministically rejected.
     cancel_epoch: AtomicU64,
+    /// Highest epoch published specifically by global `cancel_transition()` (never bumped by
+    /// `cancel_transition_targeted_no_drain`). Lets RT evict an armed deck even if `cmd_tx`
+    /// is full without falsely discarding a valid armed deck on a targeted stale-deck cancel.
+    global_cancel_epoch: AtomicU64,
     /// Latched `true` by the RT audio callback the instant an armed deck promotes to primary
     /// until `AudioEngine::on_deck_transition_started` swaps `self.player`, preventing a
     /// racing watcher tick from observing `primary_deck_id != old_deck_id` as spurious EOF.
@@ -207,6 +211,7 @@ impl SharedBusState {
             has_outgoing_or_tail: AtomicBool::new(false),
             has_armed: AtomicBool::new(false),
             cancel_epoch: AtomicU64::new(0),
+            global_cancel_epoch: AtomicU64::new(0),
             pending_transition_commit: AtomicBool::new(false),
             pending_transition_arm_id: AtomicU64::new(0),
             pending_transition_deck_id: AtomicU64::new(0),
@@ -464,6 +469,9 @@ impl DeckBusHandle {
     ) {
         self.drain_reclaimed();
         let cancel_epoch = self.state.cancel_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        self.state
+            .global_cancel_epoch
+            .fetch_max(cancel_epoch, Ordering::AcqRel);
         self.state.in_flight_cmds.fetch_add(1, Ordering::AcqRel);
         match self.cmd_tx.try_send(DeckCmd::CancelTransition {
             expected_primary_deck_id,
@@ -941,11 +949,14 @@ impl DjDeckBusSource {
             .reset(initial_sample.in_vol * clamped_in_gain);
 
         // Seqlock write protocol (single RT writer): odd = publishing, even = consistent snapshot.
+        // Publish `pending_transition_commit = true` BEFORE changing `primary_deck_id` (to shield
+        // `is_primary_empty()`), and only advance `pending_transition_seq` to even AFTER resetting
+        // `primary_frames = 0`, `primary_eof = false`, and `primary_deck_id = deck_id` so a
+        // recovered `TransitionStarted` from `drain_events()` can never observe Deck A's clock.
         let seq = self.state.pending_transition_seq.load(Ordering::Relaxed);
         self.state
             .pending_transition_seq
             .store(seq.wrapping_add(1), Ordering::Release);
-        std::sync::atomic::fence(Ordering::Release);
         self.state
             .pending_transition_arm_id
             .store(arm_id, Ordering::Release);
@@ -956,17 +967,17 @@ impl DjDeckBusSource {
             .pending_transition_commit
             .store(true, Ordering::Release);
         self.state
-            .pending_transition_seq
-            .store(seq.wrapping_add(2), Ordering::Release);
-        self.state
             .primary_static_gain_bits
             .store(clamped_in_gain.to_bits(), Ordering::Release);
-        self.state.primary_deck_id.store(deck_id, Ordering::Release);
         self.state.primary_frames.store(0, Ordering::Release);
         self.state.primary_eof.store(false, Ordering::Release);
+        self.state.primary_deck_id.store(deck_id, Ordering::Release);
         self.state
             .has_outgoing_or_tail
             .store(self.outgoing.is_some(), Ordering::Release);
+        self.state
+            .pending_transition_seq
+            .store(seq.wrapping_add(2), Ordering::Release);
 
         self.transition = Some(ActiveTransition {
             arm_id,
@@ -1014,6 +1025,15 @@ impl DjDeckBusSource {
             if self.state.paused.load(Ordering::Acquire) {
                 return Some((0.0, 0.0));
             }
+        }
+
+        // Drop any armed deck whose epoch was superseded by a global `cancel_transition()`
+        // even if a burst filled `cmd_tx` and prevented `CancelTransition` from queueing
+        // (targeted cancels only bump `cancel_epoch` and preserve unrelated already-latched arms).
+        if self.armed.as_ref().is_some_and(|a| {
+            a.cancel_epoch < self.state.global_cancel_epoch.load(Ordering::Acquire)
+        }) {
+            self.clear_armed();
         }
 
         // Check sample-accurate trigger frame BEFORE pulling the next primary sample.
@@ -1513,6 +1533,10 @@ mod tests {
             .load_primary(id_a, const_source(2, sr, 200, 0.4), false, 1.0)
             .ok()
             .unwrap();
+        // Advance Deck A by 48 frames (1 ms) so Deck A's clock is distinctly non-zero before arming.
+        for _ in 0..48 {
+            let _ = (bus.next().unwrap(), bus.next().unwrap());
+        }
         let id_b = handle.alloc_deck_id();
         let arm_b = handle.alloc_arm_id();
         handle
@@ -1521,7 +1545,7 @@ mod tests {
                 deck_id: id_b,
                 cancel_epoch: handle.current_cancel_epoch(),
                 source: Some(const_source(2, sr, 200, 0.8)),
-                trigger_at_out_frame: 2,
+                trigger_at_out_frame: 50,
                 fade_frames: 40,
                 lut: Some(Box::new(TransitionAutomationLut::equal_power(1.0))),
                 echo_buf: None,
@@ -1542,6 +1566,14 @@ mod tests {
                 deck_id: id_b,
             }),
             "drain_events must synthesize TransitionStarted from SharedBusState on queue overflow"
+        );
+        // Published Deck B state must already reflect Deck B's reset frame counter (~2 frames),
+        // never Deck A's elapsed clock (>= 48 frames).
+        assert_eq!(handle.current_primary_id(), id_b);
+        assert!(
+            handle.primary_pos(id_b) < Duration::from_micros(200),
+            "recovered TransitionStarted must never expose Deck A's elapsed clock: {:?}",
+            handle.primary_pos(id_b)
         );
         handle.clear_pending_transition_commit();
         assert!(handle.drain_events().is_empty());

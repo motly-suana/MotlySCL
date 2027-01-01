@@ -23,10 +23,12 @@ pub const MAX_ECHO_TAIL_SECS: f32 = 3.5;
 /// Linear peak threshold (`-60 dB`) below which an echo tail is considered finished.
 const ECHO_SILENCE_THRESHOLD: f32 = 0.001;
 
-const Q15_SCALE: f32 = 32_767.0;
-const Q15_INV: f32 = 1.0 / 32_767.0;
+/// Q14 fixed-point scale (`±2.0` full-scale headroom, ~90 dB SNR) so quiet tracks boosted up
+/// to +6 dB by LUFS `static_gain` + resonant SVF stay clean inside the echo feedback ring.
+const Q14_SCALE: f32 = 16_383.5;
+const Q14_INV: f32 = 1.0 / 16_383.5;
 
-/// Off-RT pre-allocated mono-bus Q15 ping-pong echo delay buffer (`<= 40 KiB` @ 48 kHz).
+/// Off-RT pre-allocated mono-bus Q14 ping-pong echo delay buffer (`<= 40 KiB` @ 48 kHz).
 ///
 /// Allocated strictly off the real-time audio callback thread ONLY for transitions with
 /// `lut.out_echo_active == true`, transferred in via `DeckCmd`, and transferred out via
@@ -138,8 +140,8 @@ impl EchoOutBuffer {
         } else {
             self.write_pos + len - self.delay_r
         };
-        let wet_l = f32::from(self.ring[rd_l]) * Q15_INV;
-        let wet_r = f32::from(self.ring[rd_r]) * Q15_INV;
+        let wet_l = f32::from(self.ring[rd_l]) * Q14_INV;
+        let wet_r = f32::from(self.ring[rd_r]) * Q14_INV;
 
         let dry_mono = if input_active && send > 0.001 {
             0.5 * (in_l + in_r) * send.clamp(0.0, 1.0)
@@ -147,29 +149,31 @@ impl EchoOutBuffer {
             0.0
         };
 
-        // Warm club tape damping: 140 Hz HPF (keeps incoming bass clean) + 3.2 kHz LPF.
+        // Warm club tape path: 140 Hz HPF -> ±2.0 headroom soft saturator -> 3.2 kHz LPF.
+        // Placing tape saturation BEFORE the 3.2 kHz LPF naturally rolls off any odd harmonics
+        // generated on +6 dB LUFS-boosted tracks so echo repeats stay silky and buzz-free.
         let fb_in = dry_mono + wet_l * self.feedback;
         let hp = self.hp_r * (self.hp_prev_y + fb_in - self.hp_prev_x);
         self.hp_prev_x = fb_in;
         self.hp_prev_y = if hp.abs() < 1e-18 { 0.0 } else { hp };
-        self.lp_state += (self.hp_prev_y - self.lp_state) * self.lp_alpha;
+
+        let u = (self.hp_prev_y * 0.5).clamp(-3.0, 3.0);
+        let u2 = u * u;
+        let sat = 2.0 * (u * (27.0 + u2) / (27.0 + 9.0 * u2)) * 0.99;
+
+        self.lp_state += (sat - self.lp_state) * self.lp_alpha;
         if self.lp_state.abs() < 1e-18 {
             self.lp_state = 0.0;
         }
 
-        // Smooth Padé tanh tape saturation before Q15 storage eliminates harsh odd-harmonic
-        // clipping inside the feedback loop even when LUFS `static_gain` reaches +6 dB.
-        let u = self.lp_state.clamp(-3.0, 3.0);
-        let u2 = u * u;
-        let sat = (u * (27.0 + u2) / (27.0 + 9.0 * u2)) * 0.99;
-        let stored = (sat * Q15_SCALE).round() as i16;
+        let stored = (self.lp_state.clamp(-1.999, 1.999) * Q14_SCALE).round() as i16;
         self.ring[self.write_pos] = stored;
         self.write_pos += 1;
         if self.write_pos >= len {
             self.write_pos = 0;
         }
 
-        let stored_abs = f32::from(stored).abs() * Q15_INV;
+        let stored_abs = f32::from(stored).abs() * Q14_INV;
         let peak = wet_l.abs().max(wet_r.abs());
         self.tail_peak = peak.max(self.tail_peak * self.tail_peak_decay);
         if stored_abs >= ECHO_SILENCE_THRESHOLD * 0.5 || peak >= ECHO_SILENCE_THRESHOLD {

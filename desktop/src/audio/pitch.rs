@@ -485,7 +485,10 @@ impl<S: Source> TimePitchSource<S> {
             Self::compute_stretch_ratio(&params, nudge_bits.as_deref(), nudge_key_lock);
         let resample_ratio =
             Self::compute_resample_ratio(&params, nudge_bits.as_deref(), nudge_key_lock);
-        let wsola_bypass = Self::is_wsola_bypass(initial_stretch);
+        let key_lock_nudge =
+            Self::has_active_key_lock_nudge(nudge_bits.as_deref(), nudge_key_lock);
+        let wsola_bypass = Self::is_wsola_bypass_for(initial_stretch, key_lock_nudge);
+        let prealloc_ola = Self::needs_ola_for_glide(&params, nudge_bits.as_deref(), nudge_key_lock);
         let last_param_gen = params.generation();
 
         let mut src = Self {
@@ -527,9 +530,9 @@ impl<S: Source> TimePitchSource<S> {
             resamp_reclaim_deferred: false,
         };
         // Pre-allocate DSP scratch buffers off the audio callback thread ONLY when
-        // speed/pitch/beat-match is already active at source construction, keeping
-        // 0 B heap allocation in default 1.0x / 0 st passthrough.
-        if !wsola_bypass {
+        // speed/pitch/beat-match is active (or will become active along an active nudge glide),
+        // keeping 0 B heap allocation in default 1.0x / 0 st passthrough.
+        if !wsola_bypass || prealloc_ola {
             src.ensure_ola_buffers();
         }
         if !Self::is_resamp_bypass(resample_ratio) {
@@ -585,8 +588,40 @@ impl<S: Source> TimePitchSource<S> {
     }
 
     #[inline]
-    fn is_wsola_bypass(stretch: f32) -> bool {
-        (stretch - 1.0).abs() < 0.005
+    fn has_active_key_lock_nudge(nudge_bits: Option<&AtomicU32>, nudge_key_lock: bool) -> bool {
+        nudge_key_lock
+            && nudge_bits.is_some_and(|nb| (Self::read_nudge(Some(nb)) - 1.0).abs() >= 0.0005)
+    }
+
+    #[inline]
+    fn is_wsola_bypass_for(stretch: f32, key_lock_nudge: bool) -> bool {
+        // When key-lock routes beat-match nudge through WSOLA (resampling stays at 1.0),
+        // preserve small accepted tempo corrections (`>= 0.0005`, matching resampler bypass)
+        // while still allowing exact-unity passthrough.
+        let eps = if key_lock_nudge { 0.0005 } else { 0.005 };
+        (stretch - 1.0).abs() < eps
+    }
+
+    #[inline]
+    fn needs_ola_for_glide(
+        params: &TimePitchParams,
+        nudge_bits: Option<&AtomicU32>,
+        nudge_key_lock: bool,
+    ) -> bool {
+        let base_stretch = params.stretch_ratio();
+        if !nudge_key_lock {
+            return !Self::is_wsola_bypass_for(base_stretch, false);
+        }
+        let Some(nb) = nudge_bits else {
+            return !Self::is_wsola_bypass_for(base_stretch, false);
+        };
+        let nudge = Self::read_nudge(Some(nb));
+        let cur_stretch = (base_stretch * nudge).clamp(0.25, 4.0);
+        // Keep WSOLA preallocated/retained across the entire nudge glide whenever either the
+        // instantaneous stretch is active OR the nudge is still gliding toward 1.0 where the
+        // underlying `base_stretch` requires WSOLA (e.g. speed 1.03125 * nudge 128/132 == 1.0).
+        !Self::is_wsola_bypass_for(cur_stretch, true)
+            || ((nudge - 1.0).abs() >= 0.0005 && !Self::is_wsola_bypass_for(base_stretch, false))
     }
 
     #[inline]
@@ -607,7 +642,9 @@ impl<S: Source> TimePitchSource<S> {
             self.nudge_bits.as_deref(),
             self.nudge_key_lock,
         );
-        self.cached_wsola_bypass = Self::is_wsola_bypass(stretch);
+        let key_lock_nudge =
+            Self::has_active_key_lock_nudge(self.nudge_bits.as_deref(), self.nudge_key_lock);
+        self.cached_wsola_bypass = Self::is_wsola_bypass_for(stretch, key_lock_nudge);
         self.cached_resample_ratio = Self::compute_resample_ratio(
             &self.params,
             self.nudge_bits.as_deref(),
@@ -1092,14 +1129,13 @@ impl<S: Source> TimePitchSource<S> {
         } else {
             self.pending_seek_clear = false;
             self.next_nominal_in = 0.0;
-            *guard = Some(Box::new(PitchOlaScratch::new(
+            self.ola_attached = true;
+            guard.insert(Box::new(PitchOlaScratch::new(
                 self.win_frames,
                 self.hop_out,
                 self.seek_radius,
                 self.channels,
-            )));
-            self.ola_attached = true;
-            guard.as_mut().expect("just populated PitchOlaScratch")
+            )))
         };
 
         let ch = self.channels;
@@ -1258,7 +1294,13 @@ impl<S: Source> TimePitchSource<S> {
                     return Some(s);
                 }
             }
-            self.release_ola_buffers();
+            if !Self::needs_ola_for_glide(
+                &self.params,
+                self.nudge_bits.as_deref(),
+                self.nudge_key_lock,
+            ) {
+                self.release_ola_buffers();
+            }
             if self.in_eof {
                 return None;
             }
@@ -1491,7 +1533,7 @@ impl<S: Source> Drop for TimePitchSource<S> {
                 }
             }
             self.contended_zero_samples = 0;
-        self.out_buf.clear();
+            self.out_buf.clear();
             self.ola_reclaim_deferred = false;
             self.release_ola_buffers();
             self.resamp_ring.clear();

@@ -519,9 +519,9 @@ impl Seek for GrowingReader {
             ));
         }
         self.check_not_reset()?;
-        let target = match to {
-            SeekFrom::Start(p) => p as i64,
-            SeekFrom::Current(delta) => self.pos as i64 + delta,
+        let target: i128 = match to {
+            SeekFrom::Start(p) => i128::from(p),
+            SeekFrom::Current(delta) => i128::from(self.pos) + i128::from(delta),
             SeekFrom::End(delta) => {
                 // Never block up to 25s waiting for u64::MAX on an unknown-length HLS stream.
                 let total = self.live.total();
@@ -535,13 +535,13 @@ impl Seek for GrowingReader {
                         "live stream length unknown",
                     ));
                 };
-                known as i64 + delta
+                i128::from(known) + i128::from(delta)
             }
         };
-        if target < 0 {
+        if target < 0 || target > i128::from(u64::MAX) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "seek before start of stream",
+                "seek target out of range",
             ));
         }
         let target_u64 = target as u64;
@@ -698,6 +698,31 @@ impl DiskStreamSink {
         Ok(size)
     }
 
+    /// Stages `self.part_path` into a sibling temporary file and atomically renames it into
+    /// `final_path` so mid-copy disk-full (`ENOSPC`) or permission errors never leave a truncated
+    /// `.audio` file behind in the cache.
+    fn stage_part_to_final(&self, final_path: &Path) -> Result<(), String> {
+        static COPY_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = COPY_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = final_path.with_extension(format!(
+            "audio.tmp.{}.{}",
+            std::process::id(),
+            seq
+        ));
+        if let Err(e) = fs::hard_link(&self.part_path, &tmp)
+            .or_else(|_| fs::copy(&self.part_path, &tmp).map(|_| ()))
+        {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("Failed to stage cached track: {e}"));
+        }
+        tighten_private_file_perms(&tmp);
+        if let Err(e) = fs::rename(&tmp, final_path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("Failed to commit staged cached track: {e}"));
+        }
+        Ok(())
+    }
+
     /// Commits the completed `.part` payload to `final_path` WITHOUT removing `part_path` yet,
     /// using a zero-copy hard link (falling back to staged atomic rename) so concurrent readers
     /// such as a Cast HTTP relay can keep reading `part_path` until the caller publishes
@@ -706,24 +731,7 @@ impl DiskStreamSink {
         let size = self.flush_and_validate_part(false)?;
         if !is_valid_cached_file(final_path) && fs::hard_link(&self.part_path, final_path).is_err()
         {
-            static COPY_SEQ: AtomicU64 = AtomicU64::new(0);
-            let seq = COPY_SEQ.fetch_add(1, Ordering::Relaxed);
-            let tmp = final_path.with_extension(format!(
-                "audio.tmp.{}.{}",
-                std::process::id(),
-                seq
-            ));
-            if let Err(e) = fs::hard_link(&self.part_path, &tmp)
-                .or_else(|_| fs::copy(&self.part_path, &tmp).map(|_| ()))
-            {
-                let _ = fs::remove_file(&tmp);
-                return Err(format!("Failed to stage cached track: {e}"));
-            }
-            tighten_private_file_perms(&tmp);
-            if let Err(e) = fs::rename(&tmp, final_path) {
-                let _ = fs::remove_file(&tmp);
-                return Err(format!("Failed to commit staged cached track: {e}"));
-            }
+            self.stage_part_to_final(final_path)?;
         }
         tighten_private_file_perms(final_path);
         mark_used(final_path);
@@ -738,10 +746,13 @@ impl DiskStreamSink {
         }
         if fs::rename(&self.part_path, final_path).is_err() {
             // If an active GrowingReader on Windows still holds `part_path` open, create a
-            // zero-copy NTFS hard link first instead of duplicating the entire 5–20 MB file.
+            // zero-copy NTFS hard link first, falling back to staged atomic rename (never direct
+            // non-atomic copy into `final_path`).
             if fs::hard_link(&self.part_path, final_path).is_err() {
-                fs::copy(&self.part_path, final_path)
-                    .map_err(|e| format!("Failed to commit cached track: {e}"))?;
+                if let Err(e) = self.stage_part_to_final(final_path) {
+                    let _ = fs::remove_file(&self.part_path);
+                    return Err(e);
+                }
             }
             let _ = fs::remove_file(&self.part_path);
         }
