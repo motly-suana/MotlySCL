@@ -914,6 +914,7 @@ pub fn paint_artwork_active(
     paint_music_placeholder(ui.ctx(), ui.painter(), rect, cr);
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn paint_artwork_hero_on(
     ctx: &egui::Context,
     painter: &Painter,
@@ -921,10 +922,11 @@ pub fn paint_artwork_hero_on(
     url: Option<&str>,
     rect: Rect,
     radius: f32,
+    target_px: u32,
 ) {
     let cr = CornerRadius::same(radius.round() as u8);
     if let Some(u) = url {
-        if let Some(tex) = artwork.get_or_request_hero(ctx, u) {
+        if let Some(tex) = artwork.get_or_request_hero_for_size(ctx, u, target_px) {
             painter.add(
                 egui::epaint::RectShape::filled(rect, cr, Color32::WHITE)
                     .with_texture(tex.id(), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)))

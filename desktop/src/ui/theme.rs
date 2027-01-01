@@ -615,9 +615,9 @@ pub fn reset_fonts_for_sleep(ctx: &egui::Context, loaded_mask: &mut u8) {
     }
 }
 
-/// One-shot reclamation of an oversized glyph atlas (`>= 4 MiB`, e.g. after Lyrics,
-/// Discover, or Profile browsing) when returning to normal views. Returns `true` if
-/// the font atlas was rebuilt so the caller can trim reclaimed process pages after swap.
+/// One-shot reclamation of an oversized glyph atlas (`>= 2 MiB`, e.g. after Lyrics,
+/// Fullscreen Now Playing, Discover, or Profile browsing) when returning to normal views.
+/// Returns `true` if the font atlas was rebuilt so the caller can trim reclaimed process pages.
 pub fn reclaim_bloated_font_atlas_if_needed(
     ctx: &egui::Context,
     loaded_mask: u8,

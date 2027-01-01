@@ -363,20 +363,55 @@ fn render_now_playing_inner(ui: &mut Ui, mut props: NowPlayingProps<'_>) -> NowP
 struct WideStageLayout {
     center_cx: f32,
     center_cy: f32,
+    center_art_base: f32,
     center_art: f32,
     center_scrub_w: f32,
     center_ctrl_w: f32,
     left_rect: Rect,
     left_cx: f32,
     left_cy: f32,
+    left_art_base: f32,
     left_art: f32,
     left_scrub_w: f32,
     left_ctrl_w: f32,
     large_stage: bool,
 }
 
+/// Computes the exact hero cover decode resolution (`320` or `500` px) matching what
+/// Now Playing will render for `viewport`, preventing restore/config-apply double fetches.
+pub(crate) fn preferred_hero_target_px(viewport: Rect) -> u32 {
+    let w = viewport.width();
+    let h = viewport.height();
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return crate::artwork::hero_decode_size_px(0.0);
+    }
+    let pad_x = if w < 700.0 { 16.0 } else { 40.0 };
+    let content = Rect::from_min_max(
+        pos2(viewport.left() + pad_x, viewport.top() + 52.0),
+        pos2(
+            (viewport.right() - pad_x).max(viewport.left() + pad_x),
+            (viewport.bottom() - 18.0).max(viewport.top() + 52.0),
+        ),
+    );
+    let art_base = if content.width() >= 760.0 {
+        compute_wide_stage_layout(content, 1.0).center_art_base
+    } else {
+        let col_w = (content.width() - 24.0).clamp(240.0, 560.0);
+        (content.height() * 0.50)
+            .min(content.height() - 255.0)
+            .min(col_w - 24.0)
+            .clamp(124.0, 420.0)
+    };
+    crate::artwork::hero_decode_size_px(art_base)
+}
+
+/// Returns `true` when the viewport is large enough to engage fullscreen Now Playing proportions.
+pub(crate) fn is_large_stage_viewport(width: f32, height: f32) -> bool {
+    width.is_finite() && height.is_finite() && width >= 1200.0 && height >= 820.0
+}
+
 /// Computes responsive Apple Music fullscreen geometry for the wide Now Playing stage:
-/// - Cover Focus grows smoothly up to `500 pt` (1:1 with `HERO_SIZE_PX = 500`), stretches the
+/// - Cover Focus grows smoothly up to `500 pt` (matching `HERO_SIZE_FULL_PX = 500`), stretches the
 ///   scrubber & title row across ~58% of the viewport (capped at `1080 pt`), and keeps the
 ///   transport + volume cluster optically aligned to the cover width (`360..=500 pt`).
 /// - Split View (Lyrics / Up Next) scales the left pane up to `560 pt` (`440 pt` cover) while
@@ -413,17 +448,19 @@ fn compute_wide_stage_layout(content: Rect, breathe: f32) -> WideStageLayout {
     let left_top = left_rect.top() + ((safe_h - (left_art + 182.0)) * 0.44).max(6.0);
     let left_cx = left_rect.center().x;
     let left_cy = left_top + left_art * 0.5;
-    let large_stage = safe_h >= 820.0 && safe_w >= 1200.0;
+    let large_stage = is_large_stage_viewport(safe_w, safe_h);
 
     WideStageLayout {
         center_cx,
         center_cy,
+        center_art_base,
         center_art,
         center_scrub_w,
         center_ctrl_w,
         left_rect,
         left_cx,
         left_cy,
+        left_art_base,
         left_art,
         left_scrub_w,
         left_ctrl_w,
@@ -463,11 +500,14 @@ fn render_unified_wide_stage(
     let layout = compute_wide_stage_layout(content, breathe);
     let left_rect = layout.left_rect;
 
-    // Interpolate between Cover Focus and Split Left
+    // Interpolate between Cover Focus and Split Left (contract the wide scrubber briskly so it
+    // clears the incoming Lyrics/Queue column cleanly during Cover <-> Split glides).
     let stage_cx = egui::lerp(layout.center_cx..=layout.left_cx, split_t);
     let stage_cy = egui::lerp(layout.center_cy..=layout.left_cy, split_t);
     let stage_side = egui::lerp(layout.center_art..=layout.left_art, split_t);
-    let stage_scrub_w = egui::lerp(layout.center_scrub_w..=layout.left_scrub_w, split_t);
+    let stage_base_side = egui::lerp(layout.center_art_base..=layout.left_art_base, split_t);
+    let scrub_split_t = ease_out_cubic(split_t);
+    let stage_scrub_w = egui::lerp(layout.center_scrub_w..=layout.left_scrub_w, scrub_split_t);
     let stage_ctrl_w = egui::lerp(layout.center_ctrl_w..=layout.left_ctrl_w, split_t);
 
     // Shared-element zoom directly between the exact 44×44 Player Bar avatar and Now Playing hero
@@ -502,6 +542,7 @@ fn render_unified_wide_stage(
         art_resp.is_pointer_button_down_on() && open_t > 0.9,
     );
     let art_rect = Rect::from_center_size(art_c, Vec2::splat(art_side * press_sc));
+    let hero_target_px = crate::artwork::hero_decode_size_px(stage_base_side);
     paint_np_hero_cover(
         ui,
         props.artwork,
@@ -511,6 +552,7 @@ fn render_unified_wide_stage(
         open_t,
         36.0,
         0.60,
+        hero_target_px,
     );
 
     // Clicking the hero album cover smoothly toggles Cover Focus <-> Lyrics (Apple Music gesture)
@@ -558,8 +600,8 @@ fn render_unified_wide_stage(
         } else {
             13.0
         };
-        let meta_h = if layout.large_stage && split_t < 0.5 {
-            58.0
+        let meta_h = if layout.large_stage {
+            egui::lerp(58.0..=52.0, split_t)
         } else {
             52.0
         };
@@ -620,9 +662,9 @@ fn render_unified_wide_stage(
         }
     }
 
-    // Right column (Lyrics or Queue) glides smoothly in from the right as `split_t` -> 1.0
-    // (pixel-snapped on X so bitmap glyphs never shimmer horizontally on 100%/125% displays).
-    let right_alpha = (split_t * chrome_alpha).clamp(0.0, 1.0);
+    // Right column (Lyrics or Queue) glides smoothly in from the right once the wide scrubber
+    // has contracted clear of its left edge (pixel-snapped on X so glyphs never shimmer).
+    let right_alpha = (((split_t - 0.30) / 0.70).clamp(0.0, 1.0) * chrome_alpha).clamp(0.0, 1.0);
     if right_alpha > 0.02 {
         let ppp = ui.ctx().pixels_per_point().max(0.25);
         let slide_in_x = (((1.0 - split_t) * 28.0) * ppp).round() / ppp;
@@ -943,6 +985,7 @@ fn paint_np_hero_cover(
     open_t: f32,
     shadow_blur: f32,
     shadow_alpha: f32,
+    target_px: u32,
 ) {
     let cover_url = track
         .artwork_url
@@ -960,7 +1003,15 @@ fn paint_np_hero_cover(
             shadow_blur * open_t,
             shadow_alpha * open_t,
         );
-        paint_artwork_hero_on(ui.ctx(), &fly_painter, artwork, cover_url, art_rect, radius);
+        paint_artwork_hero_on(
+            ui.ctx(),
+            &fly_painter,
+            artwork,
+            cover_url,
+            art_rect,
+            radius,
+            target_px,
+        );
     } else {
         soft_shadow(
             ui.painter(),
@@ -969,7 +1020,15 @@ fn paint_np_hero_cover(
             shadow_blur * open_t,
             shadow_alpha * open_t,
         );
-        paint_artwork_hero_on(ui.ctx(), ui.painter(), artwork, cover_url, art_rect, radius);
+        paint_artwork_hero_on(
+            ui.ctx(),
+            ui.painter(),
+            artwork,
+            cover_url,
+            art_rect,
+            radius,
+            target_px,
+        );
     }
 }
 
@@ -1027,6 +1086,7 @@ fn render_cover_focus_stage(
         open_t,
         38.0,
         0.62,
+        crate::artwork::hero_decode_size_px(base_art),
     );
 
     let chrome_alpha = ((open_t - 0.18) / 0.54).clamp(0.0, 1.0);

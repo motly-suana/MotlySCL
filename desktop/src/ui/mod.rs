@@ -659,9 +659,13 @@ pub struct MotlyApp {
     pending_clear_animations: bool,
     /// Defers immediate post-paint working-set trims until ~250 ms after active UI motion settles.
     pending_trim_after_motion: bool,
-    /// Armed whenever a high-glyph view (Lyrics, Discover, Artist Profile) was rendered or left
-    /// so the next quiet transition runs a single bounded check (`>= 4 MiB`) to reclaim the atlas.
+    /// Armed whenever a high-glyph view (Lyrics, Fullscreen Now Playing, Discover, Artist Profile)
+    /// was rendered or left so the next quiet transition runs a single bounded check (`>= 2 MiB`)
+    /// to reclaim the atlas.
     font_atlas_reclaim_armed: bool,
+    /// Tracks whether the prior frame used a large/fullscreen viewport so un-maximizing or
+    /// exiting fullscreen triggers immediate font-atlas check + idle memory trim back to baseline.
+    was_large_viewport: bool,
     /// One-shot debounced open-window heap trim (~20s after artwork decodes or closing overlays).
     open_idle_trim: OpenIdleTrimSchedule,
     /// Tracks the last visible view tuple scanned for lazy script fonts so view/tab switches
@@ -1244,6 +1248,7 @@ impl MotlyApp {
             pending_clear_animations: false,
             pending_trim_after_motion: false,
             font_atlas_reclaim_armed: false,
+            was_large_viewport: false,
             open_idle_trim: OpenIdleTrimSchedule::default(),
             last_script_scan_view: None,
             had_overlay_open: false,
@@ -1676,6 +1681,7 @@ impl MotlyApp {
         self.pending_clear_animations = false;
         self.pending_trim_after_motion = false;
         self.font_atlas_reclaim_armed = false;
+        self.was_large_viewport = false;
         self.open_idle_trim.clear();
         self.had_overlay_open = false;
         self.pending_settings_trim_at = None;
@@ -1747,10 +1753,12 @@ impl MotlyApp {
             .and_then(|t| t.artwork_url.as_deref().or(t.artist_avatar_url.as_deref()))
             .map(str::to_string)
         {
+            let hero_target_px = now_playing::preferred_hero_target_px(self.egui_ctx.content_rect());
             self.artwork.prefetch_active_on_restore(
                 &self.egui_ctx,
                 &art_url,
                 self.now_playing_open,
+                hero_target_px,
             );
         }
         self.ensure_visible_lyrics_loaded();
@@ -2115,9 +2123,10 @@ impl MotlyApp {
                 .map(str::to_string)
             {
                 self.artwork.get_or_request_active_thumb(ctx, &url);
-                if self.now_playing_open || self.config.artwork_mode == ArtworkMode::NowPlayingOnly
-                {
-                    self.artwork.get_or_request_hero(ctx, &url);
+                if self.now_playing_open {
+                    let target_px = now_playing::preferred_hero_target_px(ctx.content_rect());
+                    self.artwork
+                        .get_or_request_hero_for_size(ctx, &url, target_px);
                 }
             }
         }
@@ -3363,9 +3372,7 @@ impl NativeApp for MotlyApp {
             if let Some(url) = mini_action.copy_link {
                 self.copy_track_url(ctx, url);
             }
-            if self.config.artwork_mode != ArtworkMode::NowPlayingOnly
-                && self.artwork.release_hero()
-            {
+            if self.artwork.release_hero() {
                 self.post_paint_trim_requested = true;
             }
             if !show_mini_lyrics
@@ -4616,11 +4623,7 @@ impl NativeApp for MotlyApp {
             self.sync_headless();
         }
 
-        if self.config.artwork_mode != ArtworkMode::NowPlayingOnly
-            && !self.now_playing_open
-            && now_playing_t <= 0.01
-            && self.artwork.release_hero()
-        {
+        if !self.now_playing_open && now_playing_t <= 0.01 && self.artwork.release_hero() {
             self.post_paint_trim_requested = true;
         }
         if !self.config.enable_lyrics
@@ -5154,10 +5157,22 @@ impl NativeApp for MotlyApp {
         }
         self.had_overlay_open = any_overlay_open;
 
+        let screen_rect = ctx.content_rect();
+        let is_large_viewport =
+            now_playing::is_large_stage_viewport(screen_rect.width(), screen_rect.height());
+        let exited_large_viewport = self.was_large_viewport && !is_large_viewport;
+        self.was_large_viewport = is_large_viewport;
+        if exited_large_viewport {
+            // Returning from fullscreen / large window: schedule idle memory trim so shrunk
+            // Liquid Glass FBOs, evicted offscreen thumbnails, and large glyph pages are returned.
+            self.open_idle_trim.note_activity(Instant::now());
+            self.font_atlas_reclaim_armed = true;
+        }
+
         let lyrics_active = self.now_playing_open && self.show_lyrics && self.config.enable_lyrics;
         let synced_lyrics_active =
             lyrics_active && self.lyrics.as_ref().is_some_and(|l| !l.synced.is_empty());
-        if lyrics_active || self.profile_view_open {
+        if lyrics_active || self.profile_view_open || (self.now_playing_open && is_large_viewport) {
             self.font_atlas_reclaim_armed = true;
         } else if (!self.now_playing_open && now_playing_t <= 0.01)
             || (self.now_playing_open && now_playing_t >= 0.99 && !self.show_lyrics)
