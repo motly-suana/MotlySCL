@@ -32,10 +32,11 @@ pub use self::disclosure::{
     ClusterToggleState,
 };
 pub use self::primitives::{
-    accent_ink, contrasting_fg, framed_text_input_opts, pick_lang, render_gpu_fallback_hint,
-    section_card, section_card_with_footer, segmented_control, semantic_error, semantic_green,
-    setting_toggle_row, setting_toggle_row_badged, settings_button, settings_button_enabled,
-    settings_choice_btn, with_slider_width, RADIUS_CTRL, RADIUS_MICRO,
+    accent_ink, contrasting_fg, framed_text_input_opts, measure_settings_button_width, pick_lang,
+    render_gpu_fallback_hint, section_card, section_card_with_footer, segmented_control,
+    semantic_error, semantic_green, setting_toggle_row, setting_toggle_row_badged, settings_button,
+    settings_button_enabled, settings_choice_btn, settings_choice_btn_enabled, with_slider_width,
+    RADIUS_CTRL, RADIUS_MICRO, SETTINGS_CTRL_H,
 };
 #[cfg(target_os = "linux")]
 pub use self::primitives::semantic_amber;
@@ -265,7 +266,7 @@ pub fn render_settings_view(ui: &mut Ui, mut props: SettingsViewProps<'_>) -> Se
             );
         });
     } else {
-        let pane_h = (avail_h - crate::ui::player_bar::FLOATING_BAR_CLEARANCE - 44.0).max(120.0);
+        let pane_h = (avail_h - crate::ui::player_bar::FLOATING_BAR_CLEARANCE - 48.0).max(120.0);
         if let Some(target) = render_settings_compact_tabs(
             ui,
             s.tab_account,

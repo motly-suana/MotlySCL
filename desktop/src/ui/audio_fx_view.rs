@@ -17,10 +17,10 @@ use crate::config::AppConfig;
 use crate::i18n::{bass_preset_label, reverb_preset_label, tr};
 use crate::ui::settings_view::{
     accent_ink, disclosure_inline_toggle, section_card, setting_toggle_row, settings_choice_btn,
-    with_slider_width, SettingsAction,
+    settings_choice_btn_enabled, with_slider_width, SettingsAction,
 };
 use crate::ui::theme::{regular, semibold, ui_text_muted, ui_text_primary, ui_text_secondary};
-use crate::ui::widgets::card_divider;
+use crate::ui::widgets::{card_divider, horizontal_bar_row};
 
 #[derive(Clone, Copy)]
 enum SliderUnit {
@@ -83,11 +83,11 @@ fn render_fx_sliders<'a>(
         let row_w = ui.available_width().max(160.0);
         let label_w = (row_w - 72.0).max(90.0);
 
-        ui.horizontal(|ui| {
+        horizontal_bar_row(ui, 20.0, |ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             ui.allocate_ui_with_layout(
-                vec2(label_w, 0.0),
-                egui::Layout::top_down(egui::Align::Min),
+                vec2(label_w, 20.0),
+                egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
                 |ui| {
                     ui.set_max_width(label_w);
                     ui.add(
@@ -111,7 +111,7 @@ fn render_fx_sliders<'a>(
             });
         });
 
-        let sw = (ui.available_width() - 8.0).max(140.0);
+        let sw = ui.available_width().max(140.0);
         let resp = with_slider_width(ui, sw, |ui| {
             ui.add(
                 egui::Slider::new(spec.value, spec.range)
@@ -307,14 +307,18 @@ pub fn render_space_reverb_card(
                 }
             }
             let can_freeze = config.space_reverb.is_effectively_active();
-            ui.add_enabled_ui(can_freeze, |ui| {
-                if settings_choice_btn(ui, s.fx_reverb_freeze, config.space_reverb.freeze, accent)
-                    .clicked()
-                {
-                    config.space_reverb.freeze = !config.space_reverb.freeze;
-                    action.space_reverb_changed = true;
-                }
-            });
+            if settings_choice_btn_enabled(
+                ui,
+                s.fx_reverb_freeze,
+                config.space_reverb.freeze,
+                accent,
+                can_freeze,
+            )
+            .clicked()
+            {
+                config.space_reverb.freeze = !config.space_reverb.freeze;
+                action.space_reverb_changed = true;
+            }
         });
 
         ui.add_space(10.0);

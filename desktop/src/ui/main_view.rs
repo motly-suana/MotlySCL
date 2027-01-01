@@ -48,15 +48,17 @@ use crate::ui::profile_view::{
 };
 use crate::ui::settings_view::{render_settings_view, SettingsAction, SettingsViewProps};
 use crate::ui::theme::{
-    anim_bool, bold, ease_out_cubic, glass, is_light_theme, lerp_color, regular, ui_text_muted,
-    ui_text_primary, ui_text_secondary, with_alpha, ERROR_RED,
+    anim_bool, bold, ease_out_cubic, glass, is_light_theme, lerp_color, regular, semibold,
+    ui_text_muted, ui_text_primary, ui_text_secondary, with_alpha, ERROR_RED,
 };
 use crate::ui::titlebar::{drag_area, right_controls_width, TITLEBAR_HEIGHT};
 use crate::ui::widgets::{
-    chip_toggle, effective_track_like, empty_state, layout_mode_toggle, paint_scroll_edge_fade,
-    paint_spinner, pill_button, playlist_card, render_playlist_detail, render_track_context_menu,
-    render_tracks_in_layout, render_tracks_virtualized, track_row, RemoveTrackTarget,
-    TrackListActions, TrackRowAction,
+    add_inline_text_edit, bounded_header_title, chip_toggle, effective_track_like, empty_state,
+    horizontal_bar_row, horizontal_wrapped_bar_row, layout_mode_toggle, layout_pill_button,
+    paint_scroll_edge_fade, paint_spinner, pill_button, pill_button_with_galley, pill_input_box,
+    playlist_card, render_centered_signin_buttons, render_playlist_detail,
+    render_track_context_menu, render_tracks_in_layout, render_tracks_virtualized, track_row,
+    RemoveTrackTarget, TrackListActions, TrackRowAction,
 };
 use crate::updater::{InstallChannel, UpdateInfo};
 use crate::waveform::WaveformCache;
@@ -885,21 +887,18 @@ fn render_search_tab(
         lerp_color(ui_text_muted(), ui_text_primary(), fh),
     );
     let text_rect = Rect::from_min_max(
-        pos2(pill_rect.left() + 36.0, pill_rect.top() + 7.0),
-        pos2(pill_rect.right() - 36.0, pill_rect.bottom() - 7.0),
+        pos2(pill_rect.left() + 36.0, pill_rect.top() + 3.0),
+        pos2(pill_rect.right() - 36.0, pill_rect.bottom() - 3.0),
     );
-    let edit = ui.put(
+    let edit = add_inline_text_edit(
+        ui,
         text_rect,
-        egui::TextEdit::singleline(search_query)
-            .id(edit_id)
-            .frame(false)
-            .font(regular(13.5))
-            .text_color(ui_text_primary())
-            .hint_text(
-                egui::RichText::new(s.search_placeholder)
-                    .font(regular(13.0))
-                    .color(ui_text_muted()),
-            ),
+        edit_id,
+        search_query,
+        s.search_placeholder,
+        13.5,
+        false,
+        ui_text_muted(),
     );
     if field_resp.clicked() {
         edit.request_focus();
@@ -1042,29 +1041,67 @@ fn render_search_tab(
                 paint_spinner(ui.painter(), r.center(), 11.0, time, accent);
             });
         } else if !recent_history.is_empty() {
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(format!(
-                        "{}  ·  {}",
-                        s.queue_tab_recent,
-                        recent_history.len()
-                    ))
-                    .font(bold(20.0))
-                    .color(ui_text_primary()),
-                );
+            let title_str = format!("{}  ·  {}", s.queue_tab_recent, recent_history.len());
+            let title_w = ui
+                .painter()
+                .layout_no_wrap(title_str.clone(), bold(20.0), Color32::PLACEHOLDER)
+                .size()
+                .x;
+            let (clr_g, clr_sz, clr_fg) =
+                layout_pill_button(ui, s.clear_history_btn, false, accent);
+            let (play_g, play_sz, play_fg) = layout_pill_button(ui, s.play_all, true, accent);
+            let avail = ui.available_width().max(120.0);
+            let single_row = avail >= title_w + 18.0 + 92.0 + 16.0 + clr_sz.x + 10.0 + play_sz.x;
+
+            horizontal_bar_row(ui, 32.0, |ui| {
+                if single_row {
+                    ui.label(
+                        egui::RichText::new(&title_str)
+                            .font(bold(20.0))
+                            .color(ui_text_primary()),
+                    );
+                } else {
+                    bounded_header_title(ui, avail - 92.0 - 12.0, 32.0, &title_str, 20.0, title_w, None);
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if layout_mode_toggle(ui, track_layout, accent, lang) {
                         action.track_layout_changed = true;
                     }
-                    ui.add_space(6.0);
-                    if pill_button(ui, s.clear_history_btn, false, accent).clicked() {
-                        action.clear_recent_history = true;
-                    }
-                    if pill_button(ui, s.play_all, true, accent).clicked() {
-                        action.play_track_in_list = Some((0, recent_history.to_vec()));
+                    if single_row {
+                        ui.add_space(6.0);
+                        if pill_button_with_galley(ui, clr_g.clone(), clr_sz, clr_fg, false, accent)
+                            .clicked()
+                        {
+                            action.clear_recent_history = true;
+                        }
+                        if pill_button_with_galley(
+                            ui,
+                            play_g.clone(),
+                            play_sz,
+                            play_fg,
+                            true,
+                            accent,
+                        )
+                        .clicked()
+                        {
+                            action.play_track_in_list = Some((0, recent_history.to_vec()));
+                        }
                     }
                 });
             });
+            if !single_row {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                    if pill_button_with_galley(ui, play_g, play_sz, play_fg, true, accent).clicked()
+                    {
+                        action.play_track_in_list = Some((0, recent_history.to_vec()));
+                    }
+                    if pill_button_with_galley(ui, clr_g, clr_sz, clr_fg, false, accent).clicked() {
+                        action.clear_recent_history = true;
+                    }
+                });
+            }
             ui.add_space(10.0);
 
             ScrollArea::vertical()
@@ -1108,22 +1145,62 @@ fn render_search_tab(
         return;
     }
 
-    ui.horizontal(|ui| {
-        ui.label(
-            egui::RichText::new(format!("{}  ·  {}", s.search_results_label, results.len()))
-                .font(bold(20.0))
-                .color(ui_text_primary()),
-        );
+    let res_title = format!("{}  ·  {}", s.search_results_label, results.len());
+    let res_title_w = ui
+        .painter()
+        .layout_no_wrap(res_title.clone(), bold(20.0), Color32::PLACEHOLDER)
+        .size()
+        .x;
+    let (res_play_g, res_play_sz, res_play_fg) = layout_pill_button(ui, s.play_all, true, accent);
+    let res_avail = ui.available_width().max(120.0);
+    let res_single_row = res_avail >= res_title_w + 18.0 + 92.0 + 16.0 + res_play_sz.x;
+
+    horizontal_bar_row(ui, 32.0, |ui| {
+        if res_single_row {
+            ui.label(
+                egui::RichText::new(&res_title)
+                    .font(bold(20.0))
+                    .color(ui_text_primary()),
+            );
+        } else {
+            bounded_header_title(
+                ui,
+                res_avail - 92.0 - 12.0,
+                32.0,
+                &res_title,
+                20.0,
+                res_title_w,
+                None,
+            );
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if layout_mode_toggle(ui, track_layout, accent, lang) {
                 action.track_layout_changed = true;
             }
-            ui.add_space(6.0);
-            if pill_button(ui, s.play_all, true, accent).clicked() {
-                action.play_all_list = Some(results.to_vec());
+            if res_single_row {
+                ui.add_space(6.0);
+                if pill_button_with_galley(
+                    ui,
+                    res_play_g.clone(),
+                    res_play_sz,
+                    res_play_fg,
+                    true,
+                    accent,
+                )
+                .clicked()
+                {
+                    action.play_all_list = Some(results.to_vec());
+                }
             }
         });
     });
+    if !res_single_row {
+        ui.add_space(6.0);
+        if pill_button_with_galley(ui, res_play_g, res_play_sz, res_play_fg, true, accent).clicked()
+        {
+            action.play_all_list = Some(results.to_vec());
+        }
+    }
     ui.add_space(10.0);
 
     let tracks_sa = reset_vertical_scroll_if_needed(
@@ -1177,6 +1254,27 @@ fn render_search_tab(
     });
 }
 
+fn render_signin_empty_state(
+    ui: &mut Ui,
+    title: &str,
+    subtitle: &str,
+    lang: Language,
+    accent: Color32,
+    action: &mut MainViewAction,
+) {
+    let s = tr(lang);
+    empty_state(ui, title, subtitle);
+    ui.add_space(10.0);
+    let (oauth, acc) =
+        render_centered_signin_buttons(ui, s.signin_with_soundcloud, s.account_settings_btn, accent);
+    if oauth {
+        action.start_browser_oauth = true;
+    }
+    if acc {
+        action.open_account_settings = true;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_likes_tab(
     ui: &mut Ui,
@@ -1202,39 +1300,76 @@ fn render_likes_tab(
 ) {
     let s = tr(lang);
     if user.is_none() {
-        empty_state(ui, s.likes_signin_title, s.likes_signin_sub);
-        ui.add_space(10.0);
-        ui.vertical_centered(|ui| {
-            ui.horizontal(|ui| {
-                if pill_button(ui, s.signin_with_soundcloud, true, accent).clicked() {
-                    action.start_browser_oauth = true;
-                }
-                if pill_button(ui, s.account_settings_btn, false, accent).clicked() {
-                    action.open_account_settings = true;
-                }
-            });
-        });
+        render_signin_empty_state(
+            ui,
+            s.likes_signin_title,
+            s.likes_signin_sub,
+            lang,
+            accent,
+            action,
+        );
         return;
     }
 
-    ui.horizontal(|ui| {
-        ui.label(
-            egui::RichText::new(s.likes_title)
-                .font(bold(22.0))
-                .color(ui_text_primary()),
-        );
-        ui.add_space(8.0);
-        ui.label(
-            egui::RichText::new(tracks_count(lang, tracks.len()))
-                .font(regular(13.0))
-                .color(ui_text_muted()),
-        );
+    let likes_cnt_str = tracks_count(lang, tracks.len());
+    let likes_title_w = ui
+        .painter()
+        .layout_no_wrap(s.likes_title.to_string(), bold(22.0), Color32::PLACEHOLDER)
+        .size()
+        .x;
+    let likes_cnt_w = ui
+        .painter()
+        .layout_no_wrap(likes_cnt_str.clone(), regular(13.0), Color32::PLACEHOLDER)
+        .size()
+        .x;
+    let likes_pills = if !tracks.is_empty() {
+        Some((
+            layout_pill_button(ui, s.play_btn, true, accent),
+            layout_pill_button(ui, s.shuffle_btn, false, accent),
+        ))
+    } else {
+        None
+    };
+    let likes_avail = ui.available_width().max(120.0);
+    let likes_fixed_right_w = 92.0 + 16.0 + 30.0;
+    let likes_pills_w = likes_pills
+        .as_ref()
+        .map_or(0.0, |((_, p_sz, _), (_, s_sz, _))| {
+            10.0 + p_sz.x + 10.0 + s_sz.x
+        });
+    let likes_single_row =
+        likes_avail >= likes_title_w + 18.0 + likes_cnt_w + 18.0 + likes_fixed_right_w + likes_pills_w;
+
+    horizontal_bar_row(ui, 32.0, |ui| {
+        if likes_single_row {
+            ui.label(
+                egui::RichText::new(s.likes_title)
+                    .font(bold(22.0))
+                    .color(ui_text_primary()),
+            );
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(&likes_cnt_str)
+                    .font(regular(13.0))
+                    .color(ui_text_muted()),
+            );
+        } else {
+            bounded_header_title(
+                ui,
+                likes_avail - likes_fixed_right_w - 12.0,
+                32.0,
+                s.likes_title,
+                22.0,
+                likes_title_w,
+                Some((&likes_cnt_str, likes_cnt_w)),
+            );
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if layout_mode_toggle(ui, track_layout, accent, lang) {
                 action.track_layout_changed = true;
             }
             ui.add_space(6.0);
-            let (rr, rresp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+            let (rr, rresp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
             let rresp = rresp
                 .on_hover_cursor(CursorIcon::PointingHand)
                 .on_hover_text(s.likes_refresh_tip);
@@ -1255,76 +1390,50 @@ fn render_likes_tab(
                 action.refresh_likes = true;
             }
 
-            if !tracks.is_empty() {
-                if pill_button(ui, s.shuffle_btn, false, accent).clicked() {
-                    action.play_shuffled_list = Some(tracks.to_vec());
-                }
-                if pill_button(ui, s.play_btn, true, accent).clicked() {
-                    action.play_likes_index = Some(0);
+            if likes_single_row {
+                if let Some(((p_g, p_sz, p_fg), (s_g, s_sz, s_fg))) = likes_pills.as_ref() {
+                    if pill_button_with_galley(ui, s_g.clone(), *s_sz, *s_fg, false, accent)
+                        .clicked()
+                    {
+                        action.play_shuffled_list = Some(tracks.to_vec());
+                    }
+                    if pill_button_with_galley(ui, p_g.clone(), *p_sz, *p_fg, true, accent)
+                        .clicked()
+                    {
+                        action.play_likes_index = Some(0);
+                    }
                 }
             }
         });
     });
+    if !likes_single_row {
+        if let Some(((p_g, p_sz, p_fg), (s_g, s_sz, s_fg))) = likes_pills {
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                if pill_button_with_galley(ui, p_g, p_sz, p_fg, true, accent).clicked() {
+                    action.play_likes_index = Some(0);
+                }
+                if pill_button_with_galley(ui, s_g, s_sz, s_fg, false, accent).clicked() {
+                    action.play_shuffled_list = Some(tracks.to_vec());
+                }
+            });
+        }
+    }
 
     ui.add_space(8.0);
     // Sleek pill-styled inline filter box
-    let (fr, fclick) = ui.allocate_exact_size(
-        vec2(ui.available_width().clamp(160.0, 280.0), 32.0),
-        Sense::click(),
-    );
-    let fclick = fclick.on_hover_cursor(CursorIcon::Text);
-    let fid = Id::new("motly_likes_filter_input");
-    let f_focused = ui.ctx().memory(|m| m.has_focus(fid));
-    ui.painter().rect_filled(
-        fr,
-        CornerRadius::same(16),
-        glass(if f_focused { 0.11 } else { 0.065 }),
-    );
-    ui.painter().rect_stroke(
-        fr,
-        CornerRadius::same(16),
-        Stroke::new(
-            1.0_f32,
-            if f_focused {
-                with_alpha(accent, 0.65)
-            } else {
-                glass(0.09)
-            },
-        ),
-        StrokeKind::Inside,
-    );
-    paint_lucide(
-        ui.ctx(),
-        ui.painter(),
+    let filter_w = ui.available_width().clamp(80.0, 280.0);
+    let _ = pill_input_box(
+        ui,
+        filter_w,
+        "motly_likes_filter_input",
         LUCIDE_SEARCH,
-        pos2(fr.left() + 16.0, fr.center().y),
         14.0,
-        if f_focused {
-            ui_text_primary()
-        } else {
-            ui_text_secondary()
-        },
+        filter,
+        s.likes_filter_hint,
+        accent,
     );
-    let f_inner = Rect::from_min_max(
-        pos2(fr.left() + 32.0, fr.top() + 4.0),
-        pos2(fr.right() - 12.0, fr.bottom() - 4.0),
-    );
-    let f_edit = ui.put(
-        f_inner,
-        egui::TextEdit::singleline(filter)
-            .id(fid)
-            .frame(false)
-            .font(regular(13.0))
-            .text_color(ui_text_primary())
-            .hint_text(
-                egui::RichText::new(s.likes_filter_hint)
-                    .font(regular(13.0))
-                    .color(ui_text_secondary()),
-            ),
-    );
-    if fclick.clicked() {
-        f_edit.request_focus();
-    }
     if let Some(err) = error {
         ui.add_space(6.0);
         ui.label(
@@ -1829,8 +1938,7 @@ fn render_discover_tab(
                 ui.add_space(left_inset);
                 ui.vertical(|ui| {
                     ui.set_width(content_w);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                    horizontal_wrapped_bar_row(ui, 32.0, vec2(8.0, 6.0), |ui| {
                         ui.label(
                             egui::RichText::new(match lang {
                                 Language::Vietnamese => "Bảng xếp hạng & Thịnh hành",
@@ -2017,8 +2125,7 @@ fn render_playlists_tab(
     }
 
     // ── Playlists Header + 3rd-Party Import Toggle ───────────────────────────
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+    horizontal_wrapped_bar_row(ui, 30.0, vec2(8.0, 6.0), |ui| {
         ui.label(
             egui::RichText::new(s.playlists_title)
                 .font(bold(22.0))
@@ -2037,7 +2144,7 @@ fn render_playlists_tab(
                 *import_open = !*import_open;
             }
         }
-        let (rr, rresp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+        let (rr, rresp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
         let rresp = rresp
             .on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text(s.playlists_refresh_tip);
@@ -2158,18 +2265,14 @@ fn render_playlists_tab(
 
     if user.is_none() && playlists.is_empty() {
         ui.add_space(16.0);
-        empty_state(ui, s.playlists_signin_title, s.playlists_signin_sub);
-        ui.add_space(10.0);
-        ui.vertical_centered(|ui| {
-            ui.horizontal(|ui| {
-                if pill_button(ui, s.signin_with_soundcloud, true, accent).clicked() {
-                    action.start_browser_oauth = true;
-                }
-                if pill_button(ui, s.account_settings_btn, false, accent).clicked() {
-                    action.open_account_settings = true;
-                }
-            });
-        });
+        render_signin_empty_state(
+            ui,
+            s.playlists_signin_title,
+            s.playlists_signin_sub,
+            lang,
+            accent,
+            action,
+        );
         return;
     }
 
@@ -2241,53 +2344,136 @@ fn render_queue_tab(
     action: &mut MainViewAction,
 ) {
     let s = tr(lang);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+    let up_next_lbl = format!("{} ({})", s.queue_tab_up_next, queue.len());
+    let recent_lbl = format!("{} ({})", s.queue_tab_recent, recent_history.len());
+    let q_title_w = ui
+        .painter()
+        .layout_no_wrap(s.queue_title.to_string(), bold(22.0), Color32::PLACEHOLDER)
+        .size()
+        .x;
+    let up_next_w = ui
+        .painter()
+        .layout_no_wrap(up_next_lbl.clone(), semibold(12.5), Color32::PLACEHOLDER)
+        .size()
+        .x
+        + 22.0;
+    let recent_w = ui
+        .painter()
+        .layout_no_wrap(recent_lbl.clone(), semibold(12.5), Color32::PLACEHOLDER)
+        .size()
+        .x
+        + 22.0;
+    let left_w = q_title_w + 8.0 + up_next_w + 8.0 + recent_w;
+
+    let wrapped_lbl = wrapped_export_btn_label(lang);
+    let q_right_pills = if *queue_page_recent {
+        let clr = if !recent_history.is_empty() {
+            Some(layout_pill_button(ui, s.clear_history_btn, false, accent))
+        } else {
+            None
+        };
+        let wrp = layout_pill_button(ui, wrapped_lbl, true, accent);
+        (Some(wrp), clr, None, None)
+    } else if !queue.is_empty() {
+        let clr = layout_pill_button(ui, s.clear_btn, false, accent);
+        let shuf = layout_pill_button(ui, s.shuffle_btn, false, accent);
+        (None, None, Some(clr), Some(shuf))
+    } else {
+        (None, None, None, None)
+    };
+    let right_w = match &q_right_pills {
+        (Some((_, wrp_sz, _)), Some((_, clr_sz, _)), _, _) => wrp_sz.x + 8.0 + clr_sz.x,
+        (Some((_, wrp_sz, _)), None, _, _) => wrp_sz.x,
+        (_, _, Some((_, clr_sz, _)), Some((_, shuf_sz, _))) => clr_sz.x + 8.0 + shuf_sz.x,
+        _ => 0.0,
+    };
+    let q_avail = ui.available_width().max(120.0);
+    let q_single_row = q_avail >= left_w + 16.0 + right_w;
+
+    let render_queue_left = |ui: &mut Ui, queue_page_recent: &mut bool| {
         ui.label(
             egui::RichText::new(s.queue_title)
                 .font(bold(22.0))
                 .color(ui_text_primary()),
         );
-        if chip_toggle(
-            ui,
-            &format!("{} ({})", s.queue_tab_up_next, queue.len()),
-            !*queue_page_recent,
-            accent,
-        )
-        .clicked()
-        {
+        if chip_toggle(ui, &up_next_lbl, !*queue_page_recent, accent).clicked() {
             *queue_page_recent = false;
         }
-        if chip_toggle(
-            ui,
-            &format!("{} ({})", s.queue_tab_recent, recent_history.len()),
-            *queue_page_recent,
-            accent,
-        )
-        .clicked()
-        {
+        if chip_toggle(ui, &recent_lbl, *queue_page_recent, accent).clicked() {
             *queue_page_recent = true;
         }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if *queue_page_recent {
-                if !recent_history.is_empty()
-                    && pill_button(ui, s.clear_history_btn, false, accent).clicked()
-                {
-                    action.clear_recent_history = true;
+    };
+
+    if q_single_row {
+        horizontal_bar_row(ui, 32.0, |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            render_queue_left(ui, queue_page_recent);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                match q_right_pills {
+                    (Some((wrp_g, wrp_sz, wrp_fg)), clr_opt, _, _) => {
+                        if let Some((clr_g, clr_sz, clr_fg)) = clr_opt {
+                            if pill_button_with_galley(ui, clr_g, clr_sz, clr_fg, false, accent)
+                                .clicked()
+                            {
+                                action.clear_recent_history = true;
+                            }
+                        }
+                        if pill_button_with_galley(ui, wrp_g, wrp_sz, wrp_fg, true, accent)
+                            .clicked()
+                        {
+                            action.export_wrapped = true;
+                        }
+                    }
+                    (_, _, Some((clr_g, clr_sz, clr_fg)), Some((shuf_g, shuf_sz, shuf_fg))) => {
+                        if pill_button_with_galley(ui, clr_g, clr_sz, clr_fg, false, accent)
+                            .clicked()
+                        {
+                            action.clear_queue = true;
+                        }
+                        if pill_button_with_galley(ui, shuf_g, shuf_sz, shuf_fg, false, accent)
+                            .clicked()
+                        {
+                            action.shuffle_queue = true;
+                        }
+                    }
+                    _ => {}
                 }
-                if pill_button(ui, wrapped_export_btn_label(lang), true, accent).clicked() {
-                    action.export_wrapped = true;
-                }
-            } else if !queue.is_empty() {
-                if pill_button(ui, s.clear_btn, false, accent).clicked() {
-                    action.clear_queue = true;
-                }
-                if pill_button(ui, s.shuffle_btn, false, accent).clicked() {
-                    action.shuffle_queue = true;
-                }
-            }
+            });
         });
-    });
+    } else {
+        horizontal_wrapped_bar_row(ui, 30.0, vec2(8.0, 6.0), |ui| {
+            render_queue_left(ui, queue_page_recent);
+        });
+        if right_w > 0.0 {
+            ui.add_space(6.0);
+            horizontal_wrapped_bar_row(ui, 32.0, vec2(8.0, 6.0), |ui| match q_right_pills {
+                (Some((wrp_g, wrp_sz, wrp_fg)), clr_opt, _, _) => {
+                    if pill_button_with_galley(ui, wrp_g, wrp_sz, wrp_fg, true, accent).clicked() {
+                        action.export_wrapped = true;
+                    }
+                    if let Some((clr_g, clr_sz, clr_fg)) = clr_opt {
+                        if pill_button_with_galley(ui, clr_g, clr_sz, clr_fg, false, accent)
+                            .clicked()
+                        {
+                            action.clear_recent_history = true;
+                        }
+                    }
+                }
+                (_, _, Some((clr_g, clr_sz, clr_fg)), Some((shuf_g, shuf_sz, shuf_fg))) => {
+                    if pill_button_with_galley(ui, shuf_g, shuf_sz, shuf_fg, false, accent)
+                        .clicked()
+                    {
+                        action.shuffle_queue = true;
+                    }
+                    if pill_button_with_galley(ui, clr_g, clr_sz, clr_fg, false, accent).clicked() {
+                        action.clear_queue = true;
+                    }
+                }
+                _ => {}
+            });
+        }
+    }
     ui.add_space(12.0);
 
     let row_h = if compact { 48.0 } else { 58.0 };

@@ -28,7 +28,7 @@ use crate::ui::theme::{
     anim_bool, bold, ease_out_cubic, glass, is_light_theme, regular, semibold, ui_text_muted,
     ui_text_primary, ui_text_secondary, with_alpha,
 };
-use crate::ui::widgets::{card_divider, text_elided};
+use crate::ui::widgets::{card_divider, horizontal_bar_row, text_elided};
 
 pub use crate::ui::changelog_data::*;
 
@@ -69,17 +69,20 @@ pub fn render_changelog_modal(
             let inner_w = ui.available_width().max(240.0);
 
             // ── Header ────────────────────────────────────────────────────────
-            ui.horizontal(|ui| {
+            horizontal_bar_row(ui, 34.0, |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 let (mr, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
                 paint_app_icon(ctx, ui.painter(), mr, 1.0);
 
                 let head_text_w = (inner_w - 86.0).max(120.0);
+                // Pass `34.0` (NOT `0.0`) so `egui`'s centered horizontal row does not shift
+                // the heading block downward by `+17px`.
                 ui.allocate_ui_with_layout(
-                    vec2(head_text_w, 0.0),
+                    vec2(head_text_w, 34.0),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
                         ui.set_max_width(head_text_w);
+                        ui.spacing_mut().item_spacing.y = 2.0;
                         let heading = match lang {
                             Language::Vietnamese => "Có gì mới trên MotlySCL",
                             Language::German => "Neuigkeiten in MotlySCL",
@@ -965,7 +968,7 @@ fn render_apple_checkbox(
 ) -> bool {
     let mut changed = false;
     let text_w = (max_width - 28.0).max(80.0);
-    ui.horizontal(|ui| {
+    horizontal_bar_row(ui, 18.0, |ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         let (box_r, box_resp) = ui.allocate_exact_size(Vec2::splat(17.0), Sense::click());
         let box_resp = box_resp.on_hover_cursor(CursorIcon::PointingHand);
@@ -1005,8 +1008,8 @@ fn render_apple_checkbox(
         }
         let lbl_resp = ui
             .allocate_ui_with_layout(
-                vec2(text_w, 0.0),
-                egui::Layout::top_down(egui::Align::Min),
+                vec2(text_w, 18.0),
+                egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
                 |ui| {
                     ui.set_max_width(text_w);
                     ui.add(

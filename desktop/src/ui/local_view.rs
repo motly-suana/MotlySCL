@@ -8,7 +8,7 @@
 use std::path::Path;
 
 use egui::{
-    pos2, vec2, Color32, CornerRadius, CursorIcon, Id, Rect, Sense, Stroke, StrokeKind, Ui, Vec2,
+    pos2, vec2, Color32, CornerRadius, CursorIcon, Rect, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 
 use crate::artwork::ArtworkCache;
@@ -17,12 +17,11 @@ use crate::i18n::{tr, tracks_count, Language};
 use crate::models::Track;
 use crate::ui::icons::{paint_lucide, LUCIDE_FOLDER, LUCIDE_REFRESH, LUCIDE_SEARCH, LUCIDE_X};
 use crate::ui::main_view::matches_filter;
-use crate::ui::theme::{
-    bold, glass, regular, ui_text_muted, ui_text_primary, ui_text_secondary, with_alpha,
-};
+use crate::ui::theme::{bold, glass, regular, ui_text_muted, ui_text_primary, ui_text_secondary};
 use crate::ui::widgets::{
-    empty_state, layout_mode_toggle, paint_spinner, pill_button, render_tracks_virtualized,
-    TrackListActions,
+    bounded_header_title, empty_state, horizontal_bar_row, layout_mode_toggle, layout_pill_button,
+    paint_spinner, pill_button_with_galley, pill_button_with_galley_enabled, pill_input_box,
+    render_tracks_virtualized, TrackListActions,
 };
 use crate::waveform::WaveformCache;
 
@@ -77,34 +76,91 @@ pub fn render_local_view(ui: &mut Ui, props: LocalViewProps<'_>) -> LocalViewAct
     let mut action = LocalViewAction::default();
     let s = tr(props.lang);
 
-    // ── Header row ──────────────────────────────────────────────────────────
-    ui.horizontal(|ui| {
-        ui.label(
-            egui::RichText::new(s.local_title)
-                .font(bold(22.0))
-                .color(ui_text_primary()),
-        );
-        ui.add_space(8.0);
-        ui.label(
-            egui::RichText::new(tracks_count(props.lang, props.tracks.len()))
-                .font(regular(13.0))
-                .color(ui_text_muted()),
-        );
+    // ── Header row (responsive: keeps title & action buttons collision-free and vertically centered) ──
+    let tracks_cnt_str = tracks_count(props.lang, props.tracks.len());
+    let title_w = ui
+        .painter()
+        .layout_no_wrap(s.local_title.to_string(), bold(22.0), Color32::PLACEHOLDER)
+        .size()
+        .x;
+    let count_w = ui
+        .painter()
+        .layout_no_wrap(tracks_cnt_str.clone(), regular(13.0), Color32::PLACEHOLDER)
+        .size()
+        .x;
+    let (add_galley, add_sz, add_fg) = layout_pill_button(
+        ui,
+        s.local_add_folder_btn,
+        props.tracks.is_empty(),
+        props.accent,
+    );
+    let play_shuffle = if !props.tracks.is_empty() {
+        let p = layout_pill_button(ui, s.play_btn, true, props.accent);
+        let sh = layout_pill_button(ui, s.shuffle_btn, false, props.accent);
+        Some((p, sh))
+    } else {
+        None
+    };
+
+    // Layout: left = title + 8px + count (with item_spacing 10px each side);
+    // right = layout_mode_toggle (92) + 16px + rescan (30) + 10px + add_btn + optional [10px + shuffle + 10px + play].
+    let left_header_w = title_w + 18.0 + count_w;
+    let right_pills_w = add_sz.x
+        + play_shuffle
+            .as_ref()
+            .map_or(0.0, |((_, p_sz, _), (_, s_sz, _))| p_sz.x + s_sz.x + 20.0);
+    let header_avail = ui.available_width().max(120.0);
+    let fixed_right_w = 92.0 + 16.0 + 30.0;
+    let single_row_needed_w = left_header_w + 18.0 + fixed_right_w + 10.0 + right_pills_w;
+    let single_row_header = header_avail >= single_row_needed_w;
+
+    horizontal_bar_row(ui, 32.0, |ui| {
+        if single_row_header {
+            ui.label(
+                egui::RichText::new(s.local_title)
+                    .font(bold(22.0))
+                    .color(ui_text_primary()),
+            );
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(&tracks_cnt_str)
+                    .font(regular(13.0))
+                    .color(ui_text_muted()),
+            );
+        } else {
+            // Bound left title+count slot so verbose locales (VI/DE/RU) never collide with
+            // the trailing Rescan + Layout toggle on narrow windows.
+            bounded_header_title(
+                ui,
+                header_avail - fixed_right_w - 12.0,
+                32.0,
+                s.local_title,
+                22.0,
+                title_w,
+                Some((&tracks_cnt_str, count_w)),
+            );
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if layout_mode_toggle(ui, props.track_layout, props.accent, props.lang) {
                 action.layout_changed = true;
             }
             ui.add_space(6.0);
 
-            // Manual Rescan button (or inline spinner while scanning)
-            let (rr, rresp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
-            let rresp = rresp
-                .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text(if props.scan_busy {
-                    s.local_scanning_lbl
-                } else {
-                    s.local_rescan_btn
-                });
+            // Manual Rescan button (30×30 matching circle diameter 15×2, vertically centered in 32px bar)
+            let rescan_sense = if props.scan_busy {
+                Sense::hover()
+            } else {
+                Sense::click()
+            };
+            let (rr, mut rresp) = ui.allocate_exact_size(Vec2::splat(30.0), rescan_sense);
+            if !props.scan_busy {
+                rresp = rresp.on_hover_cursor(CursorIcon::PointingHand);
+            }
+            rresp = rresp.on_hover_text(if props.scan_busy {
+                s.local_scanning_lbl
+            } else {
+                s.local_rescan_btn
+            });
             ui.painter().circle_filled(
                 rr.center(),
                 15.0,
@@ -126,31 +182,64 @@ pub fn render_local_view(ui: &mut Ui, props: LocalViewProps<'_>) -> LocalViewAct
                 }
             }
 
-            if ui
-                .add_enabled_ui(!props.picker_open, |ui| {
-                    pill_button(
-                        ui,
-                        s.local_add_folder_btn,
-                        props.tracks.is_empty(),
-                        props.accent,
-                    )
-                })
-                .inner
+            if single_row_header {
+                if pill_button_with_galley_enabled(
+                    ui,
+                    add_galley.clone(),
+                    add_sz,
+                    add_fg,
+                    props.tracks.is_empty(),
+                    props.accent,
+                    !props.picker_open,
+                )
                 .clicked()
-            {
-                action.add_folder_dialog = true;
-            }
-
-            if !props.tracks.is_empty() {
-                if pill_button(ui, s.shuffle_btn, false, props.accent).clicked() {
-                    action.play_shuffled = true;
+                {
+                    action.add_folder_dialog = true;
                 }
-                if pill_button(ui, s.play_btn, true, props.accent).clicked() {
-                    action.play_all = true;
+
+                if let Some(((p_g, p_sz, p_fg), (s_g, s_sz, s_fg))) = play_shuffle.as_ref() {
+                    if pill_button_with_galley(ui, s_g.clone(), *s_sz, *s_fg, false, props.accent)
+                        .clicked()
+                    {
+                        action.play_shuffled = true;
+                    }
+                    if pill_button_with_galley(ui, p_g.clone(), *p_sz, *p_fg, true, props.accent)
+                        .clicked()
+                    {
+                        action.play_all = true;
+                    }
                 }
             }
         });
     });
+
+    if !single_row_header {
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+            if let Some(((p_g, p_sz, p_fg), (s_g, s_sz, s_fg))) = play_shuffle {
+                if pill_button_with_galley(ui, p_g, p_sz, p_fg, true, props.accent).clicked() {
+                    action.play_all = true;
+                }
+                if pill_button_with_galley(ui, s_g, s_sz, s_fg, false, props.accent).clicked() {
+                    action.play_shuffled = true;
+                }
+            }
+            if pill_button_with_galley_enabled(
+                ui,
+                add_galley,
+                add_sz,
+                add_fg,
+                props.tracks.is_empty(),
+                props.accent,
+                !props.picker_open,
+            )
+            .clicked()
+            {
+                action.add_folder_dialog = true;
+            }
+        });
+    }
 
     ui.add_space(4.0);
     ui.label(
@@ -241,134 +330,108 @@ pub fn render_local_view(ui: &mut Ui, props: LocalViewProps<'_>) -> LocalViewAct
 
     // ── Filter + manual folder path fallback row ────────────────────────────
     ui.add_space(8.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+    let avail = ui.available_width().max(120.0);
+    let (path_add_galley, path_add_sz, path_add_fg) =
+        layout_pill_button(ui, s.local_path_add_btn, false, props.accent);
+    let has_tracks = !props.tracks.is_empty();
+    // Single-row budget: [filter 180..260] + 8px + [path 180..260] + 8px + [add_btn]
+    let inline_all = has_tracks && avail >= 360.0 + 16.0 + path_add_sz.x;
 
-        // Filter box (when tracks exist)
-        if !props.tracks.is_empty() {
-            let avail = ui.available_width().max(0.0);
-            let filter_w = avail.clamp(avail.min(80.0), 260.0);
-            let (fr, fclick) = ui.allocate_exact_size(vec2(filter_w, 32.0), Sense::click());
-            let fclick = fclick.on_hover_cursor(CursorIcon::Text);
-            let fid = Id::new("motly_local_filter_input");
-            let f_focused = ui.ctx().memory(|m| m.has_focus(fid));
-            ui.painter().rect_filled(
-                fr,
-                CornerRadius::same(16),
-                glass(if f_focused { 0.11 } else { 0.065 }),
-            );
-            ui.painter().rect_stroke(
-                fr,
-                CornerRadius::same(16),
-                Stroke::new(
-                    1.0_f32,
-                    if f_focused {
-                        with_alpha(props.accent, 0.65)
-                    } else {
-                        glass(0.09)
-                    },
-                ),
-                StrokeKind::Inside,
-            );
-            paint_lucide(
-                ui.ctx(),
-                ui.painter(),
-                LUCIDE_SEARCH,
-                pos2(fr.left() + 16.0, fr.center().y),
-                14.0,
-                if f_focused {
-                    ui_text_primary()
-                } else {
-                    ui_text_secondary()
-                },
-            );
-            let f_inner_left = fr.left() + 32.0;
-            let f_inner = Rect::from_min_max(
-                pos2(f_inner_left, fr.top() + 4.0),
-                pos2((fr.right() - 12.0).max(f_inner_left), fr.bottom() - 4.0),
-            );
-            let f_edit = ui.put(
-                f_inner,
-                egui::TextEdit::singleline(props.filter)
-                    .id(fid)
-                    .frame(false)
-                    .font(regular(13.0))
-                    .text_color(ui_text_primary())
-                    .hint_text(
-                        egui::RichText::new(s.local_filter_hint)
-                            .font(regular(13.0))
-                            .color(ui_text_secondary()),
-                    ),
-            );
-            if fclick.clicked() {
-                f_edit.request_focus();
-            }
-        }
-
-        // Manual folder path fallback input + Add button
-        let path_avail = ui.available_width().max(0.0);
-        let path_w = path_avail.clamp(path_avail.min(80.0), 260.0);
-        let (pr, pclick) = ui.allocate_exact_size(vec2(path_w, 32.0), Sense::click());
-        let pclick = pclick.on_hover_cursor(CursorIcon::Text);
-        let pid = Id::new("motly_local_path_input");
-        let p_focused = ui.ctx().memory(|m| m.has_focus(pid));
-        ui.painter().rect_filled(
-            pr,
-            CornerRadius::same(16),
-            glass(if p_focused { 0.11 } else { 0.065 }),
-        );
-        ui.painter().rect_stroke(
-            pr,
-            CornerRadius::same(16),
-            Stroke::new(
-                1.0_f32,
-                if p_focused {
-                    with_alpha(props.accent, 0.65)
-                } else {
-                    glass(0.09)
-                },
-            ),
-            StrokeKind::Inside,
-        );
-        paint_lucide(
-            ui.ctx(),
-            ui.painter(),
+    let mut render_path_and_add = |ui: &mut Ui, path_w: f32| {
+        let p_edit = pill_input_box(
+            ui,
+            path_w,
+            "motly_local_path_input",
             LUCIDE_FOLDER,
-            pos2(pr.left() + 16.0, pr.center().y),
             13.5,
-            if p_focused {
-                ui_text_primary()
-            } else {
-                ui_text_secondary()
-            },
+            props.path_input,
+            s.local_path_hint,
+            props.accent,
         );
-        let p_inner_left = pr.left() + 32.0;
-        let p_inner = Rect::from_min_max(
-            pos2(p_inner_left, pr.top() + 4.0),
-            pos2((pr.right() - 12.0).max(p_inner_left), pr.bottom() - 4.0),
-        );
-        let p_edit = ui.put(
-            p_inner,
-            egui::TextEdit::singleline(props.path_input)
-                .id(pid)
-                .frame(false)
-                .font(regular(13.0))
-                .text_color(ui_text_primary())
-                .hint_text(
-                    egui::RichText::new(s.local_path_hint)
-                        .font(regular(13.0))
-                        .color(ui_text_secondary()),
-                ),
-        );
-        if pclick.clicked() {
-            p_edit.request_focus();
-        }
         let submitted_enter = p_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        let add_clicked = pill_button(ui, s.local_path_add_btn, false, props.accent).clicked();
+        let add_clicked = pill_button_with_galley(
+            ui,
+            path_add_galley.clone(),
+            path_add_sz,
+            path_add_fg,
+            false,
+            props.accent,
+        )
+        .clicked();
         if (submitted_enter || add_clicked) && !props.path_input.trim().is_empty() {
             action.add_folder_path = Some(props.path_input.trim().to_string());
         }
-    });
+    };
+
+    if inline_all {
+        let boxes_budget = (avail - path_add_sz.x - 16.0).max(160.0);
+        let filter_w = (boxes_budget * 0.5).clamp(180.0, 260.0);
+        let path_w = (boxes_budget - filter_w).clamp(180.0, 260.0);
+        horizontal_bar_row(ui, 32.0, |ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+            let _ = pill_input_box(
+                ui,
+                filter_w,
+                "motly_local_filter_input",
+                LUCIDE_SEARCH,
+                14.0,
+                props.filter,
+                s.local_filter_hint,
+                props.accent,
+            );
+            render_path_and_add(ui, path_w);
+        });
+    } else {
+        if has_tracks {
+            let filter_w = avail.clamp(avail.min(120.0), 320.0);
+            let _ = pill_input_box(
+                ui,
+                filter_w,
+                "motly_local_filter_input",
+                LUCIDE_SEARCH,
+                14.0,
+                props.filter,
+                s.local_filter_hint,
+                props.accent,
+            );
+            ui.add_space(6.0);
+        }
+        // Keep `[Path input + Add button]` paired on one level 32px row whenever >= 80px fits;
+        // stack cleanly on ultra-narrow panes so `Add` never overflows past `avail`.
+        if avail >= 80.0 + 8.0 + path_add_sz.x {
+            let path_w = (avail - path_add_sz.x - 8.0).clamp(80.0, 320.0);
+            horizontal_bar_row(ui, 32.0, |ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                render_path_and_add(ui, path_w);
+            });
+        } else {
+            let p_edit = pill_input_box(
+                ui,
+                avail,
+                "motly_local_path_input",
+                LUCIDE_FOLDER,
+                13.5,
+                props.path_input,
+                s.local_path_hint,
+                props.accent,
+            );
+            let submitted_enter =
+                p_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            ui.add_space(6.0);
+            let add_clicked = pill_button_with_galley(
+                ui,
+                path_add_galley,
+                path_add_sz,
+                path_add_fg,
+                false,
+                props.accent,
+            )
+            .clicked();
+            if (submitted_enter || add_clicked) && !props.path_input.trim().is_empty() {
+                action.add_folder_path = Some(props.path_input.trim().to_string());
+            }
+        }
+    }
 
     ui.add_space(8.0);
 

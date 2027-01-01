@@ -37,8 +37,9 @@ use crate::ui::theme::{
 use crate::ui::titlebar::TITLEBAR_HEIGHT;
 use crate::ui::widgets::{
     card_divider, chip_toggle, effective_track_like, empty_state, fill_foreground_glass_slots,
-    layout_pill_button, paint_floating_glass_panel, paint_spinner, pill_button,
-    pill_button_with_galley, reserve_foreground_glass_slots, text_elided, track_row,
+    horizontal_bar_row, horizontal_wrapped_bar_row, layout_pill_button, paint_floating_glass_panel,
+    paint_spinner, pill_button, pill_button_with_galley, reserve_foreground_glass_slots,
+    text_elided, track_row,
 };
 
 #[derive(Default)]
@@ -109,8 +110,8 @@ pub fn render_quick_audio_popover(
                 .inner_margin(egui::Margin::same(16));
             let resp = frame.show(ui, |ui| {
                 ui.set_width(pop_w - 32.0);
-                // Header
-                ui.horizontal(|ui| {
+                // Header (28px row locks title vertically centered with the 28×28 close circle)
+                horizontal_bar_row(ui, 28.0, |ui| {
                     ui.label(
                         egui::RichText::new(s.quick_audio_title)
                             .font(bold(15.0))
@@ -132,10 +133,14 @@ pub fn render_quick_audio_popover(
                 });
                 ui.add_space(6.0);
 
+                // Overhead: 32px vertical margin + 28px header + 8px item_spacing + 6px add_space = 74px.
+                // Reserve 8px right gutter inside scroll so the floating scrollbar never overlaps switches.
+                let scroll_content_w = (pop_w - 32.0 - 8.0).max(160.0);
                 ScrollArea::vertical()
                     .id_salt("motly_quick_audio_scroll")
-                    .max_height((max_h - 68.0).max(160.0))
+                    .max_height((max_h - 74.0).max(160.0))
                     .show(ui, |ui| {
+                        ui.set_width(scroll_content_w);
                         let mut drew_audio_section = false;
                         if props.config.enable_transitions {
                             // Transitions
@@ -293,7 +298,7 @@ pub fn render_quick_audio_popover(
                             if drew_audio_section {
                                 card_divider(ui);
                             }
-                            ui.horizontal(|ui| {
+                            horizontal_bar_row(ui, 29.0, |ui| {
                                 ui.label(
                                     egui::RichText::new("Space Reverb")
                                         .font(semibold(12.5))
@@ -307,7 +312,7 @@ pub fn render_quick_audio_popover(
                                         ui.add_enabled_ui(can_freeze, |ui| {
                                             if chip_toggle(
                                                 ui,
-                                                "❄ Freeze",
+                                                s.fx_reverb_freeze,
                                                 props.config.space_reverb.freeze,
                                                 props.accent,
                                             )
@@ -476,7 +481,7 @@ pub fn render_quick_audio_popover(
                                 );
                             });
                             ui.add_space(4.0);
-                            ui.horizontal(|ui| {
+                            horizontal_wrapped_bar_row(ui, 32.0, vec2(6.0, 6.0), |ui| {
                                 let btn_lbl = match props.ab_loop {
                                     None => s.ab_set_a,
                                     Some((_, None)) => s.ab_set_b,

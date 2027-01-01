@@ -9,7 +9,7 @@
 //!   tri-state Master Toggle to switch the whole group in 1 click).
 //! - 100% `AppConfig` compatible (`PERF_FEATURE_COUNT = 20`, 0 B extra persisted state).
 
-use egui::{vec2, Color32, Sense, Ui};
+use egui::{pos2, vec2, Color32, Sense, Ui};
 
 #[cfg(target_os = "linux")]
 use crate::config::LinuxRenderer;
@@ -20,14 +20,15 @@ use crate::ui::icons::{
     LUCIDE_SLIDERS,
 };
 use crate::ui::settings_view::{
-    disclosure_cluster_body, disclosure_cluster_header, pick_lang, render_gpu_fallback_hint,
-    section_card, section_card_with_footer, segmented_control, setting_toggle_row_badged,
-    settings_button, ClusterToggleState, SettingsAction,
+    disclosure_cluster_body, disclosure_cluster_header, measure_settings_button_width, pick_lang,
+    render_gpu_fallback_hint, section_card, section_card_with_footer, segmented_control,
+    setting_toggle_row_badged, settings_button, ClusterToggleState, SettingsAction,
+    SETTINGS_CTRL_H,
 };
 #[cfg(target_os = "linux")]
 use crate::ui::settings_view::semantic_amber;
 use crate::ui::theme::{regular, semibold, ui_text_muted, ui_text_primary, ui_text_secondary};
-use crate::ui::widgets::card_divider;
+use crate::ui::widgets::{card_divider, horizontal_bar_row};
 
 #[allow(clippy::too_many_arguments)]
 fn feature_switch_row(
@@ -1073,40 +1074,81 @@ fn render_notifications_card(
 
                 card_divider(ui);
 
-                ui.horizontal(|ui| {
-                    let (icon_r, _) = ui.allocate_exact_size(vec2(16.0, 26.0), Sense::hover());
-                    paint_lucide(
-                        ui.ctx(),
-                        ui.painter(),
-                        LUCIDE_BELL,
-                        icon_r.center(),
-                        14.0,
-                        ui_text_secondary(),
-                    );
-                    ui.add_space(4.0);
-                    let btn_reserve = 128.0_f32;
-                    let hint_w = (ui.available_width() - btn_reserve).max(90.0);
-                    ui.allocate_ui_with_layout(
-                        vec2(hint_w, 0.0),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            ui.set_max_width(hint_w);
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(s.perf_notif_test_hint)
-                                        .font(regular(11.5))
-                                        .color(ui_text_secondary()),
-                                )
-                                .wrap(),
-                            );
-                        },
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if settings_button(ui, s.perf_notif_test_btn, false, accent).clicked() {
-                            action.test_track_notification = true;
-                        }
+                let row_avail = ui.available_width().max(120.0);
+                let btn_w = measure_settings_button_width(ui, s.perf_notif_test_btn, false);
+                let inline_notif_row = row_avail >= 24.0 + 90.0 + btn_w + 12.0;
+                if inline_notif_row {
+                    let hint_w = row_avail - 24.0 - btn_w - 12.0;
+                    horizontal_bar_row(ui, SETTINGS_CTRL_H, |ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        let (icon_slot, _) =
+                            ui.allocate_exact_size(vec2(16.0, SETTINGS_CTRL_H), Sense::hover());
+                        ui.add_space(8.0);
+                        let hint_resp = ui.allocate_ui_with_layout(
+                            vec2(hint_w, SETTINGS_CTRL_H),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_max_width(hint_w);
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(s.perf_notif_test_hint)
+                                            .font(regular(11.5))
+                                            .color(ui_text_secondary()),
+                                    )
+                                    .wrap(),
+                                );
+                            },
+                        );
+                        let center_y = hint_resp.response.rect.center().y;
+                        paint_lucide(
+                            ui.ctx(),
+                            ui.painter(),
+                            LUCIDE_BELL,
+                            pos2(icon_slot.center().x, center_y),
+                            14.0,
+                            ui_text_secondary(),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if settings_button(ui, s.perf_notif_test_btn, false, accent).clicked() {
+                                action.test_track_notification = true;
+                            }
+                        });
                     });
-                });
+                } else {
+                    horizontal_bar_row(ui, 20.0, |ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        let (icon_slot, _) = ui.allocate_exact_size(vec2(16.0, 20.0), Sense::hover());
+                        ui.add_space(8.0);
+                        let hint_w = (row_avail - 24.0).max(60.0);
+                        let hint_resp = ui.allocate_ui_with_layout(
+                            vec2(hint_w, 20.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_max_width(hint_w);
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(s.perf_notif_test_hint)
+                                            .font(regular(11.5))
+                                            .color(ui_text_secondary()),
+                                    )
+                                    .wrap(),
+                                );
+                            },
+                        );
+                        paint_lucide(
+                            ui.ctx(),
+                            ui.painter(),
+                            LUCIDE_BELL,
+                            pos2(icon_slot.center().x, hint_resp.response.rect.center().y),
+                            14.0,
+                            ui_text_secondary(),
+                        );
+                    });
+                    ui.add_space(6.0);
+                    if settings_button(ui, s.perf_notif_test_btn, false, accent).clicked() {
+                        action.test_track_notification = true;
+                    }
+                }
             }
         },
     );

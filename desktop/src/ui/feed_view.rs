@@ -14,7 +14,8 @@ use crate::i18n::{tr, Language};
 use crate::models::{FeedFilter, FeedItem};
 use crate::ui::theme::{bold, regular, ERROR_RED, ui_text_primary, ui_text_secondary};
 use crate::ui::widgets::{
-    chip_toggle, empty_state, layout_mode_toggle, paint_spinner, pill_button,
+    bounded_header_title, chip_toggle, empty_state, horizontal_bar_row, layout_mode_toggle,
+    layout_pill_button, paint_spinner, pill_button, pill_button_with_galley,
     render_tracks_virtualized, TrackListActions,
 };
 use crate::waveform::WaveformCache;
@@ -64,31 +65,56 @@ pub fn render_following_view(
         return action;
     }
 
-    // Header: Title + Refresh button
-    ui.horizontal(|ui| {
-        ui.label(
-            egui::RichText::new(s.feed_title)
-                .font(bold(24.0))
-                .color(ui_text_primary()),
-        );
+    // Header: Title + Refresh button (responsive 1-row / 2-row so narrow windows never collide)
+    let feed_title_w = ui
+        .painter()
+        .layout_no_wrap(s.feed_title.to_string(), bold(24.0), Color32::PLACEHOLDER)
+        .size()
+        .x;
+    let ref_lbl = if busy { s.loading } else { s.feed_refresh_btn };
+    let (ref_g, ref_sz, ref_fg) = layout_pill_button(ui, ref_lbl, false, accent);
+    let feed_avail = ui.available_width().max(120.0);
+    let feed_single_row = feed_avail >= feed_title_w + 18.0 + 92.0 + 16.0 + ref_sz.x;
+
+    horizontal_bar_row(ui, 34.0, |ui| {
+        if feed_single_row {
+            ui.label(
+                egui::RichText::new(s.feed_title)
+                    .font(bold(24.0))
+                    .color(ui_text_primary()),
+            );
+        } else {
+            bounded_header_title(
+                ui,
+                feed_avail - 92.0 - 12.0,
+                34.0,
+                s.feed_title,
+                24.0,
+                feed_title_w,
+                None,
+            );
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if layout_mode_toggle(ui, track_layout, accent, lang) {
                 action.layout_changed = true;
             }
-            ui.add_space(6.0);
-            if pill_button(
-                ui,
-                if busy { s.loading } else { s.feed_refresh_btn },
-                false,
-                accent,
-            )
-            .clicked()
-                && !busy
-            {
-                action.refresh = true;
+            if feed_single_row {
+                ui.add_space(6.0);
+                if pill_button_with_galley(ui, ref_g.clone(), ref_sz, ref_fg, false, accent)
+                    .clicked()
+                    && !busy
+                {
+                    action.refresh = true;
+                }
             }
         });
     });
+    if !feed_single_row {
+        ui.add_space(6.0);
+        if pill_button_with_galley(ui, ref_g, ref_sz, ref_fg, false, accent).clicked() && !busy {
+            action.refresh = true;
+        }
+    }
     ui.add_space(3.0);
     ui.label(
         egui::RichText::new(s.feed_sub)

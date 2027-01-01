@@ -14,7 +14,7 @@ use crate::ui::settings::primitives::{
 };
 use crate::ui::settings::SettingsAction;
 use crate::ui::theme::{glass, is_light_theme, regular, semibold, ui_text_muted, ui_text_primary};
-use crate::ui::widgets::card_divider;
+use crate::ui::widgets::{card_divider, horizontal_bar_row};
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_storage_tab(
@@ -59,11 +59,11 @@ pub fn render_storage_tab(
         let used_lbl = cache_used_label(lang, mb, cache_tracks);
         let row_w = ui.available_width();
         let left_w = (row_w - 86.0).max(110.0);
-        ui.horizontal(|ui| {
+        horizontal_bar_row(ui, 20.0, |ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             ui.allocate_ui_with_layout(
-                vec2(left_w, 0.0),
-                egui::Layout::top_down(egui::Align::Min),
+                vec2(left_w, 20.0),
+                egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
                 |ui| {
                     ui.set_max_width(left_w);
                     ui.add(

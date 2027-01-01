@@ -11,14 +11,15 @@ use crate::config::{AccentMode, AppConfig, BackdropStyle, CloseBehavior, ThemePr
 use crate::i18n::{brightness_label, tr, Language};
 use crate::ui::settings::primitives::{
     accent_ink, contrasting_fg, render_gpu_fallback_hint, section_card, segmented_control,
-    setting_toggle_row, settings_choice_btn, with_slider_width, RADIUS_GROUP, RADIUS_MICRO,
+    setting_toggle_row, settings_choice_btn, settings_combo_box, with_slider_width, RADIUS_GROUP,
+    RADIUS_MICRO, SETTINGS_CTRL_H,
 };
 use crate::ui::settings::SettingsAction;
 use crate::ui::theme::{
     anim_bool, bold, ease_out_cubic, glass, is_light_theme, lerp_color, regular, resolve_accent,
     semibold, ui_text_primary, ui_text_secondary, with_alpha, ACCENT,
 };
-use crate::ui::widgets::{card_divider, text_elided};
+use crate::ui::widgets::{card_divider, horizontal_bar_row, shape_elided_galley};
 
 pub fn render_appearance_tab(
     ui: &mut Ui,
@@ -124,7 +125,7 @@ pub fn render_appearance_tab(
                 let selected = config.accent_mode == mode;
                 if mode.fixed_rgb().is_some() {
                     let dot_col = resolve_accent(mode, None);
-                    let (rect, resp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
+                    let (rect, resp) = ui.allocate_exact_size(vec2(27.0, 27.0), Sense::click());
                     let resp = resp
                         .on_hover_cursor(CursorIcon::PointingHand)
                         .on_hover_text(mode.label(lang));
@@ -234,7 +235,7 @@ pub fn render_appearance_tab(
             .wrap(),
         );
         ui.add_space(4.0);
-        let sw = (ui.available_width() - 8.0).max(140.0);
+        let sw = ui.available_width().max(140.0);
         let slider = with_slider_width(ui, sw, |ui| {
             ui.add(
                 egui::Slider::new(&mut config.bg_brightness, 0.4..=1.6)
@@ -253,10 +254,12 @@ pub fn render_appearance_tab(
         let combo_w = 142.0_f32;
         let render_lang_combo =
             |ui: &mut Ui, config: &mut AppConfig, action: &mut SettingsAction, w: f32| {
-                egui::ComboBox::from_id_salt("appearance_lang_combo")
-                    .selected_text(config.language.native_name())
-                    .width(w)
-                    .show_ui(ui, |ui| {
+                settings_combo_box(
+                    ui,
+                    "appearance_lang_combo",
+                    w,
+                    config.language.native_name(),
+                    |ui| {
                         for option in Language::ALL {
                             if ui
                                 .selectable_label(config.language == option, option.native_name())
@@ -268,19 +271,21 @@ pub fn render_appearance_tab(
                                 action.language_changed = true;
                             }
                         }
-                    });
+                    },
+                );
             };
 
         // Responsive breakpoint: stack cleanly on narrow compact panes so combo NEVER overflows.
         if lang_row_w >= 300.0 {
             let lang_text_w = (lang_row_w - combo_w - 16.0).max(120.0);
-            ui.horizontal(|ui| {
+            horizontal_bar_row(ui, SETTINGS_CTRL_H, |ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 ui.allocate_ui_with_layout(
-                    vec2(lang_text_w, 0.0),
+                    vec2(lang_text_w, SETTINGS_CTRL_H),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
                         ui.set_max_width(lang_text_w);
+                        ui.spacing_mut().item_spacing.y = 2.0;
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(s.lang_card_title)
@@ -580,20 +585,14 @@ fn theme_swatch_card(
         name_font.clone(),
         Color32::PLACEHOLDER,
     );
-    if label_galley.size().x <= max_lbl_w {
-        let lx = (rect.center().x - label_galley.size().x * 0.5).max(rect.left() + 3.0);
-        ui.painter()
-            .galley(pos2(lx, thumb.bottom() + 6.0), label_galley, label_fg);
+    let final_galley = if label_galley.size().x <= max_lbl_w {
+        label_galley
     } else {
-        text_elided(
-            ui,
-            pos2(rect.left() + 3.0, thumb.bottom() + 6.0),
-            preset.label(lang),
-            name_font,
-            label_fg,
-            max_lbl_w,
-        );
-    }
+        shape_elided_galley(ui.ctx(), preset.label(lang), name_font, max_lbl_w)
+    };
+    let lx = (rect.center().x - final_galley.size().x * 0.5).max(rect.left() + 3.0);
+    ui.painter()
+        .galley(pos2(lx, thumb.bottom() + 6.0), final_galley, label_fg);
 
     resp.clicked()
 }
