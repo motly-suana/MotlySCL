@@ -734,6 +734,12 @@ impl DjDeckBusSource {
         self.state.has_armed.store(false, Ordering::Release);
     }
 
+    #[inline]
+    fn primary_matches_deck_id(&self, id: u64) -> bool {
+        self.primary.as_ref().is_some_and(|p| p.deck_id == id)
+            || (self.primary.is_none() && self.state.primary_deck_id.load(Ordering::Acquire) == id)
+    }
+
     fn poll_commands(&mut self) {
         loop {
             match self.cmd_rx.try_recv() {
@@ -756,12 +762,14 @@ impl DjDeckBusSource {
                     self.primary = Some(slot);
                     self.sync_deck_amplified();
                     self.state.clear_pending_transition();
+                    // Publish frames/EOF/gain strictly BEFORE `primary_deck_id` so `primary_pos(new_id)`
+                    // can never observe the previous deck's elapsed frame counter.
                     self.state
                         .primary_static_gain_bits
                         .store(clamped_gain.to_bits(), Ordering::Release);
-                    self.state.primary_deck_id.store(deck_id, Ordering::Release);
                     self.state.primary_frames.store(0, Ordering::Release);
                     self.state.primary_eof.store(false, Ordering::Release);
+                    self.state.primary_deck_id.store(deck_id, Ordering::Release);
                     self.state.in_flight_cmds.fetch_sub(1, Ordering::AcqRel);
                 }
                 Ok(DeckCmd::ArmIncoming(armed)) => {
@@ -788,11 +796,12 @@ impl DjDeckBusSource {
                         self.clear_armed();
                     } else if let Some(b_id) = target_armed_deck_id {
                         // Targeted reschedule/recovery: only touch the exact armed deck or its
-                        // just-promoted primary, leaving any newer armed deck or unrelated tail intact.
+                        // just-promoted primary (including if promoted Deck B already hit EOF
+                        // leaving `self.primary == None`), leaving any newer armed deck intact.
                         if self.armed.as_ref().is_some_and(|a| a.deck_id == b_id) {
                             self.clear_armed();
                         }
-                        if !self.primary.as_ref().is_some_and(|p| p.deck_id == b_id) {
+                        if !self.primary_matches_deck_id(b_id) {
                             self.state.in_flight_cmds.fetch_sub(1, Ordering::AcqRel);
                             continue;
                         }
@@ -803,8 +812,8 @@ impl DjDeckBusSource {
                     // before flushing transition resources so we never reclaim both decks!
                     let restored_expected = if let Some(exp) = expected_primary_deck_id {
                         let primary_matches_target = target_armed_deck_id.map_or_else(
-                            || self.primary.as_ref().is_some_and(|p| p.deck_id != exp),
-                            |b_id| self.primary.as_ref().is_some_and(|p| p.deck_id == b_id),
+                            || !self.primary_matches_deck_id(exp),
+                            |b_id| self.primary_matches_deck_id(b_id),
                         );
                         let outgoing_is_exp =
                             self.outgoing.as_ref().is_some_and(|o| o.deck_id == exp);
@@ -817,12 +826,14 @@ impl DjDeckBusSource {
                                 let a_gain = restored_a.static_gain;
                                 self.primary = Some(restored_a);
                                 self.sync_deck_amplified();
-                                self.state.primary_deck_id.store(exp, Ordering::Release);
-                                self.state.primary_frames.store(a_frames, Ordering::Release);
-                                self.state.primary_eof.store(false, Ordering::Release);
+                                // Publish Deck A's frames/EOF/gain strictly BEFORE `primary_deck_id`
+                                // so `primary_pos(exp)` never reads Deck B's counter.
                                 self.state
                                     .primary_static_gain_bits
                                     .store(a_gain.to_bits(), Ordering::Release);
+                                self.state.primary_frames.store(a_frames, Ordering::Release);
+                                self.state.primary_eof.store(false, Ordering::Release);
+                                self.state.primary_deck_id.store(exp, Ordering::Release);
                             }
                             true
                         } else {
@@ -1577,5 +1588,58 @@ mod tests {
         );
         handle.clear_pending_transition_commit();
         assert!(handle.drain_events().is_empty());
+    }
+
+    #[test]
+    fn targeted_cancel_restores_deck_a_and_clears_commit_after_promoted_b_eof() {
+        let sr = 48_000;
+        let fx = MasterFxHandles::default();
+        let gain = Arc::new(PlayerGainControl::new(1.0));
+        let (mut bus, handle) = DeckBusHandle::create(sr, gain, fx);
+
+        let id_a = handle.alloc_deck_id();
+        handle
+            .load_primary(id_a, const_source(2, sr, 200, 0.4), false, 1.0)
+            .ok()
+            .unwrap();
+        // Arm a 1-frame Deck B so it promotes and immediately hits EOF on the next frame.
+        let id_b = handle.alloc_deck_id();
+        let arm_b = handle.alloc_arm_id();
+        handle
+            .arm_incoming(Box::new(ArmedIncomingDeck {
+                arm_id: arm_b,
+                deck_id: id_b,
+                cancel_epoch: handle.current_cancel_epoch(),
+                source: Some(const_source(2, sr, 1, 0.8)),
+                trigger_at_out_frame: 2,
+                fade_frames: 40,
+                lut: Some(Box::new(TransitionAutomationLut::equal_power(1.0))),
+                echo_buf: None,
+                in_nudge: None,
+                initial_in_nudge: 1.0,
+            }))
+            .ok()
+            .unwrap();
+
+        // Advance past Deck B promotion + immediate EOF (Deck A still alive in `outgoing`).
+        for _ in 0..6 {
+            let _ = (bus.next().unwrap(), bus.next().unwrap());
+        }
+        assert_eq!(handle.current_primary_id(), id_b);
+
+        // Targeted cancel for `id_b` must still restore Deck A and clear `pending_transition_commit`
+        // even though promoted Deck B already hit EOF (`self.primary == None`).
+        handle.cancel_transition_targeted_no_drain(Some(id_a), id_b);
+        let (l, _) = (bus.next().unwrap(), bus.next().unwrap());
+        assert_eq!(handle.current_primary_id(), id_a);
+        assert!(
+            (l - 0.4).abs() < 1e-3,
+            "restored Deck A should resume outputting 0.4, got {l}"
+        );
+        // Drain original emitted event, then confirm `pending_transition_commit` is cleared
+        // so `drain_events()` never keeps synthesizing stale `TransitionStarted`.
+        let _ = handle.drain_events();
+        assert!(handle.drain_events().is_empty());
+        assert!(!handle.is_primary_empty(id_a));
     }
 }
