@@ -42,6 +42,7 @@ use crate::waveform::{fallback_waveform_bars, WaveformCache, WAVEFORM_BARS};
 
 const WAVE_TARGET_PITCH_PX: f32 = 3.0;
 const WAVE_MIN_VISIBLE_BARS: usize = 48;
+const WAVE_SOFTWARE_MAX_BARS: usize = 256;
 const FINE_SCRUB_MIN_DURATION_MS: u64 = 10 * 60 * 1000;
 const MAX_SEEK_FRACTION: f32 = 0.995;
 const WAVE_SCRUB_SLOT_KEY: &str = "motly_wave_active_scrub";
@@ -108,15 +109,25 @@ pub fn clear_active_scrub(ctx: &egui::Context) {
 }
 
 /// Computes an adaptive SoundCloud-Web bar count (~1 bar per 3 px: ~2 px bar + ~1 px gap)
-/// clamped to `[48, WAVEFORM_BARS]` with zero per-frame allocations.
-pub(crate) fn compute_visible_bar_count(width_px: f32) -> usize {
+/// clamped to `[48, WAVEFORM_BARS]` (or `256` on the CPU software renderer) with zero allocations.
+pub(crate) fn compute_visible_bar_count_for(width_px: f32, software_renderer: bool) -> usize {
     if !width_px.is_finite() || width_px <= 0.0 {
         return WAVE_MIN_VISIBLE_BARS;
     }
-    ((width_px / WAVE_TARGET_PITCH_PX).floor() as usize).clamp(WAVE_MIN_VISIBLE_BARS, WAVEFORM_BARS)
+    let max_bars = if software_renderer {
+        WAVE_SOFTWARE_MAX_BARS.min(WAVEFORM_BARS)
+    } else {
+        WAVEFORM_BARS
+    };
+    ((width_px / WAVE_TARGET_PITCH_PX).floor() as usize).clamp(WAVE_MIN_VISIBLE_BARS, max_bars)
 }
 
-/// Resamples a single displayed bar directly from the `256`-bar cache slice (0 heap allocations)
+#[cfg(test)]
+pub(crate) fn compute_visible_bar_count(width_px: f32) -> usize {
+    compute_visible_bar_count_for(width_px, false)
+}
+
+/// Resamples a single displayed bar directly from the `640`-bar cache slice (0 heap allocations)
 /// using a fast integer 65% mean + 35% peak blend so shrinking cards keep crisp contrast.
 pub(crate) fn sample_waveform_bar(
     bars: &[u8; WAVEFORM_BARS],
@@ -576,9 +587,12 @@ pub fn track_wave_card(
         let baseline_y = wave_r.top() + wave_r.height() * 0.68;
         let max_up = (baseline_y - wave_r.top() - 2.0).max(8.0);
         let max_down = (wave_r.bottom() - baseline_y - 2.0).max(4.0);
-        let visible_bars = compute_visible_bar_count(wave_r.width());
+        let visible_bars = compute_visible_bar_count_for(
+            wave_r.width(),
+            crate::platform::render::is_software_renderer_active(),
+        );
         let step_w = wave_r.width() / visible_bars as f32;
-        let bar_w = (step_w * 0.67).clamp(1.5, 2.8);
+        let bar_w = (step_w * 0.67).clamp(1.5, 3.4);
 
         let base_alpha = if is_real { 1.0 } else { 0.68 };
         let played_top_col = accent;
@@ -1028,18 +1042,26 @@ mod tests {
         assert_eq!(compute_visible_bar_count(100.0), WAVE_MIN_VISIBLE_BARS);
         assert_eq!(compute_visible_bar_count(300.0), 100);
         assert_eq!(compute_visible_bar_count(660.0), 220);
-        assert_eq!(compute_visible_bar_count(1200.0), WAVEFORM_BARS);
+        assert_eq!(compute_visible_bar_count(1620.0), 540);
+        assert_eq!(compute_visible_bar_count(2400.0), WAVEFORM_BARS);
+        // CPU software renderer caps waveform bars at 256 to keep frame cost low.
+        assert_eq!(
+            compute_visible_bar_count_for(1620.0, true),
+            WAVE_SOFTWARE_MAX_BARS
+        );
+        assert_eq!(compute_visible_bar_count_for(300.0, true), 100);
     }
 
     #[test]
     fn sample_waveform_bar_preserves_contrast_without_allocations() {
+        let half = WAVEFORM_BARS / 2;
         let mut bars = [20u8; WAVEFORM_BARS];
-        bars[128] = 250;
-        assert_eq!(sample_waveform_bar(&bars, 128, WAVEFORM_BARS), 250);
-        assert_eq!(sample_waveform_bar(&bars, 0, 128), 20);
-        // At half density (128 bars), index 64 blends slots 128 (250) and 129 (20):
+        bars[half] = 250;
+        assert_eq!(sample_waveform_bar(&bars, half, WAVEFORM_BARS), 250);
+        assert_eq!(sample_waveform_bar(&bars, 0, half), 20);
+        // At half density (`half` bars), index `half / 2` blends slots `half` (250) and `half + 1` (20):
         // mean = 135, peak = 250 -> (135*65 + 250*35)/100 = 175.
-        assert_eq!(sample_waveform_bar(&bars, 64, 128), 175);
+        assert_eq!(sample_waveform_bar(&bars, half / 2, half), 175);
     }
 
     #[test]

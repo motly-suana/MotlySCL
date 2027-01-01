@@ -25,7 +25,7 @@ use crate::config::ArtworkMode;
 pub const ARTWORK_LRU_CAPACITY: usize = 48;
 pub const THUMB_SIZE_LIST_PX: u32 = 96;
 pub const THUMB_SIZE_GRID_PX: u32 = 128;
-const HERO_SIZE_PX: u32 = 320;
+const HERO_SIZE_PX: u32 = 500;
 const OFFSCREEN_GRACE_FRAMES: u64 = 6;
 const MAX_CONCURRENT_DOWNLOADS: usize = 2;
 const MAX_INFLIGHT_DOWNLOADS: usize = 10;
@@ -105,7 +105,7 @@ struct ArtworkColorMeta {
 /// (`96×96` in List mode ≈ 36 KB/img, `128×128` in Grid/Wave mode ≈ 64 KB/img, ≤ ~3 MiB
 /// max even on wide multi-shelf Discover / Grid views) with buffered viewport eviction
 /// (keeps ~1 row above/below scroll area, drops scrolled-away textures) plus at most 1
-/// active `320×320` hero texture (≈ 400 KB) and a unified bounded color metadata LRU
+/// active `500×500` hero texture (≈ 1 MiB, matching SoundCloud `-t500x500`) and a unified bounded color metadata LRU
 /// (`ArtworkColorMeta`: accent + 12-byte `ArtworkPalette`) for the moving Liquid Glass backdrop.
 pub struct ArtworkCache {
     textures: lru::LruCache<String, CachedThumb>,
@@ -378,7 +378,7 @@ impl ArtworkCache {
         }
     }
 
-    /// Drops the `320×320` Now Playing hero texture (`~400 KB`) when the Now Playing sheet
+    /// Drops the `500×500` Now Playing hero texture (`~1 MiB`) when the Now Playing sheet
     /// closes while keeping the tiny single-slot `16 KB` `active_ambient` cover alive for
     /// Library's unified static Kawarp backdrop (freed to `0 B` in [`Self::release_gpu_textures`]).
     pub fn release_hero(&mut self) -> bool {
@@ -617,7 +617,7 @@ impl ArtworkCache {
         None
     }
 
-    /// Returns a crisp `320×320` texture for the active Now Playing track (replacing any previous hero).
+    /// Returns a crisp `500×500` texture for the active Now Playing track (replacing any previous hero).
     pub fn get_or_request_hero(&mut self, ctx: &Context, raw_url: &str) -> Option<&TextureHandle> {
         if self.mode == ArtworkMode::Off {
             return None;
@@ -1512,7 +1512,7 @@ mod tests {
         assert!(!cache.textures.contains(&hidden_b));
         assert!(cache.hero.is_some());
 
-        // Closing Now Playing drops the 320x320 hero texture while keeping the tiny 16 KB
+        // Closing Now Playing drops the 500x500 hero texture while keeping the tiny 16 KB
         // active_ambient cover alive for Library's unified Kawarp backdrop; hiding to Tray
         // (`release_gpu_textures`) releases active_ambient cleanly to 0 B.
         cache.active_ambient = Some((

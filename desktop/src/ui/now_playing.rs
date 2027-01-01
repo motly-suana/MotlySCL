@@ -360,6 +360,77 @@ fn render_now_playing_inner(ui: &mut Ui, mut props: NowPlayingProps<'_>) -> NowP
     action
 }
 
+struct WideStageLayout {
+    center_cx: f32,
+    center_cy: f32,
+    center_art: f32,
+    center_scrub_w: f32,
+    center_ctrl_w: f32,
+    left_rect: Rect,
+    left_cx: f32,
+    left_cy: f32,
+    left_art: f32,
+    left_scrub_w: f32,
+    left_ctrl_w: f32,
+    large_stage: bool,
+}
+
+/// Computes responsive Apple Music fullscreen geometry for the wide Now Playing stage:
+/// - Cover Focus grows smoothly up to `500 pt` (1:1 with `HERO_SIZE_PX = 500`), stretches the
+///   scrubber & title row across ~58% of the viewport (capped at `1080 pt`), and keeps the
+///   transport + volume cluster optically aligned to the cover width (`360..=500 pt`).
+/// - Split View (Lyrics / Up Next) scales the left pane up to `560 pt` (`440 pt` cover) while
+///   preserving `>= 55%` width for the right-hand column across wide viewports.
+fn compute_wide_stage_layout(content: Rect, breathe: f32) -> WideStageLayout {
+    let safe_w = content.width().max(264.0);
+    let safe_h = content.height().max(320.0);
+    let max_inner_w = (safe_w - 24.0).max(240.0);
+
+    let center_art_base = (safe_h * 0.52)
+        .min(safe_h - 255.0)
+        .min(max_inner_w - 24.0)
+        .clamp(124.0, 500.0);
+    let center_art = center_art_base * breathe;
+    let center_scrub_w = (safe_w * 0.58).clamp(360.0, 1080.0).min(max_inner_w);
+    let center_ctrl_w = (center_art_base + 48.0)
+        .clamp(360.0, 500.0)
+        .min(center_scrub_w);
+    let center_top = (content.top() + ((safe_h - (center_art + 230.0)) * 0.44).max(4.0))
+        .max(content.top());
+    let center_cx = content.center().x;
+    let center_cy = center_top + center_art * 0.5;
+
+    let left_w = (safe_w * 0.40)
+        .clamp(270.0, 560.0)
+        .min((safe_w - 280.0).max(270.0));
+    let left_rect = Rect::from_min_size(content.min, vec2(left_w, content.height()));
+    let left_art_base = (left_w - 44.0).min(safe_h - 215.0).clamp(120.0, 440.0);
+    let left_art = left_art_base * breathe;
+    let left_scrub_w = (left_w - 28.0)
+        .clamp(240.0, 500.0)
+        .max(left_art_base.min(left_w - 16.0));
+    let left_ctrl_w = left_scrub_w.min(440.0);
+    let left_top = left_rect.top() + ((safe_h - (left_art + 182.0)) * 0.44).max(6.0);
+    let left_cx = left_rect.center().x;
+    let left_cy = left_top + left_art * 0.5;
+    let large_stage = safe_h >= 820.0 && safe_w >= 1200.0;
+
+    WideStageLayout {
+        center_cx,
+        center_cy,
+        center_art,
+        center_scrub_w,
+        center_ctrl_w,
+        left_rect,
+        left_cx,
+        left_cy,
+        left_art,
+        left_scrub_w,
+        left_ctrl_w,
+        large_stage,
+    }
+}
+
 /// Unified Apple Music wide-stage renderer with:
 /// 1. Shared-element avatar zoom/morph from Player Bar dock (`open_t`: 0.0 -> 1.0)
 /// 2. Smooth horizontal glide of Album Cover + controls between Centered Cover Focus (`split_t = 0`)
@@ -389,36 +460,15 @@ fn render_unified_wide_stage(
     let play_scale_t = play_scale_raw.clamp(0.0, 1.0);
     let breathe = 0.955 + 0.045 * play_scale_t;
 
-    // Centered Cover Focus geometry
-    let center_col_w = (content.width() - 24.0).clamp(240.0, 410.0);
-    let center_art = (content.height() - 255.0)
-        .min(center_col_w - 24.0)
-        .clamp(124.0, 344.0)
-        * breathe;
-    let center_top = (content.top() + ((content.height() - (center_art + 225.0)) * 0.44).max(4.0))
-        .max(content.top());
-    let center_cx = content.center().x;
-    let center_cy = center_top + center_art * 0.5;
-
-    // Left Split geometry
-    let left_w = (content.width() * 0.42).clamp(270.0, 400.0);
-    let left_rect = Rect::from_min_size(content.min, vec2(left_w, content.height()));
-    let left_art = (left_rect.width() - 36.0)
-        .min(left_rect.height() - 210.0)
-        .clamp(120.0, 308.0)
-        * breathe;
-    let left_top = left_rect.top() + ((left_rect.height() - (left_art + 178.0)) * 0.44).max(6.0);
-    let left_cx = left_rect.center().x;
-    let left_cy = left_top + left_art * 0.5;
+    let layout = compute_wide_stage_layout(content, breathe);
+    let left_rect = layout.left_rect;
 
     // Interpolate between Cover Focus and Split Left
-    let stage_cx = egui::lerp(center_cx..=left_cx, split_t);
-    let stage_cy = egui::lerp(center_cy..=left_cy, split_t);
-    let stage_side = egui::lerp(center_art..=left_art, split_t);
-    let stage_col_w = egui::lerp(
-        center_col_w..=left_art.max(240.0).min(left_w - 16.0),
-        split_t,
-    );
+    let stage_cx = egui::lerp(layout.center_cx..=layout.left_cx, split_t);
+    let stage_cy = egui::lerp(layout.center_cy..=layout.left_cy, split_t);
+    let stage_side = egui::lerp(layout.center_art..=layout.left_art, split_t);
+    let stage_scrub_w = egui::lerp(layout.center_scrub_w..=layout.left_scrub_w, split_t);
+    let stage_ctrl_w = egui::lerp(layout.center_ctrl_w..=layout.left_ctrl_w, split_t);
 
     // Shared-element zoom directly between the exact 44×44 Player Bar avatar and Now Playing hero
     let origin_c = props.dock_art_rect.center();
@@ -431,7 +481,11 @@ fn render_unified_wide_stage(
         egui::lerp(origin_c.y..=stage_cy, open_t),
     );
     let art_side = egui::lerp(origin_side..=stage_side, open_t);
-    let art_radius = egui::lerp(crate::ui::player_bar::CAPSULE_ART_RADIUS..=18.0_f32, open_t);
+    let target_radius = if layout.large_stage { 22.0_f32 } else { 18.0_f32 };
+    let art_radius = egui::lerp(
+        crate::ui::player_bar::CAPSULE_ART_RADIUS..=target_radius,
+        open_t,
+    );
 
     let base_art_rect = Rect::from_center_size(art_c, Vec2::splat(art_side));
     let art_resp = ui
@@ -484,11 +538,34 @@ fn render_unified_wide_stage(
             ctrl_ui.multiply_opacity(chrome_alpha);
         }
         let ui = &mut ctrl_ui;
-        let mut y = stage_cy + stage_side * 0.5 + (20.0 - 4.0 * split_t) + (1.0 - open_t) * 20.0;
-        let title_sz = 19.0 - 1.5 * split_t;
+        let art_gap = (20.0 - 4.0 * split_t) + ((stage_side - 340.0).max(0.0) * 0.04);
+        let mut y = stage_cy + stage_side * 0.5 + art_gap + (1.0 - open_t) * 20.0;
+        // Discrete typography sizes keep `epaint`'s single-page font atlas free of per-frame
+        // intermediate glyph rasterizations during split/breathe animations.
+        let title_sz = if split_t >= 0.5 {
+            if layout.large_stage {
+                19.0
+            } else {
+                17.5
+            }
+        } else if layout.large_stage {
+            21.5
+        } else {
+            19.0
+        };
+        let artist_sz = if layout.large_stage && split_t < 0.5 {
+            14.5
+        } else {
+            13.0
+        };
+        let meta_h = if layout.large_stage && split_t < 0.5 {
+            58.0
+        } else {
+            52.0
+        };
         let meta_rect = Rect::from_min_size(
-            pos2(stage_cx - stage_col_w * 0.5, y),
-            vec2(stage_col_w, 52.0),
+            pos2(stage_cx - stage_scrub_w * 0.5, y),
+            vec2(stage_scrub_w, meta_h),
         );
         let mut meta_ui = ui.new_child(egui::UiBuilder::new().max_rect(meta_rect));
         meta_ui.vertical_centered(|ui| {
@@ -502,28 +579,28 @@ fn render_unified_wide_stage(
                 .truncate(),
             );
             ui.add_space(3.0);
-            paint_clickable_artist(ui, track, 13.0, props.accent, props.lang, action);
+            paint_clickable_artist(ui, track, artist_sz, props.accent, props.lang, action);
         });
-        y += 54.0;
+        y += meta_h + 2.0;
 
         let scrub_rect = Rect::from_min_size(
-            pos2(stage_cx - stage_col_w * 0.5, y),
-            vec2(stage_col_w, 34.0),
+            pos2(stage_cx - stage_scrub_w * 0.5, y),
+            vec2(stage_scrub_w, 34.0),
         );
         paint_np_scrubber(ui, scrub_rect, track, props, action, split_t < 0.5);
         y += 44.0 - 4.0 * split_t;
 
         let trans_rect = Rect::from_min_size(
-            pos2(stage_cx - stage_col_w * 0.5, y),
-            vec2(stage_col_w, 44.0),
+            pos2(stage_cx - stage_ctrl_w * 0.5, y),
+            vec2(stage_ctrl_w, 44.0),
         );
         paint_np_transport(ui, trans_rect, track, props, action, split_t >= 0.5);
         y += 50.0;
 
         if split_t < 0.35 && y + 26.0 <= content.bottom() {
             let vol_rect = Rect::from_min_size(
-                pos2(stage_cx - stage_col_w * 0.5, y),
-                vec2(stage_col_w, 26.0),
+                pos2(stage_cx - stage_ctrl_w * 0.5, y),
+                vec2(stage_ctrl_w, 26.0),
             );
             paint_np_volume(ui, vol_rect, props, action);
             y += 30.0;
@@ -905,10 +982,12 @@ fn render_cover_focus_stage(
     action: &mut NowPlayingAction,
 ) {
     let s = tr(props.lang);
-    let col_w = (content.width() - 24.0).clamp(240.0, 410.0);
-    let base_art = (content.height() - 255.0)
+    let col_w = (content.width() - 24.0).clamp(240.0, 560.0);
+    let base_art = (content.height() * 0.50)
+        .min(content.height() - 255.0)
         .min(col_w - 24.0)
-        .clamp(124.0, 344.0);
+        .clamp(124.0, 420.0);
+    let ctrl_w = (base_art + 48.0).clamp(240.0, 460.0).min(col_w);
     let (play_scale_raw, _) = crate::ui::spring::spring_f32(
         ui.ctx(),
         Id::new("motly_np_art_breathe_sp"),
@@ -985,13 +1064,13 @@ fn render_cover_focus_stage(
     y += 46.0;
 
     // 4. Centered Transport Controls (Repeat · Prev · Play/Pause · Next · Heart)
-    let trans_rect = Rect::from_min_size(pos2(cx - col_w * 0.5, y), vec2(col_w, 46.0));
+    let trans_rect = Rect::from_min_size(pos2(cx - ctrl_w * 0.5, y), vec2(ctrl_w, 46.0));
     paint_np_transport(ui, trans_rect, track, props, action, false);
     y += 52.0;
 
     // 5. Centered Slim Volume Bar
     if y + 26.0 <= content.bottom() {
-        let vol_rect = Rect::from_min_size(pos2(cx - col_w * 0.5, y), vec2(col_w, 26.0));
+        let vol_rect = Rect::from_min_size(pos2(cx - ctrl_w * 0.5, y), vec2(ctrl_w, 26.0));
         paint_np_volume(ui, vol_rect, props, action);
         y += 30.0;
     }
@@ -1757,4 +1836,48 @@ fn np_icon_btn(
             .circle_filled(pos2(center.x, rect.bottom() - 1.5), 2.0, accent);
     }
     resp.clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_stage_layout_scales_cleanly_from_compact_to_fullscreen_1080p_and_1440p() {
+        // Compact wide viewport (840x600 -> content 760x530): fits comfortably with no overflow.
+        let compact = Rect::from_min_size(pos2(40.0, 52.0), vec2(760.0, 530.0));
+        let lc = compute_wide_stage_layout(compact, 1.0);
+        assert!(!lc.large_stage);
+        assert!((260.0..=290.0).contains(&lc.center_art));
+        assert!(lc.center_scrub_w >= lc.center_ctrl_w);
+        assert!(lc.center_scrub_w <= compact.width() - 24.0);
+        assert!(lc.left_rect.width() <= compact.width() - 280.0);
+
+        // Default laptop window (1100x720 -> content 1020x650): stays balanced near ~338 pt cover.
+        let default_win = Rect::from_min_size(pos2(40.0, 52.0), vec2(1020.0, 650.0));
+        let ld = compute_wide_stage_layout(default_win, 1.0);
+        assert!(!ld.large_stage);
+        assert!((325.0..=360.0).contains(&ld.center_art));
+        assert!(ld.center_scrub_w > 550.0);
+
+        // Fullscreen 1080p (1920x1080 -> content 1840x1010): large 500 pt cover, wide ~1067 pt
+        // seeker, transport/volume aligned with cover (500 pt), and generous split lyrics column.
+        let fhd = Rect::from_min_size(pos2(40.0, 52.0), vec2(1840.0, 1010.0));
+        let lf = compute_wide_stage_layout(fhd, 1.0);
+        assert!(lf.large_stage);
+        assert!((lf.center_art - 500.0).abs() < 1e-4);
+        assert!((1040.0..=1080.0).contains(&lf.center_scrub_w));
+        assert!((lf.center_ctrl_w - 500.0).abs() < 1e-4);
+        assert!((lf.left_rect.width() - 560.0).abs() < 1e-4);
+        assert!((lf.left_art - 440.0).abs() < 1e-4);
+        assert!(fhd.width() - lf.left_rect.width() >= 1200.0);
+
+        // Fullscreen 1440p (2560x1440 -> content 2480x1370): respects 500 pt cover & 1080 pt seeker cap.
+        let qhd = Rect::from_min_size(pos2(40.0, 52.0), vec2(2480.0, 1370.0));
+        let lq = compute_wide_stage_layout(qhd, 1.0);
+        assert!(lq.large_stage);
+        assert!((lq.center_art - 500.0).abs() < 1e-4);
+        assert!((lq.center_scrub_w - 1080.0).abs() < 1e-4);
+        assert!((lq.center_ctrl_w - 500.0).abs() < 1e-4);
+    }
 }
