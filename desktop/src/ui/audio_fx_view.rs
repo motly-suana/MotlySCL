@@ -87,7 +87,7 @@ fn render_fx_sliders<'a>(
             ui.spacing_mut().item_spacing.x = 0.0;
             ui.allocate_ui_with_layout(
                 vec2(label_w, 20.0),
-                egui::Layout::top_down(egui::Align::Min),
+                egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
                 |ui| {
                     ui.set_max_width(label_w);
                     ui.add(

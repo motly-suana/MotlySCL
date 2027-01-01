@@ -256,7 +256,7 @@ pub fn render_appearance_tab(
             |ui: &mut Ui, config: &mut AppConfig, action: &mut SettingsAction, w: f32| {
                 let prev_pad = ui.spacing().button_padding;
                 let prev_interact_y = ui.spacing().interact_size.y;
-                ui.spacing_mut().button_padding = vec2(10.0, 5.0);
+                ui.spacing_mut().button_padding = vec2(10.0, 6.5);
                 ui.spacing_mut().interact_size.y = SETTINGS_CTRL_H;
                 egui::ComboBox::from_id_salt("appearance_lang_combo")
                     .selected_text(config.language.native_name())

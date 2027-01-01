@@ -19,8 +19,8 @@ use crate::ui::icons::{paint_lucide, LUCIDE_FOLDER, LUCIDE_REFRESH, LUCIDE_SEARC
 use crate::ui::main_view::matches_filter;
 use crate::ui::theme::{bold, glass, regular, ui_text_muted, ui_text_primary, ui_text_secondary};
 use crate::ui::widgets::{
-    empty_state, horizontal_bar_row, layout_mode_toggle, layout_pill_button, paint_spinner,
-    pill_button_with_galley, pill_button_with_galley_enabled, pill_input_box,
+    bounded_header_title, empty_state, horizontal_bar_row, layout_mode_toggle, layout_pill_button,
+    paint_spinner, pill_button_with_galley, pill_button_with_galley_enabled, pill_input_box,
     render_tracks_virtualized, TrackListActions,
 };
 use crate::waveform::WaveformCache;
@@ -130,41 +130,14 @@ pub fn render_local_view(ui: &mut Ui, props: LocalViewProps<'_>) -> LocalViewAct
         } else {
             // Bound left title+count slot so verbose locales (VI/DE/RU) never collide with
             // the trailing Rescan + Layout toggle on narrow windows.
-            let left_cap = (header_avail - fixed_right_w - 12.0).max(80.0);
-            let show_count = left_cap >= count_w + 90.0;
-            let title_cap = if show_count {
-                (left_cap - count_w - 18.0).max(60.0)
-            } else {
-                left_cap
-            };
-            ui.allocate_ui_with_layout(
-                vec2(left_cap, 32.0),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.set_max_width(left_cap);
-                    ui.allocate_ui_with_layout(
-                        vec2(title_cap.min(title_w + 2.0), 32.0),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(s.local_title)
-                                        .font(bold(22.0))
-                                        .color(ui_text_primary()),
-                                )
-                                .truncate(),
-                            );
-                        },
-                    );
-                    if show_count {
-                        ui.add_space(8.0);
-                        ui.label(
-                            egui::RichText::new(&tracks_cnt_str)
-                                .font(regular(13.0))
-                                .color(ui_text_muted()),
-                        );
-                    }
-                },
+            bounded_header_title(
+                ui,
+                header_avail - fixed_right_w - 12.0,
+                32.0,
+                s.local_title,
+                22.0,
+                title_w,
+                Some((&tracks_cnt_str, count_w)),
             );
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

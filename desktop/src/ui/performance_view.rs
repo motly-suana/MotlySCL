@@ -1117,18 +1117,10 @@ fn render_notifications_card(
                 } else {
                     horizontal_bar_row(ui, 20.0, |ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
-                        let (icon_r, _) = ui.allocate_exact_size(vec2(16.0, 20.0), Sense::hover());
-                        paint_lucide(
-                            ui.ctx(),
-                            ui.painter(),
-                            LUCIDE_BELL,
-                            icon_r.center(),
-                            14.0,
-                            ui_text_secondary(),
-                        );
+                        let (icon_slot, _) = ui.allocate_exact_size(vec2(16.0, 20.0), Sense::hover());
                         ui.add_space(8.0);
                         let hint_w = (row_avail - 24.0).max(60.0);
-                        ui.allocate_ui_with_layout(
+                        let hint_resp = ui.allocate_ui_with_layout(
                             vec2(hint_w, 20.0),
                             egui::Layout::top_down(egui::Align::Min),
                             |ui| {
@@ -1142,6 +1134,14 @@ fn render_notifications_card(
                                     .wrap(),
                                 );
                             },
+                        );
+                        paint_lucide(
+                            ui.ctx(),
+                            ui.painter(),
+                            LUCIDE_BELL,
+                            pos2(icon_slot.center().x, hint_resp.response.rect.center().y),
+                            14.0,
+                            ui_text_secondary(),
                         );
                     });
                     ui.add_space(6.0);

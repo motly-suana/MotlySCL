@@ -58,7 +58,7 @@ pub fn render_audio_tab(
                             ui.set_max_width(combo_w);
                             let prev_pad = ui.spacing().button_padding;
                             let prev_interact_y = ui.spacing().interact_size.y;
-                            ui.spacing_mut().button_padding = vec2(10.0, 5.0);
+                            ui.spacing_mut().button_padding = vec2(10.0, 6.5);
                             ui.spacing_mut().interact_size.y = SETTINGS_CTRL_H;
                             let combo_resp =
                                 egui::ComboBox::from_id_salt("motly_output_device_combo")

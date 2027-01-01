@@ -1035,6 +1035,56 @@ pub fn horizontal_bar_row<R>(
     )
 }
 
+/// Renders a width-bounded single-line header title (and optional muted track count) so
+/// verbose localized headings never collide with trailing `right_to_left` controls on narrow
+/// viewports.
+pub fn bounded_header_title(
+    ui: &mut Ui,
+    max_w: f32,
+    row_h: f32,
+    title: &str,
+    title_size: f32,
+    title_w: f32,
+    count_suffix: Option<(&str, f32)>,
+) {
+    let max_w = max_w.max(60.0);
+    let show_count = count_suffix.is_some_and(|(_, cw)| max_w >= cw + 90.0);
+    let title_cap = if let Some((_, cw)) = count_suffix.filter(|_| show_count) {
+        (max_w - cw - 18.0).max(60.0)
+    } else {
+        max_w
+    };
+    ui.allocate_ui_with_layout(
+        vec2(max_w, row_h),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_max_width(max_w);
+            ui.allocate_ui_with_layout(
+                vec2(title_cap.min(title_w + 2.0), row_h),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(title)
+                                .font(bold(title_size))
+                                .color(ui_text_primary()),
+                        )
+                        .truncate(),
+                    );
+                },
+            );
+            if let Some((c, _)) = count_suffix.filter(|_| show_count) {
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(c)
+                        .font(regular(13.0))
+                        .color(ui_text_muted()),
+                );
+            }
+        },
+    );
+}
+
 /// Renders a single-line `TextEdit` inside `inner_rect` via a non-advancing child `Ui`
 /// (never calls `Ui::put`, which would rewind the parent horizontal cursor and cause
 /// sibling inputs/buttons to overlap). Also zeros `TextEdit`'s built-in margin and

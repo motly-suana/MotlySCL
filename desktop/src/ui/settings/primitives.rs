@@ -921,10 +921,10 @@ pub fn setting_toggle_row_badged(
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
                         ui.set_max_width(text_w);
+                        ui.spacing_mut().item_spacing.y = 2.0;
                         ui.horizontal_wrapped(|ui| {
                             render_toggle_title_line(ui, title, impact_note);
                         });
-                        ui.add_space(2.0);
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(subtitle)
