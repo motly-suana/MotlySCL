@@ -910,6 +910,8 @@ pub struct SpaceReverbState {
     lfo_sin_inc: f32,
     lfo_cos_inc: f32,
     mod_swing_samples: f32,
+    target_mod_swing: f32,
+    mod_swing_alpha: f32,
     // Sidechain duck peak envelope follower
     duck_env: f32,
     duck_attack_a: f32,
@@ -982,6 +984,8 @@ impl SpaceReverbState {
             lfo_sin_inc: 0.0,
             lfo_cos_inc: 1.0,
             mod_swing_samples: 0.0,
+            target_mod_swing: 0.0,
+            mod_swing_alpha: 0.0014,
             duck_env: 0.0,
             duck_attack_a: 0.01,
             duck_release_a: 0.0002,
@@ -1053,6 +1057,8 @@ impl SpaceReverbState {
         self.duck_release_a = (1.0 - (-1.0 / (0.180 * sr)).exp()) as f32;
         self.wet_fade_step = (1.0 / (MIX_FADE_SECS * self.sample_rate as f32)).clamp(1e-5, 0.05);
         self.freeze_step = (1.0 / (FREEZE_FADE_SECS * self.sample_rate as f32)).clamp(1e-5, 0.05);
+        // 15 ms per-sample smoothing for LFO modulation swing eliminates 64-frame zipper noise.
+        self.mod_swing_alpha = (1.0 - (-1.0 / (0.015 * sr)).exp()) as f32;
     }
 
     pub fn clear(&mut self) {
@@ -1093,6 +1099,7 @@ impl SpaceReverbState {
         self.freeze_mix = if clean.freeze { 1.0 } else { 0.0 };
         self.wet_fade = if clean.is_effectively_active() { 1.0 } else { 0.0 };
         self.recompute_derived();
+        self.mod_swing_samples = self.target_mod_swing;
     }
 
     /// Configures reverb state for a click-free mid-stream activation (wet ramps 0 -> 1 over 35 ms).
@@ -1123,7 +1130,7 @@ impl SpaceReverbState {
         let (s_inc, c_inc) = (TAU * self.cur.mod_rate_hz / sr).sin_cos();
         self.lfo_sin_inc = s_inc;
         self.lfo_cos_inc = c_inc;
-        self.mod_swing_samples = self.cur.mod_depth * MAX_MOD_SWING_MS * 0.001 * sr;
+        self.target_mod_swing = self.cur.mod_depth * MAX_MOD_SWING_MS * 0.001 * sr;
     }
 
     fn recompute_er_delays(&mut self) {
@@ -1147,8 +1154,9 @@ impl SpaceReverbState {
         let rt_bass = (rt_mid * self.cur.bass_decay).clamp(0.15, 24.0);
         let rt_treble = (rt_mid * self.cur.treble_decay).clamp(0.15, 20.0);
 
+        let max_swing = self.mod_swing_samples.max(self.target_mod_swing);
         for i in 0..8 {
-            let max_d = (self.fdn[i].buf.len() as f32 - self.mod_swing_samples - 4.0).max(16.0);
+            let max_d = (self.fdn[i].buf.len() as f32 - max_swing - 4.0).max(16.0);
             // Round base FDN delay to exact integer samples so `read_cubic(d + 0.0)` equals
             // `read_int(d)` identically, eliminating any base-delay step when `mod_depth`
             // crosses between `0.0` (integer reader) and nonzero (cubic modulated reader).
@@ -1354,11 +1362,20 @@ impl SpaceReverbState {
             }
         }
 
-        // 6. Advance coupled quadrature LFO only when active and NOT frozen (0 trig calls in RT;
-        //    frozen and static `mod_depth <= 0.001` modes use exact integer taps with 0 dB loss).
+        // 6. Smooth modulation swing per-sample & advance coupled quadrature LFO only when active
+        //    and NOT frozen (0 trig calls in RT; frozen and static `mod_depth <= 0.001` modes use
+        //    exact integer taps with 0 dB loss).
+        if (self.target_mod_swing - self.mod_swing_samples).abs() > 1e-4 {
+            self.mod_swing_samples +=
+                (self.target_mod_swing - self.mod_swing_samples) * self.mod_swing_alpha;
+        } else {
+            self.mod_swing_samples = self.target_mod_swing;
+        }
         let frozen_unitary = self.freeze_mix >= 0.999;
-        let use_int_fdn =
-            frozen_unitary || (self.cur.mod_depth <= 0.001 && self.mod_swing_samples <= 0.001);
+        let use_int_fdn = frozen_unitary
+            || (self.cur.mod_depth <= 0.001
+                && self.mod_swing_samples <= 0.001
+                && self.target_mod_swing <= 0.001);
         let (lfo_sin, lfo_cos) = if use_int_fdn {
             (0.0_f32, 0.0_f32)
         } else {
