@@ -441,7 +441,8 @@ fn custom_preset_chip(
             .layout_no_wrap(shaped_name.into_owned(), font.clone(), Color32::PLACEHOLDER);
     let measured_w = name_galley.size().x;
     let del_w = 22.0;
-    let total_w = (measured_w + 18.0 + del_w).min(ui.available_width().max(80.0));
+    let container_w = ui.max_rect().width().max(ui.available_width()).max(80.0);
+    let total_w = (measured_w + 18.0 + del_w).min(container_w);
     let (rect, _) = ui.allocate_exact_size(vec2(total_w, 27.0), Sense::hover());
 
     let main_rect = Rect::from_min_max(rect.min, pos2(rect.right() - del_w, rect.bottom()));

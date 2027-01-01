@@ -1035,6 +1035,67 @@ pub fn horizontal_bar_row<R>(
     )
 }
 
+/// Wrapping horizontal bar with a uniform minimum row height so mixed-height controls
+/// (e.g. headings + `chip_toggle` + `pill_button` / `Refresh`) stay vertically aligned
+/// without stair-stepping downward across the row.
+pub fn horizontal_wrapped_bar_row<R>(
+    ui: &mut Ui,
+    min_row_height: f32,
+    spacing: Vec2,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<R> {
+    let prev_interact_y = ui.spacing().interact_size.y;
+    ui.spacing_mut().interact_size.y = prev_interact_y.max(min_row_height);
+    let resp = ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = spacing;
+        add_contents(ui)
+    });
+    ui.spacing_mut().interact_size.y = prev_interact_y;
+    resp
+}
+
+/// Renders a centered pair of primary + secondary pill buttons beneath centered `empty_state`
+/// copy (falls back to stacked centered buttons when narrower than the combined pair).
+pub fn render_centered_signin_buttons(
+    ui: &mut Ui,
+    primary_label: &str,
+    secondary_label: &str,
+    accent: Color32,
+) -> (bool, bool) {
+    let (p_g, p_sz, p_fg) = layout_pill_button(ui, primary_label, true, accent);
+    let (s_g, s_sz, s_fg) = layout_pill_button(ui, secondary_label, false, accent);
+    let pair_w = p_sz.x + 10.0 + s_sz.x;
+    let avail = ui.available_width().max(120.0);
+    let mut primary_clicked = false;
+    let mut secondary_clicked = false;
+    ui.vertical_centered(|ui| {
+        if avail >= pair_w {
+            ui.allocate_ui_with_layout(
+                vec2(pair_w, 32.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    if pill_button_with_galley(ui, p_g, p_sz, p_fg, true, accent).clicked() {
+                        primary_clicked = true;
+                    }
+                    if pill_button_with_galley(ui, s_g, s_sz, s_fg, false, accent).clicked() {
+                        secondary_clicked = true;
+                    }
+                },
+            );
+        } else {
+            if pill_button_with_galley(ui, p_g, p_sz, p_fg, true, accent).clicked() {
+                primary_clicked = true;
+            }
+            ui.add_space(6.0);
+            if pill_button_with_galley(ui, s_g, s_sz, s_fg, false, accent).clicked() {
+                secondary_clicked = true;
+            }
+        }
+    });
+    (primary_clicked, secondary_clicked)
+}
+
 /// Renders a width-bounded single-line header title (and optional muted track count) so
 /// verbose localized headings never collide with trailing `right_to_left` controls on narrow
 /// viewports.
@@ -1316,12 +1377,10 @@ pub fn pill_button(ui: &mut Ui, label: &str, primary: bool, accent: Color32) -> 
 
 pub fn chip_toggle(ui: &mut Ui, label: &str, selected: bool, accent: Color32) -> Response {
     let font = semibold(12.5);
-    let fg = if selected {
-        Color32::WHITE
-    } else {
-        ui_text_secondary()
-    };
-    let galley = ui.painter().layout_no_wrap(label.to_string(), font, fg);
+    let selected_fg = crate::ui::settings::primitives::contrasting_fg(accent);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, Color32::PLACEHOLDER);
     let size = galley.size() + vec2(22.0, 12.0);
     let (base_rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
@@ -1347,7 +1406,7 @@ pub fn chip_toggle(ui: &mut Ui, label: &str, selected: bool, accent: Color32) ->
         galley,
         lerp_color(
             lerp_color(ui_text_secondary(), ui_text_primary(), h),
-            Color32::WHITE,
+            selected_fg,
             s,
         ),
     );

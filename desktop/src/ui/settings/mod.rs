@@ -266,7 +266,7 @@ pub fn render_settings_view(ui: &mut Ui, mut props: SettingsViewProps<'_>) -> Se
             );
         });
     } else {
-        let pane_h = (avail_h - crate::ui::player_bar::FLOATING_BAR_CLEARANCE - 44.0).max(120.0);
+        let pane_h = (avail_h - crate::ui::player_bar::FLOATING_BAR_CLEARANCE - 48.0).max(120.0);
         if let Some(target) = render_settings_compact_tabs(
             ui,
             s.tab_account,

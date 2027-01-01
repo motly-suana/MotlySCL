@@ -7,7 +7,7 @@
 //! - Responsive `render_token_input_row` sharing `framed_text_input_opts` + `settings_button`
 //!   so Hide / Clear / Sign In buttons never clip off-edge in verbose locales.
 
-use egui::{vec2, Align2, Color32, CornerRadius, Sense, Ui};
+use egui::{pos2, vec2, Align2, Color32, CornerRadius, Sense, Ui};
 
 use crate::api::MOTLY_AUTH_API_HOST;
 use crate::config::AppConfig;
@@ -79,83 +79,126 @@ fn render_signed_in_profile(
     u: &User,
 ) {
     let s = tr(props.lang);
-    let row_w = ui.available_width();
-    let info_w = if row_w >= 180.0 {
-        (row_w - 56.0).max(110.0)
+    let row_w = ui.available_width().max(140.0);
+    let inline_profile = row_w >= 180.0;
+    let info_w = if inline_profile {
+        (row_w - 54.0).max(110.0)
     } else {
-        row_w.max(110.0)
+        row_w
     };
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(12.0, 6.0);
-        let (av, _) = ui.allocate_exact_size(vec2(42.0, 42.0), Sense::hover());
-        let av_bg = lerp_color(props.accent, Color32::BLACK, 0.30);
-        ui.painter().circle_filled(av.center(), 21.0, av_bg);
-        let init = u
-            .username
-            .chars()
-            .next()
-            .unwrap_or('S')
-            .to_uppercase()
-            .to_string();
+    let plan = u.subscription_plan.as_deref().unwrap_or(if u.is_go_plus {
+        "SoundCloud Go+"
+    } else {
+        s.standard_account
+    });
+    let has_web_boost = props.has_session_auth && props.config.web_discover_token.is_some();
+    let base_mode_tag = if props.config.oauth_token.is_some() {
+        s.mode_direct_api
+    } else if props.has_session_auth {
+        if props.config.oauth_api_host.as_deref().is_none()
+            || props.config.oauth_api_host.as_deref() == Some(MOTLY_AUTH_API_HOST)
+        {
+            s.mode_motly_oauth
+        } else {
+            s.mode_custom_oauth
+        }
+    } else {
+        s.mode_signed_in
+    };
+    let mode_line = if has_web_boost {
+        format!("{plan}  ·  {base_mode_tag}  +  {}", s.web_boost_title)
+    } else {
+        format!("{plan}  ·  {base_mode_tag}")
+    };
+    let username_str = display_text(&u.username).into_owned();
+    let av_bg = lerp_color(props.accent, Color32::BLACK, 0.30);
+    let init = u
+        .username
+        .chars()
+        .next()
+        .unwrap_or('S')
+        .to_uppercase()
+        .to_string();
+    let paint_avatar = |ui: &Ui, center: egui::Pos2| {
+        ui.painter().circle_filled(center, 21.0, av_bg);
         ui.painter().text(
-            av.center(),
+            center,
             Align2::CENTER_CENTER,
-            init,
+            init.as_str(),
             bold(17.0),
             contrasting_fg(av_bg),
         );
+    };
+
+    let mode_color = if u.is_go_plus || has_web_boost {
+        semantic_green()
+    } else {
+        ui_text_secondary()
+    };
+    let render_profile_text = |ui: &mut Ui| {
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(&username_str)
+                    .font(bold(15.0))
+                    .color(ui_text_primary()),
+            )
+            .wrap(),
+        );
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(&mode_line)
+                    .font(regular(12.0))
+                    .color(mode_color),
+            )
+            .wrap(),
+        );
+    };
+
+    if inline_profile {
+        let name_h = ui
+            .painter()
+            .layout(username_str.clone(), bold(15.0), Color32::PLACEHOLDER, info_w)
+            .size()
+            .y;
+        let mode_h = ui
+            .painter()
+            .layout(mode_line.clone(), regular(12.0), Color32::PLACEHOLDER, info_w)
+            .size()
+            .y;
+        let top_pad = ((42.0 - (name_h + 2.0 + mode_h)) * 0.5).max(0.0);
         ui.allocate_ui_with_layout(
-            vec2(info_w, 42.0),
-            egui::Layout::top_down(egui::Align::Min),
+            vec2(row_w, 42.0),
+            egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
-                ui.set_max_width(info_w);
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(display_text(&u.username))
-                            .font(bold(15.0))
-                            .color(ui_text_primary()),
-                    )
-                    .wrap(),
+                ui.set_min_height(42.0);
+                ui.spacing_mut().item_spacing.x = 12.0;
+                // Reserve avatar slot, then paint centered against final text height so
+                // wrapped 2-line mode tags keep the avatar dead-centered vertically.
+                let (av_slot, _) = ui.allocate_exact_size(vec2(42.0, 42.0), Sense::hover());
+                let info_resp = ui.allocate_ui_with_layout(
+                    vec2(info_w, 42.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_max_width(info_w);
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        if top_pad > 0.5 {
+                            ui.add_space(top_pad);
+                        }
+                        render_profile_text(ui);
+                    },
                 );
-                let plan = u.subscription_plan.as_deref().unwrap_or(if u.is_go_plus {
-                    "SoundCloud Go+"
-                } else {
-                    s.standard_account
-                });
-                let has_web_boost =
-                    props.has_session_auth && props.config.web_discover_token.is_some();
-                let base_mode_tag = if props.config.oauth_token.is_some() {
-                    s.mode_direct_api
-                } else if props.has_session_auth {
-                    if props.config.oauth_api_host.as_deref().is_none()
-                        || props.config.oauth_api_host.as_deref() == Some(MOTLY_AUTH_API_HOST)
-                    {
-                        s.mode_motly_oauth
-                    } else {
-                        s.mode_custom_oauth
-                    }
-                } else {
-                    s.mode_signed_in
-                };
-                let mode_line = if has_web_boost {
-                    format!("{plan}  ·  {base_mode_tag}  +  {}", s.web_boost_title)
-                } else {
-                    format!("{plan}  ·  {base_mode_tag}")
-                };
-                ui.add(
-                    egui::Label::new(egui::RichText::new(mode_line).font(regular(12.0)).color(
-                        if u.is_go_plus || has_web_boost {
-                            semantic_green()
-                        } else {
-                            ui_text_secondary()
-                        },
-                    ))
-                    .wrap(),
+                paint_avatar(
+                    ui,
+                    pos2(av_slot.center().x, info_resp.response.rect.center().y),
                 );
             },
         );
-    });
+    } else {
+        let (av, _) = ui.allocate_exact_size(vec2(42.0, 42.0), Sense::hover());
+        paint_avatar(ui, av.center());
+        ui.add_space(6.0);
+        render_profile_text(ui);
+    }
     ui.add_space(10.0);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 6.0);

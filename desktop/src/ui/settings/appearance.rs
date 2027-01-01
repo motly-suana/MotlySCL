@@ -11,8 +11,8 @@ use crate::config::{AccentMode, AppConfig, BackdropStyle, CloseBehavior, ThemePr
 use crate::i18n::{brightness_label, tr, Language};
 use crate::ui::settings::primitives::{
     accent_ink, contrasting_fg, render_gpu_fallback_hint, section_card, segmented_control,
-    setting_toggle_row, settings_choice_btn, with_slider_width, RADIUS_GROUP, RADIUS_MICRO,
-    SETTINGS_CTRL_H,
+    setting_toggle_row, settings_choice_btn, settings_combo_box, with_slider_width, RADIUS_GROUP,
+    RADIUS_MICRO, SETTINGS_CTRL_H,
 };
 use crate::ui::settings::SettingsAction;
 use crate::ui::theme::{
@@ -125,7 +125,7 @@ pub fn render_appearance_tab(
                 let selected = config.accent_mode == mode;
                 if mode.fixed_rgb().is_some() {
                     let dot_col = resolve_accent(mode, None);
-                    let (rect, resp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
+                    let (rect, resp) = ui.allocate_exact_size(vec2(27.0, 27.0), Sense::click());
                     let resp = resp
                         .on_hover_cursor(CursorIcon::PointingHand)
                         .on_hover_text(mode.label(lang));
@@ -235,7 +235,7 @@ pub fn render_appearance_tab(
             .wrap(),
         );
         ui.add_space(4.0);
-        let sw = (ui.available_width() - 8.0).max(140.0);
+        let sw = ui.available_width().max(140.0);
         let slider = with_slider_width(ui, sw, |ui| {
             ui.add(
                 egui::Slider::new(&mut config.bg_brightness, 0.4..=1.6)
@@ -254,15 +254,12 @@ pub fn render_appearance_tab(
         let combo_w = 142.0_f32;
         let render_lang_combo =
             |ui: &mut Ui, config: &mut AppConfig, action: &mut SettingsAction, w: f32| {
-                let prev_pad = ui.spacing().button_padding;
-                let prev_interact_y = ui.spacing().interact_size.y;
-                ui.spacing_mut().button_padding = vec2(10.0, 6.5);
-                ui.spacing_mut().interact_size.y = SETTINGS_CTRL_H;
-                egui::ComboBox::from_id_salt("appearance_lang_combo")
-                    .selected_text(config.language.native_name())
-                    .width(w)
-                    .truncate()
-                    .show_ui(ui, |ui| {
+                settings_combo_box(
+                    ui,
+                    "appearance_lang_combo",
+                    w,
+                    config.language.native_name(),
+                    |ui| {
                         for option in Language::ALL {
                             if ui
                                 .selectable_label(config.language == option, option.native_name())
@@ -274,9 +271,8 @@ pub fn render_appearance_tab(
                                 action.language_changed = true;
                             }
                         }
-                    });
-                ui.spacing_mut().button_padding = prev_pad;
-                ui.spacing_mut().interact_size.y = prev_interact_y;
+                    },
+                );
             };
 
         // Responsive breakpoint: stack cleanly on narrow compact panes so combo NEVER overflows.

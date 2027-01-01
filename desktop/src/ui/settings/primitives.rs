@@ -221,6 +221,51 @@ pub fn with_slider_width<R>(ui: &mut Ui, width: f32, add_contents: impl FnOnce(&
     out
 }
 
+/// Shared Settings `egui::ComboBox` aligned to `SETTINGS_CTRL_H` (`30px`) and `RADIUS_CTRL`
+/// (`7px`) with `.truncate()` so long device/locale names never overflow sibling controls.
+pub fn settings_combo_box<R>(
+    ui: &mut Ui,
+    id_salt: &str,
+    width: f32,
+    selected_text: &str,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<Option<R>> {
+    let prev_pad = ui.spacing().button_padding;
+    let prev_interact_y = ui.spacing().interact_size.y;
+    let prev_inactive_r = ui.visuals().widgets.inactive.corner_radius;
+    let prev_hovered_r = ui.visuals().widgets.hovered.corner_radius;
+    let prev_active_r = ui.visuals().widgets.active.corner_radius;
+    let prev_open_r = ui.visuals().widgets.open.corner_radius;
+
+    let ctrl_r = CornerRadius::same(RADIUS_CTRL);
+    ui.spacing_mut().button_padding = vec2(10.0, 6.5);
+    ui.spacing_mut().interact_size.y = SETTINGS_CTRL_H;
+    {
+        let w = &mut ui.visuals_mut().widgets;
+        w.inactive.corner_radius = ctrl_r;
+        w.hovered.corner_radius = ctrl_r;
+        w.active.corner_radius = ctrl_r;
+        w.open.corner_radius = ctrl_r;
+    }
+
+    let resp = egui::ComboBox::from_id_salt(id_salt)
+        .width(width)
+        .truncate()
+        .selected_text(egui::RichText::new(selected_text).font(regular(12.5)))
+        .show_ui(ui, add_contents);
+
+    ui.spacing_mut().button_padding = prev_pad;
+    ui.spacing_mut().interact_size.y = prev_interact_y;
+    {
+        let w = &mut ui.visuals_mut().widgets;
+        w.inactive.corner_radius = prev_inactive_r;
+        w.hovered.corner_radius = prev_hovered_r;
+        w.active.corner_radius = prev_active_r;
+        w.open.corner_radius = prev_open_r;
+    }
+    resp
+}
+
 /// Apple macOS System Settings Inset Grouped Section (`materials.md › Standard materials`).
 pub fn section_card(ui: &mut Ui, title: &str, subtitle: &str, add_contents: impl FnOnce(&mut Ui)) {
     section_card_with_footer(ui, title, subtitle, "", add_contents);

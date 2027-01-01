@@ -111,7 +111,7 @@ fn render_fx_sliders<'a>(
             });
         });
 
-        let sw = (ui.available_width() - 8.0).max(140.0);
+        let sw = ui.available_width().max(140.0);
         let resp = with_slider_width(ui, sw, |ui| {
             ui.add(
                 egui::Slider::new(spec.value, spec.range)

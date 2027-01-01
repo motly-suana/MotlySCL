@@ -5,14 +5,14 @@
 //! playback speed/pitch, loudness normalization, track transitions (Crossfade/AutoMix),
 //! and smart queue behavior.
 
-use egui::{vec2, Color32, CornerRadius, CursorIcon, Sense, Ui};
+use egui::{vec2, Color32, CornerRadius, CursorIcon, Sense, Stroke, StrokeKind, Ui};
 
 use crate::config::{AppConfig, TransitionMode};
 use crate::i18n::{playback_speed_label, tr, transition_duration_label, Language};
 use crate::ui::icons::{paint_lucide, LUCIDE_REFRESH, LUCIDE_SPEAKER};
 use crate::ui::settings::primitives::{
-    section_card, segmented_control, setting_toggle_row, settings_choice_btn, with_slider_width,
-    RADIUS_CTRL, SETTINGS_CTRL_H,
+    section_card, segmented_control, setting_toggle_row, settings_choice_btn, settings_combo_box,
+    with_slider_width, RADIUS_CTRL, SETTINGS_CTRL_H,
 };
 use crate::ui::settings::SettingsAction;
 use crate::ui::theme::{
@@ -47,48 +47,42 @@ pub fn render_audio_tab(
                     .as_deref()
                     .unwrap_or(s.system_default)
                     .to_owned();
-                // Bound the ComboBox inside a `combo_w`-wide child UI with `.truncate()` and
-                // `interact_size.y = SETTINGS_CTRL_H` so long device names elide cleanly without
-                // pushing or overlapping the Refresh button and both match exact `30px` height.
+                // Bound the ComboBox inside a `combo_w`-wide child UI with `settings_combo_box`
+                // (`RADIUS_CTRL = 7`, `SETTINGS_CTRL_H = 30`, `.truncate()`) so long device names
+                // elide cleanly without pushing or overlapping the Refresh button.
                 let combo_h = ui
                     .allocate_ui_with_layout(
                         vec2(combo_w, SETTINGS_CTRL_H),
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
                             ui.set_max_width(combo_w);
-                            let prev_pad = ui.spacing().button_padding;
-                            let prev_interact_y = ui.spacing().interact_size.y;
-                            ui.spacing_mut().button_padding = vec2(10.0, 6.5);
-                            ui.spacing_mut().interact_size.y = SETTINGS_CTRL_H;
-                            let combo_resp =
-                                egui::ComboBox::from_id_salt("motly_output_device_combo")
-                                    .width(combo_w)
-                                    .truncate()
-                                    .selected_text(current_label)
-                                    .show_ui(ui, |ui| {
-                                        let is_def = config.output_device.is_none();
-                                        if ui.selectable_label(is_def, s.system_default).clicked()
-                                            && !is_def
+                            let combo_resp = settings_combo_box(
+                                ui,
+                                "motly_output_device_combo",
+                                combo_w,
+                                &current_label,
+                                |ui| {
+                                    let is_def = config.output_device.is_none();
+                                    if ui.selectable_label(is_def, s.system_default).clicked()
+                                        && !is_def
+                                    {
+                                        config.output_device = None;
+                                        action.output_device_changed = Some(None);
+                                        action.config_changed = true;
+                                    }
+                                    for name in output_devices {
+                                        let selected =
+                                            config.output_device.as_deref() == Some(name.as_str());
+                                        if ui.selectable_label(selected, name).clicked()
+                                            && !selected
                                         {
-                                            config.output_device = None;
-                                            action.output_device_changed = Some(None);
+                                            config.output_device = Some(name.clone());
+                                            action.output_device_changed = Some(Some(name.clone()));
                                             action.config_changed = true;
                                         }
-                                        for name in output_devices {
-                                            let selected = config.output_device.as_deref()
-                                                == Some(name.as_str());
-                                            if ui.selectable_label(selected, name).clicked()
-                                                && !selected
-                                            {
-                                                config.output_device = Some(name.clone());
-                                                action.output_device_changed =
-                                                    Some(Some(name.clone()));
-                                                action.config_changed = true;
-                                            }
-                                        }
-                                    });
-                            ui.spacing_mut().button_padding = prev_pad;
-                            ui.spacing_mut().interact_size.y = prev_interact_y;
+                                    }
+                                },
+                            );
                             combo_resp.response.rect.height()
                         },
                     )
@@ -97,11 +91,12 @@ pub fn render_audio_tab(
                 let ctrl_h = combo_h.max(SETTINGS_CTRL_H);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let (r, resp) =
-                        ui.allocate_exact_size(vec2(SETTINGS_CTRL_H, ctrl_h), Sense::click());
+                        ui.allocate_exact_size(vec2(ctrl_h, ctrl_h), Sense::click());
                     let resp = resp
                         .on_hover_cursor(CursorIcon::PointingHand)
                         .on_hover_text(s.rescan_devices_tip);
-                    let bg = if is_light_theme() {
+                    let light = is_light_theme();
+                    let bg = if light {
                         Color32::from_rgba_unmultiplied(
                             18,
                             22,
@@ -111,8 +106,24 @@ pub fn render_audio_tab(
                     } else {
                         glass(if resp.hovered() { 0.13 } else { 0.065 })
                     };
+                    let border = if light {
+                        Color32::from_rgba_unmultiplied(
+                            18,
+                            22,
+                            34,
+                            if resp.hovered() { 40 } else { 24 },
+                        )
+                    } else {
+                        glass(if resp.hovered() { 0.19 } else { 0.11 })
+                    };
                     ui.painter()
                         .rect_filled(r, CornerRadius::same(RADIUS_CTRL), bg);
+                    ui.painter().rect_stroke(
+                        r,
+                        CornerRadius::same(RADIUS_CTRL),
+                        Stroke::new(1.0_f32, border),
+                        StrokeKind::Inside,
+                    );
                     paint_lucide(
                         ui.ctx(),
                         ui.painter(),
@@ -210,7 +221,7 @@ pub fn render_audio_tab(
             });
             ui.add_space(6.0);
             let mut spd = config.playback_speed;
-            let sw = (ui.available_width() - 8.0).max(140.0);
+            let sw = ui.available_width().max(140.0);
             let slider = with_slider_width(ui, sw, |ui| {
                 ui.add(
                     egui::Slider::new(&mut spd, 0.5..=2.0)
@@ -276,7 +287,7 @@ pub fn render_audio_tab(
             });
             ui.add_space(6.0);
             let mut pitch = config.playback_pitch;
-            let pw = (ui.available_width() - 8.0).max(140.0);
+            let pw = ui.available_width().max(140.0);
             let p_slider = with_slider_width(ui, pw, |ui| {
                 ui.add(
                     egui::Slider::new(&mut pitch, -12.0..=12.0)
@@ -376,7 +387,7 @@ pub fn render_audio_tab(
                 });
                 ui.add_space(6.0);
                 let mut secs = config.transition_secs;
-                let tw = (ui.available_width() - 8.0).max(140.0);
+                let tw = ui.available_width().max(140.0);
                 let t_slider = with_slider_width(ui, tw, |ui| {
                     ui.add(
                         egui::Slider::new(&mut secs, 2.0..=10.0)

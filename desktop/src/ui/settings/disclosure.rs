@@ -134,8 +134,8 @@ pub fn disclosure_cluster_header(
 
     const MASTER_COL_W: f32 = 52.0;
     const ROW_MIN_H: f32 = 26.0;
-    let total_w = ui.available_width().max(200.0);
-    let left_w = (total_w - MASTER_COL_W).max(120.0);
+    let total_w = ui.available_width().max(160.0);
+    let left_w = (total_w - MASTER_COL_W).max(100.0);
 
     ui.allocate_ui_with_layout(
         vec2(total_w, ROW_MIN_H),
