@@ -48,8 +48,8 @@ use crate::ui::profile_view::{
 };
 use crate::ui::settings_view::{render_settings_view, SettingsAction, SettingsViewProps};
 use crate::ui::theme::{
-    anim_bool, bold, ease_out_cubic, glass, is_light_theme, lerp_color, regular, ui_text_muted,
-    ui_text_primary, ui_text_secondary, with_alpha, ERROR_RED,
+    anim_bool, bold, ease_out_cubic, glass, is_light_theme, lerp_color, regular, semibold,
+    ui_text_muted, ui_text_primary, ui_text_secondary, with_alpha, ERROR_RED,
 };
 use crate::ui::titlebar::{drag_area, right_controls_width, TITLEBAR_HEIGHT};
 use crate::ui::widgets::{
