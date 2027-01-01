@@ -926,13 +926,17 @@ pub fn paint_artwork_hero_on(
         if let Some(tex) = artwork.get_or_request_hero(ctx, u) {
             painter.add(
                 egui::epaint::RectShape::filled(rect, cr, Color32::WHITE)
-                    .with_texture(tex.id(), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0))),
+                    .with_texture(tex.id(), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)))
+                    .with_round_to_pixels(false),
             );
-            painter.rect_stroke(
-                rect,
-                cr,
-                Stroke::new(1.0_f32, glass(0.20)),
-                StrokeKind::Inside,
+            painter.add(
+                egui::epaint::RectShape::stroke(
+                    rect,
+                    cr,
+                    Stroke::new(1.0_f32, glass(0.20)),
+                    StrokeKind::Inside,
+                )
+                .with_round_to_pixels(false),
             );
             return;
         }
@@ -1339,19 +1343,26 @@ pub fn pill_button_with_galley_enabled(
     } else {
         ui_text_muted()
     };
-    ui.painter().rect_filled(rect, CornerRadius::same(r), fill);
-    ui.painter().rect_stroke(
-        rect,
-        CornerRadius::same(r),
-        Stroke::new(
-            1.0_f32,
-            if primary {
-                glass(if enabled { 0.28 + 0.14 * h } else { 0.14 })
-            } else {
-                glass(if enabled { 0.14 + 0.10 * h } else { 0.08 })
-            },
-        ),
-        StrokeKind::Inside,
+    let round_to_pixels = (sc - 1.0).abs() <= 1e-3;
+    ui.painter().add(
+        egui::epaint::RectShape::filled(rect, CornerRadius::same(r), fill)
+            .with_round_to_pixels(round_to_pixels),
+    );
+    ui.painter().add(
+        egui::epaint::RectShape::stroke(
+            rect,
+            CornerRadius::same(r),
+            Stroke::new(
+                1.0_f32,
+                if primary {
+                    glass(if enabled { 0.28 + 0.14 * h } else { 0.14 })
+                } else {
+                    glass(if enabled { 0.14 + 0.10 * h } else { 0.08 })
+                },
+            ),
+            StrokeKind::Inside,
+        )
+        .with_round_to_pixels(round_to_pixels),
     );
     ui.painter()
         .galley(rect.center() - galley.size() * 0.5, galley, fg_final);

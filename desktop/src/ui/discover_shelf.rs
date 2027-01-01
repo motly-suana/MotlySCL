@@ -491,10 +491,13 @@ pub fn render_daily_mix_hero(
         play_resp.is_pointer_button_down_on(),
     );
     let play_r = Rect::from_center_size(play_base.center(), play_base.size() * psc);
-    ui.painter().rect_filled(
-        play_r,
-        CornerRadius::same(16),
-        lerp_color(accent, Color32::WHITE, 0.12 * ph),
+    ui.painter().add(
+        egui::epaint::RectShape::filled(
+            play_r,
+            CornerRadius::same(16),
+            lerp_color(accent, Color32::WHITE, 0.12 * ph),
+        )
+        .with_round_to_pixels(false),
     );
     paint_play(
         ui.painter(),

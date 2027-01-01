@@ -25,7 +25,7 @@ use crate::time_fmt::format_relative_upload_age;
 use crate::ui::artist_links::{render_artist_links_with_menu, ArtistLinksStyle};
 use crate::ui::display_text::display_text;
 use crate::ui::icons::{
-    paint_heart, paint_lucide, paint_pause, paint_play, LUCIDE_COPY, LUCIDE_MESSAGE_SQUARE,
+    paint_heart_scaled, paint_lucide, paint_pause, paint_play, LUCIDE_COPY, LUCIDE_MESSAGE_SQUARE,
     LUCIDE_PLUS, LUCIDE_REPEAT_2,
 };
 use crate::ui::profile_view::format_compact_count;
@@ -741,10 +741,11 @@ pub fn track_wave_card(
             } else {
                 12.0
             };
-            paint_heart(
+            paint_heart_scaled(
                 ui.ctx(),
                 ui.painter(),
                 pos2(heart_x, like_r.center().y),
+                12.0,
                 heart_sz,
                 liked,
                 if liked { accent } else { ui_text_secondary() },

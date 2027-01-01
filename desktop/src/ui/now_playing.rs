@@ -24,16 +24,17 @@ use crate::models::{RepeatMode, StreamQuality, Track};
 use crate::ui::artist_links::{render_artist_links, ArtistLinksStyle, ArtistTarget};
 use crate::ui::display_text::display_rich_text;
 use crate::ui::icons::{
-    paint_heart, paint_lucide, paint_pause, paint_play, paint_repeat_one, LUCIDE_CHEVRON_DOWN,
-    LUCIDE_COPY, LUCIDE_REPEAT, LUCIDE_SHUFFLE, LUCIDE_SKIP_BACK, LUCIDE_SKIP_FORWARD,
-    LUCIDE_TRASH, LUCIDE_VOLUME_HIGH, LUCIDE_VOLUME_LOW, LUCIDE_VOLUME_MUTE,
+    paint_heart_scaled, paint_lucide, paint_lucide_scaled, paint_pause_scaled, paint_play,
+    paint_repeat_one_scaled, LUCIDE_CHEVRON_DOWN, LUCIDE_COPY, LUCIDE_REPEAT, LUCIDE_SHUFFLE,
+    LUCIDE_SKIP_BACK, LUCIDE_SKIP_FORWARD, LUCIDE_TRASH, LUCIDE_VOLUME_HIGH, LUCIDE_VOLUME_LOW,
+    LUCIDE_VOLUME_MUTE,
 };
 use crate::ui::lyrics_view::{render_lyrics_column, LyricsColumnProps};
 use crate::ui::player_bar::paint_seek_hover_pill;
 use crate::ui::theme::{
     anim_bool, bold, ease_out_cubic, format_duration_secs, glass, lerp_color, regular, semibold,
-    spring_scale, with_alpha, with_dark_surface, AMBER_PREVIEW, NP_TEXT_MUTED, NP_TEXT_SECONDARY,
-    TEXT_PRIMARY,
+    spring_cover_scale, spring_scale, with_alpha, with_dark_surface, AMBER_PREVIEW, NP_TEXT_MUTED,
+    NP_TEXT_SECONDARY, TEXT_PRIMARY,
 };
 use crate::ui::titlebar::{drag_area, right_controls_width, TITLEBAR_HEIGHT};
 use crate::ui::widgets::{
@@ -440,11 +441,11 @@ fn render_unified_wide_stage(
             Sense::click(),
         )
         .on_hover_cursor(CursorIcon::PointingHand);
-    let press_sc = spring_scale(
+    let press_sc = spring_cover_scale(
         ui.ctx(),
         Id::new("motly_np_hero_art_spring"),
         art_resp.hovered() && open_t > 0.9,
-        art_resp.is_pointer_button_down_on(),
+        art_resp.is_pointer_button_down_on() && open_t > 0.9,
     );
     let art_rect = Rect::from_center_size(art_c, Vec2::splat(art_side * press_sc));
     paint_np_hero_cover(
@@ -1462,11 +1463,11 @@ fn paint_np_transport(
         props.repeat.label(props.lang),
         rep_active,
         props.accent,
-        |c, p, pt, sz, col| {
+        |c, p, pt, base, sz, col| {
             if rep_one {
-                paint_repeat_one(c, p, pt, sz, col);
+                paint_repeat_one_scaled(c, p, pt, base, sz, col);
             } else {
-                paint_lucide(c, p, LUCIDE_REPEAT, pt, sz, col);
+                paint_lucide_scaled(c, p, LUCIDE_REPEAT, pt, base, sz, col);
             }
         },
     ) {
@@ -1483,7 +1484,7 @@ fn paint_np_transport(
         &crate::i18n::keys(s.prev_tip),
         false,
         props.accent,
-        |c, p, pt, sz, col| paint_lucide(c, p, LUCIDE_SKIP_BACK, pt, sz, col),
+        |c, p, pt, base, sz, col| paint_lucide_scaled(c, p, LUCIDE_SKIP_BACK, pt, base, sz, col),
     ) {
         action.prev = true;
     }
@@ -1522,7 +1523,7 @@ fn paint_np_transport(
     if props.buffering {
         paint_spinner(ui.painter(), play_c, glyph_sz, props.time, Color32::WHITE);
     } else if props.snap.is_playing {
-        paint_pause(ui.painter(), play_c, glyph_sz * psc, Color32::WHITE);
+        paint_pause_scaled(ui.painter(), play_c, glyph_sz, glyph_sz * psc, Color32::WHITE);
     } else {
         paint_play(
             ui.painter(),
@@ -1545,7 +1546,9 @@ fn paint_np_transport(
         &crate::i18n::keys(s.next_tip),
         false,
         props.accent,
-        |c, p, pt, sz, col| paint_lucide(c, p, LUCIDE_SKIP_FORWARD, pt, sz, col),
+        |c, p, pt, base, sz, col| {
+            paint_lucide_scaled(c, p, LUCIDE_SKIP_FORWARD, pt, base, sz, col)
+        },
     ) {
         action.next = true;
     }
@@ -1587,11 +1590,13 @@ fn paint_np_transport(
     } else {
         lerp_color(NP_TEXT_SECONDARY, Color32::WHITE, hh)
     };
-    paint_heart(
+    let heart_base = if compact { 15.5 } else { 17.0 };
+    paint_heart_scaled(
         ui.ctx(),
         ui.painter(),
         heart_c,
-        (if compact { 15.5 } else { 17.0 }) * pop,
+        heart_base,
+        heart_base * pop,
         liked,
         hcol,
     );
@@ -1630,7 +1635,7 @@ fn paint_np_volume(
         },
         false,
         props.accent,
-        |c, p, pt, sz, col| paint_lucide(c, p, vol_icon, pt, sz, col),
+        |c, p, pt, base, sz, col| paint_lucide_scaled(c, p, vol_icon, pt, base, sz, col),
     ) {
         if *props.volume > 0.001 {
             *props.muted_restore = Some(*props.volume);
@@ -1723,7 +1728,7 @@ fn np_icon_btn(
     tooltip: &str,
     active: bool,
     accent: Color32,
-    draw: impl FnOnce(&egui::Context, &egui::Painter, egui::Pos2, f32, Color32),
+    draw: impl FnOnce(&egui::Context, &egui::Painter, egui::Pos2, f32, f32, Color32),
 ) -> bool {
     let rect = Rect::from_center_size(center, Vec2::splat(hit_size));
     let resp = ui
@@ -1746,7 +1751,7 @@ fn np_icon_btn(
     } else {
         lerp_color(NP_TEXT_SECONDARY, Color32::WHITE, h)
     };
-    draw(ui.ctx(), ui.painter(), center, icon_size * sc, col);
+    draw(ui.ctx(), ui.painter(), center, icon_size, icon_size * sc, col);
     if active {
         ui.painter()
             .circle_filled(pos2(center.x, rect.bottom() - 1.5), 2.0, accent);
