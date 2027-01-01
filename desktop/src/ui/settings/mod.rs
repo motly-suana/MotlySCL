@@ -32,10 +32,11 @@ pub use self::disclosure::{
     ClusterToggleState,
 };
 pub use self::primitives::{
-    accent_ink, contrasting_fg, framed_text_input_opts, pick_lang, render_gpu_fallback_hint,
-    section_card, section_card_with_footer, segmented_control, semantic_error, semantic_green,
-    setting_toggle_row, setting_toggle_row_badged, settings_button, settings_button_enabled,
-    settings_choice_btn, with_slider_width, RADIUS_CTRL, RADIUS_MICRO,
+    accent_ink, contrasting_fg, framed_text_input_opts, measure_settings_button_width, pick_lang,
+    render_gpu_fallback_hint, section_card, section_card_with_footer, segmented_control,
+    semantic_error, semantic_green, setting_toggle_row, setting_toggle_row_badged, settings_button,
+    settings_button_enabled, settings_choice_btn, settings_choice_btn_enabled, with_slider_width,
+    RADIUS_CTRL, RADIUS_MICRO, SETTINGS_CTRL_H,
 };
 #[cfg(target_os = "linux")]
 pub use self::primitives::semantic_amber;

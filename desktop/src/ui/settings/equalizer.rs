@@ -19,15 +19,16 @@ use crate::i18n::{eq_preset_label, tr, Language};
 use crate::ui::audio_fx_view::{render_bass_boost_card, render_space_reverb_card};
 use crate::ui::icons::{paint_lucide, LUCIDE_X};
 use crate::ui::settings::primitives::{
-    choice_chip_colors, framed_text_input, section_card, setting_toggle_row,
-    settings_button_enabled, settings_choice_btn, RADIUS_CTRL,
+    choice_chip_colors, framed_text_input, measure_settings_button_width,
+    resolve_input_row_box_width, section_card, setting_toggle_row, settings_button_enabled,
+    settings_choice_btn, RADIUS_CTRL, SETTINGS_CTRL_H,
 };
 use crate::ui::settings::SettingsAction;
 use crate::ui::theme::{
     anim_bool, ease_out_cubic, glass, is_light_theme, regular, semibold, ui_text_muted,
     ui_text_primary, ui_text_secondary, with_alpha,
 };
-use crate::ui::widgets::{card_divider, text_elided};
+use crate::ui::widgets::{card_divider, text_elided_vcenter};
 
 pub fn render_equalizer_tab(
     ui: &mut Ui,
@@ -97,10 +98,33 @@ pub fn render_equalizer_tab(
             );
             ui.add_space(5.0);
             let name_taken = |name: &str| PRESETS.iter().any(|(built_in, _)| *built_in == name);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                let avail = ui.available_width().max(140.0);
-                let box_w = (avail - 108.0).clamp(140.0, 240.0).min(avail);
+            let avail = ui.available_width().max(140.0);
+            let save_btn_w = measure_settings_button_width(ui, s.eq_save_preset, true);
+            let (inline_save, box_w) = resolve_input_row_box_width(avail, save_btn_w + 10.0, 140.0);
+            let can_save = !eq_preset_name.trim().is_empty();
+            let save_clicked = if inline_save {
+                ui.allocate_ui_with_layout(
+                    vec2(avail, SETTINGS_CTRL_H),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                        let edit = framed_text_input(
+                            ui,
+                            "motly_eq_preset_name",
+                            eq_preset_name,
+                            s.eq_preset_name_ph,
+                            box_w,
+                            accent,
+                        );
+                        settings_button_enabled(ui, s.eq_save_preset, true, accent, can_save)
+                            .clicked()
+                            || (can_save
+                                && edit.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                    },
+                )
+                .inner
+            } else {
                 let edit = framed_text_input(
                     ui,
                     "motly_eq_preset_name",
@@ -109,33 +133,33 @@ pub fn render_equalizer_tab(
                     box_w,
                     accent,
                 );
-                let can_save = !eq_preset_name.trim().is_empty();
-                let save_clicked =
-                    settings_button_enabled(ui, s.eq_save_preset, true, accent, can_save).clicked()
-                        || (can_save
-                            && edit.lost_focus()
-                            && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-                if save_clicked {
-                    let name = eq_preset_name.trim().to_string();
-                    if name_taken(&name) {
-                        action.eq_preset_name_taken = true;
+                let enter_save = can_save
+                    && edit.lost_focus()
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ui.add_space(6.0);
+                settings_button_enabled(ui, s.eq_save_preset, true, accent, can_save).clicked()
+                    || enter_save
+            };
+            if save_clicked {
+                let name = eq_preset_name.trim().to_string();
+                if name_taken(&name) {
+                    action.eq_preset_name_taken = true;
+                } else {
+                    let gains = config.eq_gains;
+                    if let Some(existing) =
+                        config.custom_eq_presets.iter_mut().find(|p| p.name == name)
+                    {
+                        existing.gains = gains;
                     } else {
-                        let gains = config.eq_gains;
-                        if let Some(existing) =
-                            config.custom_eq_presets.iter_mut().find(|p| p.name == name)
-                        {
-                            existing.gains = gains;
-                        } else {
-                            config
-                                .custom_eq_presets
-                                .push(CustomEqPreset { name, gains });
-                        }
-                        eq_preset_name.clear();
-                        action.eq_preset_saved = true;
-                        action.config_changed = true;
+                        config
+                            .custom_eq_presets
+                            .push(CustomEqPreset { name, gains });
                     }
+                    eq_preset_name.clear();
+                    action.eq_preset_saved = true;
+                    action.config_changed = true;
                 }
-            });
+            }
 
             if !config.custom_eq_presets.is_empty() {
                 ui.add_space(8.0);
@@ -463,9 +487,10 @@ fn custom_preset_chip(
             fg,
         );
     } else {
-        text_elided(
+        text_elided_vcenter(
             ui,
-            pos2(main_rect.left() + 8.0, rect.center().y - 7.5),
+            main_rect.left() + 8.0,
+            rect.center().y,
             name,
             font,
             fg,

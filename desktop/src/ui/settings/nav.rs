@@ -22,7 +22,7 @@ use crate::ui::theme::{
     anim_bool, bold, ease_out_cubic, glass, is_light_theme, lerp_color, regular, semibold,
     ui_text_muted, ui_text_primary, ui_text_secondary, with_alpha,
 };
-use crate::ui::widgets::{card_divider, text_elided};
+use crate::ui::widgets::{card_divider, text_elided_vcenter};
 
 #[derive(Clone, Copy)]
 pub struct SettingsCategory {
@@ -235,10 +235,10 @@ fn settings_account_header_row(
         );
     }
 
-    let av_c = pos2(rect.left() + 21.0, rect.center().y);
+    let av_c = pos2(rect.left() + 20.0, rect.center().y);
     ui.painter().circle_filled(
         av_c,
-        14.0,
+        13.0,
         if user.is_some() {
             with_alpha(accent, 0.85)
         } else if light {
@@ -276,26 +276,35 @@ fn settings_account_header_row(
         );
     }
 
-    let tx = av_c.x + 21.0;
+    let tx = rect.left() + 39.0;
     let tw = (rect.right() - tx - 8.0).max(40.0);
     let (name, sub, sub_col) = match user {
         Some(u) if u.is_go_plus => (u.username.as_str(), "SoundCloud Go+", semantic_green()),
         Some(u) => (u.username.as_str(), "SoundCloud", ui_text_muted()),
         None => (signin_label, "SoundCloud", ui_text_muted()),
     };
-    text_elided(
+    let name_font = semibold(12.5);
+    let sub_font = regular(11.0);
+    let (name_h, sub_h) = ui
+        .ctx()
+        .fonts_mut(|f| (f.row_height(&name_font), f.row_height(&sub_font)));
+    let stack_h = name_h + 1.0 + sub_h;
+    let top_y = rect.center().y - stack_h * 0.5;
+    text_elided_vcenter(
         ui,
-        pos2(tx, rect.center().y - 14.0),
+        tx,
+        top_y + name_h * 0.5,
         name,
-        semibold(12.5),
+        name_font,
         ui_text_primary(),
         tw,
     );
-    text_elided(
+    text_elided_vcenter(
         ui,
-        pos2(tx, rect.center().y + 2.0),
+        tx,
+        top_y + name_h + 1.0 + sub_h * 0.5,
         sub,
-        regular(11.0),
+        sub_font,
         sub_col,
         tw,
     );
@@ -329,8 +338,8 @@ fn settings_sidebar_row(
         );
     }
 
-    // Monochrome Lucide glyph (accent only on active row — clean macOS Sequoia / Linear craft)
-    let icon_c = pos2(rect.left() + 17.0, rect.center().y);
+    // Monochrome Lucide glyph (aligned vertically with Account avatar rail at `left + 20.0`)
+    let icon_c = pos2(rect.left() + 20.0, rect.center().y);
     let icon_col = if active {
         accent_ink(accent)
     } else {
@@ -339,11 +348,12 @@ fn settings_sidebar_row(
     paint_lucide(ui.ctx(), ui.painter(), icon_path, icon_c, 14.0, icon_col);
 
     let fg = lerp_color(ui_text_secondary(), ui_text_primary(), h.max(a));
-    let tx = rect.left() + 33.0;
+    let tx = rect.left() + 39.0;
     let tw = (rect.right() - tx - 8.0).max(40.0);
-    text_elided(
+    text_elided_vcenter(
         ui,
-        pos2(tx, rect.center().y - 8.0),
+        tx,
+        rect.center().y,
         label,
         if active {
             semibold(12.5)
@@ -371,6 +381,7 @@ fn settings_compact_tab(
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_string(), font, Color32::PLACEHOLDER);
+    // Symmetric 8px left/right margins: left 8px + 14px icon + 5px gap + label + 8px right = +35px
     let size = vec2(galley.size().x + 35.0, 30.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
@@ -396,12 +407,12 @@ fn settings_compact_tab(
         ui.ctx(),
         ui.painter(),
         icon_path,
-        pos2(rect.left() + 14.0, rect.center().y),
+        pos2(rect.left() + 15.0, rect.center().y),
         14.0,
         icon_col,
     );
     ui.painter().galley(
-        pos2(rect.left() + 26.0, rect.center().y - galley.size().y * 0.5),
+        pos2(rect.left() + 27.0, rect.center().y - galley.size().y * 0.5),
         galley,
         if active {
             ui_text_primary()

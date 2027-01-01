@@ -32,52 +32,95 @@ pub fn render_audio_tab(
 
     // ── Output Device & LAN Cast ─────────────────────────────────────────────
     section_card(ui, s.audio_device_title, s.audio_device_sub, |ui| {
-        ui.horizontal(|ui| {
-            let current_label = config.output_device.as_deref().unwrap_or(s.system_default);
-            egui::ComboBox::from_id_salt("motly_output_device_combo")
-                .width((ui.available_width() - 40.0).clamp(120.0, 420.0))
-                .selected_text(current_label)
-                .show_ui(ui, |ui| {
-                    let is_def = config.output_device.is_none();
-                    if ui.selectable_label(is_def, s.system_default).clicked() && !is_def {
-                        config.output_device = None;
-                        action.output_device_changed = Some(None);
-                        action.config_changed = true;
-                    }
-                    for name in output_devices {
-                        let selected = config.output_device.as_deref() == Some(name.as_str());
-                        if ui.selectable_label(selected, name).clicked() && !selected {
-                            config.output_device = Some(name.clone());
-                            action.output_device_changed = Some(Some(name.clone()));
-                            action.config_changed = true;
-                        }
+        let avail = ui.available_width().max(160.0);
+        let combo_w = (avail - SETTINGS_CTRL_H - 8.0).max(120.0);
+        ui.allocate_ui_with_layout(
+            vec2(avail, SETTINGS_CTRL_H),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_min_height(SETTINGS_CTRL_H);
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let current_label = config.output_device.as_deref().unwrap_or(s.system_default);
+                // Bound the ComboBox inside a `combo_w`-wide child UI with `.truncate()` and
+                // `interact_size.y = SETTINGS_CTRL_H` so long device names elide cleanly without
+                // pushing or overlapping the Refresh button and both match exact `30px` height.
+                let combo_h = ui
+                    .allocate_ui_with_layout(
+                        vec2(combo_w, SETTINGS_CTRL_H),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.set_max_width(combo_w);
+                            let prev_pad = ui.spacing().button_padding;
+                            let prev_interact_y = ui.spacing().interact_size.y;
+                            ui.spacing_mut().button_padding = vec2(10.0, 5.0);
+                            ui.spacing_mut().interact_size.y = SETTINGS_CTRL_H;
+                            let combo_resp =
+                                egui::ComboBox::from_id_salt("motly_output_device_combo")
+                                    .width(combo_w)
+                                    .truncate()
+                                    .selected_text(current_label)
+                                    .show_ui(ui, |ui| {
+                                        let is_def = config.output_device.is_none();
+                                        if ui.selectable_label(is_def, s.system_default).clicked()
+                                            && !is_def
+                                        {
+                                            config.output_device = None;
+                                            action.output_device_changed = Some(None);
+                                            action.config_changed = true;
+                                        }
+                                        for name in output_devices {
+                                            let selected = config.output_device.as_deref()
+                                                == Some(name.as_str());
+                                            if ui.selectable_label(selected, name).clicked()
+                                                && !selected
+                                            {
+                                                config.output_device = Some(name.clone());
+                                                action.output_device_changed =
+                                                    Some(Some(name.clone()));
+                                                action.config_changed = true;
+                                            }
+                                        }
+                                    });
+                            ui.spacing_mut().button_padding = prev_pad;
+                            ui.spacing_mut().interact_size.y = prev_interact_y;
+                            combo_resp.response.rect.height()
+                        },
+                    )
+                    .inner;
+
+                let ctrl_h = combo_h.max(SETTINGS_CTRL_H);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (r, resp) =
+                        ui.allocate_exact_size(vec2(SETTINGS_CTRL_H, ctrl_h), Sense::click());
+                    let resp = resp
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text(s.rescan_devices_tip);
+                    let bg = if is_light_theme() {
+                        Color32::from_rgba_unmultiplied(
+                            18,
+                            22,
+                            34,
+                            if resp.hovered() { 22 } else { 12 },
+                        )
+                    } else {
+                        glass(if resp.hovered() { 0.13 } else { 0.065 })
+                    };
+                    ui.painter()
+                        .rect_filled(r, CornerRadius::same(RADIUS_CTRL), bg);
+                    paint_lucide(
+                        ui.ctx(),
+                        ui.painter(),
+                        LUCIDE_REFRESH,
+                        r.center(),
+                        14.0,
+                        ui_text_primary(),
+                    );
+                    if resp.clicked() {
+                        action.refresh_devices = true;
                     }
                 });
-
-            let (r, resp) =
-                ui.allocate_exact_size(vec2(SETTINGS_CTRL_H, SETTINGS_CTRL_H), Sense::click());
-            let resp = resp
-                .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text(s.rescan_devices_tip);
-            let bg = if is_light_theme() {
-                Color32::from_rgba_unmultiplied(18, 22, 34, if resp.hovered() { 22 } else { 12 })
-            } else {
-                glass(if resp.hovered() { 0.13 } else { 0.065 })
-            };
-            ui.painter()
-                .rect_filled(r, CornerRadius::same(RADIUS_CTRL), bg);
-            paint_lucide(
-                ui.ctx(),
-                ui.painter(),
-                LUCIDE_REFRESH,
-                r.center(),
-                14.0,
-                ui_text_primary(),
-            );
-            if resp.clicked() {
-                action.refresh_devices = true;
-            }
-        });
+            },
+        );
 
         if output_devices.is_empty() {
             ui.add_space(6.0);

@@ -42,27 +42,64 @@ pub fn render_about_tab(
     };
 
     section_card(ui, "", "", |ui| {
-        ui.horizontal(|ui| {
-            let (mr, _) = ui.allocate_exact_size(vec2(48.0, 48.0), Sense::hover());
-            paint_app_icon(ui.ctx(), ui.painter(), mr, 1.0);
-            ui.add_space(12.0);
-            ui.vertical(|ui| {
-                ui.label(
-                    egui::RichText::new(format!("MotlySCL v{}", env!("CARGO_PKG_VERSION")))
-                        .font(bold(16.5))
-                        .color(ui_text_primary()),
-                );
-                ui.add_space(2.0);
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(s.about_desc)
-                            .font(regular(12.0))
-                            .color(ui_text_secondary()),
+        let header_w = ui.available_width().max(160.0);
+        ui.allocate_ui_with_layout(
+            vec2(header_w, 48.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_min_height(48.0);
+                ui.spacing_mut().item_spacing.x = 12.0;
+                let (mr, _) = ui.allocate_exact_size(vec2(48.0, 48.0), Sense::hover());
+                paint_app_icon(ui.ctx(), ui.painter(), mr, 1.0);
+                let text_w = (header_w - 60.0).max(100.0);
+                let title_str = format!("MotlySCL v{}", env!("CARGO_PKG_VERSION"));
+                let title_h = ui
+                    .painter()
+                    .layout(title_str.clone(), bold(16.5), Color32::PLACEHOLDER, text_w)
+                    .size()
+                    .y;
+                let desc_h = ui
+                    .painter()
+                    .layout(
+                        s.about_desc.to_string(),
+                        regular(12.0),
+                        Color32::PLACEHOLDER,
+                        text_w,
                     )
-                    .wrap(),
+                    .size()
+                    .y;
+                let top_pad = ((48.0 - (title_h + 2.0 + desc_h)) * 0.5).max(0.0);
+                // Pass `48.0` height (NOT `0.0`) so `egui`'s centered horizontal row does not
+                // shift the `top_down` text block downward by `+24px`.
+                ui.allocate_ui_with_layout(
+                    vec2(text_w, 48.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_max_width(text_w);
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        if top_pad > 0.5 {
+                            ui.add_space(top_pad);
+                        }
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(title_str)
+                                    .font(bold(16.5))
+                                    .color(ui_text_primary()),
+                            )
+                            .wrap(),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(s.about_desc)
+                                    .font(regular(12.0))
+                                    .color(ui_text_secondary()),
+                            )
+                            .wrap(),
+                        );
+                    },
                 );
-            });
-        });
+            },
+        );
 
         card_divider(ui);
         let engine_text = if crate::platform::render::is_software_renderer_active() {

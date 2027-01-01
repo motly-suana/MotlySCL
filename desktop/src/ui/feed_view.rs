@@ -14,7 +14,7 @@ use crate::i18n::{tr, Language};
 use crate::models::{FeedFilter, FeedItem};
 use crate::ui::theme::{bold, regular, ERROR_RED, ui_text_primary, ui_text_secondary};
 use crate::ui::widgets::{
-    chip_toggle, empty_state, layout_mode_toggle, paint_spinner, pill_button,
+    chip_toggle, empty_state, horizontal_bar_row, layout_mode_toggle, paint_spinner, pill_button,
     render_tracks_virtualized, TrackListActions,
 };
 use crate::waveform::WaveformCache;
@@ -65,7 +65,7 @@ pub fn render_following_view(
     }
 
     // Header: Title + Refresh button
-    ui.horizontal(|ui| {
+    horizontal_bar_row(ui, 34.0, |ui| {
         ui.label(
             egui::RichText::new(s.feed_title)
                 .font(bold(24.0))

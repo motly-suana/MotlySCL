@@ -9,16 +9,18 @@ use egui::{pos2, vec2, Color32, CornerRadius, CursorIcon, Rect, Sense, Stroke, S
 
 use crate::config::{AccentMode, AppConfig, BackdropStyle, CloseBehavior, ThemePreset};
 use crate::i18n::{brightness_label, tr, Language};
+use crate::ui::display_text::elided_text;
 use crate::ui::settings::primitives::{
     accent_ink, contrasting_fg, render_gpu_fallback_hint, section_card, segmented_control,
     setting_toggle_row, settings_choice_btn, with_slider_width, RADIUS_GROUP, RADIUS_MICRO,
+    SETTINGS_CTRL_H,
 };
 use crate::ui::settings::SettingsAction;
 use crate::ui::theme::{
     anim_bool, bold, ease_out_cubic, glass, is_light_theme, lerp_color, regular, resolve_accent,
     semibold, ui_text_primary, ui_text_secondary, with_alpha, ACCENT,
 };
-use crate::ui::widgets::{card_divider, text_elided};
+use crate::ui::widgets::{card_divider, horizontal_bar_row};
 
 pub fn render_appearance_tab(
     ui: &mut Ui,
@@ -253,9 +255,14 @@ pub fn render_appearance_tab(
         let combo_w = 142.0_f32;
         let render_lang_combo =
             |ui: &mut Ui, config: &mut AppConfig, action: &mut SettingsAction, w: f32| {
+                let prev_pad = ui.spacing().button_padding;
+                let prev_interact_y = ui.spacing().interact_size.y;
+                ui.spacing_mut().button_padding = vec2(10.0, 5.0);
+                ui.spacing_mut().interact_size.y = SETTINGS_CTRL_H;
                 egui::ComboBox::from_id_salt("appearance_lang_combo")
                     .selected_text(config.language.native_name())
                     .width(w)
+                    .truncate()
                     .show_ui(ui, |ui| {
                         for option in Language::ALL {
                             if ui
@@ -269,18 +276,21 @@ pub fn render_appearance_tab(
                             }
                         }
                     });
+                ui.spacing_mut().button_padding = prev_pad;
+                ui.spacing_mut().interact_size.y = prev_interact_y;
             };
 
         // Responsive breakpoint: stack cleanly on narrow compact panes so combo NEVER overflows.
         if lang_row_w >= 300.0 {
             let lang_text_w = (lang_row_w - combo_w - 16.0).max(120.0);
-            ui.horizontal(|ui| {
+            horizontal_bar_row(ui, SETTINGS_CTRL_H, |ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 ui.allocate_ui_with_layout(
-                    vec2(lang_text_w, 0.0),
+                    vec2(lang_text_w, SETTINGS_CTRL_H),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
                         ui.set_max_width(lang_text_w);
+                        ui.spacing_mut().item_spacing.y = 2.0;
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(s.lang_card_title)
@@ -580,20 +590,16 @@ fn theme_swatch_card(
         name_font.clone(),
         Color32::PLACEHOLDER,
     );
-    if label_galley.size().x <= max_lbl_w {
-        let lx = (rect.center().x - label_galley.size().x * 0.5).max(rect.left() + 3.0);
-        ui.painter()
-            .galley(pos2(lx, thumb.bottom() + 6.0), label_galley, label_fg);
+    let final_galley = if label_galley.size().x <= max_lbl_w {
+        label_galley
     } else {
-        text_elided(
-            ui,
-            pos2(rect.left() + 3.0, thumb.bottom() + 6.0),
-            preset.label(lang),
-            name_font,
-            label_fg,
-            max_lbl_w,
-        );
-    }
+        let elided = elided_text(ui.ctx(), preset.label(lang), &name_font, max_lbl_w).into_owned();
+        ui.painter()
+            .layout_no_wrap(elided, name_font, Color32::PLACEHOLDER)
+    };
+    let lx = (rect.center().x - final_galley.size().x * 0.5).max(rect.left() + 3.0);
+    ui.painter()
+        .galley(pos2(lx, thumb.bottom() + 6.0), final_galley, label_fg);
 
     resp.clicked()
 }

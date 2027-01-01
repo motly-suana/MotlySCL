@@ -953,6 +953,20 @@ pub fn paint_spinner(painter: &Painter, center: Pos2, radius: f32, time: f64, co
     painter.add(Shape::line(pts, Stroke::new(2.2_f32, color)));
 }
 
+fn shape_elided_galley(
+    ctx: &egui::Context,
+    text: &str,
+    font: FontId,
+    max_width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::single_section(
+        elided_text(ctx, text, &font, max_width.max(12.0)).into_owned(),
+        egui::text::TextFormat::simple(font, Color32::PLACEHOLDER),
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_width.max(12.0));
+    ctx.fonts_mut(|f| f.layout_job(job))
+}
+
 /// Paints single-line truncated text onto any `Painter` (including clipped sub-painters)
 /// without creating a child `Ui` or advancing the parent's auto-ID counter.
 ///
@@ -967,12 +981,7 @@ pub fn paint_text_elided_on(
     color: Color32,
     max_width: f32,
 ) -> Rect {
-    let mut job = egui::text::LayoutJob::single_section(
-        elided_text(ctx, text, &font, max_width.max(12.0)).into_owned(),
-        egui::text::TextFormat::simple(font, Color32::PLACEHOLDER),
-    );
-    job.wrap = egui::text::TextWrapping::truncate_at_width(max_width.max(12.0));
-    let galley = ctx.fonts_mut(|f| f.layout_job(job));
+    let galley = shape_elided_galley(ctx, text, font, max_width);
     let rect = Rect::from_min_size(pos, galley.size());
     painter.galley(pos, galley, color);
     rect
@@ -987,6 +996,155 @@ pub fn text_elided(
     max_width: f32,
 ) -> Rect {
     paint_text_elided_on(ui.ctx(), ui.painter(), pos, text, font, color, max_width)
+}
+
+/// Paints elided single-line text vertically centered around `center_y` using the exact
+/// shaped galley height (avoids hardcoded Y offsets that drift on accented/CJK fonts).
+pub fn text_elided_vcenter(
+    ui: &Ui,
+    left_x: f32,
+    center_y: f32,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_width: f32,
+) -> Rect {
+    let galley = shape_elided_galley(ui.ctx(), text, font, max_width);
+    let pos = pos2(left_x, center_y - galley.size().y * 0.5);
+    let rect = Rect::from_min_size(pos, galley.size());
+    ui.painter().galley(pos, galley, color);
+    rect
+}
+
+/// Single-row horizontal bar with a guaranteed initial `min_height` so shorter leading
+/// controls (e.g. `layout_mode_toggle` 28px) and taller trailing controls (`32px` pills)
+/// share the exact same vertical center instead of stepping downward mid-row.
+pub fn horizontal_bar_row<R>(
+    ui: &mut Ui,
+    min_height: f32,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<R> {
+    let row_w = ui.available_width().max(1.0);
+    ui.allocate_ui_with_layout(
+        vec2(row_w, min_height),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_min_height(min_height);
+            add_contents(ui)
+        },
+    )
+}
+
+/// Renders a single-line `TextEdit` inside `inner_rect` via a non-advancing child `Ui`
+/// (never calls `Ui::put`, which would rewind the parent horizontal cursor and cause
+/// sibling inputs/buttons to overlap). Also zeros `TextEdit`'s built-in margin and
+/// vertically centers both active text and hint text inside `inner_rect`.
+#[allow(clippy::too_many_arguments)]
+pub fn add_inline_text_edit(
+    ui: &mut Ui,
+    inner_rect: Rect,
+    id: Id,
+    buf: &mut String,
+    hint: &str,
+    font_size: f32,
+    mask_input: bool,
+    hint_color: Color32,
+) -> Response {
+    let safe_rect = Rect::from_min_size(
+        inner_rect.min,
+        vec2(inner_rect.width().max(16.0), inner_rect.height().max(16.0)),
+    );
+    let mut child_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt((id, "inline_edit"))
+            .max_rect(safe_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    child_ui.add(
+        egui::TextEdit::singleline(buf)
+            .id(id)
+            .frame(false)
+            .password(mask_input)
+            .margin(egui::Margin::ZERO)
+            .vertical_align(egui::Align::Center)
+            .desired_width(safe_rect.width())
+            .min_size(safe_rect.size())
+            .font(regular(font_size))
+            .text_color(ui_text_primary())
+            .hint_text(
+                egui::RichText::new(hint)
+                    .font(regular(font_size))
+                    .color(hint_color),
+            ),
+    )
+}
+
+/// Shared `32px` rounded pill text input with leading Lucide icon (reused by Local Library
+/// filter/path rows and Likes filter). Never rewinds the parent layout cursor.
+#[allow(clippy::too_many_arguments)]
+pub fn pill_input_box(
+    ui: &mut Ui,
+    width: f32,
+    id_salt: &str,
+    icon_path: &'static str,
+    icon_size: f32,
+    buf: &mut String,
+    hint: &str,
+    accent: Color32,
+) -> Response {
+    let (rect, click) = ui.allocate_exact_size(vec2(width.max(80.0), 32.0), Sense::click());
+    let click = click.on_hover_cursor(CursorIcon::Text);
+    let tid = Id::new(id_salt);
+    let focused = ui.ctx().memory(|m| m.has_focus(tid));
+    ui.painter().rect_filled(
+        rect,
+        CornerRadius::same(16),
+        glass(if focused { 0.11 } else { 0.065 }),
+    );
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(16),
+        Stroke::new(
+            1.0_f32,
+            if focused {
+                with_alpha(accent, 0.65)
+            } else {
+                glass(0.09)
+            },
+        ),
+        StrokeKind::Inside,
+    );
+    paint_lucide(
+        ui.ctx(),
+        ui.painter(),
+        icon_path,
+        pos2(rect.left() + 16.0, rect.center().y),
+        icon_size,
+        if focused {
+            ui_text_primary()
+        } else {
+            ui_text_secondary()
+        },
+    );
+    let inner_left = rect.left() + 32.0;
+    let inner = Rect::from_min_max(
+        pos2(inner_left, rect.top() + 2.0),
+        pos2((rect.right() - 12.0).max(inner_left + 16.0), rect.bottom() - 2.0),
+    );
+    let edit = add_inline_text_edit(
+        ui,
+        inner,
+        tid,
+        buf,
+        hint,
+        13.0,
+        false,
+        ui_text_secondary(),
+    );
+    if click.clicked() {
+        edit.request_focus();
+    }
+    edit
 }
 
 /// Pre-shapes a pill button label once so callers that measure widths/heights before laying
@@ -1005,9 +1163,88 @@ pub fn layout_pill_button(
     };
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_string(), semibold(13.0), fg);
-    let size = galley.size() + vec2(28.0, 14.0);
+        .layout_no_wrap(label.to_string(), semibold(13.0), Color32::PLACEHOLDER);
+    let size = vec2(galley.size().x + 28.0, (galley.size().y + 14.0).max(32.0));
     (galley, size, fg)
+}
+
+/// Renders a pill button from a pre-shaped [`layout_pill_button`] result with explicit
+/// `enabled` state (avoids `ui.add_enabled_ui` sub-scopes inside wrapping horizontal bars).
+pub fn pill_button_with_galley_enabled(
+    ui: &mut Ui,
+    galley: std::sync::Arc<egui::Galley>,
+    size: Vec2,
+    fg: Color32,
+    primary: bool,
+    accent: Color32,
+    enabled: bool,
+) -> Response {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (base_rect, mut resp) = ui.allocate_exact_size(size, sense);
+    if enabled {
+        resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    }
+    let h = if enabled {
+        ease_out_cubic(anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.14))
+    } else {
+        0.0
+    };
+    let sc = if enabled {
+        spring_scale(
+            ui.ctx(),
+            resp.id,
+            resp.hovered(),
+            resp.is_pointer_button_down_on(),
+        )
+    } else {
+        1.0
+    };
+    let rect = Rect::from_center_size(base_rect.center(), base_rect.size() * sc);
+    let r = (rect.height() * 0.5).round() as u8;
+    let fill = if primary {
+        if enabled {
+            let hover_target = if fg == Color32::WHITE {
+                Color32::WHITE
+            } else {
+                Color32::BLACK
+            };
+            lerp_color(with_alpha(accent, 0.90), hover_target, 0.14 * h)
+        } else {
+            with_alpha(accent, 0.42)
+        }
+    } else if enabled {
+        glass(0.08 + 0.08 * h)
+    } else {
+        glass(0.05)
+    };
+    let fg_final = if enabled {
+        fg
+    } else if primary {
+        with_alpha(fg, 0.72)
+    } else {
+        ui_text_muted()
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(r), fill);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(r),
+        Stroke::new(
+            1.0_f32,
+            if primary {
+                glass(if enabled { 0.28 + 0.14 * h } else { 0.14 })
+            } else {
+                glass(if enabled { 0.14 + 0.10 * h } else { 0.08 })
+            },
+        ),
+        StrokeKind::Inside,
+    );
+    ui.painter()
+        .galley(rect.center() - galley.size() * 0.5, galley, fg_final);
+    resp
 }
 
 /// Renders a pill button from a pre-shaped [`layout_pill_button`] result.
@@ -1019,49 +1256,12 @@ pub fn pill_button_with_galley(
     primary: bool,
     accent: Color32,
 ) -> Response {
-    let (base_rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-    let h = ease_out_cubic(anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.14));
-    let sc = spring_scale(
-        ui.ctx(),
-        resp.id,
-        resp.hovered(),
-        resp.is_pointer_button_down_on(),
-    );
-    let rect = Rect::from_center_size(base_rect.center(), base_rect.size() * sc);
-    let r = (rect.height() * 0.5).round() as u8;
-    let fill = if primary {
-        let hover_target = if fg == Color32::WHITE {
-            Color32::WHITE
-        } else {
-            Color32::BLACK
-        };
-        lerp_color(with_alpha(accent, 0.90), hover_target, 0.14 * h)
-    } else {
-        glass(0.08 + 0.08 * h)
-    };
-    ui.painter().rect_filled(rect, CornerRadius::same(r), fill);
-    ui.painter().rect_stroke(
-        rect,
-        CornerRadius::same(r),
-        Stroke::new(
-            1.0_f32,
-            if primary {
-                glass(0.28 + 0.14 * h)
-            } else {
-                glass(0.14 + 0.10 * h)
-            },
-        ),
-        StrokeKind::Inside,
-    );
-    ui.painter()
-        .galley(rect.center() - galley.size() * 0.5, galley, fg);
-    resp
+    pill_button_with_galley_enabled(ui, galley, size, fg, primary, accent, true)
 }
 
 pub fn pill_button(ui: &mut Ui, label: &str, primary: bool, accent: Color32) -> Response {
     let (galley, size, fg) = layout_pill_button(ui, label, primary, accent);
-    pill_button_with_galley(ui, galley, size, fg, primary, accent)
+    pill_button_with_galley_enabled(ui, galley, size, fg, primary, accent, true)
 }
 
 pub fn chip_toggle(ui: &mut Ui, label: &str, selected: bool, accent: Color32) -> Response {

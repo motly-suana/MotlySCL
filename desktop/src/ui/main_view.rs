@@ -53,10 +53,10 @@ use crate::ui::theme::{
 };
 use crate::ui::titlebar::{drag_area, right_controls_width, TITLEBAR_HEIGHT};
 use crate::ui::widgets::{
-    chip_toggle, effective_track_like, empty_state, layout_mode_toggle, paint_scroll_edge_fade,
-    paint_spinner, pill_button, playlist_card, render_playlist_detail, render_track_context_menu,
-    render_tracks_in_layout, render_tracks_virtualized, track_row, RemoveTrackTarget,
-    TrackListActions, TrackRowAction,
+    add_inline_text_edit, chip_toggle, effective_track_like, empty_state, horizontal_bar_row,
+    layout_mode_toggle, paint_scroll_edge_fade, paint_spinner, pill_button, pill_input_box,
+    playlist_card, render_playlist_detail, render_track_context_menu, render_tracks_in_layout,
+    render_tracks_virtualized, track_row, RemoveTrackTarget, TrackListActions, TrackRowAction,
 };
 use crate::updater::{InstallChannel, UpdateInfo};
 use crate::waveform::WaveformCache;
@@ -885,21 +885,18 @@ fn render_search_tab(
         lerp_color(ui_text_muted(), ui_text_primary(), fh),
     );
     let text_rect = Rect::from_min_max(
-        pos2(pill_rect.left() + 36.0, pill_rect.top() + 7.0),
-        pos2(pill_rect.right() - 36.0, pill_rect.bottom() - 7.0),
+        pos2(pill_rect.left() + 36.0, pill_rect.top() + 3.0),
+        pos2(pill_rect.right() - 36.0, pill_rect.bottom() - 3.0),
     );
-    let edit = ui.put(
+    let edit = add_inline_text_edit(
+        ui,
         text_rect,
-        egui::TextEdit::singleline(search_query)
-            .id(edit_id)
-            .frame(false)
-            .font(regular(13.5))
-            .text_color(ui_text_primary())
-            .hint_text(
-                egui::RichText::new(s.search_placeholder)
-                    .font(regular(13.0))
-                    .color(ui_text_muted()),
-            ),
+        edit_id,
+        search_query,
+        s.search_placeholder,
+        13.5,
+        false,
+        ui_text_muted(),
     );
     if field_resp.clicked() {
         edit.request_focus();
@@ -1042,7 +1039,7 @@ fn render_search_tab(
                 paint_spinner(ui.painter(), r.center(), 11.0, time, accent);
             });
         } else if !recent_history.is_empty() {
-            ui.horizontal(|ui| {
+            horizontal_bar_row(ui, 32.0, |ui| {
                 ui.label(
                     egui::RichText::new(format!(
                         "{}  ·  {}",
@@ -1108,7 +1105,7 @@ fn render_search_tab(
         return;
     }
 
-    ui.horizontal(|ui| {
+    horizontal_bar_row(ui, 32.0, |ui| {
         ui.label(
             egui::RichText::new(format!("{}  ·  {}", s.search_results_label, results.len()))
                 .font(bold(20.0))
@@ -1217,7 +1214,7 @@ fn render_likes_tab(
         return;
     }
 
-    ui.horizontal(|ui| {
+    horizontal_bar_row(ui, 32.0, |ui| {
         ui.label(
             egui::RichText::new(s.likes_title)
                 .font(bold(22.0))
@@ -1234,7 +1231,7 @@ fn render_likes_tab(
                 action.track_layout_changed = true;
             }
             ui.add_space(6.0);
-            let (rr, rresp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+            let (rr, rresp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
             let rresp = rresp
                 .on_hover_cursor(CursorIcon::PointingHand)
                 .on_hover_text(s.likes_refresh_tip);
@@ -1268,63 +1265,17 @@ fn render_likes_tab(
 
     ui.add_space(8.0);
     // Sleek pill-styled inline filter box
-    let (fr, fclick) = ui.allocate_exact_size(
-        vec2(ui.available_width().clamp(160.0, 280.0), 32.0),
-        Sense::click(),
-    );
-    let fclick = fclick.on_hover_cursor(CursorIcon::Text);
-    let fid = Id::new("motly_likes_filter_input");
-    let f_focused = ui.ctx().memory(|m| m.has_focus(fid));
-    ui.painter().rect_filled(
-        fr,
-        CornerRadius::same(16),
-        glass(if f_focused { 0.11 } else { 0.065 }),
-    );
-    ui.painter().rect_stroke(
-        fr,
-        CornerRadius::same(16),
-        Stroke::new(
-            1.0_f32,
-            if f_focused {
-                with_alpha(accent, 0.65)
-            } else {
-                glass(0.09)
-            },
-        ),
-        StrokeKind::Inside,
-    );
-    paint_lucide(
-        ui.ctx(),
-        ui.painter(),
+    let filter_w = ui.available_width().clamp(80.0, 280.0);
+    let _ = pill_input_box(
+        ui,
+        filter_w,
+        "motly_likes_filter_input",
         LUCIDE_SEARCH,
-        pos2(fr.left() + 16.0, fr.center().y),
         14.0,
-        if f_focused {
-            ui_text_primary()
-        } else {
-            ui_text_secondary()
-        },
+        filter,
+        s.likes_filter_hint,
+        accent,
     );
-    let f_inner = Rect::from_min_max(
-        pos2(fr.left() + 32.0, fr.top() + 4.0),
-        pos2(fr.right() - 12.0, fr.bottom() - 4.0),
-    );
-    let f_edit = ui.put(
-        f_inner,
-        egui::TextEdit::singleline(filter)
-            .id(fid)
-            .frame(false)
-            .font(regular(13.0))
-            .text_color(ui_text_primary())
-            .hint_text(
-                egui::RichText::new(s.likes_filter_hint)
-                    .font(regular(13.0))
-                    .color(ui_text_secondary()),
-            ),
-    );
-    if fclick.clicked() {
-        f_edit.request_focus();
-    }
     if let Some(err) = error {
         ui.add_space(6.0);
         ui.label(
