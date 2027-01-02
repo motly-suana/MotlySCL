@@ -201,9 +201,12 @@ pub fn paint_ambient_backdrop(
         if guard.failed {
             return None;
         }
+        let animations_on = crate::ui::theme::animations_enabled();
         let need_up = !guard.has_uploaded || guard.source_key != source_key;
-        let fading = need_up
-            || (guard.crossfade_start >= 0.0 && (params.now - guard.crossfade_start) < CROSSFADE_SECS);
+        let fading = animations_on
+            && (need_up
+                || (guard.crossfade_start >= 0.0
+                    && (params.now - guard.crossfade_start) < CROSSFADE_SECS));
         (need_up, fading)
     };
 
@@ -442,14 +445,15 @@ impl AmbientEngine {
         is_neutral: bool,
         now: f64,
     ) -> bool {
+        let animations_on = crate::ui::theme::animations_enabled();
         let was_uploaded = self.has_uploaded;
         let prev_mix = if self.crossfade_start >= 0.0 {
             ((now - self.crossfade_start) / CROSSFADE_SECS).clamp(0.0, 1.0)
         } else {
             1.0
         };
-        let swap_textures = was_uploaded && prev_mix >= 0.15;
-        if !was_uploaded {
+        let swap_textures = animations_on && was_uploaded && prev_mix >= 0.15;
+        if !was_uploaded || !animations_on {
             self.curr_light_p90 = light_p90;
             self.prev_light_p90 = light_p90;
             self.curr_is_neutral = is_neutral;
@@ -464,12 +468,22 @@ impl AmbientEngine {
         }
         self.source_key = source_key;
         self.has_uploaded = true;
-        self.crossfade_start = if was_uploaded { now } else { -1.0 };
+        self.crossfade_start = if animations_on && was_uploaded {
+            now
+        } else {
+            -1.0
+        };
         swap_textures
     }
 
     fn eval_crossfade_mix(&mut self, now: f64) -> f32 {
         if self.crossfade_start < 0.0 {
+            return 1.0;
+        }
+        if !crate::ui::theme::animations_enabled() {
+            self.crossfade_start = -1.0;
+            self.prev_light_p90 = self.curr_light_p90;
+            self.prev_is_neutral = self.curr_is_neutral;
             return 1.0;
         }
         let raw = ((now - self.crossfade_start) / CROSSFADE_SECS).clamp(0.0, 1.0) as f32;

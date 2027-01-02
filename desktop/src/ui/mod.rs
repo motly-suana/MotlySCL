@@ -5252,7 +5252,10 @@ impl NativeApp for MotlyApp {
         }
 
         self.ui_animation_active = self.config.enable_animations
-            && (spring::any_active_this_frame() || sheet_animating || self.sidebar_animating);
+            && (spring::any_active_this_frame()
+                || sheet_animating
+                || self.sidebar_animating
+                || self.artwork.is_hero_fading());
         self.poll_deferred_sidebar_save(ctx);
         self.poll_deferred_trim(ctx, library_lists_visible, active_art_url);
         track_anim::prune();

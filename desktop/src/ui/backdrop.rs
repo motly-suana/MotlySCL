@@ -141,14 +141,23 @@ impl DynamicBackdrop {
         }
 
         let mut transitioning = false;
-        let alpha = (dt as f32 / CROSSFADE_SECS * 4.2).clamp(0.04, 1.0);
-        for i in 0..3 {
-            if !self.cur[i].approx_eq(self.target[i]) {
-                self.cur[i] = self.cur[i].lerp(self.target[i], alpha);
-                transitioning = true;
-                self.needs_upload = true;
-            } else {
-                self.cur[i] = self.target[i];
+        if !crate::ui::theme::animations_enabled() {
+            for i in 0..3 {
+                if !self.cur[i].approx_eq(self.target[i]) {
+                    self.cur[i] = self.target[i];
+                    self.needs_upload = true;
+                }
+            }
+        } else {
+            let alpha = (dt as f32 / CROSSFADE_SECS * 4.2).clamp(0.04, 1.0);
+            for i in 0..3 {
+                if !self.cur[i].approx_eq(self.target[i]) {
+                    self.cur[i] = self.cur[i].lerp(self.target[i], alpha);
+                    transitioning = true;
+                    self.needs_upload = true;
+                } else {
+                    self.cur[i] = self.target[i];
+                }
             }
         }
 

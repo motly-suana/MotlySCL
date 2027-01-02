@@ -876,18 +876,18 @@ fn render_profile_track_list(
             } else if r.play {
                 action.play_shared_list = Some((shared_kind, i, None));
             }
+            if r.remove {
+                action.remove_track = Some(make_remove_target(i));
+            }
             apply_secondary_row_actions(
                 t,
-                &r,
+                r,
                 &mut action.toggle_like,
                 &mut action.enqueue_track,
                 &mut action.play_next_track,
                 &mut action.copy_track_link,
                 &mut action.open_artist,
             );
-            if r.remove {
-                action.remove_track = Some(make_remove_target(i));
-            }
         }
     }
 

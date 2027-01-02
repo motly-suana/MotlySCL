@@ -361,6 +361,8 @@ const TRIM_STATE_DONE_SKIPPED: u8 = 3;
 pub struct WinTrimDriver {
     ctrl: ActiveTrimController,
     state: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    busy_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    cancel_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
     prev_playing: bool,
 }
 
@@ -370,12 +372,18 @@ impl WinTrimDriver {
         Self {
             ctrl: ActiveTrimController::new(now),
             state: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(TRIM_STATE_IDLE)),
+            busy_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cancel_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             prev_playing: false,
         }
     }
 
     pub fn reset(&mut self, now: Instant) {
         self.ctrl = ActiveTrimController::new(now);
+        self.cancel_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.busy_flag
+            .store(true, std::sync::atomic::Ordering::Release);
         self.prev_playing = false;
     }
 
@@ -384,8 +392,12 @@ impl WinTrimDriver {
     }
 
     pub fn set_hidden_or_occluded(&mut self, hidden: bool, now: Instant) {
-        if hidden {
+        if hidden && !self.ctrl.hidden {
             self.prev_playing = false;
+            self.cancel_gen
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            self.busy_flag
+                .store(true, std::sync::atomic::Ordering::Release);
         }
         self.ctrl.set_hidden_or_occluded(hidden, now);
     }
@@ -406,11 +418,12 @@ impl WinTrimDriver {
         use std::sync::atomic::{AtomicU8, Ordering};
         use std::sync::Arc;
 
+        self.set_hidden_or_occluded(occluded, now);
+        self.busy_flag.store(occluded || busy_hint, Ordering::Release);
         if playing && !self.prev_playing {
             self.ctrl.notify_activity(now);
         }
         self.prev_playing = playing;
-        self.ctrl.set_hidden_or_occluded(occluded, now);
 
         match self.state.load(Ordering::Acquire) {
             TRIM_STATE_DONE_TRIMMED => {
@@ -462,6 +475,9 @@ impl WinTrimDriver {
                     .is_ok()
                 {
                     let trim_state = Arc::clone(&self.state);
+                    let worker_busy = Arc::clone(&self.busy_flag);
+                    let expected_gen = self.cancel_gen.load(Ordering::Acquire);
+                    let worker_gen = Arc::clone(&self.cancel_gen);
                     rt.spawn_blocking(move || {
                         struct TrimStateGuard {
                             state: Arc<AtomicU8>,
@@ -476,7 +492,10 @@ impl WinTrimDriver {
                             state: trim_state,
                             outcome: TRIM_STATE_DONE_SKIPPED,
                         };
-                        if execute_working_set_trim() {
+                        if worker_gen.load(Ordering::Acquire) == expected_gen
+                            && !worker_busy.load(Ordering::Acquire)
+                            && execute_working_set_trim()
+                        {
                             guard.outcome = TRIM_STATE_DONE_TRIMMED;
                         }
                     });

@@ -858,7 +858,19 @@ impl ArtworkCache {
         if self.last_hero_fallback_url.as_deref() != Some(hero_url.as_str()) {
             self.last_hero_fallback_url = None;
         }
-        self.get_or_request_thumb(ctx, raw_url, true)
+        let _ = self.get_or_request_thumb(ctx, raw_url, true);
+        // While the incoming track's high-res hero fetch is still in flight (and no incoming
+        // thumbnail is cached yet), keep the previous hero visible instead of flashing a blank
+        // placeholder before the B -> C crossfade starts. Once a fetch fails or cools down,
+        // `hero_inflight` no longer matches `hero_url` and we fall back to `None` cleanly.
+        if self
+            .hero_inflight
+            .as_ref()
+            .is_some_and(|(u, _)| u == &hero_url)
+        {
+            return self.hero.as_ref().map(|(_, _, h)| h);
+        }
+        None
     }
 
     /// Returns `(current_hero_id, optional (prev_hero_id, alpha))` for smooth 220ms track-change
@@ -2305,10 +2317,13 @@ mod tests {
             "must not crossfade back to track A after track B thumbnail was already shown"
         );
 
-        // By contrast, switching to Track C with no cached thumbnail keeps smooth B -> C crossfade.
+        // By contrast, switching to Track C with no cached thumbnail keeps Track B's hero
+        // visible while Track C's hero is in flight (no blank placeholder flash) and then
+        // crossfades smoothly from B -> C when Track C's hero arrives.
+        let hero_b_id = cache.hero.as_ref().map(|(_, _, h)| h.id());
         let (curr_c, fade_c) =
             cache.get_or_request_hero_with_fade(&ctx, track_c_raw, HERO_SIZE_FULL_PX, true);
-        assert!(curr_c.is_none());
+        assert_eq!(curr_c, hero_b_id);
         assert!(fade_c.is_none());
         let gen_c = cache.hero_gen.load(Ordering::Acquire);
         let _ = cache.tx.send(LoadedArtwork {

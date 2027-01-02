@@ -1684,12 +1684,12 @@ impl TrackListActions {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_secondary_row_actions(
     track: &Track,
-    r: &TrackRowAction,
+    r: TrackRowAction,
     toggle_like: &mut Option<(u64, bool)>,
     enqueue_track: &mut Option<Track>,
     play_next_track: &mut Option<Track>,
     copy_track_link: &mut Option<String>,
-    open_artist: &mut Option<u64>,
+    open_artist: &mut Option<ArtistTarget>,
 ) {
     if r.toggle_like {
         let (liked, _) = effective_track_like(track);
@@ -3360,18 +3360,18 @@ pub fn render_playlist_detail(
             } else if r.play {
                 act.play_track_at = Some((i, pl.tracks.clone()));
             }
+            if r.remove {
+                act.remove_track_index = Some(i);
+            }
             apply_secondary_row_actions(
                 t,
-                &r,
+                r,
                 &mut act.toggle_like,
                 &mut act.enqueue_track,
                 &mut act.play_next_track,
                 &mut act.copy_track_link,
                 &mut act.open_artist,
             );
-            if r.remove {
-                act.remove_track_index = Some(i);
-            }
         }
     }
 
