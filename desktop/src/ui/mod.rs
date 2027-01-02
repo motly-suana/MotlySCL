@@ -836,6 +836,7 @@ impl MotlyApp {
             raise_window,
         );
         media.set_allow_cover_url(config.artwork_mode != ArtworkMode::Off);
+        media.set_volume(config.volume);
         let tray = TrayController::init(
             hwnd_isize,
             tray_tx,
@@ -2838,6 +2839,20 @@ impl NativeApp for MotlyApp {
         Some(&self.rt)
     }
 
+    #[cfg(target_os = "windows")]
+    fn on_system_wake(&mut self, window_hidden: bool) {
+        self.artwork.clear_failed_cooldowns();
+        if window_hidden {
+            // While hidden in Tray, `HeadlessController` holds the authoritative track/queue
+            // state — refresh media & presence there at 0 FPS instead of publishing stale UI state.
+            let _ = self.headless.tx.send(crate::audio::headless::BgAction::RefreshPresence);
+        } else {
+            let snap = self.audio.snapshot();
+            self.media.set_playback(snap.is_playing, snap.position_secs);
+            self.sync_presence();
+        }
+    }
+
     fn sync_headless_for_sleep(&self) {
         self.sync_headless_inner(true);
     }
@@ -2901,12 +2916,20 @@ impl NativeApp for MotlyApp {
         if !self.data_purged_clean && !self.migration_failed_read_only {
             if !self.is_config_read_only() {
                 self.persist_window_geometry_on_exit(window);
+                let mut headless_vol_dirty = false;
+                if let Some(vol) = self.headless.take_pending_volume() {
+                    if crate::audio::media_keys::volume_changed(vol, self.config.volume) {
+                        self.config.volume = vol;
+                        headless_vol_dirty = true;
+                    }
+                }
                 let has_unfinished_bg_save = self
                     .pending_bg_config_save
                     .take()
                     .is_some_and(|handle| !handle.is_finished());
-                let needs_flush =
-                    self.pending_sidebar_save.take_pending_for_flush() || has_unfinished_bg_save;
+                let needs_flush = headless_vol_dirty
+                    || self.pending_sidebar_save.take_pending_for_flush()
+                    || has_unfinished_bg_save;
                 if !self.token_pending_persist && needs_flush {
                     // Synchronous `save_config()` acquires `config_save_lock`, invalidates any
                     // not-yet-started queued background save, and durably persists the latest state.
@@ -3257,6 +3280,7 @@ impl NativeApp for MotlyApp {
                     self.config.volume = self.muted_restore.take().unwrap_or(0.8);
                 }
                 self.audio.set_volume(self.config.volume);
+                self.media.set_volume(self.config.volume);
                 self.save_config();
             } else if self.config.enable_bookmarks
                 && current_track_cloned.is_some()
@@ -3376,6 +3400,7 @@ impl NativeApp for MotlyApp {
                     self.muted_restore = None;
                 }
                 self.audio.set_volume(vol);
+                self.media.set_volume(vol);
                 self.save_config();
             }
             if let Some((tid, liked)) = mini_action.toggle_like {
@@ -3580,6 +3605,7 @@ impl NativeApp for MotlyApp {
         }
         if let Some(vol) = bar_action.volume_changed {
             self.audio.set_volume(vol);
+            self.media.set_volume(vol);
         }
         if bar_action.volume_committed.is_some() {
             self.save_config();
@@ -4338,6 +4364,7 @@ impl NativeApp for MotlyApp {
         }
         if let Some(vol) = main_action.now_playing.volume_changed {
             self.audio.set_volume(vol);
+            self.media.set_volume(vol);
         }
         if main_action.now_playing.volume_committed.is_some()
             || main_action.now_playing.time_mode_toggled
@@ -5736,6 +5763,7 @@ impl MotlyApp {
 
         // 7. Re-sync audio engine, theme, fonts, tray/taskbar, and feature flags to defaults.
         self.audio.set_volume(self.config.volume);
+        self.media.set_volume(self.config.volume);
         self.audio.set_output_device(None);
         self.media.set_playback(false, 0.0);
         set_active_theme(self.config.theme_preset);

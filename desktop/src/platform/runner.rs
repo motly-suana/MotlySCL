@@ -172,6 +172,10 @@ pub trait NativeApp {
     fn tokio_handle(&self) -> Option<&tokio::runtime::Handle> {
         None
     }
+    /// Invoked once after Windows resumes from Sleep/Hibernate (`WM_POWERBROADCAST`) so
+    /// stale artwork retry cooldowns, media state, and presence timestamps recover cleanly.
+    #[cfg(target_os = "windows")]
+    fn on_system_wake(&mut self, _window_hidden: bool) {}
     /// Mirrors UI playback queue/state into `HeadlessController` right BEFORE
     /// `window_hidden` flips to `true` so Tray/Minimize background playback is
     /// 100% race-free without holding a duplicate queue clone while the window is open.
@@ -968,6 +972,7 @@ impl MotlyRunner {
             sess.backend
                 .suspend_for_sleep(&mut st.pending_textures_delta, flush_delta, delta);
         }
+        crate::platform::font_mmap::advise_dontneed_all();
         crate::platform::trim_process_memory();
     }
 
@@ -1033,7 +1038,6 @@ impl MotlyRunner {
                 st.app.on_hide_to_tray(&st.egui_ctx, &sess.window);
             }
             Self::flush_and_trim_working_set(st);
-            crate::platform::font_mmap::advise_dontneed_all();
         }
 
         let now = Instant::now();
@@ -1090,7 +1094,6 @@ impl MotlyRunner {
             return;
         }
         Self::flush_and_trim_working_set(st);
-        crate::platform::font_mmap::advise_dontneed_all();
         let now = Instant::now();
         st.hidden_trim
             .on_enter_sleep(now, st.app.is_background_playback_active());
@@ -1658,6 +1661,27 @@ impl MotlyRunner {
                                 crate::ui::titlebar::set_window_maximized(want_max);
                             }
                         }
+                        #[cfg(target_os = "windows")]
+                        ViewportCommand::MinInnerSize(sz) => {
+                            if let Ok(wh) = win.window_handle() {
+                                if let raw_window_handle::RawWindowHandle::Win32(h) = wh.as_raw() {
+                                    // `egui_winit` multiplies `MinInnerSize` by `scale_factor * zoom`,
+                                    // so UI callers divide logical window bounds by `zoom`. Undo that
+                                    // factor here so `win_frameless` stores zoom-invariant logical px.
+                                    let zoom = st.egui_ctx.zoom_factor().max(0.25);
+                                    let logical = (sz.x.is_finite()
+                                        && sz.y.is_finite()
+                                        && sz.x > 0.0
+                                        && sz.y > 0.0)
+                                        .then_some([sz.x * zoom, sz.y * zoom]);
+                                    win_frameless::set_min_logical_size(
+                                        h.hwnd.get() as *mut std::ffi::c_void,
+                                        logical,
+                                    );
+                                }
+                            }
+                            pending.push(ViewportCommand::MinInnerSize(sz));
+                        }
                         other => pending.push(other),
                     }
                 }
@@ -1998,10 +2022,12 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
         sess.present_dark_initial_frame();
         let mut initial_maximized = false;
         #[cfg(target_os = "windows")]
-        if self.cfg.maximized {
-            if let Ok(wh) = sess.window.window_handle() {
-                if let raw_window_handle::RawWindowHandle::Win32(h) = wh.as_raw() {
-                    let hwnd = h.hwnd.get() as *mut std::ffi::c_void;
+        if let Ok(wh) = sess.window.window_handle() {
+            if let raw_window_handle::RawWindowHandle::Win32(h) = wh.as_raw() {
+                let hwnd = h.hwnd.get() as *mut std::ffi::c_void;
+                let _ = win_frameless::ensure_window_proc(hwnd);
+                win_frameless::set_min_logical_size(hwnd, Some(self.cfg.min_inner_size));
+                if self.cfg.maximized {
                     win_frameless::set_maximized(hwnd, true);
                     initial_maximized = win_frameless::is_maximized(hwnd);
                 }
@@ -2476,6 +2502,19 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             return;
         }
 
+        #[cfg(target_os = "windows")]
+        if win_frameless::take_system_resumed_from_sleep() {
+            let now = Instant::now();
+            let is_hidden = self.window_hidden.load(Ordering::Acquire);
+            st.win_trim.reset(now);
+            if is_hidden {
+                st.win_trim.set_hidden_or_occluded(true, now);
+            } else if !st.occluded {
+                st.next_repaint = Some(now);
+            }
+            st.app.on_system_wake(is_hidden);
+        }
+
         let is_minimized = st
             .session
             .as_ref()
@@ -2636,8 +2675,8 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
                 }
                 return;
             }
-            // Fully covered / occluded while playing Lyrics: skip GPU work and wake lightly
-            // (~3 Hz) so closing a maximized window (e.g. Task Manager) resumes immediately.
+            // Fully covered / occluded while playing Lyrics: skip GPU work and only wake lightly
+            // (~3 Hz on Windows foreground cover) so uncovering resumes immediately while OS-occluded stays idle.
             #[cfg(target_os = "windows")]
             st.hi_res_timer.set(false);
             st.redraw_queued_at = None;
@@ -2648,7 +2687,8 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             }
             if !event_loop.exiting() {
                 #[cfg(target_os = "windows")]
-                let cover_tick = Some(now + COVER_RECHECK_INTERVAL);
+                let cover_tick = (st.covered_by_foreground && !st.occluded)
+                    .then_some(now + COVER_RECHECK_INTERVAL);
                 #[cfg(not(target_os = "windows"))]
                 let cover_tick: Option<Instant> = None;
                 let target = compute_wait_deadline(

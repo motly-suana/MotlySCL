@@ -77,6 +77,26 @@ pub fn compute_maximized_minmax_bounds(
     ([pos_x, pos_y], [width, height])
 }
 
+/// Scales a logical minimum inner window size `[width, height]` into physical pixels for a
+/// Win32 monitor DPI (clamped to `96..=480`, falling back to `96` if `dpi == 0`).
+/// Preserves exact Miniplayer Card/Shade minimum bounds as well as full-window bounds across
+/// multi-monitor DPI transitions.
+#[cfg(any(target_os = "windows", test))]
+pub fn scale_logical_min_size_for_dpi(min_logical: [f32; 2], dpi: u32) -> [i32; 2] {
+    let [raw_w, raw_h] = min_logical;
+    let (w, h) = if raw_w.is_finite() && raw_h.is_finite() && raw_w > 0.0 && raw_h > 0.0 {
+        (raw_w, raw_h)
+    } else {
+        (MIN_WINDOW_SIZE[0], MIN_WINDOW_SIZE[1])
+    };
+    let eff_dpi = if dpi == 0 { 96 } else { dpi.clamp(96, 480) };
+    let scale = eff_dpi as f32 / 96.0;
+    [
+        ((w * scale).round() as i32).max(1),
+        ((h * scale).round() as i32).max(1),
+    ]
+}
+
 /// Clamps a saved window outer position `[x, y]` so the window stays fully inside `work`
 /// (e.g., after monitor disconnect or layout change).
 pub fn clamp_pos_to_work_area(pos: [i32; 2], win_size_px: [i32; 2], work: WorkAreaPx) -> [i32; 2] {
@@ -347,6 +367,40 @@ mod tests {
         assert_eq!(
             compute_maximized_minmax_bounds(mon1, mon1),
             ([0, 0], [1920, 1079])
+        );
+    }
+
+    #[test]
+    fn scale_logical_min_size_handles_full_miniplayer_and_dpi_bounds() {
+        // Full window [620, 400] at 100%, 150%, 200% DPI.
+        assert_eq!(scale_logical_min_size_for_dpi(MIN_WINDOW_SIZE, 96), [620, 400]);
+        assert_eq!(
+            scale_logical_min_size_for_dpi(MIN_WINDOW_SIZE, 144),
+            [930, 600]
+        );
+        assert_eq!(
+            scale_logical_min_size_for_dpi(MIN_WINDOW_SIZE, 192),
+            [1240, 800]
+        );
+
+        // Miniplayer Card [320, 124] and Shade [320, 52] must never be clamped up to full min size.
+        assert_eq!(scale_logical_min_size_for_dpi([320.0, 124.0], 96), [320, 124]);
+        assert_eq!(
+            scale_logical_min_size_for_dpi([320.0, 124.0], 144),
+            [480, 186]
+        );
+        assert_eq!(scale_logical_min_size_for_dpi([320.0, 52.0], 192), [640, 104]);
+
+        // Zero, sub-96, extreme DPI, and NaN inputs clamp/fallback cleanly.
+        assert_eq!(scale_logical_min_size_for_dpi([320.0, 124.0], 0), [320, 124]);
+        assert_eq!(scale_logical_min_size_for_dpi([320.0, 124.0], 48), [320, 124]);
+        assert_eq!(
+            scale_logical_min_size_for_dpi([320.0, 124.0], 960),
+            [1600, 620]
+        );
+        assert_eq!(
+            scale_logical_min_size_for_dpi([f32::NAN, 124.0], 96),
+            [620, 400]
         );
     }
 }

@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -22,25 +23,48 @@ use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows_sys::Win32::UI::Controls::MARGINS;
+use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CallWindowProcW, DefWindowProcW, GetDesktopWindow, GetForegroundWindow,
-    GetShellWindow, GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowRect, IsIconic,
-    IsWindowVisible, IsZoomed, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    GWLP_WNDPROC, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
-    HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, MINMAXINFO, NCCALCSIZE_PARAMS,
+    GetShellWindow, GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowPlacement,
+    GetWindowRect, IsIconic, IsWindowVisible, IsZoomed, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowPlacement, SetWindowPos, ShowWindow, GWLP_WNDPROC, GWL_EXSTYLE, GWL_STYLE,
+    GW_HWNDPREV, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP,
+    HTTOPLEFT, HTTOPRIGHT, MINMAXINFO, NCCALCSIZE_PARAMS, PBT_APMRESUMEAUTOMATIC,
     SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED,
-    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WNDPROC,
-    WS_CAPTION, WS_EX_LAYERED, WS_EX_TRANSPARENT, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
-    WS_SYSMENU, WS_THICKFRAME,
+    WINDOWPLACEMENT, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_NCCALCSIZE, WM_NCDESTROY,
+    WM_NCHITTEST, WM_POWERBROADCAST, WNDPROC, WS_CAPTION, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
-use crate::platform::window_geometry::{compute_maximized_minmax_bounds, WorkAreaPx};
+use crate::platform::window_geometry::{
+    compute_maximized_minmax_bounds, scale_logical_min_size_for_dpi, WorkAreaPx,
+};
+
+/// Tells RivaTuner Statistics Server (RTSS / MSI Afterburner) not to inject its OpenGL/D3D
+/// overlay hook into MotlySCL, preventing OpenGL context crashes on gaming desktops.
+/// `#[used]` prevents LTO dead-stripping before MSVC `/EXPORT:RTSSHooksCompatibility,DATA`.
+#[cfg(all(target_os = "windows", target_env = "msvc"))]
+#[allow(non_upper_case_globals)]
+#[used]
+#[no_mangle]
+pub static RTSSHooksCompatibility: u32 = 0;
+
+static SYSTEM_RESUMED: AtomicBool = AtomicBool::new(false);
+
+/// Returns `true` once after Windows dispatches a sleep/hibernate resume broadcast
+/// (`WM_POWERBROADCAST` `PBT_APMRESUMEAUTOMATIC`).
+pub fn take_system_resumed_from_sleep() -> bool {
+    SYSTEM_RESUMED.swap(false, Ordering::AcqRel)
+}
 
 #[derive(Clone, Copy)]
 struct WindowProcEntry {
     orig_proc: isize,
     frameless: bool,
+    min_logical_size: Option<[f32; 2]>,
+    cached_dpi: u32,
 }
 
 fn window_procs() -> &'static Mutex<HashMap<isize, WindowProcEntry>> {
@@ -69,6 +93,8 @@ fn install_window_proc_inner(hw: HWND, enable_frameless: bool) -> bool {
             return true;
         }
     }
+    let live_dpi = unsafe { GetDpiForWindow(hw) };
+    let cached_dpi = if live_dpi >= 96 { live_dpi } else { 96 };
     let proc_addr = frameless_wndproc as *const () as usize as isize;
     let prev = unsafe { SetWindowLongPtrW(hw, GWLP_WNDPROC, proc_addr) };
     if prev == 0 || prev == proc_addr {
@@ -80,9 +106,24 @@ fn install_window_proc_inner(hw: HWND, enable_frameless: bool) -> bool {
         WindowProcEntry {
             orig_proc: prev,
             frameless: enable_frameless,
+            min_logical_size: None,
+            cached_dpi,
         },
     );
     true
+}
+
+/// Updates the logical minimum inner size enforced dynamically per monitor DPI in
+/// `WM_GETMINMAXINFO` (supporting seamless switching between full window and Miniplayer).
+pub fn set_min_logical_size(hwnd: *mut c_void, min_size: Option<[f32; 2]>) {
+    if hwnd.is_null() {
+        return;
+    }
+    let sanitized = min_size.filter(|&[w, h]| w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0);
+    let mut guard = window_procs().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = guard.get_mut(&(hwnd as isize)) {
+        entry.min_logical_size = sanitized;
+    }
 }
 
 pub fn install_frameless_window(hwnd: *mut c_void) {
@@ -274,17 +315,32 @@ pub fn show_from_tray(hwnd: *mut c_void, want_maximized: bool) {
     }
     let hw = hwnd as HWND;
     unsafe {
-        if IsIconic(hw) != 0 {
-            ShowWindow(hw, SW_RESTORE);
-        }
-        ShowWindow(
-            hw,
-            if want_maximized {
-                SW_SHOWMAXIMIZED
+        if IsIconic(hw) != 0 && want_maximized {
+            let mut wp = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            if GetWindowPlacement(hw, &mut wp) != 0 {
+                wp.showCmd = SW_SHOWMAXIMIZED as u32;
+                if SetWindowPlacement(hw, &wp) == 0 {
+                    ShowWindow(hw, SW_SHOWMAXIMIZED);
+                }
             } else {
-                SW_SHOW
-            },
-        );
+                ShowWindow(hw, SW_SHOWMAXIMIZED);
+            }
+        } else {
+            if IsIconic(hw) != 0 {
+                ShowWindow(hw, SW_RESTORE);
+            }
+            ShowWindow(
+                hw,
+                if want_maximized {
+                    SW_SHOWMAXIMIZED
+                } else {
+                    SW_SHOW
+                },
+            );
+        }
         let _ = BringWindowToTop(hw);
         let _ = SetForegroundWindow(hw);
     }
@@ -345,14 +401,24 @@ unsafe fn monitor_info_for_window(hwnd: HWND) -> Option<MONITORINFO> {
     }
 }
 
-unsafe fn call_orig(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    let prev = lookup_entry(hwnd).map(|e| e.orig_proc).unwrap_or(0);
-    if prev != 0 {
-        let proc_fn: WNDPROC = std::mem::transmute::<isize, WNDPROC>(prev);
+unsafe fn call_orig_proc(
+    orig_proc: isize,
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if orig_proc != 0 {
+        let proc_fn: WNDPROC = std::mem::transmute::<isize, WNDPROC>(orig_proc);
         CallWindowProcW(proc_fn, hwnd, msg, wparam, lparam)
     } else {
         DefWindowProcW(hwnd, msg, wparam, lparam)
     }
+}
+
+unsafe fn call_orig(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let prev = lookup_entry(hwnd).map(|e| e.orig_proc).unwrap_or(0);
+    call_orig_proc(prev, hwnd, msg, wparam, lparam)
 }
 
 unsafe extern "system" fn frameless_wndproc(
@@ -375,37 +441,75 @@ unsafe extern "system" fn frameless_wndproc(
         return res;
     }
 
-    let is_frameless = lookup_entry(hwnd).is_some_and(|e| e.frameless);
-    if !is_frameless {
+    // Handle power resume & DPI cache updates BEFORE the frameless guard so native-titlebar
+    // and software-renderer Windows users receive identical sleep-wake and HiDPI tracking.
+    // `PBT_APMRESUMEAUTOMATIC` is sent unconditionally on every sleep/hibernate resume
+    // (avoiding duplicate recovery when `PBT_APMRESUMESUSPEND` arrives later on user presence).
+    if msg == WM_POWERBROADCAST && wparam == PBT_APMRESUMEAUTOMATIC as usize {
+        SYSTEM_RESUMED.store(true, Ordering::Release);
         return call_orig(hwnd, msg, wparam, lparam);
+    }
+
+    if msg == WM_DPICHANGED {
+        let new_dpi = (wparam & 0xFFFF) as u32;
+        let orig_proc = {
+            let mut guard = window_procs().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.get_mut(&(hwnd as isize)) {
+                if new_dpi >= 96 {
+                    entry.cached_dpi = new_dpi;
+                }
+                entry.orig_proc
+            } else {
+                0
+            }
+        };
+        // Never call `SetWindowPos` here: forwarding straight to winit 0.30 avoids
+        // double-resizing and recursive DPI feedback loops.
+        return call_orig_proc(orig_proc, hwnd, msg, wparam, lparam);
+    }
+
+    let Some(entry) = lookup_entry(hwnd) else {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    };
+    if !entry.frameless {
+        return call_orig_proc(entry.orig_proc, hwnd, msg, wparam, lparam);
     }
 
     match msg {
         WM_GETMINMAXINFO => {
             // Let winit / DefWindowProc populate `ptMinTrackSize` / `ptMaxTrackSize` first.
-            let res = call_orig(hwnd, msg, wparam, lparam);
+            let res = call_orig_proc(entry.orig_proc, hwnd, msg, wparam, lparam);
             if lparam == 0 {
                 return res;
             }
-            let Some(mi) = monitor_info_for_window(hwnd) else {
-                return res;
-            };
-            let rc_work = WorkAreaPx {
-                left: mi.rcWork.left,
-                top: mi.rcWork.top,
-                right: mi.rcWork.right,
-                bottom: mi.rcWork.bottom,
-            };
-            let rc_monitor = WorkAreaPx {
-                left: mi.rcMonitor.left,
-                top: mi.rcMonitor.top,
-                right: mi.rcMonitor.right,
-                bottom: mi.rcMonitor.bottom,
-            };
-            let ([px, py], [sx, sy]) = compute_maximized_minmax_bounds(rc_work, rc_monitor);
             let mmi = &mut *(lparam as *mut MINMAXINFO);
-            mmi.ptMaxPosition = POINT { x: px, y: py };
-            mmi.ptMaxSize = POINT { x: sx, y: sy };
+            if let Some(mi) = monitor_info_for_window(hwnd) {
+                let rc_work = WorkAreaPx {
+                    left: mi.rcWork.left,
+                    top: mi.rcWork.top,
+                    right: mi.rcWork.right,
+                    bottom: mi.rcWork.bottom,
+                };
+                let rc_monitor = WorkAreaPx {
+                    left: mi.rcMonitor.left,
+                    top: mi.rcMonitor.top,
+                    right: mi.rcMonitor.right,
+                    bottom: mi.rcMonitor.bottom,
+                };
+                let ([px, py], [sx, sy]) = compute_maximized_minmax_bounds(rc_work, rc_monitor);
+                mmi.ptMaxPosition = POINT { x: px, y: py };
+                mmi.ptMaxSize = POINT { x: sx, y: sy };
+            }
+            if let Some(min_logical) = entry.min_logical_size {
+                let live_dpi = GetDpiForWindow(hwnd);
+                let eff_dpi = if live_dpi >= 96 {
+                    live_dpi
+                } else {
+                    entry.cached_dpi.max(96)
+                };
+                let [min_w, min_h] = scale_logical_min_size_for_dpi(min_logical, eff_dpi);
+                mmi.ptMinTrackSize = POINT { x: min_w, y: min_h };
+            }
             0
         }
         WM_NCCALCSIZE => {
@@ -426,10 +530,10 @@ unsafe extern "system" fn frameless_wndproc(
                 }
                 return 0;
             }
-            call_orig(hwnd, msg, wparam, lparam)
+            call_orig_proc(entry.orig_proc, hwnd, msg, wparam, lparam)
         }
         WM_NCHITTEST => {
-            let hit = call_orig(hwnd, msg, wparam, lparam);
+            let hit = call_orig_proc(entry.orig_proc, hwnd, msg, wparam, lparam);
             if hit == HTCLIENT as isize && IsZoomed(hwnd) == 0 {
                 let mut rc = RECT {
                     left: 0,
@@ -477,6 +581,6 @@ unsafe extern "system" fn frameless_wndproc(
             hit
         }
         WM_ERASEBKGND => 1,
-        _ => call_orig(hwnd, msg, wparam, lparam),
+        _ => call_orig_proc(entry.orig_proc, hwnd, msg, wparam, lparam),
     }
 }

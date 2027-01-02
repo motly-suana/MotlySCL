@@ -55,6 +55,14 @@ pub enum BgAction {
     Previous,
     SeekTo(f64),
     SeekRelative(f64),
+    SetVolume(f32),
+    /// Re-publishes authoritative headless media & presence timestamps after Windows sleep
+    /// resume while hidden in System Tray without waking GPU rendering.
+    #[cfg(target_os = "windows")]
+    RefreshPresence,
+    /// FIFO barrier used on direct tray quit so any queued `BgAction::SetVolume` drains
+    /// before `on_exit` persists the latest MPRIS volume.
+    FlushVolume(Sender<Option<f32>>),
     /// Sent FIFO when the window wakes from Tray/Minimize so the mirrored queue buffer
     /// is released after all in-flight background actions drain (zero duplicate queue RAM while open).
     ReleaseQueue,
@@ -73,6 +81,7 @@ impl From<MediaAction> for BgAction {
             MediaAction::Previous => Self::Previous,
             MediaAction::SeekTo(s) => Self::SeekTo(s),
             MediaAction::SeekRelative(d) => Self::SeekRelative(d),
+            MediaAction::SetVolume(v) => Self::SetVolume(v),
         }
     }
 }
@@ -86,6 +95,7 @@ pub struct HeadlessSnapshot {
     pub is_buffering: bool,
     pub quality: Option<StreamQuality>,
     pub load_error: Option<String>,
+    pub volume: Option<f32>,
 }
 
 #[derive(Default)]
@@ -105,6 +115,7 @@ struct SharedInner {
     is_buffering: bool,
     quality: Option<StreamQuality>,
     load_error: Option<String>,
+    volume: Option<f32>,
     is_preview: bool,
     artwork_off: bool,
     progress_enabled: bool,
@@ -222,26 +233,25 @@ impl HeadlessController {
         progress_enabled: bool,
     ) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.queue = queue;
-        g.queue_index = queue_index;
-        g.manual_queue_count =
-            crate::queue::clamp_manual_count(g.queue.len(), queue_index, manual_queue_count);
-        g.repeat = repeat;
-        g.shuffle = shuffle;
-        g.auto_skip_unplayable = auto_skip_unplayable;
-        g.consecutive_unplayable_skips = consecutive_unplayable_skips;
-        g.prefer_hq = prefer_hq;
-        g.cache_limit_mb = cache_limit_mb;
-        g.transitions_enabled = transitions_enabled;
-        g.active_load_gen = active_load_gen;
-        g.active_playback_id = active_playback_id;
-        g.is_buffering = is_buffering;
-        g.quality = None;
-        g.load_error = None;
-        g.is_preview = is_preview;
-        g.artwork_off = artwork_off;
-        g.progress_enabled = progress_enabled;
-        g.dirty = false;
+        sync_shared_from_ui(
+            &mut g,
+            queue,
+            queue_index,
+            manual_queue_count,
+            repeat,
+            shuffle,
+            auto_skip_unplayable,
+            consecutive_unplayable_skips,
+            prefer_hq,
+            cache_limit_mb,
+            transitions_enabled,
+            active_load_gen,
+            active_playback_id,
+            is_buffering,
+            is_preview,
+            artwork_off,
+            progress_enabled,
+        );
     }
 
     /// Schedules FIFO release of the mirrored queue buffer once the UI window wakes up,
@@ -266,6 +276,7 @@ impl HeadlessController {
             g.is_buffering = false;
             g.quality = None;
             g.load_error = None;
+            g.volume = None;
             g.progress_enabled = false;
             g.dirty = false;
         }
@@ -292,8 +303,66 @@ impl HeadlessController {
             is_buffering: g.is_buffering,
             quality: g.quality.take(),
             load_error: g.load_error.take(),
+            volume: g.volume.take(),
         })
     }
+
+    /// Drains any already-queued `BgAction::SetVolume` FIFO on the headless worker (bounded
+    /// timeout) and extracts the latest pending MPRIS volume for durable persistence on exit.
+    pub fn take_pending_volume(&self) -> Option<f32> {
+        let (ack_tx, ack_rx) = crossbeam_channel::bounded(1);
+        if self.tx.send(BgAction::FlushVolume(ack_tx)).is_ok() {
+            if let Ok(vol) = ack_rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                return vol;
+            }
+        }
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.volume.take()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_shared_from_ui(
+    g: &mut SharedInner,
+    queue: Arc<Vec<Track>>,
+    queue_index: Option<usize>,
+    manual_queue_count: usize,
+    repeat: RepeatMode,
+    shuffle: bool,
+    auto_skip_unplayable: bool,
+    consecutive_unplayable_skips: usize,
+    prefer_hq: bool,
+    cache_limit_mb: u64,
+    transitions_enabled: bool,
+    active_load_gen: u64,
+    active_playback_id: u64,
+    is_buffering: bool,
+    is_preview: bool,
+    artwork_off: bool,
+    progress_enabled: bool,
+) {
+    g.queue = queue;
+    g.queue_index = queue_index;
+    g.manual_queue_count =
+        crate::queue::clamp_manual_count(g.queue.len(), queue_index, manual_queue_count);
+    g.repeat = repeat;
+    g.shuffle = shuffle;
+    g.auto_skip_unplayable = auto_skip_unplayable;
+    g.consecutive_unplayable_skips = consecutive_unplayable_skips;
+    g.prefer_hq = prefer_hq;
+    g.cache_limit_mb = cache_limit_mb;
+    g.transitions_enabled = transitions_enabled;
+    g.active_load_gen = active_load_gen;
+    g.active_playback_id = active_playback_id;
+    g.is_buffering = is_buffering;
+    g.quality = None;
+    g.load_error = None;
+    g.is_preview = is_preview;
+    g.artwork_off = artwork_off;
+    g.progress_enabled = progress_enabled;
+    // Preserve any unconsumed headless MPRIS volume across re-mirroring (e.g., failed
+    // Wayland window recreate before `take_ui_sync()` could drain it).
+    g.dirty = g.volume.is_some();
 }
 
 fn current_tray_meta(state: &Arc<Mutex<SharedInner>>) -> Option<(String, String)> {
@@ -519,6 +588,27 @@ fn handle_bg_action(
                 snap.duration_secs,
                 false,
                 true,
+            );
+        }
+        BgAction::SetVolume(raw_vol) => {
+            if let Some(clamped) = apply_bg_volume(state, raw_vol) {
+                audio.set_volume(clamped);
+                media.set_volume(clamped);
+            }
+        }
+        #[cfg(target_os = "windows")]
+        BgAction::RefreshPresence => {
+            let snap = audio.snapshot();
+            media.set_playback(snap.is_playing, snap.position_secs);
+            let (track, is_preview, artwork_off) = current_presence_state(state);
+            // Keep cleared presence cleared if playback already finished while hidden.
+            let active_track = snap.has_track.then_some(track).flatten();
+            presence.update_playback(
+                active_track.as_ref(),
+                snap.is_playing,
+                snap.position_secs,
+                is_preview,
+                artwork_off,
             );
         }
         BgAction::Next => {
@@ -938,6 +1028,13 @@ fn handle_bg_action(
                 );
             }
         }
+        BgAction::FlushVolume(ack) => {
+            let vol = {
+                let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+                g.volume.take()
+            };
+            let _ = ack.send(vol);
+        }
         BgAction::ReleaseQueue => {
             release_queue_when_visible(state, window_hidden);
         }
@@ -958,10 +1055,27 @@ fn quiesce_shared_state(state: &Arc<Mutex<SharedInner>>, ack: Sender<()>) {
         g.is_buffering = false;
         g.quality = None;
         g.load_error = None;
+        g.volume = None;
         g.progress_enabled = false;
         g.dirty = false;
     }
     let _ = ack.send(());
+}
+
+fn apply_bg_volume(state: &Arc<Mutex<SharedInner>>, raw: f32) -> Option<f32> {
+    if !raw.is_finite() {
+        return None;
+    }
+    let clamped = raw.clamp(0.0, 1.0);
+    let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+    if g.volume
+        .is_some_and(|prev| !crate::audio::media_keys::volume_changed(prev, clamped))
+    {
+        return None;
+    }
+    g.volume = Some(clamped);
+    g.dirty = true;
+    Some(clamped)
 }
 
 fn release_queue_when_visible(state: &Arc<Mutex<SharedInner>>, window_hidden: &AtomicBool) {
@@ -1144,5 +1258,81 @@ mod tests {
             compute_next_track_hint(&queue, Some(1), RepeatMode::Off, false, 128, &client)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn headless_set_volume_updates_snapshot_for_ui_restore() {
+        let state = Arc::new(Mutex::new(SharedInner::default()));
+        assert_eq!(apply_bg_volume(&state, f32::NAN), None);
+        assert!(!state.lock().unwrap().dirty);
+
+        assert_eq!(apply_bg_volume(&state, 1.4), Some(1.0));
+        assert_eq!(apply_bg_volume(&state, 1.0), None);
+        assert_eq!(apply_bg_volume(&state, 0.35), Some(0.35));
+        assert_eq!(apply_bg_volume(&state, 0.35001), None);
+        assert_eq!(apply_bg_volume(&state, 0.0), Some(0.0));
+        assert_eq!(apply_bg_volume(&state, 0.0), None);
+        let mut g = state.lock().unwrap();
+        assert!(g.dirty);
+        assert_eq!(g.volume.take(), Some(0.0));
+    }
+
+    #[test]
+    fn sync_from_ui_preserves_pending_headless_volume() {
+        let mut g = SharedInner {
+            quality: Some(StreamQuality::Hq256),
+            load_error: Some("stale".into()),
+            volume: Some(0.42),
+            dirty: true,
+            ..Default::default()
+        };
+        sync_shared_from_ui(
+            &mut g,
+            Arc::default(),
+            None,
+            0,
+            RepeatMode::Off,
+            false,
+            true,
+            0,
+            true,
+            128,
+            false,
+            7,
+            9,
+            false,
+            false,
+            false,
+            true,
+        );
+        assert_eq!(g.volume, Some(0.42));
+        assert!(g.dirty);
+        assert!(g.quality.is_none());
+        assert!(g.load_error.is_none());
+        assert_eq!(g.active_load_gen, 7);
+        assert_eq!(g.active_playback_id, 9);
+
+        g.volume = None;
+        sync_shared_from_ui(
+            &mut g,
+            Arc::default(),
+            None,
+            0,
+            RepeatMode::Off,
+            false,
+            true,
+            0,
+            true,
+            128,
+            false,
+            8,
+            10,
+            false,
+            false,
+            false,
+            true,
+        );
+        assert!(g.volume.is_none());
+        assert!(!g.dirty);
     }
 }

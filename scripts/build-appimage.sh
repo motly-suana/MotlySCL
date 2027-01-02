@@ -86,6 +86,37 @@ rm -f AppDir/AppRun
 cat <<'APPRUN_EOF' > AppDir/AppRun
 #!/bin/sh
 HERE="$(dirname "$(readlink -f "$0")")"
+if [ "${MOTLY_SKIP_PREFLIGHT:-0}" != "1" ] && command -v ldd >/dev/null 2>&1; then
+  missing=$(LC_ALL=C ldd "$HERE/usr/bin/motly-scl" 2>/dev/null | awk '/=> not found/ {print $1}' | sort -u)
+  if [ -n "$missing" ]; then
+    hint=""
+    if command -v apt-get >/dev/null 2>&1; then
+      hint="Debian/Ubuntu: sudo apt install libdbus-1-3 libgl1 libxkbcommon0"
+    elif command -v dnf >/dev/null 2>&1; then
+      hint="Fedora: sudo dnf install alsa-lib dbus-libs mesa-libGL libxkbcommon"
+    elif command -v pacman >/dev/null 2>&1; then
+      hint="Arch: sudo pacman -S alsa-lib dbus libglvnd libxkbcommon"
+    elif command -v zypper >/dev/null 2>&1; then
+      hint="openSUSE: sudo zypper install libasound2 libdbus-1-3 Mesa-libGL1 libxkbcommon0"
+    fi
+    msg="MotlySCL cannot start because required system libraries are missing:
+$missing${hint:+
+
+Install hint:
+$hint}
+
+Set MOTLY_SKIP_PREFLIGHT=1 to bypass this check."
+    printf '%s\n' "$msg" >&2
+    if [ ! -t 2 ] && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+      if command -v zenity >/dev/null 2>&1; then
+        zenity --error --title="MotlySCL" --text="$msg" 2>/dev/null || true
+      elif command -v kdialog >/dev/null 2>&1; then
+        kdialog --title "MotlySCL" --error "$msg" 2>/dev/null || true
+      fi
+    fi
+    exit 127
+  fi
+fi
 is_elf64() {
   [ -r "$1" ] || return 1
   elf_class=$(od -An -tx1 -j4 -N1 "$1" 2>/dev/null | tr -d ' \n')

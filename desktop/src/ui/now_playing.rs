@@ -1846,11 +1846,13 @@ fn paint_np_volume(
     if let Some(p) = resp.interact_pointer_pos() {
         if resp.dragged() || resp.clicked() {
             let nv = ((p.x - bar_r.left()) / bar_w).clamp(0.0, 1.0);
-            *props.volume = nv;
-            if nv > 0.0 {
-                *props.muted_restore = None;
+            if crate::audio::media_keys::volume_changed(nv, *props.volume) {
+                *props.volume = nv;
+                if nv > 0.0 {
+                    *props.muted_restore = None;
+                }
+                action.volume_changed = Some(nv);
             }
-            action.volume_changed = Some(nv);
         }
     }
     if resp.drag_stopped() || resp.clicked() {
@@ -1860,12 +1862,14 @@ fn paint_np_volume(
         let dy = ui.ctx().input(|i| i.raw_scroll_delta.y);
         if dy.abs() > 0.1 {
             let nv = (*props.volume + dy.signum() * 0.05).clamp(0.0, 1.0);
-            *props.volume = nv;
-            if nv > 0.0 {
-                *props.muted_restore = None;
+            if crate::audio::media_keys::volume_changed(nv, *props.volume) {
+                *props.volume = nv;
+                if nv > 0.0 {
+                    *props.muted_restore = None;
+                }
+                action.volume_changed = Some(nv);
+                action.volume_committed = Some(nv);
             }
-            action.volume_changed = Some(nv);
-            action.volume_committed = Some(nv);
         }
     }
 }

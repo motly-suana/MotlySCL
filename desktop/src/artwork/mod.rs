@@ -346,6 +346,13 @@ impl ArtworkCache {
             .retain(|k, _| !k.starts_with(crate::local::LOCAL_ART_PREFIX));
     }
 
+    /// Clears transient artwork failure cooldowns (e.g. after resuming from system sleep while
+    /// offline) so visible covers retry cleanly without waiting out a stale 60s cooldown.
+    #[cfg(target_os = "windows")]
+    pub fn clear_failed_cooldowns(&mut self) {
+        self.failed.clear();
+    }
+
     /// Switches thumbnail decode target (`96` for List, `128` for Grid), dropping stale-sized
     /// GPU thumbnails cleanly without touching the active Now Playing hero texture.
     pub fn set_thumb_size_px(&mut self, size_px: u32) {
