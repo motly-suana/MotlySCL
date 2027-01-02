@@ -3,6 +3,7 @@
 
 pub mod folder_picker;
 pub mod font_mmap;
+pub mod log_redact;
 #[cfg(target_os = "macos")]
 pub mod macos_app;
 pub mod notifications;

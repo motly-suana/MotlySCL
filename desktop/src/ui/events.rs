@@ -1281,7 +1281,7 @@ impl MotlyApp {
 
                         self.reset_lyrics_state();
                         crate::ui::lyrics_view::clear_lyrics_cache(&self.egui_ctx);
-                        self.ensure_visible_lyrics_loaded();
+                        self.ensure_visible_lyrics_loaded_debounced();
                         self.record_history(track.clone());
                         self.sync_presence_explicit(Some(&track), true, 0.0, quality.is_preview());
                         self.active_playback_id = self.notifications.begin_track_playback();

@@ -938,11 +938,27 @@ impl MotlyApp {
         }
     }
 
+    /// Track-change variant that inserts a short pre-network debounce (after instant offline
+    /// `.lrc` & disk cache hits) so rapid Next/Prev skipping opens zero lyrics HTTP sockets.
+    pub(super) fn ensure_visible_lyrics_loaded_debounced(&mut self) {
+        if self.is_lyrics_visible() {
+            self.trigger_lyrics_with_debounce(false, Duration::from_millis(300));
+        }
+    }
+
     pub(super) fn trigger_lyrics(&mut self) {
         self.trigger_lyrics_with_options(false);
     }
 
     pub(super) fn trigger_lyrics_with_options(&mut self, bypass_negative_cache: bool) {
+        self.trigger_lyrics_with_debounce(bypass_negative_cache, Duration::ZERO);
+    }
+
+    fn trigger_lyrics_with_debounce(
+        &mut self,
+        bypass_negative_cache: bool,
+        network_debounce: Duration,
+    ) {
         if !self.is_lyrics_visible() {
             return;
         }
@@ -973,6 +989,7 @@ impl MotlyApp {
             )),
             local_audio_path: track.local_path.as_ref().map(std::path::PathBuf::from),
             skip_online_lookup: track.is_local(),
+            network_debounce,
         };
         let tx = self.event_tx.clone();
         let wake = self.wake_ui_closure();

@@ -796,11 +796,11 @@ impl MotlyApp {
         } else {
             audio.disable_space_reverb();
         }
-        // Share SoundCloudClient's standalone media client (avoids duplicate TLS cert stores
-        // and keeps SoundCloud Origin/Referer headers off third-party hosts).
+        // Share SoundCloudClient's lazy redirect-free HTTP slot so artwork fetches verify every
+        // SoundCloud CDN hop without duplicating TLS cert stores or forwarding auth headers.
         let mut artwork = ArtworkCache::new(
             rt.clone(),
-            client.media_http_client(),
+            client.no_redirect_http_slot(),
             window_hidden.clone(),
         );
         artwork.set_mode(config.artwork_mode);
@@ -5719,7 +5719,7 @@ impl MotlyApp {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        self.bookmarks.clear_memory();
+        self.bookmarks.reset_after_purge();
         self.waveform.clear();
         wave_card::clear_active_scrub(&self.egui_ctx);
         self.artwork.release_gpu_textures();

@@ -197,7 +197,23 @@ impl SoundCloudClient {
     /// Builds a request attaching SoundCloud API headers (`Accept`, `Origin`, `Referer`)
     /// strictly when `url` points to a verified SoundCloud origin.
     pub(crate) fn sc_api_request(&self, method: Method, url: &str) -> reqwest::RequestBuilder {
-        let mut req = self.http.request(method, url);
+        Self::attach_sc_api_headers(self.http.request(method, url), url)
+    }
+
+    /// Redirect-free variant of [`Self::sc_api_request`] for credentialed key/token endpoints
+    /// where HTTP 30x redirects must never be followed automatically.
+    pub(crate) fn sc_no_redirect_api_request(
+        &self,
+        method: Method,
+        url: &str,
+    ) -> reqwest::RequestBuilder {
+        Self::attach_sc_api_headers(self.no_redirect_http_ref().request(method, url), url)
+    }
+
+    fn attach_sc_api_headers(
+        mut req: reqwest::RequestBuilder,
+        url: &str,
+    ) -> reqwest::RequestBuilder {
         if is_trusted_soundcloud_auth_url(url) {
             req = req
                 .header(ACCEPT, "application/json, text/javascript, */*; q=0.01")
@@ -205,10 +221,6 @@ impl SoundCloudClient {
                 .header(REFERER, "https://soundcloud.com/");
         }
         req
-    }
-
-    pub fn media_http_client(&self) -> Client {
-        self.http.clone()
     }
 
     pub(crate) fn no_redirect_http_ref(&self) -> &Client {
@@ -821,6 +833,116 @@ pub(crate) fn is_allowed_web_discover_url(url: &str) -> bool {
             .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
 }
 
+#[cfg(test)]
+pub(crate) fn test_no_redirect_http_slot() -> Arc<OnceLock<Client>> {
+    Arc::new(OnceLock::new())
+}
+
+/// Parses and returns the lowercase normalized DNS host of a clean `https://` default-port URL,
+/// rejecting raw `..`, whitespace/control chars, IP literals, userinfo, and custom ports.
+fn parse_https_cdn_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("..")
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+    {
+        return None;
+    }
+    let url::Host::Domain(host_raw) = parsed.host()? else {
+        return None;
+    };
+    Some(host_raw.trim_end_matches('.').to_ascii_lowercase())
+}
+
+/// Strictly validates SoundCloud artwork CDN URLs (`https://*.sndcdn.com` only, no credentials,
+/// custom port, IP literals, control chars, or raw `..` traversal before parsing).
+pub(crate) fn is_allowed_artwork_cdn_url(raw: &str) -> bool {
+    parse_https_cdn_host(raw)
+        .is_some_and(|host| host == "sndcdn.com" || host.ends_with(".sndcdn.com"))
+}
+
+/// Strictly validates SoundCloud media/HLS CDN URLs (HTTPS-only, default port 443, no IP literals,
+/// no embedded credentials, no raw `..` traversal, allowlisted SoundCloud & CDN domains only).
+pub(crate) fn is_allowed_media_cdn_url(raw: &str) -> bool {
+    parse_https_cdn_host(raw).is_some_and(|host| {
+        host == "sndcdn.com"
+            || host.ends_with(".sndcdn.com")
+            || host == "soundcloud.com"
+            || host.ends_with(".soundcloud.com")
+            || host == "soundcloud.cloud"
+            || host.ends_with(".soundcloud.cloud")
+            || host.ends_with(".akamaized.net")
+            || host.ends_with(".cloudfront.net")
+    })
+}
+
+/// Performs an HTTP GET over a redirect-disabled client while validating `initial_url` and every
+/// `Location` redirect hop against `validator` BEFORE issuing any network request.
+pub(crate) async fn send_verified_cdn_get(
+    no_redirect_client: &Client,
+    initial_url: &str,
+    validator: fn(&str) -> bool,
+    range_header: Option<&str>,
+    if_range_header: Option<&str>,
+    max_redirects: usize,
+) -> Result<reqwest::Response, String> {
+    let mut current = initial_url.trim().to_string();
+    for hop in 0..=max_redirects {
+        if !validator(&current) {
+            return Err("Rejected untrusted CDN URL".to_string());
+        }
+        let mut req = no_redirect_client.get(&current);
+        if let Some(range) = range_header {
+            req = req.header(reqwest::header::RANGE, range);
+        }
+        if let Some(if_range) = if_range_header {
+            req = req.header(reqwest::header::IF_RANGE, if_range);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("Stream request error: {}", e.without_url()))?;
+        if resp.status().is_redirection() {
+            if hop == max_redirects {
+                return Err("Too many CDN redirects".to_string());
+            }
+            let Some(loc) = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+            else {
+                return Err(format!("Redirect HTTP {} missing Location", resp.status()));
+            };
+            if loc.is_empty()
+                || loc.contains("..")
+                || loc.chars().any(|c| c.is_whitespace() || c.is_control())
+            {
+                return Err("Rejected unsafe CDN redirect Location".to_string());
+            }
+            let next = reqwest::Url::parse(&current)
+                .and_then(|base| base.join(loc))
+                .map(|u| u.to_string())
+                .map_err(|_| "Invalid redirect Location URL".to_string())?;
+            if !validator(&next) {
+                return Err("Rejected untrusted CDN redirect URL".to_string());
+            }
+            current = next;
+            continue;
+        }
+        return Ok(resp);
+    }
+    Err("Too many CDN redirects".to_string())
+}
+
 pub(crate) fn append_client_id(url: &str, client_id: &str) -> String {
     if url.contains("client_id=") {
         return url.to_string();
@@ -1086,5 +1208,69 @@ mod tests {
             "soundcloud%3Asystem-playlists%3Amix%3A1%2F2%3Fa%3Db%26c%3D%2B"
         );
         assert_eq!(percent_encode("Lạc Trôi"), "L%E1%BA%A1c%20Tr%C3%B4i");
+    }
+
+    #[test]
+    fn artwork_and_media_cdn_allowlists_block_ssrf_ips_ports_and_traversal() {
+        // Artwork CDN allows strictly *.sndcdn.com over HTTPS:443.
+        assert!(is_allowed_artwork_cdn_url(
+            "https://i1.sndcdn.com/artworks-0001-t500x500.jpg"
+        ));
+        assert!(is_allowed_artwork_cdn_url(
+            "https://a1.sndcdn.com/images/default_avatar_large.png"
+        ));
+        assert!(!is_allowed_artwork_cdn_url(
+            "http://i1.sndcdn.com/artworks-0001-large.jpg"
+        ));
+        assert!(!is_allowed_artwork_cdn_url(
+            "https://cf-media.akamaized.net/art.jpg"
+        ));
+        assert!(!is_allowed_artwork_cdn_url(
+            "https://i1.sndcdn.com.evil.com/art.jpg"
+        ));
+        assert!(!is_allowed_artwork_cdn_url(
+            "https://i1.sndcdn.com:8443/art.jpg"
+        ));
+        assert!(!is_allowed_artwork_cdn_url(
+            "https://user:pass@i1.sndcdn.com/art.jpg"
+        ));
+        assert!(!is_allowed_artwork_cdn_url(
+            "https://i1.sndcdn.com/a/../secret.jpg"
+        ));
+        assert!(!is_allowed_artwork_cdn_url("https://127.0.0.1/art.jpg"));
+        assert!(!is_allowed_artwork_cdn_url("https://[::1]/art.jpg"));
+
+        // Media CDN allows SoundCloud + Akamai + CloudFront over HTTPS:443.
+        assert!(is_allowed_media_cdn_url(
+            "https://cf-hls-media.sndcdn.com/playlist/seg0.m4s"
+        ));
+        assert!(is_allowed_media_cdn_url(
+            "https://playback.media-streaming.soundcloud.cloud/xyz/playlist.m3u8"
+        ));
+        assert!(is_allowed_media_cdn_url(
+            "https://api-v2.soundcloud.com/key/123"
+        ));
+        assert!(is_allowed_media_cdn_url(
+            "https://sc-hls.akamaized.net/audio/seg.aac"
+        ));
+        assert!(is_allowed_media_cdn_url(
+            "https://d12345.cloudfront.net/audio/track.mp3"
+        ));
+        assert!(!is_allowed_media_cdn_url(
+            "https://169.254.169.254/latest/meta-data/"
+        ));
+        assert!(!is_allowed_media_cdn_url(
+            "https://127.0.0.1/internal/key"
+        ));
+        assert!(!is_allowed_media_cdn_url("https://evil.example.com/key"));
+        assert!(!is_allowed_media_cdn_url(
+            "http://cf-media.sndcdn.com/track.mp3"
+        ));
+        assert!(!is_allowed_media_cdn_url(
+            "https://cf-media.sndcdn.com:8443/track.mp3"
+        ));
+        assert!(!is_allowed_media_cdn_url(
+            "https://cf-media.sndcdn.com/a/../b.mp3"
+        ));
     }
 }

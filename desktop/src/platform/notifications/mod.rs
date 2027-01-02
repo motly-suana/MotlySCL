@@ -614,24 +614,7 @@ pub(crate) fn sanitize_notification_text(raw: &str, max_chars: usize) -> String 
 /// Strictly validates notification artwork URLs against SoundCloud's CDN host allowlist.
 /// Rejects `..` on the raw trimmed URL BEFORE `url::Url::parse`.
 pub(crate) fn is_allowed_notification_artwork_url(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.contains("..") {
-        return false;
-    }
-    let Ok(parsed) = url::Url::parse(trimmed) else {
-        return false;
-    };
-    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
-        return false;
-    }
-    if parsed.port().is_some() {
-        return false;
-    }
-    let Some(host) = parsed.host_str() else {
-        return false;
-    };
-    let host_lc = host.to_ascii_lowercase();
-    host_lc == "sndcdn.com" || host_lc.ends_with(".sndcdn.com")
+    crate::api::is_allowed_artwork_cdn_url(raw)
 }
 
 /// Builds up to 2 compact HTTPS CDN candidates (`-t200x200.` then `-large.`) for fast,

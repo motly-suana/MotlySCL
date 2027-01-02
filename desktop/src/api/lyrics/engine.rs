@@ -512,6 +512,12 @@ pub async fn fetch_lyrics_for_track_with_options(
         }
     }
 
+    // Debounce strictly after offline `.lrc` and disk-cache misses so cached/local tracks
+    // render instantly while rapid Next/Prev skipping cancels before opening any HTTP sockets.
+    if !opts.network_debounce.is_zero() {
+        tokio::time::sleep(opts.network_debounce).await;
+    }
+
     let plan = LyricsQueryPlan::from_track(title, artist);
     let duration_param = if duration_secs.is_finite() && duration_secs > 1.0 {
         duration_secs.round().clamp(1.0, 86_400.0) as u64
@@ -756,6 +762,95 @@ mod tests {
         let big = vec![b'a'; crate::api::lyrics::MAX_LYRICS_BYTES + 16];
         std::fs::write(&lrc, big).unwrap();
         assert!(load_local_sidecar_lrc(&audio, local_id).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn local_sidecar_and_disk_cache_hits_bypass_network_debounce() {
+        let dir = std::env::temp_dir().join(format!(
+            "motly_lyrics_debounce_bypass_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let audio = dir.join("song.flac");
+        let lrc = dir.join("song.lrc");
+        std::fs::write(&audio, b"fLaC").unwrap();
+        std::fs::write(&lrc, "[00:02.00]Instant sidecar\n").unwrap();
+
+        let http = crate::api::build_no_redirect_http_client();
+        let local_id = crate::local::LOCAL_TRACK_ID_BIT | 99;
+        let t0 = std::time::Instant::now();
+        let res = fetch_lyrics_for_track_with_options(
+            &http,
+            local_id,
+            "Song",
+            "Artist",
+            180.0,
+            LyricsLookupOptions {
+                local_audio_path: Some(audio),
+                skip_online_lookup: true,
+                network_debounce: Duration::from_secs(5),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("local sidecar hit");
+        assert_eq!(res.synced.len(), 1);
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "sidecar hit must return immediately without sleeping network_debounce"
+        );
+
+        // Disk cache hit must also bypass network_debounce.
+        let cache_dir = dir.join("cache");
+        let cached = TrackLyrics {
+            track_id: 555,
+            synced: vec![super::super::LyricLine {
+                time_secs: 1.0,
+                end_secs: None,
+                text: "Cached line".to_string(),
+                words: Vec::new(),
+                is_background: false,
+                singer: None,
+            }],
+            plain: None,
+            instrumental: false,
+            source: Some("lrclib".to_string()),
+            precision: SyncPrecision::Line,
+        };
+        save_cached_lyrics(
+            &cache_dir,
+            555,
+            "Cached Track",
+            "Cached Artist",
+            180.0,
+            false,
+            None,
+            Some(&cached),
+            None,
+        );
+        let t1 = std::time::Instant::now();
+        let hit = fetch_lyrics_for_track_with_options(
+            &http,
+            555,
+            "Cached Track",
+            "Cached Artist",
+            180.0,
+            LyricsLookupOptions {
+                cache_dir: Some(cache_dir),
+                network_debounce: Duration::from_secs(5),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("disk cache hit");
+        assert_eq!(hit.synced[0].text, "Cached line");
+        assert!(
+            t1.elapsed() < Duration::from_secs(1),
+            "disk cache hit must return immediately without sleeping network_debounce"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

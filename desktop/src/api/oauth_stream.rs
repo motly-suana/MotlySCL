@@ -9,7 +9,7 @@
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use reqwest::header::{CONTENT_TYPE, LOCATION, RANGE};
+use reqwest::header::{CONTENT_TYPE, LOCATION};
 use url::Url;
 
 use crate::api::stream::{
@@ -169,7 +169,7 @@ async fn consume_oauth_media_response(
                     Some(gw_url),
                     Some(("x-session-id", sid)),
                 ),
-                None => (&sc.http, None, None),
+                None => (sc.no_redirect_http_ref(), None, None),
             };
             if let Ok((_, complete)) = stream_progressive_prefix_from_response(
                 resume_client,
@@ -263,9 +263,20 @@ pub(crate) async fn try_stream_oauth_endpoint(
         }
 
         if status.is_redirection() {
-            let Some(loc) = resp.headers().get(LOCATION).and_then(|v| v.to_str().ok()) else {
+            let Some(loc) = resp
+                .headers()
+                .get(LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+            else {
                 continue;
             };
+            if loc.is_empty()
+                || loc.contains("..")
+                || loc.chars().any(|c| c.is_whitespace() || c.is_control())
+            {
+                continue;
+            }
             let target_url = Url::parse(&url)
                 .ok()
                 .and_then(|base| base.join(loc).ok())
@@ -273,6 +284,9 @@ pub(crate) async fn try_stream_oauth_endpoint(
                 .unwrap_or_else(|| loc.to_string());
             if is_preview_url(&target_url) {
                 break;
+            }
+            if !crate::api::is_allowed_media_cdn_url(&target_url) {
+                continue;
             }
             let detected_quality = infer_oauth_stream_quality(&target_url, *default_quality);
             if target_url.to_ascii_lowercase().contains(".m3u8") {
@@ -300,7 +314,7 @@ pub(crate) async fn try_stream_oauth_endpoint(
             if start_offset_secs > 0.5 {
                 sink.on_stream_quality(detected_quality);
                 if let Ok((_, complete)) = stream_progressive_from_offset(
-                    &sc.http,
+                    sc.no_redirect_http_ref(),
                     &target_url,
                     start_offset_secs,
                     duration_hint_secs,
@@ -322,15 +336,20 @@ pub(crate) async fn try_stream_oauth_endpoint(
             // For gated offset-0 redirects, send a 512 KiB Range GET and inspect `Content-Type`
             // via `consume_oauth_media_response` so HLS playlists without `.m3u8` still route to
             // `stream_hls_from_offset`, while progressive audio uses the gated prefix-and-resume path.
-            let media_req = if sink.prefetch_gate().is_some_and(|g| g.is_holding()) {
-                sc.http.get(&target_url).header(
-                    RANGE,
-                    format!("bytes=0-{}", PARTIAL_PREFETCH_PROG_BYTES - 1),
-                )
-            } else {
-                sc.http.get(&target_url)
-            };
-            if let Ok(media_resp) = media_req.send().await {
+            let range_hdr = sink
+                .prefetch_gate()
+                .is_some_and(|g| g.is_holding())
+                .then(|| format!("bytes=0-{}", PARTIAL_PREFETCH_PROG_BYTES - 1));
+            if let Ok(media_resp) = crate::api::send_verified_cdn_get(
+                sc.no_redirect_http_ref(),
+                &target_url,
+                crate::api::is_allowed_media_cdn_url,
+                range_hdr.as_deref(),
+                None,
+                3,
+            )
+            .await
+            {
                 if media_resp.status().is_success() {
                     if let Some(outcome) = consume_oauth_media_response(
                         sc,
