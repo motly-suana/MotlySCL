@@ -744,8 +744,9 @@ pub fn render_queue_drawer(ctx: &egui::Context, props: QueueDrawerProps<'_>) -> 
                     ScrollArea::vertical()
                         .id_salt("motly_drawer_recent")
                         .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            for (i, t) in props.recent_history.iter().enumerate() {
+                        .show_rows(ui, 48.0, props.recent_history.len(), |ui, row_range| {
+                            for i in row_range {
+                                let t = &props.recent_history[i];
                                 let r = track_row(
                                     ui,
                                     ("qd_rec", i, t.id),
@@ -794,70 +795,73 @@ pub fn render_queue_drawer(ctx: &egui::Context, props: QueueDrawerProps<'_>) -> 
                     props.queue_index,
                     props.manual_queue_count,
                 );
+                let total_rows = queue_drawer_virtual_row_count(props.queue.len(), &manual_range);
                 ScrollArea::vertical()
                     .id_salt("motly_drawer_up_next")
                     .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        for (i, t) in props.queue.iter().enumerate() {
-                            if !manual_range.is_empty() && i == manual_range.start {
-                                ui.add_space(4.0);
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "{} ({})",
-                                        s.queue_section_manual,
-                                        manual_range.len()
-                                    ))
-                                    .font(semibold(11.0))
-                                    .color(props.accent),
-                                );
-                                ui.add_space(2.0);
-                            } else if !manual_range.is_empty() && i == manual_range.end {
-                                ui.add_space(6.0);
-                                ui.label(
-                                    egui::RichText::new(s.queue_section_from_list)
-                                        .font(semibold(11.0))
-                                        .color(ui_text_secondary()),
-                                );
-                                ui.add_space(2.0);
-                            }
-                            let r = track_row(
-                                ui,
-                                ("qd_q", i, t.id),
-                                i,
-                                t,
-                                props.queue_index == Some(i),
-                                props.is_playing,
-                                true,
-                                true,
-                                props.artwork,
-                                props.accent,
-                                props.time,
-                                props.lang,
-                            );
-                            if r.play {
-                                act.play_queue_index = Some(i);
-                            }
-                            if r.play_next {
-                                act.play_next_track = Some(t.clone());
-                            }
-                            if r.move_up {
-                                act.move_queue_item = Some((i, -1));
-                            }
-                            if r.move_down {
-                                act.move_queue_item = Some((i, 1));
-                            }
-                            if r.remove {
-                                act.remove_queue_index = Some(i);
-                            }
-                            if r.toggle_like && !t.is_local() {
-                                let (liked, _) = effective_track_like(t);
-                                act.toggle_like = Some((t.id, !liked));
-                            }
-                            if r.copy_link && !t.is_local() {
-                                act.copy_link = t.permalink_url.clone();
-                            }
-                            if let Some(aid) = r.open_artist.filter(|_| !t.is_local()) {
-                                act.open_artist = Some(aid);
+                    .show_rows(ui, 48.0, total_rows, |ui, row_range| {
+                        for vrow in row_range {
+                            match queue_drawer_slot(vrow, props.queue.len(), &manual_range) {
+                                QueueDrawerSlot::ManualHeader => {
+                                    render_queue_section_header_row(
+                                        ui,
+                                        &format!(
+                                            "{} ({})",
+                                            s.queue_section_manual,
+                                            manual_range.len()
+                                        ),
+                                        props.accent,
+                                    );
+                                }
+                                QueueDrawerSlot::FromListHeader => {
+                                    render_queue_section_header_row(
+                                        ui,
+                                        s.queue_section_from_list,
+                                        ui_text_secondary(),
+                                    );
+                                }
+                                QueueDrawerSlot::Track(i) => {
+                                    let t = &props.queue[i];
+                                    let r = track_row(
+                                        ui,
+                                        ("qd_q", i, t.id),
+                                        i,
+                                        t,
+                                        props.queue_index == Some(i),
+                                        props.is_playing,
+                                        true,
+                                        true,
+                                        props.artwork,
+                                        props.accent,
+                                        props.time,
+                                        props.lang,
+                                    );
+                                    if r.play {
+                                        act.play_queue_index = Some(i);
+                                    }
+                                    if r.play_next {
+                                        act.play_next_track = Some(t.clone());
+                                    }
+                                    if r.move_up {
+                                        act.move_queue_item = Some((i, -1));
+                                    }
+                                    if r.move_down {
+                                        act.move_queue_item = Some((i, 1));
+                                    }
+                                    if r.remove {
+                                        act.remove_queue_index = Some(i);
+                                    }
+                                    if r.toggle_like && !t.is_local() {
+                                        let (liked, _) = effective_track_like(t);
+                                        act.toggle_like = Some((t.id, !liked));
+                                    }
+                                    if r.copy_link && !t.is_local() {
+                                        act.copy_link = t.permalink_url.clone();
+                                    }
+                                    if let Some(aid) = r.open_artist.filter(|_| !t.is_local()) {
+                                        act.open_artist = Some(aid);
+                                    }
+                                }
                             }
                         }
                     });
@@ -869,6 +873,69 @@ pub fn render_queue_drawer(ctx: &egui::Context, props: QueueDrawerProps<'_>) -> 
     }
 
     act
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueueDrawerSlot {
+    ManualHeader,
+    FromListHeader,
+    Track(usize),
+}
+
+fn queue_drawer_virtual_row_count(queue_len: usize, manual_range: &std::ops::Range<usize>) -> usize {
+    if manual_range.is_empty() {
+        return queue_len;
+    }
+    let has_from_list_header = manual_range.end < queue_len;
+    queue_len + 1 + usize::from(has_from_list_header)
+}
+
+fn queue_drawer_slot(
+    vrow: usize,
+    queue_len: usize,
+    manual_range: &std::ops::Range<usize>,
+) -> QueueDrawerSlot {
+    if manual_range.is_empty() {
+        return QueueDrawerSlot::Track(vrow);
+    }
+    if vrow < manual_range.start {
+        return QueueDrawerSlot::Track(vrow);
+    }
+    if vrow == manual_range.start {
+        return QueueDrawerSlot::ManualHeader;
+    }
+    let after_manual = vrow - 1;
+    if after_manual < manual_range.end {
+        return QueueDrawerSlot::Track(after_manual);
+    }
+    if manual_range.end < queue_len {
+        if after_manual == manual_range.end {
+            return QueueDrawerSlot::FromListHeader;
+        }
+        return QueueDrawerSlot::Track(after_manual - 1);
+    }
+    QueueDrawerSlot::Track(after_manual)
+}
+
+fn render_queue_section_header_row(ui: &mut Ui, label: &str, color: Color32) {
+    let row_w = ui.available_width().max(260.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(row_w, 48.0), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let painter = ui.painter();
+    let y_rule = rect.bottom() - 28.0;
+    painter.line_segment(
+        [pos2(rect.left() + 8.0, y_rule), pos2(rect.right() - 8.0, y_rule)],
+        Stroke::new(1.0_f32, with_alpha(color, 0.16)),
+    );
+    painter.text(
+        pos2(rect.left() + 10.0, rect.bottom() - 12.0),
+        egui::Align2::LEFT_CENTER,
+        label,
+        semibold(11.0),
+        color,
+    );
 }
 
 /// Shared centered Liquid Glass modal shell (dimmed scrim + animated glass panel)
@@ -2489,6 +2556,43 @@ mod tests {
         assert!(
             y2 > 20.0,
             "ScrollArea inside centered glass modal must scroll on MouseWheel, got offset y={y2}"
+        );
+    }
+
+    #[test]
+    fn queue_drawer_virtual_slots_map_headers_and_tracks_in_o1() {
+        // Empty manual range maps 1:1 to queue indices.
+        assert_eq!(queue_drawer_virtual_row_count(4, &(0..0)), 4);
+        assert_eq!(queue_drawer_slot(2, 4, &(0..0)), QueueDrawerSlot::Track(2));
+
+        // Mid-queue manual range `[1..3)` inside 5-track queue adds 2 headers -> 7 virtual rows.
+        let r = 1..3;
+        assert_eq!(queue_drawer_virtual_row_count(5, &r), 7);
+        let mapped: Vec<QueueDrawerSlot> = (0..7).map(|v| queue_drawer_slot(v, 5, &r)).collect();
+        assert_eq!(
+            mapped,
+            vec![
+                QueueDrawerSlot::Track(0),
+                QueueDrawerSlot::ManualHeader,
+                QueueDrawerSlot::Track(1),
+                QueueDrawerSlot::Track(2),
+                QueueDrawerSlot::FromListHeader,
+                QueueDrawerSlot::Track(3),
+                QueueDrawerSlot::Track(4),
+            ]
+        );
+
+        // Trailing manual range `[1..3)` inside 3-track queue adds only ManualHeader -> 4 rows.
+        assert_eq!(queue_drawer_virtual_row_count(3, &r), 4);
+        let tail: Vec<QueueDrawerSlot> = (0..4).map(|v| queue_drawer_slot(v, 3, &r)).collect();
+        assert_eq!(
+            tail,
+            vec![
+                QueueDrawerSlot::Track(0),
+                QueueDrawerSlot::ManualHeader,
+                QueueDrawerSlot::Track(1),
+                QueueDrawerSlot::Track(2),
+            ]
         );
     }
 }

@@ -605,35 +605,42 @@ pub fn track_wave_card(
 
         let show_progress = is_current || preview_frac.is_some();
         let painter = ui.painter();
-        for i in 0..visible_bars {
-            let val = sample_waveform_bar(bars, i, visible_bars);
-            let amp = (val as f32 / 255.0).clamp(0.07, 1.0);
-            let frac = (i as f32 + 0.5) / visible_bars as f32;
-            let x = wave_r.left() + i as f32 * step_w;
+        if visible_bars > 0 {
+            let mut mesh = egui::Mesh::default();
+            mesh.vertices.reserve(visible_bars * 8);
+            mesh.indices.reserve(visible_bars * 12);
+            for i in 0..visible_bars {
+                let val = sample_waveform_bar(bars, i, visible_bars);
+                let amp = (val as f32 / 255.0).clamp(0.07, 1.0);
+                let frac = (i as f32 + 0.5) / visible_bars as f32;
+                let x = wave_r.left() + i as f32 * step_w;
 
-            let is_played = show_progress && frac <= played_frac;
-            let is_hovered_bar = hover_frac.is_some_and(|hf| frac <= hf);
+                let is_played = show_progress && frac <= played_frac;
+                let is_hovered_bar = hover_frac.is_some_and(|hf| frac <= hf);
 
-            let (top_col, bot_col) = if is_played {
-                (played_top_col, played_bot_col)
-            } else if is_hovered_bar {
-                (hover_top_col, hover_bot_col)
-            } else {
-                (idle_top_col, idle_bot_col)
-            };
+                let (top_col, bot_col) = if is_played {
+                    (played_top_col, played_bot_col)
+                } else if is_hovered_bar {
+                    (hover_top_col, hover_bot_col)
+                } else {
+                    (idle_top_col, idle_bot_col)
+                };
 
-            let up_h = (max_up * amp).max(2.0);
-            let down_h = (max_down * amp).max(1.5);
-            painter.rect_filled(
-                Rect::from_min_max(pos2(x, baseline_y - up_h), pos2(x + bar_w, baseline_y - 0.5)),
-                CornerRadius::ZERO,
-                top_col,
-            );
-            painter.rect_filled(
-                Rect::from_min_max(pos2(x, baseline_y + 1.0), pos2(x + bar_w, baseline_y + 1.0 + down_h)),
-                CornerRadius::ZERO,
-                bot_col,
-            );
+                let up_h = (max_up * amp).max(2.0);
+                let down_h = (max_down * amp).max(1.5);
+                mesh.add_colored_rect(
+                    Rect::from_min_max(pos2(x, baseline_y - up_h), pos2(x + bar_w, baseline_y - 0.5)),
+                    top_col,
+                );
+                mesh.add_colored_rect(
+                    Rect::from_min_max(
+                        pos2(x, baseline_y + 1.0),
+                        pos2(x + bar_w, baseline_y + 1.0 + down_h),
+                    ),
+                    bot_col,
+                );
+            }
+            painter.add(egui::Shape::mesh(mesh));
         }
 
         // Active drag-scrub or hover vertical cursor line & floating timestamp pill

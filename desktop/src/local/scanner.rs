@@ -17,7 +17,7 @@ use crate::local::tags::{
     dir_has_folder_cover, is_supported_audio_extension, parse_audio_file_metadata,
 };
 use crate::local::{
-    canonical_local_track_id, local_art_key, normalize_path_for_id, LocalCachedTrack,
+    local_art_key, local_track_id_from_norm_path, normalize_path_for_id, LocalCachedTrack,
     MAX_LOCAL_TRACKS,
 };
 use crate::models::Track;
@@ -83,7 +83,7 @@ fn build_cached_track(
     // Reject non-UTF-8 Unix filenames rather than storing lossy replacement paths that fail to open.
     let path_str = path.to_str()?;
     let parsed = parse_audio_file_metadata(path).ok()?;
-    let id = canonical_local_track_id(path);
+    let id = local_track_id_from_norm_path(&norm_path);
     let has_art = parsed.has_embedded_art || dir_has_cover;
     let artwork_url = has_art.then(|| local_art_key(id));
     let track = Track {
@@ -135,11 +135,11 @@ fn path_is_under_root(norm_path: &str, root_key: &str) -> bool {
     false
 }
 
-/// Incrementally scans `dirs`, skipping files whose `(norm_path, size, mtime_secs)` match
-/// `existing`. Returns `None` if cancelled via `cancel_gen != my_gen`.
+/// Incrementally scans `dirs`, moving unchanged entries out of `existing` (zero per-track clones)
+/// whenever `(norm_path, size, mtime_secs)` match. Returns `None` if cancelled via `cancel_gen != my_gen`.
 pub fn scan_local_directories(
     dirs: &[PathBuf],
-    existing: &HashMap<String, LocalCachedTrack>,
+    existing: &mut HashMap<u64, LocalCachedTrack>,
     cancel_gen: &AtomicU64,
     my_gen: u64,
 ) -> Option<LocalScanResult> {
@@ -171,18 +171,25 @@ pub fn scan_local_directories(
             for dir_key in &failed_dirs {
                 out.unreadable_dirs.push(dir_key.clone());
             }
-            for cached in existing.values() {
+            let preserve_ids: Vec<u64> = existing
+                .iter()
+                .filter(|(_, cached)| {
+                    !cached.standalone
+                        && failed_dirs
+                            .iter()
+                            .any(|d| path_is_under_root(&cached.norm_path, d))
+                })
+                .map(|(&id, _)| id)
+                .collect();
+            for id in preserve_ids {
                 if out.entries.len() >= MAX_LOCAL_TRACKS {
                     out.hit_cap = true;
                     break;
                 }
-                if !cached.standalone
-                    && failed_dirs
-                        .iter()
-                        .any(|d| path_is_under_root(&cached.norm_path, d))
-                    && seen_tracks.insert(cached.track.id)
-                {
-                    out.entries.push(cached.clone());
+                if let Some(cached) = existing.remove(&id) {
+                    if seen_tracks.insert(cached.track.id) {
+                        out.entries.push(cached);
+                    }
                 }
             }
         }
@@ -204,7 +211,7 @@ pub fn scan_local_directories(
 fn walk_dir(
     dir: &Path,
     depth: usize,
-    existing: &HashMap<String, LocalCachedTrack>,
+    existing: &mut HashMap<u64, LocalCachedTrack>,
     visited_dirs: &mut HashSet<String>,
     seen_tracks: &mut HashSet<u64>,
     cancel_gen: &AtomicU64,
@@ -310,20 +317,28 @@ fn walk_dir(
         }
 
         let norm_path = normalize_path_for_id(&target_path);
+        let track_id = local_track_id_from_norm_path(&norm_path);
+        if seen_tracks.contains(&track_id) {
+            continue;
+        }
         let size = meta.len();
         let mtime = file_mtime_secs(&meta);
 
-        if let Some(cached) = existing.get(&norm_path) {
-            if cached.file_size == size && mtime != 0 && cached.mtime_secs == mtime {
-                if seen_tracks.insert(cached.track.id) {
-                    let mut reused = cached.clone();
-                    reused.standalone = false;
-                    let has_art = reused.has_embedded_art || dir_has_cover;
-                    reused.track.artwork_url = has_art.then(|| local_art_key(reused.track.id));
-                    out.entries.push(reused);
-                }
-                continue;
+        let reused_match = if existing.get(&track_id).is_some_and(|c| {
+            c.norm_path == norm_path && c.file_size == size && mtime != 0 && c.mtime_secs == mtime
+        }) {
+            existing.remove(&track_id)
+        } else {
+            None
+        };
+        if let Some(mut reused) = reused_match {
+            if seen_tracks.insert(reused.track.id) {
+                reused.standalone = false;
+                let has_art = reused.has_embedded_art || dir_has_cover;
+                reused.track.artwork_url = has_art.then(|| local_art_key(reused.track.id));
+                out.entries.push(reused);
             }
+            continue;
         }
 
         match build_cached_track(&target_path, norm_path, size, mtime, dir_has_cover, false) {
@@ -421,23 +436,26 @@ mod tests {
         .unwrap();
 
         let gen = AtomicU64::new(1);
+        let mut empty = HashMap::new();
         let res1 =
-            scan_local_directories(std::slice::from_ref(&root), &HashMap::new(), &gen, 1).unwrap();
+            scan_local_directories(std::slice::from_ref(&root), &mut empty, &gen, 1).unwrap();
         assert_eq!(res1.entries.len(), 1);
         assert_eq!(res1.entries[0].track.artist, "Artist");
         assert_eq!(res1.entries[0].track.title, "Track");
         assert_eq!(res1.entries[0].track.duration_ms, 1000);
         assert_eq!(res1.skipped_unsupported, 1);
 
-        // Incremental rescan hits existing cache
-        let existing: HashMap<String, LocalCachedTrack> = res1
+        // Incremental rescan moves entries out of existing cache without cloning.
+        let mut existing: HashMap<u64, LocalCachedTrack> = res1
             .entries
             .iter()
-            .map(|e| (e.norm_path.clone(), e.clone()))
+            .map(|e| (e.track.id, e.clone()))
             .collect();
-        let res2 = scan_local_directories(std::slice::from_ref(&root), &existing, &gen, 1).unwrap();
+        let res2 =
+            scan_local_directories(std::slice::from_ref(&root), &mut existing, &gen, 1).unwrap();
         assert_eq!(res2.entries.len(), 1);
         assert_eq!(res2.entries[0].track.id, res1.entries[0].track.id);
+        assert!(existing.is_empty());
 
         let _ = fs::remove_dir_all(&root);
     }

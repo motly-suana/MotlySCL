@@ -165,6 +165,9 @@ pub struct ArtworkCache {
     /// Dedicated priority lane for the active track's Player Bar thumb and Now Playing
     /// hero cover so restoring from tray never queues behind 18 list thumbnails.
     hero_sem: Arc<Semaphore>,
+    /// Single-permit decode gate serializing heavy RGBA image decoding across `sem` + `hero_sem`
+    /// so peak temporary decode RAM stays bounded (~64 MiB max) while keeping HTTP downloads parallel.
+    decode_sem: Arc<Semaphore>,
     rt: tokio::runtime::Handle,
     window_hidden: Arc<AtomicBool>,
     local_paths: crate::local::LocalPathRegistry,
@@ -202,6 +205,7 @@ impl ArtworkCache {
             http_slot,
             sem: Arc::new(Semaphore::new(MAX_CONCURRENT_DOWNLOADS)),
             hero_sem: Arc::new(Semaphore::new(1)),
+            decode_sem: Arc::new(Semaphore::new(1)),
             rt,
             window_hidden,
             local_paths: crate::local::LocalPathRegistry::new(),
@@ -1058,6 +1062,7 @@ impl ArtworkCache {
     fn spawn_fetch(&self, ctx: Context, url: String, size_px: u32, is_hero: bool, priority: bool) {
         let tx = self.tx.clone();
         let http_slot = Arc::clone(&self.http_slot);
+        let decode_sem = Arc::clone(&self.decode_sem);
         let sem = if is_hero || priority {
             self.hero_sem.clone()
         } else {
@@ -1133,6 +1138,14 @@ impl ArtworkCache {
                     send_cancelled(url);
                     return;
                 };
+                let Ok(_decode_permit) = decode_sem.acquire().await else {
+                    send_cancelled(url);
+                    return;
+                };
+                if is_stale() {
+                    send_cancelled(url);
+                    return;
+                }
                 let maybe = tokio::task::spawn_blocking(move || {
                     let bytes = crate::local::tags::extract_embedded_artwork(&path)?;
                     decode_artwork_bytes(bytes, size_px, is_hero || priority)
@@ -1230,6 +1243,14 @@ impl ArtworkCache {
                 if !read_ok || bytes.is_empty() {
                     continue;
                 }
+                if is_stale() {
+                    send_cancelled(url);
+                    return;
+                }
+                let Ok(_decode_permit) = decode_sem.acquire().await else {
+                    send_cancelled(url);
+                    return;
+                };
                 if is_stale() {
                     send_cancelled(url);
                     return;

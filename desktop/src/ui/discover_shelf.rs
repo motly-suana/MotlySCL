@@ -167,13 +167,16 @@ pub fn render_horizontal_shelf<R>(
         .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
         .auto_shrink([false, true]);
     let active_target = ui.ctx().data(|d| d.get_temp::<f32>(pending_key));
-    if let Some(target_x) = active_target {
+    if let Some(raw_target_x) = active_target {
+        let target_x = raw_target_x.clamp(0.0, prev_max_scroll);
         let user_scroll_x = ui.ctx().input(|i| i.raw_scroll_delta.x.abs() > 0.25);
         if user_scroll_x {
             ui.ctx().data_mut(|d| {
                 d.remove_temp::<f32>(pending_key);
             });
-        } else if !crate::ui::theme::backdrop_effects_enabled() {
+        } else if !crate::ui::theme::animations_enabled()
+            || !crate::ui::theme::backdrop_effects_enabled()
+        {
             sa = sa.horizontal_scroll_offset(target_x);
             ui.ctx().data_mut(|d| {
                 d.remove_temp::<f32>(pending_key);
@@ -188,7 +191,8 @@ pub fn render_horizontal_shelf<R>(
             } else {
                 let dt = ui.ctx().input(|i| i.stable_dt).clamp(0.004, 0.033);
                 let k = 1.0 - (-dt * 13.5).exp();
-                sa = sa.horizontal_scroll_offset((prev_scroll_x + diff * k).clamp(0.0, prev_max_scroll));
+                sa = sa
+                    .horizontal_scroll_offset((prev_scroll_x + diff * k).clamp(0.0, prev_max_scroll));
                 ui.ctx().request_repaint();
             }
         }

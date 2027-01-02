@@ -123,11 +123,19 @@ pub(crate) struct PitchOlaScratch {
     in_mono: Vec<f32>,
     pref_sq: Vec<f32>,
     in_buf: VecDeque<f32>,
+    /// Off-RT pre-allocated staging capacity for `TimePitchSource::out_buf` so live
+    /// Speed/Pitch activation moves it into `self.out_buf` with zero RT heap allocation.
+    prealloc_out_buf: VecDeque<f32>,
     has_overlap_tail: bool,
 }
 
 impl PitchOlaScratch {
-    fn new(win_frames: usize, hop_out: usize, seek_radius: usize, channels: usize) -> Self {
+    pub(crate) fn new(
+        win_frames: usize,
+        hop_out: usize,
+        seek_radius: usize,
+        channels: usize,
+    ) -> Self {
         let mut scratch = Self {
             window: Vec::new(),
             overlap: Vec::new(),
@@ -135,6 +143,7 @@ impl PitchOlaScratch {
             in_mono: Vec::new(),
             pref_sq: Vec::new(),
             in_buf: VecDeque::new(),
+            prealloc_out_buf: VecDeque::new(),
             has_overlap_tail: false,
         };
         scratch.ensure_populated(win_frames, hop_out, seek_radius, channels);
@@ -161,6 +170,9 @@ impl PitchOlaScratch {
             // `seek_radius + 1` in `produce_grain` so `fill_input` never reallocates on RT thread.
             self.in_buf
                 .reserve((win_frames + seek_radius * 2 + 2) * channels);
+            if self.prealloc_out_buf.capacity() == 0 {
+                self.prealloc_out_buf.reserve(hop_out * channels * 2);
+            }
         }
     }
 
@@ -176,6 +188,7 @@ impl PitchOlaScratch {
         self.in_buf.clear();
         self.overlap.fill(0.0);
         self.ref_tail_mono.fill(0.0);
+        self.prealloc_out_buf.clear();
         self.has_overlap_tail = false;
     }
 
@@ -185,12 +198,24 @@ impl PitchOlaScratch {
         self.ref_tail_mono.clear();
         self.in_mono.clear();
         self.pref_sq.clear();
+        self.prealloc_out_buf.clear();
         self.has_overlap_tail = false;
     }
 }
 
-/// Shared slot letting `AudioEngine` retire paused WSOLA scratch buffers off-thread.
+/// Shared slot letting `AudioEngine` pre-allocate (on live Speed/Pitch activation)
+/// and retire (when paused at `1.0x / 0 st`) WSOLA scratch buffers strictly off the RT thread.
 pub(crate) type PitchOlaSlot = Arc<Mutex<Option<Box<PitchOlaScratch>>>>;
+
+/// Off-thread handle + geometry needed to pre-allocate or retire a live deck's WSOLA scratch.
+#[derive(Clone)]
+pub(crate) struct PitchOlaSlotSpec {
+    pub win_frames: usize,
+    pub hop_out: usize,
+    pub seek_radius: usize,
+    pub channels: usize,
+    pub slot: PitchOlaSlot,
+}
 
 /// Retired WSOLA or resampler scratch buffers moved off the real-time audio thread
 /// via a bounded `std::sync::mpsc::sync_channel(16)` so `free()` never runs inside
@@ -541,7 +566,18 @@ impl<S: Source> TimePitchSource<S> {
         src
     }
 
-    /// Off-thread: returns a co-owned handle to the WSOLA scratch slot for paused retirement.
+    /// Off-thread: returns a co-owned handle + geometry for off-RT WSOLA preallocation & retirement.
+    pub(crate) fn ola_slot_spec(&self) -> PitchOlaSlotSpec {
+        PitchOlaSlotSpec {
+            win_frames: self.win_frames,
+            hop_out: self.hop_out,
+            seek_radius: self.seek_radius,
+            channels: self.channels,
+            slot: Arc::clone(&self.ola_slot),
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn ola_slot(&self) -> PitchOlaSlot {
         Arc::clone(&self.ola_slot)
     }
@@ -655,7 +691,7 @@ impl<S: Source> TimePitchSource<S> {
     fn ensure_ola_buffers(&mut self) {
         self.ola_reclaim_deferred = false;
         if let Ok(mut guard) = self.ola_slot.try_lock() {
-            if let Some(ola) = guard.as_mut() {
+            let ola = if let Some(ola) = guard.as_mut() {
                 if self.pending_seek_clear {
                     ola.clear_signal_state();
                     self.pending_seek_clear = false;
@@ -666,15 +702,19 @@ impl<S: Source> TimePitchSource<S> {
                     self.seek_radius,
                     self.channels,
                 );
+                ola
             } else {
                 self.pending_seek_clear = false;
                 self.next_nominal_in = 0.0;
-                *guard = Some(Box::new(PitchOlaScratch::new(
+                guard.insert(Box::new(PitchOlaScratch::new(
                     self.win_frames,
                     self.hop_out,
                     self.seek_radius,
                     self.channels,
-                )));
+                )))
+            };
+            if self.out_buf.capacity() == 0 && ola.prealloc_out_buf.capacity() > 0 {
+                self.out_buf = std::mem::take(&mut ola.prealloc_out_buf);
             }
             self.ola_attached = true;
         }
@@ -1107,9 +1147,6 @@ impl<S: Source> TimePitchSource<S> {
 
     fn produce_grain(&mut self, stretch: f32) -> GrainOutcome {
         self.ola_reclaim_deferred = false;
-        if self.out_buf.capacity() == 0 {
-            self.out_buf.reserve(self.hop_out * self.channels * 2);
-        }
         let ola_slot = Arc::clone(&self.ola_slot);
         let Ok(mut guard) = ola_slot.try_lock() else {
             return GrainOutcome::Contended;
@@ -1125,6 +1162,7 @@ impl<S: Source> TimePitchSource<S> {
                 self.seek_radius,
                 self.channels,
             );
+            self.ola_attached = true;
             existing
         } else {
             self.pending_seek_clear = false;
@@ -1137,6 +1175,13 @@ impl<S: Source> TimePitchSource<S> {
                 self.channels,
             )))
         };
+        if self.out_buf.capacity() == 0 {
+            if ola.prealloc_out_buf.capacity() > 0 {
+                self.out_buf = std::mem::take(&mut ola.prealloc_out_buf);
+            } else {
+                self.out_buf.reserve(self.hop_out * self.channels * 2);
+            }
+        }
 
         let ch = self.channels;
 

@@ -20,7 +20,9 @@ use rodio::Source;
 use crate::audio::bass_boost::{BassBoostParams, PunchyBassProcessor};
 use crate::audio::eq::EqParams;
 use crate::audio::loudness::{LoudnessAgc, LoudnessParams};
-use crate::audio::pitch::{PitchBufferReclaimer, PitchOlaScratch, PitchOlaSlot, TimePitchParams};
+use crate::audio::pitch::{
+    PitchBufferReclaimer, PitchOlaScratch, PitchOlaSlotSpec, TimePitchParams,
+};
 use crate::audio::space_reverb::{
     ReverbBufferExchange, SpaceReverbConfig, SpaceReverbParams, SpaceReverbState,
 };
@@ -186,9 +188,10 @@ pub struct MasterFxHandles {
     /// paused players can release reverb buffers immediately, and buffer pre-allocation always
     /// sizes for the highest sample rate among genuinely alive players.
     live_reverb_slots: Arc<Mutex<Vec<(u32, ReverbSlot)>>>,
-    /// Co-owned `(has_nudge, PitchOlaSlot)` entries for currently alive `TimePitchSource`
-    /// players so paused tracks immediately free WSOLA scratch when speed/pitch returns to 1.0x.
-    live_pitch_slots: Arc<Mutex<Vec<(bool, PitchOlaSlot)>>>,
+    /// Co-owned `(has_nudge, PitchOlaSlotSpec)` entries for currently alive `TimePitchSource`
+    /// players so speed/pitch changes pre-allocate WSOLA scratch off-RT and paused tracks
+    /// immediately free WSOLA scratch when speed/pitch returns to 1.0x.
+    live_pitch_slots: Arc<Mutex<Vec<(bool, PitchOlaSlotSpec)>>>,
 }
 
 impl Default for MasterFxHandles {
@@ -360,30 +363,77 @@ impl MasterFxHandles {
 
     /// Off-thread: registers a newly constructed `TimePitchSource`'s WSOLA scratch slot and
     /// drops any slots whose owning source was already dropped on the audio thread.
-    pub(crate) fn register_pitch_slot(&self, slot: PitchOlaSlot, has_nudge: bool) {
-        let mut dead: Vec<PitchOlaSlot> = Vec::new();
+    pub(crate) fn register_pitch_slot(&self, spec: PitchOlaSlotSpec, has_nudge: bool) {
+        let mut dead: Vec<PitchOlaSlotSpec> = Vec::new();
         if let Ok(mut slots) = self.live_pitch_slots.lock() {
             let mut i = 0;
             while i < slots.len() {
-                if Arc::strong_count(&slots[i].1) <= 1 {
+                if Arc::strong_count(&slots[i].1.slot) <= 1 {
                     dead.push(slots.swap_remove(i).1);
                 } else {
                     i += 1;
                 }
             }
-            slots.push((has_nudge, slot));
+            slots.push((has_nudge, spec));
         }
         drop(dead);
+    }
+
+    /// Off-thread: pre-allocates `PitchOlaScratch` (including Hann `cos()` window tables) for
+    /// every live deck whose WSOLA slot is currently empty, strictly BEFORE updating `TimePitchParams`
+    /// so the real-time audio callback never runs `malloc()` or `cos()` on live slider drags.
+    pub(crate) fn preallocate_live_pitch_buffers(&self) -> usize {
+        let mut pending: Vec<PitchOlaSlotSpec> = Vec::new();
+        let mut dead: Vec<PitchOlaSlotSpec> = Vec::new();
+        if let Ok(mut slots) = self.live_pitch_slots.lock() {
+            let mut i = 0;
+            while i < slots.len() {
+                if Arc::strong_count(&slots[i].1.slot) <= 1 {
+                    dead.push(slots.swap_remove(i).1);
+                } else {
+                    let is_empty = slots[i]
+                        .1
+                        .slot
+                        .try_lock()
+                        .ok()
+                        .is_some_and(|g| g.is_none());
+                    if is_empty {
+                        pending.push(slots[i].1.clone());
+                    }
+                    i += 1;
+                }
+            }
+        }
+        drop(dead);
+
+        let mut allocated = 0usize;
+        for spec in pending {
+            let fresh = Box::new(PitchOlaScratch::new(
+                spec.win_frames,
+                spec.hop_out,
+                spec.seek_radius,
+                spec.channels,
+            ));
+            let mut unused = Some(fresh);
+            if let Ok(mut guard) = spec.slot.try_lock() {
+                if guard.is_none() {
+                    *guard = unused.take();
+                    allocated += 1;
+                }
+            }
+            drop(unused);
+        }
+        allocated
     }
 
     /// Off-thread: drops WSOLA scratch slots belonging to sources already retired on the
     /// audio thread (`Arc::strong_count == 1`). Returns how many dead slots were collected.
     pub fn prune_dead_pitch_slots(&self) -> usize {
-        let mut dead: Vec<PitchOlaSlot> = Vec::new();
+        let mut dead: Vec<PitchOlaSlotSpec> = Vec::new();
         if let Ok(mut slots) = self.live_pitch_slots.lock() {
             let mut i = 0;
             while i < slots.len() {
-                if Arc::strong_count(&slots[i].1) <= 1 {
+                if Arc::strong_count(&slots[i].1.slot) <= 1 {
                     dead.push(slots.swap_remove(i).1);
                 } else {
                     i += 1;
@@ -400,15 +450,15 @@ impl MasterFxHandles {
     /// Drops retired `Box<PitchOlaScratch>` and dead slots strictly outside all mutex guards.
     pub fn retire_paused_pitch_buffers(&self) -> usize {
         let mut to_drop: Vec<Box<PitchOlaScratch>> = Vec::new();
-        let mut dead: Vec<PitchOlaSlot> = Vec::new();
+        let mut dead: Vec<PitchOlaSlotSpec> = Vec::new();
         if let Ok(mut slots) = self.live_pitch_slots.lock() {
             let mut i = 0;
             while i < slots.len() {
-                if Arc::strong_count(&slots[i].1) <= 1 {
+                if Arc::strong_count(&slots[i].1.slot) <= 1 {
                     dead.push(slots.swap_remove(i).1);
                 } else {
                     if !slots[i].0 {
-                        if let Ok(mut guard) = slots[i].1.try_lock() {
+                        if let Ok(mut guard) = slots[i].1.slot.try_lock() {
                             if guard
                                 .as_ref()
                                 .is_some_and(|ola| ola.can_retire_when_paused())
@@ -1562,8 +1612,8 @@ mod tests {
             Some(nudge_bits),
             Some(handles.pitch_reclaimer.sender()),
         );
-        handles.register_pitch_slot(normal_src.ola_slot(), false);
-        handles.register_pitch_slot(nudged_src.ola_slot(), true);
+        handles.register_pitch_slot(normal_src.ola_slot_spec(), false);
+        handles.register_pitch_slot(nudged_src.ola_slot_spec(), true);
         assert!(normal_src.has_ola_scratch());
         assert!(nudged_src.has_ola_scratch());
 
@@ -1573,6 +1623,13 @@ mod tests {
         assert!(!normal_src.has_ola_scratch());
         assert!(nudged_src.has_ola_scratch());
         assert!(normal_src.next().is_some());
+
+        // Off-RT preallocation populates the empty slot before live speed change without RT malloc.
+        assert_eq!(handles.preallocate_live_pitch_buffers(), 1);
+        assert!(normal_src.has_ola_scratch());
+        assert_eq!(handles.preallocate_live_pitch_buffers(), 0);
+        assert_eq!(handles.retire_paused_pitch_buffers(), 1);
+        assert!(!normal_src.has_ola_scratch());
 
         // Mid-grain paused source with unread input + overlap tail must NOT lose buffered audio.
         handles.time_pitch.set_speed(1.25);

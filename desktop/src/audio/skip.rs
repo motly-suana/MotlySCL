@@ -62,6 +62,8 @@ pub fn is_unplayable_track_error(track: Option<&Track>, error: &str) -> bool {
         "no playable",
         "all transcodings failed",
         "skipped 30s preview",
+        "rejected 30s preview",
+        "init segment is encrypted",
         "not streamable",
         "geo",
         "blocked",
@@ -142,6 +144,14 @@ mod tests {
         assert!(is_unplayable_track_error(
             Some(&go_plus),
             "Track media unavailable"
+        ));
+        assert!(is_unplayable_track_error(
+            None,
+            "Rejected 30s preview stream URL"
+        ));
+        assert!(is_unplayable_track_error(
+            None,
+            "HLS init segment is encrypted or invalid"
         ));
     }
 

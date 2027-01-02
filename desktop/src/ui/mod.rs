@@ -5655,6 +5655,7 @@ impl MotlyApp {
         self.likes_tracks = Arc::new(Vec::new());
         self.likes_rev = self.likes_rev.wrapping_add(1);
         self.likes_filter.clear();
+        self.likes_filter.shrink_to_fit();
         self.likes_filtered_cache = None;
         self.likes_next_href = None;
         self.likes_last_append_href = None;
@@ -5679,8 +5680,11 @@ impl MotlyApp {
         self.playlists_error = None;
 
         self.search_query.clear();
+        self.search_query.shrink_to_fit();
         self.search_tracks_query.clear();
+        self.search_tracks_query.shrink_to_fit();
         self.search_users_query.clear();
+        self.search_users_query.shrink_to_fit();
         self.search_results = Arc::new(Vec::new());
         self.search_tracks_offset = 0;
         self.search_tracks_reset_scroll = true;

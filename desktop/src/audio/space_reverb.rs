@@ -725,7 +725,10 @@ impl AllpassLine {
             self.idx = 0;
         }
         let d = self.buf[self.idx];
-        let v = x + d * g;
+        let mut v = x + d * g;
+        if v.abs() < DENORMAL_GUARD_F32 {
+            v = 0.0;
+        }
         self.buf[self.idx] = v;
         self.idx += 1;
         if self.idx >= len {
@@ -1929,5 +1932,16 @@ mod tests {
         }
         assert_ne!(st.g_mid, initial_g_mid);
         assert_ne!(st.fdn_delays, initial_fdn_delays);
+    }
+
+    #[test]
+    fn allpass_line_flushes_subnormal_state_to_exact_zero() {
+        let mut ap = AllpassLine::new(8);
+        let _ = ap.process(1e-30_f32, 0.5_f32, 8);
+        assert_eq!(ap.buf[0], 0.0);
+        for _ in 0..32 {
+            let out = ap.process(0.0, 0.5_f32, 8);
+            assert_eq!(out, 0.0);
+        }
     }
 }
