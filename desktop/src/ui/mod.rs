@@ -2916,12 +2916,20 @@ impl NativeApp for MotlyApp {
         if !self.data_purged_clean && !self.migration_failed_read_only {
             if !self.is_config_read_only() {
                 self.persist_window_geometry_on_exit(window);
+                let mut headless_vol_dirty = false;
+                if let Some(vol) = self.headless.take_pending_volume() {
+                    if (vol - self.config.volume).abs() >= 1e-4 {
+                        self.config.volume = vol;
+                        headless_vol_dirty = true;
+                    }
+                }
                 let has_unfinished_bg_save = self
                     .pending_bg_config_save
                     .take()
                     .is_some_and(|handle| !handle.is_finished());
-                let needs_flush =
-                    self.pending_sidebar_save.take_pending_for_flush() || has_unfinished_bg_save;
+                let needs_flush = headless_vol_dirty
+                    || self.pending_sidebar_save.take_pending_for_flush()
+                    || has_unfinished_bg_save;
                 if !self.token_pending_persist && needs_flush {
                     // Synchronous `save_config()` acquires `config_save_lock`, invalidates any
                     // not-yet-started queued background save, and durably persists the latest state.

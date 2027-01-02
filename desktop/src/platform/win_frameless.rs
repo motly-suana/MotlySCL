@@ -31,12 +31,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SetWindowPlacement, SetWindowPos, ShowWindow, GWLP_WNDPROC, GWL_EXSTYLE, GWL_STYLE,
     GW_HWNDPREV, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP,
     HTTOPLEFT, HTTOPRIGHT, MINMAXINFO, NCCALCSIZE_PARAMS, PBT_APMRESUMEAUTOMATIC,
-    PBT_APMRESUMESUSPEND, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
-    SW_SHOWMAXIMIZED, WINDOWPLACEMENT, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO,
-    WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_POWERBROADCAST, WNDPROC, WS_CAPTION,
-    WS_EX_LAYERED, WS_EX_TRANSPARENT, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
-    WS_THICKFRAME,
+    SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED,
+    WINDOWPLACEMENT, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_NCCALCSIZE, WM_NCDESTROY,
+    WM_NCHITTEST, WM_POWERBROADCAST, WNDPROC, WS_CAPTION, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
 use crate::platform::window_geometry::{
@@ -55,7 +54,7 @@ pub static RTSSHooksCompatibility: u32 = 0;
 static SYSTEM_RESUMED: AtomicBool = AtomicBool::new(false);
 
 /// Returns `true` once after Windows dispatches a sleep/hibernate resume broadcast
-/// (`WM_POWERBROADCAST` `PBT_APMRESUMEAUTOMATIC` / `PBT_APMRESUMESUSPEND`).
+/// (`WM_POWERBROADCAST` `PBT_APMRESUMEAUTOMATIC`).
 pub fn take_system_resumed_from_sleep() -> bool {
     SYSTEM_RESUMED.swap(false, Ordering::AcqRel)
 }
@@ -120,8 +119,7 @@ pub fn set_min_logical_size(hwnd: *mut c_void, min_size: Option<[f32; 2]>) {
     if hwnd.is_null() {
         return;
     }
-    let sanitized =
-        min_size.filter(|&[w, h]| w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0);
+    let sanitized = min_size.filter(|&[w, h]| w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0);
     let mut guard = window_procs().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(entry) = guard.get_mut(&(hwnd as isize)) {
         entry.min_logical_size = sanitized;
@@ -433,9 +431,9 @@ unsafe extern "system" fn frameless_wndproc(
 
     // Handle power resume & DPI cache updates BEFORE the frameless guard so native-titlebar
     // and software-renderer Windows users receive identical sleep-wake and HiDPI tracking.
-    if msg == WM_POWERBROADCAST
-        && (wparam == PBT_APMRESUMEAUTOMATIC as usize || wparam == PBT_APMRESUMESUSPEND as usize)
-    {
+    // `PBT_APMRESUMEAUTOMATIC` is sent unconditionally on every sleep/hibernate resume
+    // (avoiding duplicate recovery when `PBT_APMRESUMESUSPEND` arrives later on user presence).
+    if msg == WM_POWERBROADCAST && wparam == PBT_APMRESUMEAUTOMATIC as usize {
         SYSTEM_RESUMED.store(true, Ordering::Release);
         return call_orig(hwnd, msg, wparam, lparam);
     }

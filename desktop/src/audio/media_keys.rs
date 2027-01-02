@@ -23,6 +23,7 @@ pub enum MediaAction {
 }
 
 #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
+#[allow(clippy::enum_variant_names)]
 #[derive(Debug, Clone)]
 pub enum MediaCmd {
     SetMetadata {

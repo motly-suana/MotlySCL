@@ -1541,7 +1541,7 @@ impl MotlyApp {
                             // fsync stalls on every tick when dragging OS MPRIS volume sliders.
                             self.mark_sidebar_state_dirty();
                         }
-                        self.media.set_volume(clamped);
+                        self.media.set_volume(self.config.volume);
                     }
                 }
             }

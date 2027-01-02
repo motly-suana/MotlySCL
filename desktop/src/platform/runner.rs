@@ -2510,6 +2510,8 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             st.win_trim.reset(now);
             if is_hidden {
                 st.win_trim.set_hidden_or_occluded(true, now);
+            } else if !st.occluded {
+                st.next_repaint = Some(now);
             }
             st.app.on_system_wake(is_hidden);
         }

@@ -305,6 +305,13 @@ impl HeadlessController {
             volume: g.volume.take(),
         })
     }
+
+    /// Extracts any volume change applied while hidden in System Tray (used on direct tray
+    /// quit so `on_exit` persists the latest MPRIS volume without needing another UI frame).
+    pub fn take_pending_volume(&self) -> Option<f32> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.volume.take()
+    }
 }
 
 fn current_tray_meta(state: &Arc<Mutex<SharedInner>>) -> Option<(String, String)> {
@@ -543,8 +550,10 @@ fn handle_bg_action(
             let snap = audio.snapshot();
             media.set_playback(snap.is_playing, snap.position_secs);
             let (track, is_preview, artwork_off) = current_presence_state(state);
+            // Keep cleared presence cleared if playback already finished while hidden.
+            let active_track = snap.has_track.then_some(track).flatten();
             presence.update_playback(
-                track.as_ref(),
+                active_track.as_ref(),
                 snap.is_playing,
                 snap.position_secs,
                 is_preview,
