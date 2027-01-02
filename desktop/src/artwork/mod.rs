@@ -1138,21 +1138,37 @@ impl ArtworkCache {
                     send_cancelled(url);
                     return;
                 };
-                let Ok(_decode_permit) = decode_sem.acquire().await else {
-                    send_cancelled(url);
-                    return;
-                };
-                if is_stale() {
-                    send_cancelled(url);
-                    return;
-                }
-                let maybe = tokio::task::spawn_blocking(move || {
-                    let bytes = crate::local::tags::extract_embedded_artwork(&path)?;
-                    decode_artwork_bytes(bytes, size_px, is_hero || priority)
+                // Extract local cover bytes BEFORE acquiring `decode_sem` so slow NAS or
+                // cloud-file reads never block downloaded hero artwork from decoding.
+                let extracted = tokio::task::spawn_blocking(move || {
+                    crate::local::tags::extract_embedded_artwork(&path)
                 })
                 .await
                 .ok()
                 .flatten();
+                if is_stale() {
+                    send_cancelled(url);
+                    return;
+                }
+                let maybe = match extracted {
+                    Some(bytes) => {
+                        let Ok(_decode_permit) = decode_sem.acquire().await else {
+                            send_cancelled(url);
+                            return;
+                        };
+                        if is_stale() {
+                            send_cancelled(url);
+                            return;
+                        }
+                        tokio::task::spawn_blocking(move || {
+                            decode_artwork_bytes(bytes, size_px, is_hero || priority)
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                    }
+                    None => None,
+                };
                 if is_stale() {
                     send_cancelled(url);
                     return;

@@ -108,6 +108,7 @@ pub fn local_track_id_from_norm_path(norm_path: &str) -> u64 {
 
 /// Deterministic 64-bit FNV-1a hash with `LOCAL_TRACK_ID_BIT` set.
 /// Stable across process restarts and Rust toolchain upgrades (`DefaultHasher` is never used).
+#[cfg(test)]
 pub fn canonical_local_track_id(path: &Path) -> u64 {
     let key = normalize_path_for_id(path);
     local_track_id_from_norm_path(&key)
