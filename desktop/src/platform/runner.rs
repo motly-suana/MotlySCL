@@ -172,6 +172,10 @@ pub trait NativeApp {
     fn tokio_handle(&self) -> Option<&tokio::runtime::Handle> {
         None
     }
+    /// Invoked once after Windows resumes from Sleep/Hibernate (`WM_POWERBROADCAST`) so
+    /// stale artwork retry cooldowns, media state, and presence timestamps recover cleanly.
+    #[cfg(target_os = "windows")]
+    fn on_system_wake(&mut self, _window_hidden: bool) {}
     /// Mirrors UI playback queue/state into `HeadlessController` right BEFORE
     /// `window_hidden` flips to `true` so Tray/Minimize background playback is
     /// 100% race-free without holding a duplicate queue clone while the window is open.
@@ -1658,6 +1662,27 @@ impl MotlyRunner {
                                 crate::ui::titlebar::set_window_maximized(want_max);
                             }
                         }
+                        #[cfg(target_os = "windows")]
+                        ViewportCommand::MinInnerSize(sz) => {
+                            if let Ok(wh) = win.window_handle() {
+                                if let raw_window_handle::RawWindowHandle::Win32(h) = wh.as_raw() {
+                                    // `egui_winit` multiplies `MinInnerSize` by `scale_factor * zoom`,
+                                    // so UI callers divide logical window bounds by `zoom`. Undo that
+                                    // factor here so `win_frameless` stores zoom-invariant logical px.
+                                    let zoom = st.egui_ctx.zoom_factor().max(0.25);
+                                    let logical = (sz.x.is_finite()
+                                        && sz.y.is_finite()
+                                        && sz.x > 0.0
+                                        && sz.y > 0.0)
+                                        .then_some([sz.x * zoom, sz.y * zoom]);
+                                    win_frameless::set_min_logical_size(
+                                        h.hwnd.get() as *mut std::ffi::c_void,
+                                        logical,
+                                    );
+                                }
+                            }
+                            pending.push(ViewportCommand::MinInnerSize(sz));
+                        }
                         other => pending.push(other),
                     }
                 }
@@ -1998,10 +2023,12 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
         sess.present_dark_initial_frame();
         let mut initial_maximized = false;
         #[cfg(target_os = "windows")]
-        if self.cfg.maximized {
-            if let Ok(wh) = sess.window.window_handle() {
-                if let raw_window_handle::RawWindowHandle::Win32(h) = wh.as_raw() {
-                    let hwnd = h.hwnd.get() as *mut std::ffi::c_void;
+        if let Ok(wh) = sess.window.window_handle() {
+            if let raw_window_handle::RawWindowHandle::Win32(h) = wh.as_raw() {
+                let hwnd = h.hwnd.get() as *mut std::ffi::c_void;
+                let _ = win_frameless::ensure_window_proc(hwnd);
+                win_frameless::set_min_logical_size(hwnd, Some(self.cfg.min_inner_size));
+                if self.cfg.maximized {
                     win_frameless::set_maximized(hwnd, true);
                     initial_maximized = win_frameless::is_maximized(hwnd);
                 }
@@ -2474,6 +2501,17 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             Self::shutdown_once(st);
             event_loop.exit();
             return;
+        }
+
+        #[cfg(target_os = "windows")]
+        if win_frameless::take_system_resumed_from_sleep() {
+            let now = Instant::now();
+            let is_hidden = self.window_hidden.load(Ordering::Acquire);
+            st.win_trim.reset(now);
+            if is_hidden {
+                st.win_trim.set_hidden_or_occluded(true, now);
+            }
+            st.app.on_system_wake(is_hidden);
         }
 
         let is_minimized = st

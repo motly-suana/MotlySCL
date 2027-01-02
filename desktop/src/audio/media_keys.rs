@@ -18,6 +18,8 @@ pub enum MediaAction {
     Previous,
     SeekTo(f64),
     SeekRelative(f64),
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    SetVolume(f32),
 }
 
 #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
@@ -33,6 +35,8 @@ pub enum MediaCmd {
         playing: bool,
         position_secs: f64,
     },
+    #[cfg(target_os = "linux")]
+    SetVolume(f64),
 }
 
 #[derive(Clone)]
@@ -48,6 +52,16 @@ fn safe_secs(secs: f64) -> f64 {
         secs.clamp(0.0, 86_400.0)
     } else {
         0.0
+    }
+}
+
+/// Validates and clamps an OS MPRIS volume value (`0.0..=1.0`), rejecting `NaN`/`Inf`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn sanitize_mpris_volume(raw: f64) -> Option<f32> {
+    if raw.is_finite() {
+        Some(raw.clamp(0.0, 1.0) as f32)
+    } else {
+        None
     }
 }
 
@@ -274,6 +288,9 @@ impl MediaController {
                                         SeekDirection::Backward => -10.0,
                                     }))
                                 }
+                                MediaControlEvent::SetVolume(v) => {
+                                    sanitize_mpris_volume(v).map(MediaAction::SetVolume)
+                                }
                                 _ => None,
                             };
                             if let Some(action) = action {
@@ -329,6 +346,9 @@ impl MediaController {
                                         MediaPlayback::Paused { progress }
                                     };
                                     let _ = controls.set_playback(state);
+                                }
+                                MediaCmd::SetVolume(vol) => {
+                                    let _ = controls.set_volume(vol);
                                 }
                             }
                         }
@@ -521,11 +541,25 @@ impl MediaController {
             });
         }
     }
+
+    /// Publishes the active player volume (`0.0..=1.0`) to Linux MPRIS D-Bus controls.
+    /// Zero-cost no-op on Windows and macOS where OS media transports do not expose a
+    /// per-player volume slider via `souvlaki`.
+    pub fn set_volume(&self, volume: f32) {
+        #[cfg(target_os = "linux")]
+        if volume.is_finite() {
+            if let Some(ref tx) = self.tx {
+                let _ = tx.send(MediaCmd::SetVolume(f64::from(volume.clamp(0.0, 1.0))));
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = volume;
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::sanitize_cover_url;
+    use super::{sanitize_cover_url, sanitize_mpris_volume};
 
     #[test]
     fn sanitize_cover_url_filters_empty_and_unsupported_schemes() {
@@ -537,5 +571,15 @@ mod tests {
             sanitize_cover_url(Some("  https://i1.sndcdn.com/artworks-001.jpg  ")),
             Some("https://i1.sndcdn.com/artworks-001.jpg".to_string())
         );
+    }
+
+    #[test]
+    fn mpris_volume_rejects_nan_and_inf_and_clamps_range() {
+        assert_eq!(sanitize_mpris_volume(f64::NAN), None);
+        assert_eq!(sanitize_mpris_volume(f64::INFINITY), None);
+        assert_eq!(sanitize_mpris_volume(f64::NEG_INFINITY), None);
+        assert_eq!(sanitize_mpris_volume(-0.25), Some(0.0));
+        assert_eq!(sanitize_mpris_volume(1.8), Some(1.0));
+        assert!((sanitize_mpris_volume(0.65).unwrap() - 0.65).abs() < 1e-6);
     }
 }

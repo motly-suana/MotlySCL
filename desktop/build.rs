@@ -45,6 +45,10 @@ fn main() {
                 println!("cargo:rustc-link-arg-bin=motly-scl=/MANIFEST:NO");
                 // Restrict statically imported DLL resolution to System32 (LOAD_LIBRARY_SEARCH_SYSTEM32).
                 println!("cargo:rustc-link-arg-bin=motly-scl=/DEPENDENTLOADFLAG:0x800");
+                // Export `RTSSHooksCompatibility = 0` so RivaTuner/Afterburner skips OpenGL injection.
+                println!(
+                    "cargo:rustc-link-arg-bin=motly-scl=/EXPORT:RTSSHooksCompatibility,DATA"
+                );
             }
             Ok(s) => {
                 panic!(

@@ -29,6 +29,15 @@ impl MotlyApp {
                 let msg = playback_failed_toast(self.config.language, &err);
                 self.show_toast(ctx, ToastKind::Error, msg);
             }
+            if let Some(vol) = synced.volume {
+                if (vol - self.config.volume).abs() >= 1e-4 {
+                    self.config.volume = vol;
+                    if vol > 0.0 {
+                        self.muted_restore = None;
+                    }
+                    self.mark_sidebar_state_dirty();
+                }
+            }
             if synced.queue_index != prev_idx {
                 self.restored_resume_secs = None;
                 if let Some(track) = synced
@@ -1518,6 +1527,22 @@ impl MotlyApp {
                 MediaAction::SeekRelative(delta) => {
                     let snap = self.audio.snapshot();
                     self.seek_to((snap.position_secs + delta).max(0.0), snap.is_playing);
+                }
+                MediaAction::SetVolume(vol) => {
+                    if vol.is_finite() {
+                        let clamped = vol.clamp(0.0, 1.0);
+                        if (clamped - self.config.volume).abs() >= 1e-4 {
+                            self.config.volume = clamped;
+                            if clamped > 0.0 {
+                                self.muted_restore = None;
+                            }
+                            self.audio.set_volume(clamped);
+                            // Debounced off-thread durable write avoids synchronous `sync_all()`
+                            // fsync stalls on every tick when dragging OS MPRIS volume sliders.
+                            self.mark_sidebar_state_dirty();
+                        }
+                        self.media.set_volume(clamped);
+                    }
                 }
             }
         }

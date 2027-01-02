@@ -55,6 +55,11 @@ pub enum BgAction {
     Previous,
     SeekTo(f64),
     SeekRelative(f64),
+    SetVolume(f32),
+    /// Re-publishes authoritative headless media & presence timestamps after Windows sleep
+    /// resume while hidden in System Tray without waking GPU rendering.
+    #[cfg(target_os = "windows")]
+    RefreshPresence,
     /// Sent FIFO when the window wakes from Tray/Minimize so the mirrored queue buffer
     /// is released after all in-flight background actions drain (zero duplicate queue RAM while open).
     ReleaseQueue,
@@ -73,6 +78,7 @@ impl From<MediaAction> for BgAction {
             MediaAction::Previous => Self::Previous,
             MediaAction::SeekTo(s) => Self::SeekTo(s),
             MediaAction::SeekRelative(d) => Self::SeekRelative(d),
+            MediaAction::SetVolume(v) => Self::SetVolume(v),
         }
     }
 }
@@ -86,6 +92,7 @@ pub struct HeadlessSnapshot {
     pub is_buffering: bool,
     pub quality: Option<StreamQuality>,
     pub load_error: Option<String>,
+    pub volume: Option<f32>,
 }
 
 #[derive(Default)]
@@ -105,6 +112,7 @@ struct SharedInner {
     is_buffering: bool,
     quality: Option<StreamQuality>,
     load_error: Option<String>,
+    volume: Option<f32>,
     is_preview: bool,
     artwork_off: bool,
     progress_enabled: bool,
@@ -238,6 +246,7 @@ impl HeadlessController {
         g.is_buffering = is_buffering;
         g.quality = None;
         g.load_error = None;
+        g.volume = None;
         g.is_preview = is_preview;
         g.artwork_off = artwork_off;
         g.progress_enabled = progress_enabled;
@@ -266,6 +275,7 @@ impl HeadlessController {
             g.is_buffering = false;
             g.quality = None;
             g.load_error = None;
+            g.volume = None;
             g.progress_enabled = false;
             g.dirty = false;
         }
@@ -292,6 +302,7 @@ impl HeadlessController {
             is_buffering: g.is_buffering,
             quality: g.quality.take(),
             load_error: g.load_error.take(),
+            volume: g.volume.take(),
         })
     }
 }
@@ -519,6 +530,25 @@ fn handle_bg_action(
                 snap.duration_secs,
                 false,
                 true,
+            );
+        }
+        BgAction::SetVolume(raw_vol) => {
+            if let Some(clamped) = apply_bg_volume(state, raw_vol) {
+                audio.set_volume(clamped);
+                media.set_volume(clamped);
+            }
+        }
+        #[cfg(target_os = "windows")]
+        BgAction::RefreshPresence => {
+            let snap = audio.snapshot();
+            media.set_playback(snap.is_playing, snap.position_secs);
+            let (track, is_preview, artwork_off) = current_presence_state(state);
+            presence.update_playback(
+                track.as_ref(),
+                snap.is_playing,
+                snap.position_secs,
+                is_preview,
+                artwork_off,
             );
         }
         BgAction::Next => {
@@ -958,10 +988,22 @@ fn quiesce_shared_state(state: &Arc<Mutex<SharedInner>>, ack: Sender<()>) {
         g.is_buffering = false;
         g.quality = None;
         g.load_error = None;
+        g.volume = None;
         g.progress_enabled = false;
         g.dirty = false;
     }
     let _ = ack.send(());
+}
+
+fn apply_bg_volume(state: &Arc<Mutex<SharedInner>>, raw: f32) -> Option<f32> {
+    if !raw.is_finite() {
+        return None;
+    }
+    let clamped = raw.clamp(0.0, 1.0);
+    let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+    g.volume = Some(clamped);
+    g.dirty = true;
+    Some(clamped)
 }
 
 fn release_queue_when_visible(state: &Arc<Mutex<SharedInner>>, window_hidden: &AtomicBool) {
@@ -1144,5 +1186,18 @@ mod tests {
             compute_next_track_hint(&queue, Some(1), RepeatMode::Off, false, 128, &client)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn headless_set_volume_updates_snapshot_for_ui_restore() {
+        let state = Arc::new(Mutex::new(SharedInner::default()));
+        assert_eq!(apply_bg_volume(&state, f32::NAN), None);
+        assert!(!state.lock().unwrap().dirty);
+
+        assert_eq!(apply_bg_volume(&state, 1.4), Some(1.0));
+        assert_eq!(apply_bg_volume(&state, 0.35), Some(0.35));
+        let mut g = state.lock().unwrap();
+        assert!(g.dirty);
+        assert_eq!(g.volume.take(), Some(0.35));
     }
 }
