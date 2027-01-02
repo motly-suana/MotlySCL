@@ -233,27 +233,25 @@ impl HeadlessController {
         progress_enabled: bool,
     ) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.queue = queue;
-        g.queue_index = queue_index;
-        g.manual_queue_count =
-            crate::queue::clamp_manual_count(g.queue.len(), queue_index, manual_queue_count);
-        g.repeat = repeat;
-        g.shuffle = shuffle;
-        g.auto_skip_unplayable = auto_skip_unplayable;
-        g.consecutive_unplayable_skips = consecutive_unplayable_skips;
-        g.prefer_hq = prefer_hq;
-        g.cache_limit_mb = cache_limit_mb;
-        g.transitions_enabled = transitions_enabled;
-        g.active_load_gen = active_load_gen;
-        g.active_playback_id = active_playback_id;
-        g.is_buffering = is_buffering;
-        g.quality = None;
-        g.load_error = None;
-        g.volume = None;
-        g.is_preview = is_preview;
-        g.artwork_off = artwork_off;
-        g.progress_enabled = progress_enabled;
-        g.dirty = false;
+        sync_shared_from_ui(
+            &mut g,
+            queue,
+            queue_index,
+            manual_queue_count,
+            repeat,
+            shuffle,
+            auto_skip_unplayable,
+            consecutive_unplayable_skips,
+            prefer_hq,
+            cache_limit_mb,
+            transitions_enabled,
+            active_load_gen,
+            active_playback_id,
+            is_buffering,
+            is_preview,
+            artwork_off,
+            progress_enabled,
+        );
     }
 
     /// Schedules FIFO release of the mirrored queue buffer once the UI window wakes up,
@@ -321,6 +319,50 @@ impl HeadlessController {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.volume.take()
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_shared_from_ui(
+    g: &mut SharedInner,
+    queue: Arc<Vec<Track>>,
+    queue_index: Option<usize>,
+    manual_queue_count: usize,
+    repeat: RepeatMode,
+    shuffle: bool,
+    auto_skip_unplayable: bool,
+    consecutive_unplayable_skips: usize,
+    prefer_hq: bool,
+    cache_limit_mb: u64,
+    transitions_enabled: bool,
+    active_load_gen: u64,
+    active_playback_id: u64,
+    is_buffering: bool,
+    is_preview: bool,
+    artwork_off: bool,
+    progress_enabled: bool,
+) {
+    g.queue = queue;
+    g.queue_index = queue_index;
+    g.manual_queue_count =
+        crate::queue::clamp_manual_count(g.queue.len(), queue_index, manual_queue_count);
+    g.repeat = repeat;
+    g.shuffle = shuffle;
+    g.auto_skip_unplayable = auto_skip_unplayable;
+    g.consecutive_unplayable_skips = consecutive_unplayable_skips;
+    g.prefer_hq = prefer_hq;
+    g.cache_limit_mb = cache_limit_mb;
+    g.transitions_enabled = transitions_enabled;
+    g.active_load_gen = active_load_gen;
+    g.active_playback_id = active_playback_id;
+    g.is_buffering = is_buffering;
+    g.quality = None;
+    g.load_error = None;
+    g.is_preview = is_preview;
+    g.artwork_off = artwork_off;
+    g.progress_enabled = progress_enabled;
+    // Preserve any unconsumed headless MPRIS volume across re-mirroring (e.g., failed
+    // Wayland window recreate before `take_ui_sync()` could drain it).
+    g.dirty = g.volume.is_some();
 }
 
 fn current_tray_meta(state: &Arc<Mutex<SharedInner>>) -> Option<(String, String)> {
@@ -1233,5 +1275,64 @@ mod tests {
         let mut g = state.lock().unwrap();
         assert!(g.dirty);
         assert_eq!(g.volume.take(), Some(0.0));
+    }
+
+    #[test]
+    fn sync_from_ui_preserves_pending_headless_volume() {
+        let mut g = SharedInner {
+            quality: Some(StreamQuality::Hq256),
+            load_error: Some("stale".into()),
+            volume: Some(0.42),
+            dirty: true,
+            ..Default::default()
+        };
+        sync_shared_from_ui(
+            &mut g,
+            Arc::default(),
+            None,
+            0,
+            RepeatMode::Off,
+            false,
+            true,
+            0,
+            true,
+            128,
+            false,
+            7,
+            9,
+            false,
+            false,
+            false,
+            true,
+        );
+        assert_eq!(g.volume, Some(0.42));
+        assert!(g.dirty);
+        assert!(g.quality.is_none());
+        assert!(g.load_error.is_none());
+        assert_eq!(g.active_load_gen, 7);
+        assert_eq!(g.active_playback_id, 9);
+
+        g.volume = None;
+        sync_shared_from_ui(
+            &mut g,
+            Arc::default(),
+            None,
+            0,
+            RepeatMode::Off,
+            false,
+            true,
+            0,
+            true,
+            128,
+            false,
+            8,
+            10,
+            false,
+            false,
+            false,
+            true,
+        );
+        assert!(g.volume.is_none());
+        assert!(!g.dirty);
     }
 }

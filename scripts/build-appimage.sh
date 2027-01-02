@@ -91,7 +91,7 @@ if [ "${MOTLY_SKIP_PREFLIGHT:-0}" != "1" ] && command -v ldd >/dev/null 2>&1; th
   if [ -n "$missing" ]; then
     hint=""
     if command -v apt-get >/dev/null 2>&1; then
-      hint="Debian/Ubuntu: sudo apt install libasound2 libdbus-1-3 libgl1 libxkbcommon0"
+      hint="Debian/Ubuntu: sudo apt install libdbus-1-3 libgl1 libxkbcommon0"
     elif command -v dnf >/dev/null 2>&1; then
       hint="Fedora: sudo dnf install alsa-lib dbus-libs mesa-libGL libxkbcommon"
     elif command -v pacman >/dev/null 2>&1; then

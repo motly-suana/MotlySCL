@@ -972,6 +972,7 @@ impl MotlyRunner {
             sess.backend
                 .suspend_for_sleep(&mut st.pending_textures_delta, flush_delta, delta);
         }
+        crate::platform::font_mmap::advise_dontneed_all();
         crate::platform::trim_process_memory();
     }
 
@@ -1037,7 +1038,6 @@ impl MotlyRunner {
                 st.app.on_hide_to_tray(&st.egui_ctx, &sess.window);
             }
             Self::flush_and_trim_working_set(st);
-            crate::platform::font_mmap::advise_dontneed_all();
         }
 
         let now = Instant::now();
@@ -1094,7 +1094,6 @@ impl MotlyRunner {
             return;
         }
         Self::flush_and_trim_working_set(st);
-        crate::platform::font_mmap::advise_dontneed_all();
         let now = Instant::now();
         st.hidden_trim
             .on_enter_sleep(now, st.app.is_background_playback_active());
@@ -2676,8 +2675,8 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
                 }
                 return;
             }
-            // Fully covered / occluded while playing Lyrics: skip GPU work and wake lightly
-            // (~3 Hz) so closing a maximized window (e.g. Task Manager) resumes immediately.
+            // Fully covered / occluded while playing Lyrics: skip GPU work and only wake lightly
+            // (~3 Hz on Windows foreground cover) so uncovering resumes immediately while OS-occluded stays idle.
             #[cfg(target_os = "windows")]
             st.hi_res_timer.set(false);
             st.redraw_queued_at = None;
@@ -2688,7 +2687,8 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             }
             if !event_loop.exiting() {
                 #[cfg(target_os = "windows")]
-                let cover_tick = Some(now + COVER_RECHECK_INTERVAL);
+                let cover_tick = (st.covered_by_foreground && !st.occluded)
+                    .then_some(now + COVER_RECHECK_INTERVAL);
                 #[cfg(not(target_os = "windows"))]
                 let cover_tick: Option<Instant> = None;
                 let target = compute_wait_deadline(
