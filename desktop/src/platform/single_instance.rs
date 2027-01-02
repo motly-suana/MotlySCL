@@ -93,7 +93,7 @@ fn parse_activate_message(raw: &[u8]) -> Option<Option<String>> {
     Some(sanitize_activation_token(Some(rest.to_string())))
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
 const ACTIVATE_READ_BUDGET: std::time::Duration = std::time::Duration::from_millis(300);
 
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
@@ -421,22 +421,37 @@ mod imp {
 #[cfg(target_os = "windows")]
 mod imp {
     use super::*;
+    use std::ffi::c_void;
+    use std::mem::{size_of, zeroed};
     use std::ptr;
     use std::thread::JoinHandle;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY,
-        ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND,
+        ERROR_INSUFFICIENT_BUFFER, ERROR_IO_PENDING, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
+        GENERIC_ALL, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::Security::{
+        AddAccessAllowedAce, GetLengthSid, GetTokenInformation, InitializeAcl,
+        InitializeSecurityDescriptor, IsValidSid, SetSecurityDescriptorDacl, TokenUser,
+        ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+        SECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE,
-        OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+        FILE_FLAG_OVERLAPPED, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
     };
     use windows_sys::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeServerProcessId,
         WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
-    use windows_sys::Win32::System::Threading::CreateMutexW;
+    use windows_sys::Win32::System::Threading::{
+        CreateEventW, CreateMutexW, GetCurrentProcess, OpenProcessToken, ResetEvent, SetEvent,
+        WaitForMultipleObjects, INFINITE,
+    };
+    use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
     use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
+
+    const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
 
     fn to_wide_z(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -444,9 +459,223 @@ mod imp {
 
     struct RawHandle(isize);
 
+    /// Owns an explicit current-user-only DACL (`SECURITY_DESCRIPTOR` + `ACL` + `TOKEN_USER`)
+    /// so `CreateNamedPipeW` restricts local IPC access strictly to the current user SID.
+    struct CurrentUserPipeSecurity {
+        _token_buf: Vec<u64>,
+        _acl_buf: Vec<u32>,
+        sd: Box<SECURITY_DESCRIPTOR>,
+    }
+
+    impl CurrentUserPipeSecurity {
+        fn build() -> Option<Self> {
+            let mut token_handle: HANDLE = ptr::null_mut();
+            let opened =
+                unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token_handle) };
+            if opened == 0 || token_handle.is_null() {
+                return None;
+            }
+            struct TokenGuard(HANDLE);
+            impl Drop for TokenGuard {
+                fn drop(&mut self) {
+                    unsafe {
+                        let _ = CloseHandle(self.0);
+                    }
+                }
+            }
+            let _token_guard = TokenGuard(token_handle);
+
+            let mut needed_bytes: u32 = 0;
+            let _ = unsafe {
+                GetTokenInformation(
+                    token_handle,
+                    TokenUser,
+                    ptr::null_mut(),
+                    0,
+                    &mut needed_bytes,
+                )
+            };
+            if needed_bytes == 0 || unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER {
+                return None;
+            }
+            let word_len = (needed_bytes as usize).div_ceil(size_of::<u64>());
+            let mut token_buf = vec![0u64; word_len];
+            let mut returned: u32 = 0;
+            let ok = unsafe {
+                GetTokenInformation(
+                    token_handle,
+                    TokenUser,
+                    token_buf.as_mut_ptr() as *mut c_void,
+                    (word_len * size_of::<u64>()) as u32,
+                    &mut returned,
+                )
+            };
+            if ok == 0 || (returned as usize) < size_of::<TOKEN_USER>() {
+                return None;
+            }
+            let user_sid = unsafe { (*(token_buf.as_ptr() as *const TOKEN_USER)).User.Sid };
+            if user_sid.is_null() || unsafe { IsValidSid(user_sid) } == 0 {
+                return None;
+            }
+            let sid_len = unsafe { GetLengthSid(user_sid) } as usize;
+            if sid_len == 0 {
+                return None;
+            }
+            let acl_bytes = (size_of::<ACL>() + size_of::<ACCESS_ALLOWED_ACE>() - size_of::<u32>()
+                + sid_len
+                + 3)
+                & !3;
+            let mut acl_buf = vec![0u32; acl_bytes / size_of::<u32>()];
+            let acl_ptr = acl_buf.as_mut_ptr() as *mut ACL;
+            if unsafe { InitializeAcl(acl_ptr, acl_bytes as u32, ACL_REVISION) } == 0 {
+                return None;
+            }
+            if unsafe { AddAccessAllowedAce(acl_ptr, ACL_REVISION, GENERIC_ALL, user_sid) } == 0 {
+                return None;
+            }
+
+            let mut sd: Box<SECURITY_DESCRIPTOR> = Box::new(unsafe { zeroed() });
+            let sd_ptr = (&mut *sd as *mut SECURITY_DESCRIPTOR) as PSECURITY_DESCRIPTOR;
+            if unsafe { InitializeSecurityDescriptor(sd_ptr, SECURITY_DESCRIPTOR_REVISION) } == 0 {
+                return None;
+            }
+            if unsafe { SetSecurityDescriptorDacl(sd_ptr, 1, acl_ptr, 0) } == 0 {
+                return None;
+            }
+
+            Some(Self {
+                _token_buf: token_buf,
+                _acl_buf: acl_buf,
+                sd,
+            })
+        }
+
+        fn as_security_attributes(&mut self) -> SECURITY_ATTRIBUTES {
+            SECURITY_ATTRIBUTES {
+                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: (&mut *self.sd as *mut SECURITY_DESCRIPTOR) as *mut c_void,
+                bInheritHandle: 0,
+            }
+        }
+    }
+
+    enum ConnectOutcome {
+        Connected,
+        Retry,
+        Shutdown,
+    }
+
+    fn wait_overlapped_or_shutdown(
+        ph: HANDLE,
+        ov: &OVERLAPPED,
+        io_event: HANDLE,
+        shutdown_event: HANDLE,
+        timeout_ms: u32,
+    ) -> Option<u32> {
+        let handles = [io_event, shutdown_event];
+        let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, timeout_ms) };
+        if wait == WAIT_OBJECT_0 {
+            let mut transferred: u32 = 0;
+            if unsafe { GetOverlappedResult(ph, ov, &mut transferred, 0) } != 0 {
+                return Some(transferred);
+            }
+            return None;
+        }
+        // Cancel pending kernel I/O and synchronize completion before `ov`/stack buffer drop.
+        unsafe {
+            let _ = CancelIoEx(ph, ov);
+            let mut ignored: u32 = 0;
+            let _ = GetOverlappedResult(ph, ov, &mut ignored, 1);
+        }
+        None
+    }
+
+    fn overlapped_connect(
+        ph: HANDLE,
+        io_event: HANDLE,
+        shutdown_event: HANDLE,
+        stop_flag: &AtomicBool,
+    ) -> ConnectOutcome {
+        unsafe {
+            let _ = ResetEvent(io_event);
+        }
+        let mut ov = OVERLAPPED {
+            hEvent: io_event,
+            ..Default::default()
+        };
+        let ok = unsafe { ConnectNamedPipe(ph, &mut ov) };
+        if ok != 0 {
+            return ConnectOutcome::Connected;
+        }
+        let err = unsafe { GetLastError() };
+        if err == ERROR_PIPE_CONNECTED {
+            return ConnectOutcome::Connected;
+        }
+        if err == ERROR_IO_PENDING {
+            return match wait_overlapped_or_shutdown(ph, &ov, io_event, shutdown_event, INFINITE) {
+                Some(_) => ConnectOutcome::Connected,
+                None if stop_flag.load(Ordering::Acquire) => ConnectOutcome::Shutdown,
+                None => ConnectOutcome::Retry,
+            };
+        }
+        ConnectOutcome::Retry
+    }
+
+    fn overlapped_read_bounded(
+        ph: HANDLE,
+        io_event: HANDLE,
+        shutdown_event: HANDLE,
+        buf: &mut [u8],
+        timeout_ms: u32,
+    ) -> Option<usize> {
+        unsafe {
+            let _ = ResetEvent(io_event);
+        }
+        let mut ov = OVERLAPPED {
+            hEvent: io_event,
+            ..Default::default()
+        };
+        let mut read: u32 = 0;
+        let ok = unsafe { ReadFile(ph, buf.as_mut_ptr(), buf.len() as u32, &mut read, &mut ov) };
+        if ok != 0 {
+            return Some(read as usize);
+        }
+        if unsafe { GetLastError() } == ERROR_IO_PENDING {
+            return wait_overlapped_or_shutdown(ph, &ov, io_event, shutdown_event, timeout_ms)
+                .map(|n| n as usize);
+        }
+        None
+    }
+
+    fn overlapped_write_bounded(
+        ph: HANDLE,
+        io_event: HANDLE,
+        shutdown_event: HANDLE,
+        data: &[u8],
+        timeout_ms: u32,
+    ) -> bool {
+        unsafe {
+            let _ = ResetEvent(io_event);
+        }
+        let mut ov = OVERLAPPED {
+            hEvent: io_event,
+            ..Default::default()
+        };
+        let mut written: u32 = 0;
+        let ok = unsafe { WriteFile(ph, data.as_ptr(), data.len() as u32, &mut written, &mut ov) };
+        if ok != 0 {
+            return true;
+        }
+        if unsafe { GetLastError() } == ERROR_IO_PENDING {
+            return wait_overlapped_or_shutdown(ph, &ov, io_event, shutdown_event, timeout_ms)
+                .is_some();
+        }
+        false
+    }
+
     pub struct InstanceGuard {
         mutex: RawHandle,
-        pipe_addr: Vec<u16>,
+        shutdown_event: RawHandle,
         shutdown: Arc<AtomicBool>,
         thread: Option<JoinHandle<()>>,
     }
@@ -454,40 +683,18 @@ mod imp {
     impl Drop for InstanceGuard {
         fn drop(&mut self) {
             self.shutdown.store(true, Ordering::Release);
-            let mut woke = false;
-            for _ in 0..5 {
-                let wake = unsafe {
-                    CreateFileW(
-                        self.pipe_addr.as_ptr(),
-                        GENERIC_READ | GENERIC_WRITE,
-                        0,
-                        ptr::null(),
-                        OPEN_EXISTING,
-                        0,
-                        ptr::null_mut(),
-                    )
-                };
-                if wake != INVALID_HANDLE_VALUE {
-                    unsafe {
-                        let _ = CloseHandle(wake);
-                    }
-                    woke = true;
-                    break;
-                }
-                if unsafe { GetLastError() } == ERROR_PIPE_BUSY {
-                    unsafe {
-                        let _ = WaitNamedPipeW(self.pipe_addr.as_ptr(), 30);
-                    }
-                } else {
-                    break;
+            if self.shutdown_event.0 != 0 {
+                unsafe {
+                    let _ = SetEvent(self.shutdown_event.0 as HANDLE);
                 }
             }
             if let Some(h) = self.thread.take() {
-                if woke || h.is_finished() {
-                    let _ = h.join();
-                }
+                let _ = h.join();
             }
             unsafe {
+                if self.shutdown_event.0 != 0 {
+                    let _ = CloseHandle(self.shutdown_event.0 as HANDLE);
+                }
                 if self.mutex.0 != 0 {
                     let _ = CloseHandle(self.mutex.0 as HANDLE);
                 }
@@ -610,18 +817,28 @@ mod imp {
             return Ok(InstanceOutcome::ActivatedExisting);
         }
 
+        let mut pipe_sec = CurrentUserPipeSecurity::build();
+        let sa = pipe_sec
+            .as_mut()
+            .map(CurrentUserPipeSecurity::as_security_attributes);
+        let sa_ptr = sa
+            .as_ref()
+            .map_or(ptr::null(), |s| s as *const SECURITY_ATTRIBUTES);
+
         let pipe_handle = unsafe {
             CreateNamedPipeW(
                 pipe_w.as_ptr(),
-                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 1,
                 64,
                 64,
                 0,
-                ptr::null(),
+                sa_ptr,
             )
         };
+        drop(sa);
+        drop(pipe_sec);
         if pipe_handle == INVALID_HANDLE_VALUE {
             unsafe {
                 let _ = CloseHandle(mutex_handle);
@@ -631,56 +848,67 @@ mod imp {
             }));
         }
 
+        let io_event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+        let shutdown_event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+        if io_event.is_null() || shutdown_event.is_null() {
+            unsafe {
+                if !io_event.is_null() {
+                    let _ = CloseHandle(io_event);
+                }
+                if !shutdown_event.is_null() {
+                    let _ = CloseHandle(shutdown_event);
+                }
+                let _ = CloseHandle(pipe_handle);
+                let _ = CloseHandle(mutex_handle);
+            }
+            return Err(format!("CreateEventW failed: {}", unsafe {
+                GetLastError()
+            }));
+        }
+
         let shutdown = Arc::new(AtomicBool::new(false));
         let stop_flag = shutdown.clone();
         let pipe_raw = RawHandle(pipe_handle as isize);
+        let io_evt_raw = RawHandle(io_event as isize);
+        let stop_evt_raw = RawHandle(shutdown_event as isize);
+        let io_timeout_ms = ACTIVATE_READ_BUDGET.as_millis() as u32;
         let thread = std::thread::Builder::new()
             .name("single-instance-ipc".into())
             .spawn(move || {
                 let ph = pipe_raw.0 as HANDLE;
+                let io_evt = io_evt_raw.0 as HANDLE;
+                let stop_evt = stop_evt_raw.0 as HANDLE;
                 while !stop_flag.load(Ordering::Acquire) {
-                    let connected = unsafe { ConnectNamedPipe(ph, ptr::null_mut()) } != 0
-                        || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
+                    match overlapped_connect(ph, io_evt, stop_evt, &stop_flag) {
+                        ConnectOutcome::Connected => {}
+                        ConnectOutcome::Shutdown => break,
+                        ConnectOutcome::Retry => {
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                            continue;
+                        }
+                    }
                     if stop_flag.load(Ordering::Acquire) {
-                        if connected {
-                            unsafe {
-                                let _ = DisconnectNamedPipe(ph);
-                            }
+                        unsafe {
+                            let _ = DisconnectNamedPipe(ph);
                         }
                         break;
                     }
-                    if !connected {
-                        std::thread::sleep(std::time::Duration::from_millis(50));
-                        continue;
-                    }
                     let mut buf = [0u8; 32];
-                    let mut read: u32 = 0;
-                    let ok = unsafe {
-                        ReadFile(
-                            ph,
-                            buf.as_mut_ptr(),
-                            buf.len() as u32,
-                            &mut read,
-                            ptr::null_mut(),
-                        )
-                    };
-                    if ok != 0
-                        && read > 0
-                        && !stop_flag.load(Ordering::Acquire)
-                        && buf[..read as usize].starts_with(b"ACTIVATE")
+                    if let Some(read) =
+                        overlapped_read_bounded(ph, io_evt, stop_evt, &mut buf, io_timeout_ms)
                     {
-                        activate.trigger();
-                        let ack = b"OK\n";
-                        let mut written: u32 = 0;
-                        unsafe {
-                            let _ = WriteFile(
+                        if read > 0
+                            && !stop_flag.load(Ordering::Acquire)
+                            && buf[..read].starts_with(b"ACTIVATE")
+                        {
+                            activate.trigger();
+                            let _ = overlapped_write_bounded(
                                 ph,
-                                ack.as_ptr(),
-                                ack.len() as u32,
-                                &mut written,
-                                ptr::null_mut(),
+                                io_evt,
+                                stop_evt,
+                                b"OK\n",
+                                io_timeout_ms,
                             );
-                            let _ = FlushFileBuffers(ph);
                         }
                     }
                     unsafe {
@@ -688,22 +916,25 @@ mod imp {
                     }
                 }
                 unsafe {
+                    let _ = CloseHandle(io_evt);
                     let _ = CloseHandle(ph);
                 }
             });
-        let thread = match thread {
-            Ok(h) => Some(h),
+        let (thread, guard_stop_evt) = match thread {
+            Ok(h) => (Some(h), RawHandle(shutdown_event as isize)),
             Err(_) => {
                 unsafe {
+                    let _ = CloseHandle(io_event);
+                    let _ = CloseHandle(shutdown_event);
                     let _ = CloseHandle(pipe_handle);
                 }
-                None
+                (None, RawHandle(0))
             }
         };
 
         Ok(InstanceOutcome::Primary(InstanceGuard {
             mutex: RawHandle(mutex_handle as isize),
-            pipe_addr: pipe_w,
+            shutdown_event: guard_stop_evt,
             shutdown,
             thread,
         }))
@@ -740,9 +971,9 @@ mod imp {
 }
 
 pub(crate) use imp::acquire_installed_app_mutex;
-pub use imp::{acquire_or_activate_with_key, InstanceGuard};
 #[cfg(test)]
 pub use imp::acquire_or_activate;
+pub use imp::{acquire_or_activate_with_key, InstanceGuard};
 
 #[cfg(test)]
 mod tests {
@@ -852,17 +1083,12 @@ mod tests {
             Some(Some("kwin-split-tok".to_string()))
         );
         assert_eq!(observed_timeouts.len(), 4);
-        assert!(observed_timeouts
-            .iter()
-            .all(|d| *d <= ACTIVATE_READ_BUDGET));
+        assert!(observed_timeouts.iter().all(|d| *d <= ACTIVATE_READ_BUDGET));
 
         // Legacy newline-less peer hits timeout/EOF and still wakes cleanly.
         let legacy_steps = [
             Ok(b"ACTIVATE".as_slice()),
-            Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "timeout",
-            )),
+            Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout")),
         ];
         let mut legacy = ChunkedReader {
             steps: &legacy_steps,

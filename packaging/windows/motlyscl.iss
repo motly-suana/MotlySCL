@@ -8,6 +8,12 @@
   #define AppVersion "1.9.1"
 #endif
 
+#if Pos('-', AppVersion) > 0
+  #define AppNumericVersion Copy(AppVersion, 1, Pos('-', AppVersion) - 1)
+#else
+  #define AppNumericVersion AppVersion
+#endif
+
 #ifndef BinaryPath
   #define BinaryPath "..\..\desktop\target\x86_64-pc-windows-msvc\release\motly-scl.exe"
 #endif
@@ -28,6 +34,14 @@ AppPublisher={#AppPublisher}
 AppPublisherURL={#AppURL}
 AppSupportURL={#AppSupportURL}
 AppUpdatesURL=https://github.com/motly-suana/MotlySCL/releases
+VersionInfoVersion={#AppNumericVersion}.0
+VersionInfoCompany={#AppPublisher}
+VersionInfoDescription={#AppName} - Native Rust SoundCloud Desktop Client Installer
+VersionInfoCopyright=Copyright (C) 2026 Motlysuana and MotlySCL contributors
+VersionInfoProductName={#AppName}
+VersionInfoProductVersion={#AppNumericVersion}.0
+VersionInfoTextVersion={#AppVersion}
+VersionInfoProductTextVersion={#AppVersion}
 DefaultDirName={autopf}\{#AppName}
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes

@@ -137,15 +137,17 @@ echo "==> $ZIP_PATH ($(du -h "$ZIP_PATH" | cut -f1))"
 if [[ "$MAKE_DMG" == "1" ]]; then
   DMG_PATH="$DIST_DIR/$APP_NAME-$VERSION-macos.dmg"
   rm -f "$DMG_PATH"
-  STAGE="$(mktemp -d)"
-  ditto "$APP_DIR" "$STAGE/$APP_NAME.app"
-  ln -s /Applications "$STAGE/Applications"
-  for attempt in 1 2 3; do
-    hdiutil create -volname "$APP_NAME $VERSION" -srcfolder "$STAGE" -ov -quiet -format UDZO "$DMG_PATH" && break
-    [[ "$attempt" -lt 3 ]] || exit 1
-    sleep 2
-  done
-  rm -rf "$STAGE"
+  (
+    STAGE="$(mktemp -d)"
+    trap 'rm -rf "$STAGE"' EXIT
+    ditto "$APP_DIR" "$STAGE/$APP_NAME.app"
+    ln -s /Applications "$STAGE/Applications"
+    for attempt in 1 2 3; do
+      hdiutil create -volname "$APP_NAME $VERSION" -srcfolder "$STAGE" -ov -quiet -format UDZO "$DMG_PATH" && break
+      [[ "$attempt" -lt 3 ]] || exit 1
+      sleep 2
+    done
+  )
   echo "==> $DMG_PATH ($(du -h "$DMG_PATH" | cut -f1))"
 fi
 
