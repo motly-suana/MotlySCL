@@ -329,6 +329,9 @@ pub fn spring_f32(
 ) -> (f32, f32) {
     let (now, stable_dt) = ctx.input(|i| (i.time, i.stable_dt));
     if !animations_enabled() {
+        ctx.data_mut(|d| {
+            d.remove_temp::<SpringState>(id);
+        });
         return (target, 0.0);
     }
 

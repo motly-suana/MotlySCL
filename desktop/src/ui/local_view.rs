@@ -535,7 +535,6 @@ pub fn render_local_view(ui: &mut Ui, props: LocalViewProps<'_>) -> LocalViewAct
                     let mut aux = r;
                     aux.play = false;
                     aux.seek_fraction = None;
-                    aux.seek_secs = None;
                     action.track.apply(track, props.current_id, aux, || {
                         (display_idx, Vec::new())
                     });

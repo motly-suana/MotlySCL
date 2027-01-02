@@ -574,5 +574,5 @@ pub(super) static STRINGS: Strings = Strings {
     local_no_audio_dropped_toast: "未找到支持的音频文件（MP3、FLAC、M4A、Opus、WAV）",
     local_folder_limit_toast: "已达到本地文件夹上限（最多 64 个文件夹）",
     perf_animations_title: "界面动画与动效",
-    perf_animations_sub: "悬停弹性缩放、平滑过渡与封面淡入淡出。关闭（减少动态效果）可在低功耗设备上保持 0–1 FPS。",
+    perf_animations_sub: "悬停弹性缩放、平滑过渡与封面淡入淡出。关闭（减少动态效果）以禁用界面动画并降低 CPU/GPU 占用。",
 };

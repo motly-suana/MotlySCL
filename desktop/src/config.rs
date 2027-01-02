@@ -948,7 +948,7 @@ pub struct AppConfig {
     #[serde(default = "default_true")]
     pub enable_backdrop_effects: bool,
     /// Tactile UI animations (springs, hover lifts, cover crossfades, smooth transitions).
-    /// Turn OFF (Reduced Motion) for 0-1 FPS static interaction on low-end or software setups.
+    /// Turn OFF (Reduced Motion) to disable UI motion repaints on low-power or software setups.
     #[serde(default = "default_true")]
     pub enable_animations: bool,
     /// Real OpenGL Apple HIG Liquid Glass backdrop refraction shader (<= 2.6 MiB VRAM; freed on Tray/OFF).

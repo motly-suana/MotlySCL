@@ -574,5 +574,5 @@ pub(super) static STRINGS: Strings = Strings {
     local_no_audio_dropped_toast: "No se encontraron archivos de audio compatibles (MP3, FLAC, M4A, Opus, WAV)",
     local_folder_limit_toast: "Se alcanzó el límite de carpetas locales (máx. 64 carpetas)",
     perf_animations_title: "Animaciones y movimiento de UI",
-    perf_animations_sub: "Rebotes al pasar el cursor, transiciones suaves y fundidos de carátula. Desactívalo (Movimiento reducido) para 0–1 FPS en equipos modestos.",
+    perf_animations_sub: "Rebotes al pasar el cursor, transiciones suaves y fundidos de carátula. Desactívalo (Movimiento reducido) para quitar animaciones y reducir carga de CPU/GPU.",
 };

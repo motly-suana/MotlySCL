@@ -122,6 +122,13 @@ impl ActiveTrimController {
         }
     }
 
+    #[inline]
+    fn should_idle_freeze(&self, now: Instant, playing: bool) -> bool {
+        !playing
+            && self.awaiting_settle_before_bytes.is_none()
+            && now.saturating_duration_since(self.last_activity_at) >= IDLE_FREEZE_AFTER
+    }
+
     /// Evaluates one probe sample at `now`.
     ///
     /// Invariant: every return path either clears `next_check` to `None` or advances it
@@ -146,7 +153,11 @@ impl ActiveTrimController {
                 return TrimDecision::DisablePermanently;
             }
             MemoryProbeResult::Unavailable => {
-                self.next_check = Some(now + LOOK_EVERY);
+                self.next_check = if self.should_idle_freeze(now, playing) {
+                    None
+                } else {
+                    Some(now + LOOK_EVERY)
+                };
                 return TrimDecision::Skip;
             }
             MemoryProbeResult::Ready(p) => p,
@@ -161,7 +172,11 @@ impl ActiveTrimController {
         }
 
         if probe.system_memory_load_pct >= MAX_SYSTEM_MEMORY_LOAD_PCT || busy {
-            self.next_check = Some(now + LOOK_EVERY);
+            self.next_check = if !busy && self.should_idle_freeze(now, playing) {
+                None
+            } else {
+                Some(now + LOOK_EVERY)
+            };
             return TrimDecision::Skip;
         }
 
@@ -169,11 +184,19 @@ impl ActiveTrimController {
             self.last_sample_bytes = Some(used);
             if used.saturating_add(REBOUND_MARGIN_BYTES) > before_bytes {
                 self.backoff = self.backoff.saturating_mul(2).min(BACKOFF_MAX);
-                self.next_check = Some(now + self.backoff);
+                self.next_check = if self.should_idle_freeze(now, playing) {
+                    None
+                } else {
+                    Some(now + self.backoff)
+                };
             } else {
                 self.settled_bytes = Some(used);
                 self.backoff = BACKOFF_MIN;
-                self.next_check = Some(now + LOOK_EVERY);
+                self.next_check = if self.should_idle_freeze(now, playing) {
+                    None
+                } else {
+                    Some(now + LOOK_EVERY)
+                };
             }
             return TrimDecision::Skip;
         }
@@ -200,7 +223,7 @@ impl ActiveTrimController {
             return TrimDecision::TriggerTrim;
         }
 
-        if !playing && now.saturating_duration_since(self.last_activity_at) >= IDLE_FREEZE_AFTER {
+        if self.should_idle_freeze(now, playing) {
             self.next_check = None;
         } else {
             self.next_check = Some(now + LOOK_EVERY);
@@ -235,6 +258,9 @@ fn system_memory_load_pct() -> Option<u32> {
 /// Queries the process private working set (Windows 10 22H2+) and global memory load.
 #[cfg(target_os = "windows")]
 pub fn probe_process_memory() -> MemoryProbeResult {
+    use windows_sys::Win32::Foundation::{
+        GetLastError, ERROR_BAD_LENGTH, ERROR_INSUFFICIENT_BUFFER,
+    };
     use windows_sys::Win32::System::ProcessStatus::{
         K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX2,
     };
@@ -249,7 +275,14 @@ pub fn probe_process_memory() -> MemoryProbeResult {
             (&mut pmc as *mut PROCESS_MEMORY_COUNTERS_EX2).cast(),
             pmc.cb,
         );
-        if ok == 0 || pmc.PrivateWorkingSetSize == 0 {
+        if ok == 0 {
+            let err = GetLastError();
+            if err == ERROR_BAD_LENGTH || err == ERROR_INSUFFICIENT_BUFFER {
+                return MemoryProbeResult::Unsupported;
+            }
+            return MemoryProbeResult::Unavailable;
+        }
+        if pmc.PrivateWorkingSetSize == 0 {
             return MemoryProbeResult::Unsupported;
         }
         pmc.PrivateWorkingSetSize as u64
@@ -487,24 +520,47 @@ mod tests {
             ctrl.evaluate(t2, ready(70, 40), false, false),
             TrimDecision::TriggerTrim
         );
+        // After SETTLE_WAIT (>= 30s since last_activity_at at t0) and !playing -> freezes to 0 Hz immediately.
         let t3 = t2 + SETTLE_WAIT;
         assert_eq!(
             ctrl.evaluate(t3, ready(28, 40), false, false),
             TrimDecision::Skip
         );
+        assert_eq!(ctrl.next_deadline(), None);
 
-        // Now >= 30s since last_activity_at (t0) and !playing -> freezes to 0 Hz
-        let t4 = t3 + LOOK_EVERY;
+        // Activity wakes polling cleanly
+        let t5 = t3 + Duration::from_secs(120);
+        ctrl.notify_activity(t5);
+        assert_eq!(ctrl.next_deadline(), Some(t5 + LOOK_EVERY));
+    }
+
+    #[test]
+    fn freezes_when_idle_and_paused_even_above_85_pct_or_after_rebound() {
+        let t0 = Instant::now();
+        let mut ctrl = ActiveTrimController::new(t0);
+        let t_idle = t0 + IDLE_FREEZE_AFTER + Duration::from_secs(5);
         assert_eq!(
-            ctrl.evaluate(t4, ready(28, 40), false, false),
+            ctrl.evaluate(t_idle, ready(80, 90), false, false),
             TrimDecision::Skip
         );
         assert_eq!(ctrl.next_deadline(), None);
 
-        // Activity wakes polling cleanly
-        let t5 = t4 + Duration::from_secs(120);
-        ctrl.notify_activity(t5);
-        assert_eq!(ctrl.next_deadline(), Some(t5 + LOOK_EVERY));
+        let mut ctrl2 = ActiveTrimController::new(t0);
+        let t1 = t0 + START_DELAY;
+        let _ = ctrl2.evaluate(t1, ready(70, 40), false, false);
+        let t2 = t1 + LOOK_EVERY;
+        assert_eq!(
+            ctrl2.evaluate(t2, ready(70, 40), false, false),
+            TrimDecision::TriggerTrim
+        );
+        // Rebound while paused & inactive >= 30s -> freezes cleanly to 0 Hz after bookkeeping.
+        let t3 = t2 + SETTLE_WAIT;
+        assert_eq!(
+            ctrl2.evaluate(t3, ready(69, 40), false, false),
+            TrimDecision::Skip
+        );
+        assert_eq!(ctrl2.next_deadline(), None);
+        assert_eq!(ctrl2.backoff, Duration::from_secs(60));
     }
 
     #[test]

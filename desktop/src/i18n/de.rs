@@ -574,5 +574,5 @@ pub(super) static STRINGS: Strings = Strings {
     local_no_audio_dropped_toast: "Keine unterstützten Audiodateien gefunden (MP3, FLAC, M4A, Opus, WAV)",
     local_folder_limit_toast: "Limit für lokale Ordner erreicht (max. 64 Ordner)",
     perf_animations_title: "UI-Animationen & Bewegung",
-    perf_animations_sub: "Feder-Hover-Effekte, sanfte Übergänge und Cover-Überblendungen. Ausschalten (Reduzierte Bewegung) für 0–1 FPS auf schwächerer Hardware.",
+    perf_animations_sub: "Feder-Hover-Effekte, sanfte Übergänge und Cover-Überblendungen. Ausschalten (Reduzierte Bewegung), um UI-Animationen zu deaktivieren und CPU/GPU zu entlasten.",
 };

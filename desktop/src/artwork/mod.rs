@@ -144,6 +144,10 @@ pub struct ArtworkCache {
     /// Transient previous hero texture retained strictly for the 220ms track-change crossfade
     /// and dropped immediately to 0 B once complete, disabled, or hidden.
     prev_hero: Option<(TextureHandle, Instant)>,
+    /// Tracks the hero URL when the incoming track's cached thumbnail was already shown as a
+    /// fallback while its high-res hero was still downloading, preventing a stale flash back
+    /// to the previous track's hero when the new high-res hero arrives.
+    last_hero_fallback_url: Option<String>,
     /// Single-slot `64×64` Linear-Light pre-blurred cover (`16 KB`) for the active track's
     /// unified Kawarp backdrop across Library & Now Playing (zero per-row LRU growth).
     active_ambient: Option<(String, Arc<AmbientCover64>)>,
@@ -186,6 +190,7 @@ impl ArtworkCache {
             color_meta: lru::LruCache::new(NonZeroUsize::new(MAX_PALETTE_CACHE).unwrap()),
             hero: None,
             prev_hero: None,
+            last_hero_fallback_url: None,
             active_ambient: None,
             desired_ambient_compact: None,
             hero_inflight: None,
@@ -312,6 +317,7 @@ impl ArtworkCache {
             self.hero = None;
         }
         self.prev_hero = None;
+        self.last_hero_fallback_url = None;
         if self
             .hero_inflight
             .as_ref()
@@ -496,6 +502,7 @@ impl ArtworkCache {
     pub fn release_hero(&mut self) -> bool {
         let had_hero = self.hero.take().is_some();
         let had_prev = self.prev_hero.take().is_some();
+        self.last_hero_fallback_url = None;
         if had_hero || had_prev || self.hero_inflight.is_some() {
             self.hero_gen.fetch_add(1, Ordering::AcqRel);
             self.hero_inflight = None;
@@ -572,11 +579,17 @@ impl ArtworkCache {
                         color_img,
                         TextureOptions::LINEAR,
                     );
+                    let displayed_fallback = self
+                        .last_hero_fallback_url
+                        .as_deref()
+                        .is_some_and(|u| u == item.url);
+                    self.last_hero_fallback_url = None;
                     let prev_different = self.hero.take().and_then(|(old_url, _, old_handle)| {
                         (old_url != item.url).then_some(old_handle)
                     });
                     if let Some(old_handle) = prev_different {
-                        if crate::ui::theme::animations_enabled()
+                        if !displayed_fallback
+                            && crate::ui::theme::animations_enabled()
                             && !crate::platform::render::is_software_renderer_active()
                         {
                             self.prev_hero = Some((old_handle, Instant::now()));
@@ -812,6 +825,7 @@ impl ArtworkCache {
             .as_ref()
             .is_some_and(|(u, sz, _)| u == &hero_url && *sz >= desired_px);
         if have_sufficient_res {
+            self.last_hero_fallback_url = None;
             return self.hero.as_ref().map(|(_, _, h)| h);
         }
         let already_fetching = self
@@ -821,12 +835,22 @@ impl ArtworkCache {
         if !already_fetching && !self.is_in_failed_cooldown(&hero_url) {
             self.hero_gen.fetch_add(1, Ordering::AcqRel);
             self.hero_inflight = Some((hero_url.clone(), desired_px));
-            self.spawn_fetch(ctx.clone(), hero_url, desired_px, true, true);
+            self.spawn_fetch(ctx.clone(), hero_url.clone(), desired_px, true, true);
         }
         if have_same_url {
+            self.last_hero_fallback_url = None;
             return self.hero.as_ref().map(|(_, _, h)| h);
         }
-        self.get_or_request_thumb(ctx, raw_url, true)
+        let has_thumb = self.get_or_request_thumb(ctx, raw_url, true).is_some();
+        if has_thumb {
+            self.last_hero_fallback_url = Some(hero_url);
+            self.prev_hero = None;
+            return self.get_or_request_thumb(ctx, raw_url, true);
+        }
+        if self.last_hero_fallback_url.as_deref() != Some(hero_url.as_str()) {
+            self.last_hero_fallback_url = None;
+        }
+        None
     }
 
     /// Returns `(current_hero_id, optional (prev_hero_id, alpha))` for smooth 220ms track-change
@@ -840,6 +864,7 @@ impl ArtworkCache {
     ) -> (Option<TextureId>, Option<(TextureId, f32)>) {
         if self.mode == ArtworkMode::Off {
             self.prev_hero = None;
+            self.last_hero_fallback_url = None;
             return (None, None);
         }
         if !animations_on
@@ -1654,33 +1679,39 @@ mod tests {
         let offscreen_key = "https://i1.sndcdn.com/artworks-old-t200x200.jpg".to_string();
 
         cache.begin_frame(); // frame 1
-        cache.textures.put(
+        cache.insert_thumb(
             active_key.clone(),
             CachedThumb {
                 handle: mk("active"),
+                rgba_bytes: 4 * 4 * 4,
                 last_seen_frame: 1,
                 loaded_at: Instant::now(),
             },
+            None,
         );
-        cache.textures.put(
+        cache.insert_thumb(
             offscreen_key.clone(),
             CachedThumb {
                 handle: mk("old"),
+                rgba_bytes: 4 * 4 * 4,
                 last_seen_frame: 1,
                 loaded_at: Instant::now(),
             },
+            None,
         );
 
         for _ in 0..8 {
             cache.begin_frame();
         }
-        cache.textures.put(
+        cache.insert_thumb(
             visible_key.clone(),
             CachedThumb {
                 handle: mk("vis"),
+                rgba_bytes: 4 * 4 * 4,
                 last_seen_frame: cache.frame_seq,
                 loaded_at: Instant::now(),
             },
+            None,
         );
 
         cache.evict_offscreen(Some(active_raw));
@@ -1736,13 +1767,15 @@ mod tests {
             (hidden_a.clone(), "a"),
             (hidden_b.clone(), "b"),
         ] {
-            cache.textures.put(
+            cache.insert_thumb(
                 key,
                 CachedThumb {
                     handle: mk(name),
+                    rgba_bytes: 2 * 2 * 4,
                     last_seen_frame: cache.frame_seq,
                     loaded_at: Instant::now(),
                 },
+                None,
             );
         }
         cache.hero = Some((active_key.clone(), HERO_SIZE_FULL_PX, mk("hero")));
@@ -1948,13 +1981,15 @@ mod tests {
             (&visible_key, "v"),
             (&scrolled_key, "s"),
         ] {
-            cache.textures.push(
+            cache.insert_thumb(
                 k.clone(),
                 CachedThumb {
                     handle: mk(name),
+                    rgba_bytes: 2 * 2 * 4,
                     last_seen_frame: 1,
                     loaded_at: Instant::now(),
                 },
+                None,
             );
         }
 
@@ -2188,5 +2223,104 @@ mod tests {
         cache.clear_local_art_cache();
         assert_eq!(cache.thumbs_rgba_bytes(), 0);
         assert!(!cache.is_hero_fading());
+    }
+
+    #[test]
+    fn hero_arrival_skips_stale_prev_fade_when_incoming_thumb_was_already_displayed() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let hidden = Arc::new(AtomicBool::new(false));
+        let mut cache =
+            ArtworkCache::new(rt.handle().clone(), crate::api::test_http_client(), hidden);
+        let ctx = Context::default();
+
+        let track_a_raw = "https://i1.sndcdn.com/artworks-track-a-large.jpg";
+        let track_b_raw = "https://i1.sndcdn.com/artworks-track-b-large.jpg";
+        let track_c_raw = "https://i1.sndcdn.com/artworks-track-c-large.jpg";
+        let hero_a_url = hero_artwork_url(track_a_raw);
+        let hero_b_url = hero_artwork_url(track_b_raw);
+        let hero_c_url = hero_artwork_url(track_c_raw);
+        let thumb_b_url = compact_artwork_url(Some(track_b_raw)).unwrap().into_owned();
+
+        // Track A hero is currently loaded.
+        let hero_a_handle = ctx.load_texture(
+            "hero:a",
+            ColorImage::new([4, 4], vec![Color32::RED; 16]),
+            TextureOptions::LINEAR,
+        );
+        cache.hero = Some((hero_a_url, HERO_SIZE_FULL_PX, hero_a_handle));
+
+        // Track B thumbnail is already cached in the LRU (e.g., clicked from Library).
+        let thumb_b_handle = ctx.load_texture(
+            "thumb:b",
+            ColorImage::new([4, 4], vec![Color32::GREEN; 16]),
+            TextureOptions::LINEAR,
+        );
+        cache.insert_thumb(
+            thumb_b_url,
+            CachedThumb {
+                handle: thumb_b_handle,
+                rgba_bytes: 4 * 4 * 4,
+                last_seen_frame: cache.frame_seq,
+                loaded_at: Instant::now(),
+            },
+            None,
+        );
+
+        // Switching to Track B renders thumb B immediately as fallback.
+        let (curr_id, fade) =
+            cache.get_or_request_hero_with_fade(&ctx, track_b_raw, HERO_SIZE_FULL_PX, true);
+        assert!(curr_id.is_some());
+        assert!(fade.is_none());
+
+        // When Track B's high-res hero subsequently arrives, it must NOT flash back to Track A.
+        let gen_b = cache.hero_gen.load(Ordering::Acquire);
+        let _ = cache.tx.send(LoadedArtwork {
+            url: hero_b_url,
+            is_hero: true,
+            priority: true,
+            size_px: HERO_SIZE_FULL_PX,
+            fetch_gen: 0,
+            hero_gen: gen_b,
+            local_art_gen: 0,
+            cancelled: false,
+            image: Some(ColorImage::new([4, 4], vec![Color32::GREEN; 16])),
+            accent: Some(Color32::GREEN),
+            palette: None,
+            ambient_64: None,
+        });
+        assert_eq!(cache.drain_ready(&ctx), 1);
+        assert!(
+            !cache.is_hero_fading(),
+            "must not crossfade back to track A after track B thumbnail was already shown"
+        );
+
+        // By contrast, switching to Track C with no cached thumbnail keeps smooth B -> C crossfade.
+        let (curr_c, fade_c) =
+            cache.get_or_request_hero_with_fade(&ctx, track_c_raw, HERO_SIZE_FULL_PX, true);
+        assert!(curr_c.is_none());
+        assert!(fade_c.is_none());
+        let gen_c = cache.hero_gen.load(Ordering::Acquire);
+        let _ = cache.tx.send(LoadedArtwork {
+            url: hero_c_url,
+            is_hero: true,
+            priority: true,
+            size_px: HERO_SIZE_FULL_PX,
+            fetch_gen: 0,
+            hero_gen: gen_c,
+            local_art_gen: 0,
+            cancelled: false,
+            image: Some(ColorImage::new([4, 4], vec![Color32::BLUE; 16])),
+            accent: Some(Color32::BLUE),
+            palette: None,
+            ambient_64: None,
+        });
+        assert_eq!(cache.drain_ready(&ctx), 1);
+        assert!(
+            cache.is_hero_fading(),
+            "direct hero B -> hero C transition without fallback thumb should crossfade smoothly"
+        );
     }
 }

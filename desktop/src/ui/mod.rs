@@ -3087,7 +3087,11 @@ impl NativeApp for MotlyApp {
         let target_accent = resolve_accent(self.config.accent_mode, extracted);
         let accent_shifting = self.accent_color != target_accent;
         if accent_shifting {
-            self.accent_color = lerp_color(self.accent_color, target_accent, 0.14);
+            if !self.config.enable_animations {
+                self.accent_color = target_accent;
+            } else {
+                self.accent_color = lerp_color(self.accent_color, target_accent, 0.14);
+            }
         }
         let target_dom = self
             .artwork
@@ -3095,7 +3099,7 @@ impl NativeApp for MotlyApp {
             .map(|p| p.dominant)
             .unwrap_or(self.accent_color);
         if self.dominant_tint != target_dom {
-            if !self.config.enable_backdrop_effects {
+            if !self.config.enable_backdrop_effects || !self.config.enable_animations {
                 self.dominant_tint = target_dom;
             } else {
                 self.dominant_tint = lerp_color(self.dominant_tint, target_dom, 0.14);
@@ -4060,7 +4064,7 @@ impl NativeApp for MotlyApp {
                 profile_view::ProfileSharedList::Likes => Arc::clone(&self.profile_likes),
             };
             let auto_skip = self.shuffle;
-            self.play_shared_track_list(list, idx, start_secs, auto_skip);
+            self.play_shared_track_list(list, idx, start_secs, auto_skip, true);
         }
         if let Some((idx, list, start_secs)) = main_action
             .play_track_in_list_at
@@ -4075,7 +4079,7 @@ impl NativeApp for MotlyApp {
             self.play_selected_list_track(idx, list, None);
         }
         if main_action.play_all_search && !self.search_results.is_empty() {
-            self.play_shared_track_list(Arc::clone(&self.search_results), 0, None, true);
+            self.play_shared_track_list(Arc::clone(&self.search_results), 0, None, true, false);
         }
         if let Some(list) = main_action
             .play_shuffled_list
@@ -4142,10 +4146,11 @@ impl NativeApp for MotlyApp {
                 idx,
                 start_secs,
                 auto_skip,
+                true,
             );
         }
         if main_action.local.play_all && !self.local_tracks.is_empty() {
-            self.play_shared_track_list(Arc::clone(&self.local_tracks), 0, None, true);
+            self.play_shared_track_list(Arc::clone(&self.local_tracks), 0, None, true, false);
         }
         if main_action.local.play_shuffled && !self.local_tracks.is_empty() {
             let list = (*self.local_tracks).clone();

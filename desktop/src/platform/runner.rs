@@ -738,6 +738,8 @@ struct ActiveRunner {
     win_trim: ActiveTrimController,
     #[cfg(target_os = "windows")]
     win_trim_inflight: Arc<AtomicBool>,
+    #[cfg(target_os = "windows")]
+    win_trim_prev_playing: bool,
     shutdown_done: bool,
     suppress_repaint_cb: Arc<AtomicBool>,
     window_focused: Arc<AtomicBool>,
@@ -1005,6 +1007,7 @@ impl MotlyRunner {
         #[cfg(target_os = "windows")]
         {
             st.hi_res_timer.set(false);
+            st.win_trim_prev_playing = false;
             st.win_trim.set_hidden_or_occluded(true, Instant::now());
         }
 
@@ -1078,6 +1081,7 @@ impl MotlyRunner {
         #[cfg(target_os = "windows")]
         {
             st.hi_res_timer.set(false);
+            st.win_trim_prev_playing = false;
             st.win_trim.set_hidden_or_occluded(true, Instant::now());
         }
 
@@ -2066,6 +2070,8 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             win_trim: ActiveTrimController::new(Instant::now()),
             #[cfg(target_os = "windows")]
             win_trim_inflight: Arc::new(AtomicBool::new(false)),
+            #[cfg(target_os = "windows")]
+            win_trim_prev_playing: false,
             shutdown_done: false,
             suppress_repaint_cb,
             window_focused: self.window_focused.clone(),
@@ -2583,6 +2589,11 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
         }
         #[cfg(target_os = "windows")]
         {
+            let playing = st.app.is_background_playback_active();
+            if playing && !st.win_trim_prev_playing {
+                st.win_trim.notify_activity(now);
+            }
+            st.win_trim_prev_playing = playing;
             st.win_trim.set_hidden_or_occluded(occluded, now);
             if !occluded && st.win_trim.next_deadline().is_some_and(|d| now >= d) {
                 let busy = active_ui_anim
@@ -2590,7 +2601,6 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
                     || st.win_trim_inflight.load(Ordering::Acquire)
                     || st.app.tokio_handle().is_none();
                 let probe = win_memory_trim::probe_process_memory();
-                let playing = st.app.is_background_playback_active();
                 if st.win_trim.evaluate(now, probe, busy, playing) == TrimDecision::TriggerTrim {
                     if let Some(rt) = st.app.tokio_handle() {
                         if !st.win_trim_inflight.swap(true, Ordering::AcqRel) {

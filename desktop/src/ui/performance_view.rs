@@ -293,27 +293,27 @@ pub fn render_performance_tab(
         }
         .to_string()
     } else if is_full {
+        let total = crate::config::PERF_FEATURE_COUNT;
         match lang {
-            Language::Vietnamese => {
-                "~45–65 MB RAM · Bật toàn bộ 20/20 tính năng gồm Liquid Glass GLSL, ảnh bìa đầy đủ & DSP."
-            }
-            Language::German => {
-                "~45–65 MB RAM · Alle 20/20 Funktionen aktiv inkl. Liquid Glass GLSL, Cover-Galerie & DSP."
-            }
-            Language::Russian => {
-                "~45–65 МБ ОЗУ · Включены все 20/20 функций, включая Liquid Glass GLSL, обложки и DSP."
-            }
-            Language::Spanish => {
-                "~45–65 MB RAM · Todas las 20/20 funciones activas: Liquid Glass GLSL, portadas y DSP."
-            }
-            Language::ChineseSimplified => {
-                "约 45–65 MB 内存 · 启用全部 20/20 功能，包括 Liquid Glass GLSL、完整封面与音频 DSP。"
-            }
-            Language::English => {
-                "~45–65 MB RAM · All 20/20 features active including Liquid Glass GLSL, full artwork & DSP."
-            }
+            Language::Vietnamese => format!(
+                "~45–65 MB RAM · Bật toàn bộ {total}/{total} tính năng gồm Liquid Glass GLSL, ảnh bìa đầy đủ & DSP."
+            ),
+            Language::German => format!(
+                "~45–65 MB RAM · Alle {total}/{total} Funktionen aktiv inkl. Liquid Glass GLSL, Cover-Galerie & DSP."
+            ),
+            Language::Russian => format!(
+                "~45–65 МБ ОЗУ · Включены все {total}/{total} функций, включая Liquid Glass GLSL, обложки и DSP."
+            ),
+            Language::Spanish => format!(
+                "~45–65 MB RAM · Todas las {total}/{total} funciones activas: Liquid Glass GLSL, portadas y DSP."
+            ),
+            Language::ChineseSimplified => format!(
+                "约 45–65 MB 内存 · 启用全部 {total}/{total} 功能，包括 Liquid Glass GLSL、完整封面与音频 DSP。"
+            ),
+            Language::English => format!(
+                "~45–65 MB RAM · All {total}/{total} features active including Liquid Glass GLSL, full artwork & DSP."
+            ),
         }
-        .to_string()
     } else {
         perf_custom_status_label(lang, disabled_cnt)
     };

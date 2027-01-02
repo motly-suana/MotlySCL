@@ -122,6 +122,7 @@ impl MotlyApp {
         idx: usize,
         explicit_start_secs: Option<f64>,
         auto_skip: bool,
+        allow_resume: bool,
     ) {
         if list.is_empty() {
             return;
@@ -132,7 +133,7 @@ impl MotlyApp {
         self.play_queue_at_start_secs(
             start,
             explicit_start_secs,
-            explicit_start_secs.is_none(),
+            allow_resume && explicit_start_secs.is_none(),
         );
     }
 
@@ -147,6 +148,7 @@ impl MotlyApp {
             idx,
             explicit_start_secs,
             auto_skip,
+            true,
         );
     }
 
