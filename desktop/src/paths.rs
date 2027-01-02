@@ -1012,7 +1012,7 @@ fn is_owned_temp_file(name: &str) -> bool {
     let candidate = name.strip_prefix('.').unwrap_or(name);
     for base in OWNED_JSON_BASENAMES {
         if let Some(rest) = candidate.strip_prefix(base) {
-            if rest == ".tmp" || rest.starts_with(".tmp.") {
+            if rest == ".tmp" || rest.starts_with(".tmp.") || rest.starts_with(".bak.tmp.") {
                 return true;
             }
         }
@@ -1161,6 +1161,7 @@ fn purge_all_app_data_with_policy(
         "recent_history.json.bak",
         "bookmarks.json",
         "bookmarks.json.bak",
+        "bookmarks.json.bad",
         "playback_progress.json",
         "playback_progress.json.bak",
         "listening_stats.json",
@@ -1170,6 +1171,7 @@ fn purge_all_app_data_with_policy(
         "library_cache.json",
         "library_cache.json.bak",
         "crash.log",
+        "crash.log.1",
     ];
     let data_dir_is_symlink =
         fs::symlink_metadata(&paths.data_dir).is_ok_and(|m| m.file_type().is_symlink());
@@ -1213,11 +1215,14 @@ fn purge_all_app_data_with_policy(
         }
     }
 
-    // 3. Logs directory: `crash.log` + `migration.log` + remove empty logs dir.
+    // 3. Logs directory: `crash.log`, rotated `crash.log.1`, `migration.log` + remove empty logs dir.
     if !(data_dir_is_symlink && paths.logs_dir.starts_with(&paths.data_dir))
         && inspect_real_dir(&paths.logs_dir, &mut report)
     {
+        let mut rotated_crash_os = paths.crash_log_path.as_os_str().to_os_string();
+        rotated_crash_os.push(".1");
         remove_file_if_exists(&paths.crash_log_path, &mut report);
+        remove_file_if_exists(&PathBuf::from(rotated_crash_os), &mut report);
         remove_file_if_exists(&paths.migration_log_path(), &mut report);
         if paths.logs_dir != paths.data_dir {
             let _ = fs::remove_dir(&paths.logs_dir);
@@ -1706,11 +1711,13 @@ mod tests {
         // Wrapped PNG exports that MUST be removed.
         fs::write(&paths.config_path, b"{}").expect("cfg");
         fs::write(root.join("config.json.bak"), b"{}").expect("bak");
+        fs::write(root.join("config.json.bak.tmp.999.0"), b"{}").expect("bak tmp");
         fs::write(root.join("config.json.tmp.999.0"), b"{}").expect("cfg tmp");
         fs::write(root.join(".bookmarks.json.tmp.999.1"), b"{}").expect("bm tmp");
         fs::write(root.join("listening_stats.json.tmp.999.2"), b"{}").expect("stats tmp");
         fs::write(root.join("secrets.key"), [7u8; 32]).expect("key");
         fs::write(root.join("bookmarks.json"), b"{}").expect("bm");
+        fs::write(root.join("bookmarks.json.bad"), b"{corrupt").expect("bm bad");
         fs::write(root.join("recent_history.json"), b"[]").expect("hist");
         fs::write(root.join("playback_progress.json"), b"{}").expect("prog");
         fs::write(root.join("listening_stats.json"), b"{}").expect("stats");
@@ -1721,6 +1728,8 @@ mod tests {
         fs::write(paths.audio_cache_dir.join("track_42.audio"), b"audio").expect("track");
         fs::write(paths.audio_cache_dir.join("track_42.q"), b"hq256").expect("q");
         fs::write(&paths.crash_log_path, b"panic").expect("crash");
+        let rotated_crash_path = PathBuf::from(format!("{}.1", paths.crash_log_path.display()));
+        fs::write(&rotated_crash_path, b"old panic").expect("crash.1");
         fs::write(paths.migration_log_path(), b"migrated").expect("miglog");
 
         // Foreign user files (including foreign `.json.tmp.*`!) & portable marker MUST NOT be deleted.
@@ -1748,11 +1757,13 @@ mod tests {
         assert!(report.removed_files >= 19);
 
         assert!(!paths.config_path.exists());
+        assert!(!root.join("config.json.bak.tmp.999.0").exists());
         assert!(!root.join("config.json.tmp.999.0").exists());
         assert!(!root.join(".bookmarks.json.tmp.999.1").exists());
         assert!(!root.join("listening_stats.json.tmp.999.2").exists());
         assert!(!root.join("secrets.key").exists());
         assert!(!root.join("bookmarks.json").exists());
+        assert!(!root.join("bookmarks.json.bad").exists());
         assert!(!paths.library_cache_path.exists());
         assert!(!paths
             .cache_dir
@@ -1760,6 +1771,7 @@ mod tests {
             .exists());
         assert!(!paths.audio_cache_dir.join("track_42.audio").exists());
         assert!(!paths.crash_log_path.exists());
+        assert!(!rotated_crash_path.exists());
         assert!(!paths.migration_log_path().exists());
         assert!(
             !wrapped_png.exists(),

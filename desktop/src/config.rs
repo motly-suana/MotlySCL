@@ -3889,10 +3889,12 @@ mod tests {
         let fake_session = "sess_super_secret_debug_value";
         let fake_discover = "discover_super_secret_debug_value";
 
-        let mut cfg = AppConfig::default();
-        cfg.oauth_token = Some(fake_jwt.clone());
-        cfg.oauth_session_id = Some(fake_session.to_string());
-        cfg.web_discover_token = Some(fake_discover.to_string());
+        let cfg = AppConfig {
+            oauth_token: Some(fake_jwt.clone()),
+            oauth_session_id: Some(fake_session.to_string()),
+            web_discover_token: Some(fake_discover.to_string()),
+            ..Default::default()
+        };
         {
             let mut cache = cfg.persisted_secrets.lock().unwrap();
             cache.oauth_token = Some(([0u8; 32], "local:v1:encrypted_envelope_secret".to_string()));
