@@ -1274,11 +1274,13 @@ fn render_queue_right_panel(
     });
 
     rui.add_space(8.0);
+    let row_h = if props.compact_rows { 48.0 } else { 58.0 };
     ScrollArea::vertical()
         .id_salt("motly_np_queue")
         .auto_shrink([false, false])
-        .show(&mut rui, |ui| {
-            for (i, item) in props.queue.iter().enumerate() {
+        .show_rows(&mut rui, row_h, props.queue.len(), |ui, row_range| {
+            for i in row_range {
+                let item = &props.queue[i];
                 let is_cur = props.queue_index == Some(i);
                 let r = track_row(
                     ui,
@@ -1320,7 +1322,6 @@ fn render_queue_right_panel(
                     action.open_artist = Some(aid);
                 }
             }
-            ui.add_space(24.0);
         });
 }
 

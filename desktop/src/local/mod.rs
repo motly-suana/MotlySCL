@@ -88,14 +88,12 @@ pub fn normalize_path_for_id(path: &Path) -> String {
     }
 }
 
-/// Deterministic 64-bit FNV-1a hash with `LOCAL_TRACK_ID_BIT` set.
-/// Stable across process restarts and Rust toolchain upgrades (`DefaultHasher` is never used).
-pub fn canonical_local_track_id(path: &Path) -> u64 {
-    let key = normalize_path_for_id(path);
+/// Deterministic 64-bit FNV-1a hash with `LOCAL_TRACK_ID_BIT` set from an already-normalized path.
+pub fn local_track_id_from_norm_path(norm_path: &str) -> u64 {
     const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
     let mut h = FNV_OFFSET;
-    for b in key.as_bytes() {
+    for b in norm_path.as_bytes() {
         h ^= u64::from(*b);
         h = h.wrapping_mul(FNV_PRIME);
     }
@@ -106,6 +104,14 @@ pub fn canonical_local_track_id(path: &Path) -> u64 {
     } else {
         id
     }
+}
+
+/// Deterministic 64-bit FNV-1a hash with `LOCAL_TRACK_ID_BIT` set.
+/// Stable across process restarts and Rust toolchain upgrades (`DefaultHasher` is never used).
+#[cfg(test)]
+pub fn canonical_local_track_id(path: &Path) -> u64 {
+    let key = normalize_path_for_id(path);
+    local_track_id_from_norm_path(&key)
 }
 
 /// Builds the opaque internal `ArtworkCache` key for a local track.
@@ -278,12 +284,18 @@ pub struct LocalTrackMeta {
     pub standalone: bool,
 }
 
-/// Builds serializable `LocalCachedTrack` records from parallel `tracks` + `meta` slices.
-pub fn build_cached_entries(tracks: &[Track], meta: &[LocalTrackMeta]) -> Vec<LocalCachedTrack> {
-    tracks
-        .iter()
-        .zip(meta.iter())
-        .map(|(t, m)| LocalCachedTrack {
+/// Builds the incremental-rescan stat map (keyed by `track.id` so `norm_path` is never
+/// duplicated as a second heap `String`) plus preserved standalone tracks in a single pass,
+/// avoiding an intermediate `Vec<LocalCachedTrack>` snapshot.
+pub fn build_cached_scan_state(
+    tracks: &[Track],
+    meta: &[LocalTrackMeta],
+) -> (HashMap<u64, LocalCachedTrack>, Vec<LocalCachedTrack>) {
+    let len = tracks.len().min(meta.len());
+    let mut existing: HashMap<u64, LocalCachedTrack> = HashMap::with_capacity(len);
+    let mut standalone_keep: Vec<LocalCachedTrack> = Vec::new();
+    for (t, m) in tracks.iter().zip(meta.iter()) {
+        let entry = LocalCachedTrack {
             norm_path: t
                 .local_path
                 .as_deref()
@@ -294,8 +306,13 @@ pub fn build_cached_entries(tracks: &[Track], meta: &[LocalTrackMeta]) -> Vec<Lo
             has_embedded_art: m.has_embedded_art,
             standalone: m.standalone,
             track: t.clone(),
-        })
-        .collect()
+        };
+        if entry.standalone {
+            standalone_keep.push(entry.clone());
+        }
+        existing.insert(entry.track.id, entry);
+    }
+    (existing, standalone_keep)
 }
 
 /// Persisted metadata entry for one local file inside rebuildable `local_library.json`.

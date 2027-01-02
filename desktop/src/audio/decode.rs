@@ -920,7 +920,7 @@ where
         rate_nudge_bits,
         pitch_reclaim_tx,
     );
-    fx_handles.register_pitch_slot(pitch_src.ola_slot(), has_rate_nudge);
+    fx_handles.register_pitch_slot(pitch_src.ola_slot_spec(), has_rate_nudge);
     let eq_src = EqSource::new(pitch_src, eq_params);
     let fx_src = MasterFxSource::with_gain_control(eq_src, fx_handles, gain.clone());
     let resampled =
@@ -997,7 +997,7 @@ where
         nudge_key_lock,
         pitch_reclaim_tx,
     );
-    fx_handles.register_pitch_slot(pitch_src.ola_slot(), has_rate_nudge);
+    fx_handles.register_pitch_slot(pitch_src.ola_slot_spec(), has_rate_nudge);
     // Downmix >2ch BEFORE `SincResamplerSource` so surround FLACs never hit the >2ch bypass;
     // mono stays 1ch through the resampler and expands `(s, s)` inline right before `PerDeckDjStrip`.
     let norm = DownmixToStereoIfMulti::new(pitch_src);

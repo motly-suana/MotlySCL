@@ -18,7 +18,7 @@ use crate::local::scanner::{
     scan_dropped_paths, scan_local_directories, DroppedBatchResult, LocalScanResult,
 };
 use crate::local::{
-    build_cached_entries, load_local_library_cache, normalize_path_for_id,
+    build_cached_scan_state, load_local_library_cache, normalize_path_for_id,
     sanitize_local_music_dirs, save_local_library_cache, save_local_library_cache_refs,
     LocalCachedTrack, LocalTrackMeta, MAX_LOCAL_DIR_PATH_BYTES, MAX_LOCAL_MUSIC_DIRS,
     MAX_LOCAL_TRACKS,
@@ -215,18 +215,10 @@ impl MotlyApp {
             .iter()
             .map(PathBuf::from)
             .collect();
-        // Single-pass move into `existing` (cloning ONLY `standalone == true` entries instead of
-        // duplicating all 10,000 tracks a second time during scan startup).
-        let cached_snapshot = build_cached_entries(&self.local_tracks, &self.local_meta);
-        let mut existing: HashMap<String, LocalCachedTrack> =
-            HashMap::with_capacity(cached_snapshot.len());
-        let mut standalone_keep: Vec<LocalCachedTrack> = Vec::new();
-        for entry in cached_snapshot {
-            if entry.standalone {
-                standalone_keep.push(entry.clone());
-            }
-            existing.insert(entry.norm_path.clone(), entry);
-        }
+        // Single-pass map construction keyed by `track.id` (zero intermediate snapshot Vec,
+        // zero duplicate `norm_path` key strings, cloning ONLY `standalone == true` entries).
+        let (mut existing, standalone_keep) =
+            build_cached_scan_state(&self.local_tracks, &self.local_meta);
         let cache_path = self.paths.local_library_path.clone();
         let can_persist = !self.migration_failed_read_only && !self.data_purged_clean;
         let tx = self.event_tx.clone();
@@ -236,8 +228,9 @@ impl MotlyApp {
             .name("motly-local-scan".into())
             .spawn(move || {
                 let outcome = catch_unwind(AssertUnwindSafe(|| {
-                    let mut result = scan_local_directories(&dirs, &existing, &cancel_gen, my_gen)?;
-                    // Drop the stat-reuse map early before merging/persisting to minimize peak RAM.
+                    let mut result =
+                        scan_local_directories(&dirs, &mut existing, &cancel_gen, my_gen)?;
+                    // Drop any remaining unvisited stat-reuse entries early before merging/persisting.
                     drop(existing);
                     if !standalone_keep.is_empty() {
                         let mut merged = Vec::with_capacity(

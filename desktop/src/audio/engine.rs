@@ -1887,12 +1887,14 @@ impl AudioEngine {
             prep.io_faulted = Some(faulted);
             prep
         } else {
+            // Prefetch cached non-Opus tracks on the bounded decoder ring thread so file reads
+            // and Symphonia decoding never run inside the real-time CPAL audio callback.
             build_deck_source_from_reader_with_prefetch(
                 file,
                 byte_len,
                 true,
                 opus,
-                false,
+                true,
                 output_sr,
                 rate_nudge_bits,
                 nudge_key_lock,
@@ -1965,6 +1967,10 @@ impl AudioEngine {
                 );
             }
         }
+        let projected_stretch = (clamped / self.time_pitch.pitch_ratio()).clamp(0.25, 4.0);
+        if (projected_stretch - 1.0).abs() >= 0.0005 {
+            self.fx.preallocate_live_pitch_buffers();
+        }
         self.time_pitch.set_speed(clamped);
         if (clamped - old_speed).abs() > 1e-4 {
             self.reschedule_armed_for_speed_change();
@@ -1978,6 +1984,16 @@ impl AudioEngine {
     }
 
     pub fn set_pitch_semitones(&self, semitones: f32) {
+        let clamped_st = if semitones.is_finite() {
+            semitones.clamp(-12.0, 12.0)
+        } else {
+            0.0
+        };
+        let projected_ratio = 2.0_f32.powf(clamped_st / 12.0).clamp(0.25, 4.0);
+        let projected_stretch = (self.time_pitch.speed() / projected_ratio).clamp(0.25, 4.0);
+        if (projected_stretch - 1.0).abs() >= 0.0005 {
+            self.fx.preallocate_live_pitch_buffers();
+        }
         self.time_pitch.set_pitch_semitones(semitones);
         if self.time_pitch.is_passthrough() && !self.any_player_running() {
             self.fx.retire_paused_pitch_buffers();
