@@ -2617,7 +2617,7 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
                         Ordering::Acquire,
                     );
                 }
-                WIN_TRIM_DONE_SKIPPED => {
+                WIN_TRIM_DONE_SKIPPED
                     if st
                         .win_trim_state
                         .compare_exchange(
@@ -2626,10 +2626,9 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
                             Ordering::AcqRel,
                             Ordering::Acquire,
                         )
-                        .is_ok()
-                    {
-                        st.win_trim.on_trim_skipped(now, playing);
-                    }
+                        .is_ok() =>
+                {
+                    st.win_trim.on_trim_skipped(now, playing);
                 }
                 _ => {}
             }
