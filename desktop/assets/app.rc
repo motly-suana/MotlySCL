@@ -8,17 +8,21 @@
 1 VERSIONINFO
 FILEVERSION 1,9,1,0
 PRODUCTVERSION 1,9,1,0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
 FILEOS 0x40004
 FILETYPE 0x1
+FILESUBTYPE 0x0L
 BEGIN
   BLOCK "StringFileInfo"
   BEGIN
     BLOCK "040904B0"
     BEGIN
-      VALUE "CompanyName", "MotlySCL"
+      VALUE "CompanyName", "Motlysuana"
       VALUE "FileDescription", "MotlySCL - Native Rust SoundCloud Desktop Client"
       VALUE "FileVersion", "1.9.1.0"
       VALUE "InternalName", "motly-scl"
+      VALUE "LegalCopyright", "Copyright (C) 2026 Motlysuana and MotlySCL contributors"
       VALUE "OriginalFilename", "motly-scl.exe"
       VALUE "ProductName", "MotlySCL"
       VALUE "ProductVersion", "1.9.1"
