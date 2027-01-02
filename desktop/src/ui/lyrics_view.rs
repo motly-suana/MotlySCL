@@ -24,6 +24,7 @@
 //! 5. **Strict O(log N) viewport culling**: Only the ~8–12 visible rows are tessellated and
 //!    drawn per frame; offscreen lines perform zero layout, mesh, or interaction work.
 
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -343,10 +344,62 @@ pub fn clear_lyrics_layout_cache(ctx: &egui::Context) {
     });
 }
 
+/// Reusable per-frame lyric draw descriptor (`'static` index into `cache.rows` / `lyr.synced`)
+/// stored in a bounded thread-local scratch buffer (`<= 64` capacity, cleared on every frame
+/// exit and shrunk to `0 B` in `clear_lyrics_cache`).
+struct VisibleDrawIdx {
+    idx: usize,
+    row_rect: Rect,
+    text_origin: Pos2,
+    pivot: Pos2,
+    galley: Arc<egui::Galley>,
+    scale: f32,
+    alpha: f32,
+    act_t: f32,
+    is_active: bool,
+    is_past: bool,
+    is_rtl: bool,
+    hover_t: f32,
+}
+
+const MAX_VISIBLE_DRAWS_SCRATCH_CAP: usize = 64;
+
+thread_local! {
+    static VISIBLE_DRAWS_SCRATCH: RefCell<Vec<VisibleDrawIdx>> = const { RefCell::new(Vec::new()) };
+}
+
+struct VisibleDrawsGuard(Vec<VisibleDrawIdx>);
+
+impl VisibleDrawsGuard {
+    fn take(capacity_hint: usize) -> Self {
+        let mut buf = VISIBLE_DRAWS_SCRATCH.with(|c| std::mem::take(&mut *c.borrow_mut()));
+        buf.clear();
+        buf.reserve(capacity_hint);
+        Self(buf)
+    }
+}
+
+impl Drop for VisibleDrawsGuard {
+    fn drop(&mut self) {
+        self.0.clear();
+        if self.0.capacity() > MAX_VISIBLE_DRAWS_SCRATCH_CAP {
+            self.0.shrink_to(MAX_VISIBLE_DRAWS_SCRATCH_CAP);
+        }
+        VISIBLE_DRAWS_SCRATCH.with(|c| {
+            *c.borrow_mut() = std::mem::take(&mut self.0);
+        });
+    }
+}
+
 /// Drops cached lyric layout jobs, scroll metadata, smooth clock state, and resets
 /// slot-indexed row activation animations so returning from Cover -> Lyrics never replays
 /// stale fade-out/fade-in motion from previously visited slots.
 pub fn clear_lyrics_cache(ctx: &egui::Context) {
+    VISIBLE_DRAWS_SCRATCH.with(|c| {
+        let mut buf = c.borrow_mut();
+        buf.clear();
+        buf.shrink_to_fit();
+    });
     let has_any = ctx.data(|d| {
         d.get_temp::<Arc<LyricsLayoutCache>>(Id::new(LAYOUT_CACHE_ID))
             .is_some()
@@ -1514,24 +1567,10 @@ fn render_synced_depth_lyrics(
 
         // Step A: fetch all visible galleys FIRST (100% GalleyCache hit in steady state)
         // so `font_image_size()` below reflects any first-frame atlas growth!
-        struct VisibleDraw<'a> {
-            idx: usize,
-            line: &'a LyricLine,
-            cached_row: &'a CachedLyricRow,
-            row_rect: Rect,
-            text_origin: Pos2,
-            pivot: Pos2,
-            galley: Arc<egui::Galley>,
-            scale: f32,
-            alpha: f32,
-            act_t: f32,
-            is_active: bool,
-            is_past: bool,
-            is_rtl: bool,
-            hover_t: f32,
-        }
-
-        let mut visible_draws = Vec::with_capacity(last_vis.saturating_sub(first_vis));
+        // Reuses bounded thread-local scratch capacity; RAII `Drop` releases all `Arc<Galley>`
+        // refs immediately on frame exit even if unwinding.
+        let mut visible_draws_guard = VisibleDrawsGuard::take(last_vis.saturating_sub(first_vis));
+        let visible_draws = &mut visible_draws_guard.0;
         let word_float_enabled = effects_on && style_uses_float;
         let mut prev_visible_lag = 0.0_f32;
 
@@ -1680,10 +1719,8 @@ fn render_synced_depth_lyrics(
             }
             let galley = Arc::clone(&cached_row.galley);
 
-            visible_draws.push(VisibleDraw {
+            visible_draws.push(VisibleDrawIdx {
                 idx: i,
-                line,
-                cached_row,
                 row_rect,
                 text_origin,
                 pivot,
@@ -1762,7 +1799,9 @@ fn render_synced_depth_lyrics(
                 }
             }
         }
-        for item in &visible_draws {
+        for item in visible_draws.iter() {
+            let line = &lyr.synced[item.idx];
+            let cached_row = &cache.rows[item.idx];
             if item.hover_t > 0.01 && !item.is_active {
                 let edge_fade = vertical_edge_dissolve(item.row_rect.center().y, viewport);
                 let pill_a = (20.0 * item.hover_t * edge_fade).round() as u8;
@@ -1784,7 +1823,7 @@ fn render_synced_depth_lyrics(
             // full lift on Windows 100%/125%/150%/200% displays (zero resting half-pixel blur).
             let float_amp = if !word_float_enabled || !karaoke_on || item.is_rtl {
                 0.0
-            } else if item.cached_row.is_background {
+            } else if cached_row.is_background {
                 snap_to_pixel(BG_WORD_FLOAT_PX, ppp)
             } else {
                 snap_to_pixel(LEAD_WORD_FLOAT_PX, ppp)
@@ -1794,7 +1833,7 @@ fn render_synced_depth_lyrics(
                 && !item.is_rtl
                 && (item.is_active || (item.is_past && item.act_t > 0.005));
             if render_karaoke_pass {
-                let next_time = if item.line.is_background {
+                let next_time = if line.is_background {
                     None
                 } else {
                     next_lead_time_after(&lyr.synced, item.idx)
@@ -1806,9 +1845,9 @@ fn render_synced_depth_lyrics(
                 paint_scaled_karaoke_galley(
                     painter,
                     &item.galley,
-                    item.line,
-                    &item.cached_row.word_char_counts,
-                    item.cached_row.total_word_chars,
+                    line,
+                    &cached_row.word_char_counts,
+                    cached_row.total_word_chars,
                     next_time,
                     effective_pos,
                     item.text_origin,

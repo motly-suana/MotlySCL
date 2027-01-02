@@ -947,6 +947,10 @@ pub struct AppConfig {
     // Modular Performance & Feature Toggles (all default ON; disabled features stay OFF across restarts)
     #[serde(default = "default_true")]
     pub enable_backdrop_effects: bool,
+    /// Tactile UI animations (springs, hover lifts, cover crossfades, smooth transitions).
+    /// Turn OFF (Reduced Motion) for 0-1 FPS static interaction on low-end or software setups.
+    #[serde(default = "default_true")]
+    pub enable_animations: bool,
     /// Real OpenGL Apple HIG Liquid Glass backdrop refraction shader (<= 2.6 MiB VRAM; freed on Tray/OFF).
     #[serde(default = "default_true")]
     pub enable_liquid_glass_shader: bool,
@@ -1027,7 +1031,7 @@ pub struct AppConfig {
     pub local_music_dirs: Vec<String>,
 }
 
-pub const PERF_FEATURE_COUNT: usize = 20;
+pub const PERF_FEATURE_COUNT: usize = 21;
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
@@ -1035,6 +1039,7 @@ struct LegacyFeatureFlags {
     enable_dsp: Option<bool>,
     enable_miniplayer_and_import: Option<bool>,
     enable_discover: Option<bool>,
+    enable_animations: Option<bool>,
     enable_eq: Option<bool>,
     enable_bass_boost: Option<bool>,
     enable_space_reverb: Option<bool>,
@@ -1077,6 +1082,7 @@ impl AppConfig {
 
     pub fn apply_ultra_lite(&mut self) {
         self.enable_backdrop_effects = false;
+        self.enable_animations = false;
         self.enable_liquid_glass_shader = false;
         self.artwork_mode = ArtworkMode::NowPlayingOnly;
         self.enable_cjk_fonts = false;
@@ -1103,6 +1109,7 @@ impl AppConfig {
 
     pub fn restore_all_features(&mut self) {
         self.enable_backdrop_effects = true;
+        self.enable_animations = true;
         self.enable_liquid_glass_shader = true;
         self.artwork_mode = ArtworkMode::Full;
         self.enable_cjk_fonts = true;
@@ -1126,13 +1133,14 @@ impl AppConfig {
         self.enable_bookmarks = true;
     }
 
-    /// Counts the 20 UI-visible performance switches disabled for the Ultra-Lite badge
-    /// (`PERF_FEATURE_COUNT = 20`). `automix_key_lock` and `enable_partial_prefetch` are
+    /// Counts the 21 UI-visible performance switches disabled for the Ultra-Lite badge
+    /// (`PERF_FEATURE_COUNT = 21`). `automix_key_lock` and `enable_partial_prefetch` are
     /// toggled alongside Ultra-Lite/Restore (and migrated off for saved Ultra-Lite profiles)
-    /// without changing the 20-switch UI counter.
+    /// without changing the 21-switch UI counter.
     pub fn disabled_feature_count(&self) -> usize {
         [
             !self.enable_backdrop_effects,
+            !self.enable_animations,
             !self.enable_liquid_glass_shader,
             self.artwork_mode != ArtworkMode::Full,
             !self.enable_cjk_fonts,
@@ -1243,6 +1251,7 @@ impl Default for AppConfig {
             show_changelog_on_update: true,
             last_seen_version: None,
             enable_backdrop_effects: true,
+            enable_animations: true,
             enable_liquid_glass_shader: true,
             artwork_mode: ArtworkMode::Full,
             enable_cjk_fonts: true,
@@ -1654,8 +1663,14 @@ impl AppConfig {
                 }
             }
             // Preserve Ultra-Lite silence/zero-background-download behavior when migrating an
-            // older Ultra-Lite config.json that predates `enable_partial_prefetch` and
-            // `automix_key_lock`, while leaving explicitly stored values untouched.
+            // older Ultra-Lite config.json that predates `enable_animations`,
+            // `enable_partial_prefetch`, and `automix_key_lock`, while leaving explicitly
+            // stored values untouched.
+            if legacy.enable_animations.is_none()
+                && cfg.disabled_feature_count() == PERF_FEATURE_COUNT - 1
+            {
+                cfg.enable_animations = false;
+            }
             if cfg.is_ultra_lite() {
                 if legacy.automix_key_lock.is_none() {
                     cfg.automix_key_lock = false;
@@ -3708,5 +3723,36 @@ mod tests {
             AppConfig::parse_from_str(&val.to_string()).expect("preserve explicit override");
         assert!(explicit.enable_partial_prefetch);
         assert!(!explicit.automix_key_lock);
+    }
+
+    #[test]
+    fn enable_animations_defaults_on_and_migrates_legacy_ultra_lite() {
+        let mut cfg = AppConfig::default();
+        assert!(cfg.enable_animations);
+        assert_eq!(cfg.disabled_feature_count(), 0);
+
+        cfg.apply_ultra_lite();
+        assert!(!cfg.enable_animations);
+        assert!(cfg.is_ultra_lite());
+        assert_eq!(cfg.disabled_feature_count(), PERF_FEATURE_COUNT);
+
+        // Legacy Ultra-Lite JSON missing `enable_animations` keeps it OFF on migration.
+        let mut val = serde_json::to_value(&cfg).expect("serialize ultra-lite");
+        if let Some(obj) = val.as_object_mut() {
+            obj.remove("enable_animations");
+        }
+        let migrated =
+            AppConfig::parse_from_str(&val.to_string()).expect("migrate legacy ultra-lite");
+        assert!(!migrated.enable_animations);
+        assert!(migrated.is_ultra_lite());
+
+        // Explicit opt-in on an Ultra-Lite profile is preserved verbatim.
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("enable_animations".to_string(), serde_json::Value::Bool(true));
+        }
+        let explicit =
+            AppConfig::parse_from_str(&val.to_string()).expect("preserve explicit animations");
+        assert!(explicit.enable_animations);
+        assert!(!explicit.is_ultra_lite());
     }
 }

@@ -38,7 +38,7 @@ use crate::ui::theme::{
     shade, spring_scale, with_alpha, AMBER_PREVIEW, ERROR_RED, GREEN_GO, ui_text_muted,
     ui_text_primary, ui_text_secondary,
 };
-use crate::ui::wave_card::{render_track_wave, render_track_wave_virtualized};
+use crate::ui::wave_card::{render_track_wave, render_track_wave_virtualized_with_reset};
 use crate::waveform::WaveformCache;
 
 thread_local! {
@@ -820,11 +820,15 @@ pub fn paint_artwork(
 }
 
 /// Returns `true` when newly decoded artwork should run the 220ms fade-in repaint loop.
-/// Disabled under the CPU software renderer (or when backdrop effects are off) so rapid
+/// Disabled under the CPU software renderer (or when animations/backdrop effects are off) so rapid
 /// scrolling through long track lists never triggers 60 Hz full-window software repaints.
 #[inline]
-const fn should_animate_artwork_fade(backdrop_effects: bool, software_renderer: bool) -> bool {
-    backdrop_effects && !software_renderer
+const fn should_animate_artwork_fade(
+    animations_on: bool,
+    backdrop_effects: bool,
+    software_renderer: bool,
+) -> bool {
+    animations_on && backdrop_effects && !software_renderer
 }
 
 /// Paints rounded artwork with a smooth 220ms crossfade when a newly fetched cover finishes
@@ -844,6 +848,7 @@ pub fn paint_artwork_alpha(
     let cr = CornerRadius::same(radius.round() as u8);
     let draw_visible = ui.is_rect_visible(rect);
     let animate = should_animate_artwork_fade(
+        crate::ui::theme::animations_enabled(),
         crate::ui::theme::backdrop_effects_enabled(),
         crate::platform::render::is_software_renderer_active(),
     );
@@ -926,12 +931,34 @@ pub fn paint_artwork_hero_on(
 ) {
     let cr = CornerRadius::same(radius.round() as u8);
     if let Some(u) = url {
-        if let Some(tex) = artwork.get_or_request_hero_for_size(ctx, u, target_px) {
-            painter.add(
-                egui::epaint::RectShape::filled(rect, cr, Color32::WHITE)
-                    .with_texture(tex.id(), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)))
-                    .with_round_to_pixels(false),
-            );
+        let (curr_id, prev_fade) = artwork.get_or_request_hero_with_fade(
+            ctx,
+            u,
+            target_px,
+            crate::ui::theme::animations_enabled(),
+        );
+        if let Some(curr) = curr_id {
+            let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+            if let Some((prev, alpha)) = prev_fade {
+                painter.add(
+                    egui::epaint::RectShape::filled(rect, cr, Color32::WHITE)
+                        .with_texture(prev, uv)
+                        .with_round_to_pixels(false),
+                );
+                let curr_alpha = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+                painter.add(
+                    egui::epaint::RectShape::filled(rect, cr, Color32::from_white_alpha(curr_alpha))
+                        .with_texture(curr, uv)
+                        .with_round_to_pixels(false),
+                );
+                ctx.request_repaint();
+            } else {
+                painter.add(
+                    egui::epaint::RectShape::filled(rect, cr, Color32::WHITE)
+                        .with_texture(curr, uv)
+                        .with_round_to_pixels(false),
+                );
+            }
             painter.add(
                 egui::epaint::RectShape::stroke(
                     rect,
@@ -2708,11 +2735,25 @@ pub(crate) fn is_scroll_near_bottom(
     offset_y > 1.0 && remaining <= threshold_px
 }
 
-/// Renders a virtualized, zero-clone multi-column track grid inside its own `ScrollArea::show_rows`.
+pub(crate) fn apply_optional_scroll_reset(
+    ui: &Ui,
+    scroll_id_key: impl std::hash::Hash,
+    reset: bool,
+    sa: ScrollArea,
+) -> ScrollArea {
+    if reset {
+        let sa_id = ui.make_persistent_id(egui::Id::new(scroll_id_key));
+        egui::scroll_area::State::default().store(ui.ctx(), sa_id);
+        sa.vertical_scroll_offset(0.0)
+    } else {
+        sa
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn render_track_grid_virtualized<'a, F>(
+fn render_track_grid_virtualized_with_reset<'a, F>(
     ui: &mut Ui,
-    scroll_id: impl std::hash::Hash,
+    scroll_id: impl std::hash::Hash + Copy,
     id_prefix: impl std::hash::Hash + Copy,
     count: usize,
     mut get_item: F,
@@ -2724,6 +2765,7 @@ pub fn render_track_grid_virtualized<'a, F>(
     lang: Language,
     load_more_label: Option<&str>,
     load_more_busy: bool,
+    reset_scroll: bool,
 ) -> VirtualizedTracksResult
 where
     F: FnMut(usize) -> Option<(&'a Track, Option<&'a str>)>,
@@ -2735,68 +2777,70 @@ where
     let total_rows = grid_rows + load_more_row + 1;
     let mut hit: Option<(usize, TrackRowAction)> = None;
     let mut load_more_clicked = false;
-    let mut near_bottom = false;
 
-    ui.scope(|ui| {
-        ui.spacing_mut().item_spacing.y = gap;
-        let scroll_out = ScrollArea::vertical()
+    let prev_spacing_y = ui.spacing().item_spacing.y;
+    ui.spacing_mut().item_spacing.y = gap;
+    let sa = apply_optional_scroll_reset(
+        ui,
+        scroll_id,
+        reset_scroll,
+        ScrollArea::vertical()
             .id_salt(scroll_id)
-            .auto_shrink([false, false])
-            .show_rows(ui, card_h, total_rows, |ui, row_range| {
-                for row_idx in row_range {
-                    if row_idx == grid_rows && load_more_label.is_some() {
-                        if let Some(label) = load_more_label {
-                            ui.allocate_ui(vec2(ui.available_width(), card_h), |ui| {
-                                ui.add_space(12.0);
-                                ui.vertical_centered(|ui| {
-                                    if pill_button(ui, label, false, accent).clicked()
-                                        && !load_more_busy
-                                    {
-                                        load_more_clicked = true;
-                                    }
-                                });
-                            });
-                        }
-                        continue;
-                    }
-                    if row_idx >= grid_rows + load_more_row {
-                        let _ = ui.allocate_exact_size(vec2(1.0, card_h), Sense::hover());
-                        continue;
-                    }
-                    let start = row_idx * cols;
-                    let end = (start + cols).min(count);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = gap;
-                        for idx in start..end {
-                            if let Some((t, badge)) = get_item(idx) {
-                                let r = track_grid_card(
-                                    ui,
-                                    (id_prefix, idx, t.id),
-                                    card_w,
-                                    t,
-                                    current_id == Some(t.id),
-                                    is_playing,
-                                    badge,
-                                    artwork,
-                                    accent,
-                                    time,
-                                    lang,
-                                );
-                                if r.any_triggered() {
-                                    hit = Some((idx, r));
-                                }
+            .auto_shrink([false, false]),
+    );
+    let scroll_out = sa.show_rows(ui, card_h, total_rows, |ui, row_range| {
+        for row_idx in row_range {
+            if row_idx == grid_rows && load_more_label.is_some() {
+                if let Some(label) = load_more_label {
+                    ui.allocate_ui(vec2(ui.available_width(), card_h), |ui| {
+                        ui.add_space(12.0);
+                        ui.vertical_centered(|ui| {
+                            if pill_button(ui, label, false, accent).clicked() && !load_more_busy {
+                                load_more_clicked = true;
                             }
-                        }
+                        });
                     });
                 }
+                continue;
+            }
+            if row_idx >= grid_rows + load_more_row {
+                let _ = ui.allocate_exact_size(vec2(1.0, card_h), Sense::hover());
+                continue;
+            }
+            let start = row_idx * cols;
+            let end = (start + cols).min(count);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for idx in start..end {
+                    if let Some((t, badge)) = get_item(idx) {
+                        let r = track_grid_card(
+                            ui,
+                            (id_prefix, idx, t.id),
+                            card_w,
+                            t,
+                            current_id == Some(t.id),
+                            is_playing,
+                            badge,
+                            artwork,
+                            accent,
+                            time,
+                            lang,
+                        );
+                        if r.any_triggered() {
+                            hit = Some((idx, r));
+                        }
+                    }
+                }
             });
-        near_bottom = is_scroll_near_bottom(
-            scroll_out.state.offset.y,
-            scroll_out.inner_rect.height(),
-            scroll_out.content_size.y,
-            INFINITE_SCROLL_THRESHOLD_PX,
-        );
+        }
     });
+    ui.spacing_mut().item_spacing.y = prev_spacing_y;
+    let near_bottom = is_scroll_near_bottom(
+        scroll_out.state.offset.y,
+        scroll_out.inner_rect.height(),
+        scroll_out.content_size.y,
+        INFINITE_SCROLL_THRESHOLD_PX,
+    );
 
     VirtualizedTracksResult {
         hit,
@@ -2806,9 +2850,9 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_track_list_virtualized<'a, F>(
+fn render_track_list_virtualized_with_reset<'a, F>(
     ui: &mut Ui,
-    scroll_id: impl std::hash::Hash,
+    scroll_id: impl std::hash::Hash + Copy,
     id_prefix: impl std::hash::Hash + Copy,
     count: usize,
     mut get_item: F,
@@ -2821,6 +2865,7 @@ fn render_track_list_virtualized<'a, F>(
     lang: Language,
     load_more_label: Option<&str>,
     load_more_busy: bool,
+    reset_scroll: bool,
 ) -> VirtualizedTracksResult
 where
     F: FnMut(usize) -> Option<(&'a Track, Option<&'a str>, Option<&'a str>)>,
@@ -2832,10 +2877,15 @@ where
     let mut hit: Option<(usize, TrackRowAction)> = None;
     let mut load_more_clicked = false;
 
-    let scroll_out = ScrollArea::vertical()
-        .id_salt(scroll_id)
-        .auto_shrink([false, false])
-        .show_rows(ui, row_h, total_rows, |ui, row_range| {
+    let sa = apply_optional_scroll_reset(
+        ui,
+        scroll_id,
+        reset_scroll,
+        ScrollArea::vertical()
+            .id_salt(scroll_id)
+            .auto_shrink([false, false]),
+    );
+    let scroll_out = sa.show_rows(ui, row_h, total_rows, |ui, row_range| {
             for row_idx in row_range {
                 if row_idx == count && load_more_label.is_some() {
                     if let Some(label) = load_more_label {
@@ -2895,15 +2945,15 @@ where
 }
 
 /// Unified virtualized List / Grid / Wave dispatcher (`ScrollArea::show_rows`, zero track clones)
-/// shared across Liked Tracks and Following Feed.
+/// shared across Liked Tracks, Following Feed, Local Library, Artist Profile, Playlists, and Search.
 #[allow(clippy::too_many_arguments)]
 pub fn render_tracks_virtualized<'a, F>(
     ui: &mut Ui,
     layout: TrackLayout,
-    scroll_id: impl std::hash::Hash,
+    scroll_id: impl std::hash::Hash + Copy,
     id_prefix: impl std::hash::Hash + Copy,
     count: usize,
-    mut get_item: F,
+    get_item: F,
     current_id: Option<u64>,
     is_playing: bool,
     active_pos_secs: f64,
@@ -2919,8 +2969,62 @@ pub fn render_tracks_virtualized<'a, F>(
 where
     F: FnMut(usize) -> Option<(&'a Track, Option<&'a str>, Option<&'a str>)>,
 {
+    let mut no_reset = false;
+    render_tracks_virtualized_with_reset(
+        ui,
+        layout,
+        scroll_id,
+        id_prefix,
+        count,
+        get_item,
+        current_id,
+        is_playing,
+        active_pos_secs,
+        compact,
+        artwork,
+        waveform,
+        accent,
+        time,
+        lang,
+        load_more_label,
+        load_more_busy,
+        &mut no_reset,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_tracks_virtualized_with_reset<'a, F>(
+    ui: &mut Ui,
+    layout: TrackLayout,
+    scroll_id: impl std::hash::Hash + Copy,
+    id_prefix: impl std::hash::Hash + Copy,
+    count: usize,
+    mut get_item: F,
+    current_id: Option<u64>,
+    is_playing: bool,
+    active_pos_secs: f64,
+    compact: bool,
+    artwork: &mut ArtworkCache,
+    waveform: &mut WaveformCache,
+    accent: Color32,
+    time: f64,
+    lang: Language,
+    load_more_label: Option<&str>,
+    load_more_busy: bool,
+    reset_scroll: &mut bool,
+) -> VirtualizedTracksResult
+where
+    F: FnMut(usize) -> Option<(&'a Track, Option<&'a str>, Option<&'a str>)>,
+{
+    let should_reset = std::mem::take(reset_scroll);
+    if should_reset {
+        for suffix in ["list", "wave", "grid"] {
+            let sa_id = ui.make_persistent_id(egui::Id::new((scroll_id, suffix)));
+            egui::scroll_area::State::default().store(ui.ctx(), sa_id);
+        }
+    }
     match layout {
-        TrackLayout::List => render_track_list_virtualized(
+        TrackLayout::List => render_track_list_virtualized_with_reset(
             ui,
             (scroll_id, "list"),
             (id_prefix, "list"),
@@ -2935,8 +3039,9 @@ where
             lang,
             load_more_label,
             load_more_busy,
+            should_reset,
         ),
-        TrackLayout::Wave => render_track_wave_virtualized(
+        TrackLayout::Wave => render_track_wave_virtualized_with_reset(
             ui,
             (scroll_id, "wave"),
             (id_prefix, "wave"),
@@ -2951,8 +3056,9 @@ where
             lang,
             load_more_label,
             load_more_busy,
+            should_reset,
         ),
-        TrackLayout::Grid => render_track_grid_virtualized(
+        TrackLayout::Grid => render_track_grid_virtualized_with_reset(
             ui,
             (scroll_id, "grid"),
             (id_prefix, "grid"),
@@ -2966,6 +3072,7 @@ where
             lang,
             load_more_label,
             load_more_busy,
+            should_reset,
         ),
     }
 }
@@ -3168,67 +3275,60 @@ pub fn render_playlist_detail(
         return act;
     }
 
-    egui::ScrollArea::vertical()
-        .id_salt(("motly_pl_tracks", pl.id))
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            if let Some((i, r)) = render_tracks_in_layout(
-                ui,
-                ("pl_t", pl.id),
-                *track_layout,
-                &pl.tracks,
-                current_id,
-                is_playing,
-                active_pos_secs,
-                compact,
-                artwork,
-                waveform,
-                accent,
-                time,
-                lang,
-            ) {
-                if let Some(t) = pl.tracks.get(i) {
-                    if r.toggle_play_pause {
-                        act.toggle_play_pause = true;
-                    } else if let Some(secs) = r.resolved_seek_secs(t) {
-                        if current_id == Some(t.id) {
-                            act.seek_current_secs = Some(secs);
-                        } else {
-                            act.play_track_at_secs = Some((i, pl.tracks.clone(), secs));
-                        }
-                    } else if r.play {
-                        act.play_track_at = Some((i, pl.tracks.clone()));
-                    }
-                    if r.toggle_like {
-                        let (liked, _) = effective_track_like(t);
-                        act.toggle_like = Some((t.id, !liked));
-                    }
-                    if r.enqueue {
-                        act.enqueue_track = Some(t.clone());
-                    }
-                    if r.play_next {
-                        act.play_next_track = Some(t.clone());
-                    }
-                    if r.remove {
-                        act.remove_track_index = Some(i);
-                    }
-                    if r.copy_link {
-                        act.copy_track_link = t.permalink_url.clone();
-                    }
-                    if let Some(aid) = r.open_artist {
-                        act.open_artist = Some(aid);
-                    }
+    let loading_more = busy && pl.tracks.len() < pl.track_count;
+    let virt = render_tracks_virtualized(
+        ui,
+        *track_layout,
+        ("motly_pl_tracks", pl.id),
+        ("pl_t", pl.id),
+        pl.tracks.len(),
+        |idx| pl.tracks.get(idx).map(|t| (t, None, None)),
+        current_id,
+        is_playing,
+        active_pos_secs,
+        compact,
+        artwork,
+        waveform,
+        accent,
+        time,
+        lang,
+        loading_more.then_some(s.loading),
+        loading_more,
+    );
+    if let Some((i, r)) = virt.hit {
+        if let Some(t) = pl.tracks.get(i) {
+            if r.toggle_play_pause {
+                act.toggle_play_pause = true;
+            } else if let Some(secs) = r.resolved_seek_secs(t) {
+                if current_id == Some(t.id) {
+                    act.seek_current_secs = Some(secs);
+                } else {
+                    act.play_track_at_secs = Some((i, pl.tracks.clone(), secs));
                 }
+            } else if r.play {
+                act.play_track_at = Some((i, pl.tracks.clone()));
             }
-            if busy && pl.tracks.len() < pl.track_count {
-                ui.add_space(10.0);
-                ui.vertical_centered(|ui| {
-                    let (r, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
-                    paint_spinner(ui.painter(), r.center(), 9.0, time, accent);
-                });
+            if r.toggle_like {
+                let (liked, _) = effective_track_like(t);
+                act.toggle_like = Some((t.id, !liked));
             }
-            ui.add_space(crate::ui::player_bar::FLOATING_BAR_CLEARANCE);
-        });
+            if r.enqueue {
+                act.enqueue_track = Some(t.clone());
+            }
+            if r.play_next {
+                act.play_next_track = Some(t.clone());
+            }
+            if r.remove {
+                act.remove_track_index = Some(i);
+            }
+            if r.copy_link {
+                act.copy_track_link = t.permalink_url.clone();
+            }
+            if let Some(aid) = r.open_artist {
+                act.open_artist = Some(aid);
+            }
+        }
+    }
 
     act
 }
@@ -3487,10 +3587,11 @@ mod tests {
 
     #[test]
     fn artwork_fade_animation_skips_software_renderer_and_reduced_effects() {
-        assert!(should_animate_artwork_fade(true, false));
-        assert!(!should_animate_artwork_fade(true, true));
-        assert!(!should_animate_artwork_fade(false, false));
-        assert!(!should_animate_artwork_fade(false, true));
+        assert!(should_animate_artwork_fade(true, true, false));
+        assert!(!should_animate_artwork_fade(false, true, false));
+        assert!(!should_animate_artwork_fade(true, true, true));
+        assert!(!should_animate_artwork_fade(true, false, false));
+        assert!(!should_animate_artwork_fade(false, false, true));
     }
 
     #[test]

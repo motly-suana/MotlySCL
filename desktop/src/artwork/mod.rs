@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
-use egui::{Color32, ColorImage, Context, TextureHandle, TextureOptions};
+use egui::{Color32, ColorImage, Context, TextureHandle, TextureId, TextureOptions};
 use image::imageops::FilterType;
 use tokio::sync::Semaphore;
 
@@ -23,11 +23,17 @@ use crate::api::catalog::compact_artwork_url;
 use crate::config::ArtworkMode;
 
 pub const ARTWORK_LRU_CAPACITY: usize = 48;
+/// Strict VRAM byte cap dedicated to the thumbnail LRU (`textures`), independent of the
+/// single-slot Now Playing hero texture (`hero`/`prev_hero`). Fits all 48 List thumbs
+/// (`1.72 MiB`) and ~32 Grid thumbs (`2.0 MiB`) while never evicting visible-frame covers.
+pub const MAX_THUMB_VRAM_BYTES: usize = 2 * 1024 * 1024;
 pub const THUMB_SIZE_LIST_PX: u32 = 96;
 pub const THUMB_SIZE_GRID_PX: u32 = 128;
 const HERO_SIZE_COMPACT_PX: u32 = 320;
 const HERO_SIZE_FULL_PX: u32 = 500;
 const HERO_HIGH_RES_THRESHOLD_PT: f32 = 380.0;
+const HERO_CROSSFADE_DURATION: Duration = Duration::from_millis(220);
+const HERO_CROSSFADE_SECS: f32 = 0.22;
 
 /// Chooses compact `320×320` (`~400 KiB`) hero decoding for standard windows and crisp `500×500`
 /// (`~976 KiB`, matching SoundCloud `-t500x500`) strictly when displayed larger than `380 pt`.
@@ -105,8 +111,14 @@ struct LoadedArtwork {
 
 struct CachedThumb {
     handle: TextureHandle,
+    rgba_bytes: usize,
     last_seen_frame: u64,
     loaded_at: Instant,
+}
+
+#[inline]
+fn color_image_rgba_bytes(img: &ColorImage) -> usize {
+    img.size[0].saturating_mul(img.size[1]).saturating_mul(4)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -125,9 +137,13 @@ struct ArtworkColorMeta {
 /// moving Liquid Glass backdrop.
 pub struct ArtworkCache {
     textures: lru::LruCache<String, CachedThumb>,
+    thumbs_rgba_bytes: usize,
     /// Unified bounded LRU of extracted accent colors & palettes (single URL key per entry).
     color_meta: lru::LruCache<String, ArtworkColorMeta>,
     hero: Option<(String, u32, TextureHandle)>,
+    /// Transient previous hero texture retained strictly for the 220ms track-change crossfade
+    /// and dropped immediately to 0 B once complete, disabled, or hidden.
+    prev_hero: Option<(TextureHandle, Instant)>,
     /// Single-slot `64×64` Linear-Light pre-blurred cover (`16 KB`) for the active track's
     /// unified Kawarp backdrop across Library & Now Playing (zero per-row LRU growth).
     active_ambient: Option<(String, Arc<AmbientCover64>)>,
@@ -166,8 +182,10 @@ impl ArtworkCache {
         let (tx, rx) = crossbeam_channel::unbounded();
         Self {
             textures: lru::LruCache::new(NonZeroUsize::new(ARTWORK_LRU_CAPACITY).unwrap()),
+            thumbs_rgba_bytes: 0,
             color_meta: lru::LruCache::new(NonZeroUsize::new(MAX_PALETTE_CACHE).unwrap()),
             hero: None,
+            prev_hero: None,
             active_ambient: None,
             desired_ambient_compact: None,
             hero_inflight: None,
@@ -198,6 +216,72 @@ impl ArtworkCache {
         self.local_paths = registry;
     }
 
+    #[cfg(test)]
+    #[inline]
+    pub fn thumbs_rgba_bytes(&self) -> usize {
+        self.thumbs_rgba_bytes
+    }
+
+    fn insert_thumb(
+        &mut self,
+        key: String,
+        entry: CachedThumb,
+        active_raw_url: Option<&str>,
+    ) -> Option<(String, CachedThumb)> {
+        self.thumbs_rgba_bytes = self.thumbs_rgba_bytes.saturating_add(entry.rgba_bytes);
+        let displaced = self.textures.push(key, entry);
+        if let Some((_, ref old)) = displaced {
+            self.thumbs_rgba_bytes = self.thumbs_rgba_bytes.saturating_sub(old.rgba_bytes);
+        }
+        self.evict_for_byte_budget(active_raw_url);
+        displaced
+    }
+
+    fn pop_thumb(&mut self, key: &str) -> Option<CachedThumb> {
+        let removed = self.textures.pop(key);
+        if let Some(ref old) = removed {
+            self.thumbs_rgba_bytes = self.thumbs_rgba_bytes.saturating_sub(old.rgba_bytes);
+        }
+        removed
+    }
+
+    fn clear_thumbs(&mut self) {
+        self.textures.clear();
+        self.thumbs_rgba_bytes = 0;
+    }
+
+    fn evict_for_byte_budget(&mut self, active_raw_url: Option<&str>) {
+        if self.thumbs_rgba_bytes <= MAX_THUMB_VRAM_BYTES {
+            return;
+        }
+        let active_compact = compact_artwork_url(active_raw_url);
+        let min_protected_frame = self.frame_seq.saturating_sub(1);
+        while self.thumbs_rgba_bytes > MAX_THUMB_VRAM_BYTES {
+            let victim = self
+                .textures
+                .iter()
+                .rev()
+                .find(|(k, v)| {
+                    active_compact.as_deref() != Some(k.as_str())
+                        && v.last_seen_frame < min_protected_frame
+                })
+                .map(|(k, _)| k.clone());
+            let Some(victim_key) = victim else {
+                break;
+            };
+            self.pop_thumb(&victim_key);
+            let drop_meta = if let Some(meta) = self.color_meta.peek_mut(&victim_key) {
+                meta.accent = None;
+                meta.palette.is_none()
+            } else {
+                false
+            };
+            if drop_meta {
+                self.color_meta.pop(&victim_key);
+            }
+        }
+    }
+
     /// Drops cached `local-art://` thumbnails, color palettes, and failed entries (e.g. after
     /// removing a local folder, rescanning, or Factory Reset).
     pub fn clear_local_art_cache(&mut self) {
@@ -209,7 +293,7 @@ impl ArtworkCache {
             .map(|(k, _)| k.clone())
             .collect();
         for k in local_keys {
-            self.textures.pop(&k);
+            self.pop_thumb(&k);
         }
         let color_keys: Vec<String> = self
             .color_meta
@@ -227,6 +311,7 @@ impl ArtworkCache {
         {
             self.hero = None;
         }
+        self.prev_hero = None;
         if self
             .hero_inflight
             .as_ref()
@@ -263,14 +348,23 @@ impl ArtworkCache {
         }
         self.thumb_size_px = clamped;
         self.fetch_gen.fetch_add(1, Ordering::AcqRel);
-        self.textures.clear();
+        self.clear_thumbs();
         self.inflight.clear();
         self.inflight.shrink_to_fit();
     }
 
-    /// Advances the visible frame counter used by buffered viewport eviction.
+    /// Advances the visible frame counter used by buffered viewport eviction and drops any
+    /// expired transient `prev_hero` texture immediately even when the hero cover widget is
+    /// not painted on the current frame (e.g. Lyrics/Queue subviews or Reduced Motion).
     pub fn begin_frame(&mut self) {
         self.frame_seq = self.frame_seq.wrapping_add(1);
+        if self.prev_hero.as_ref().is_some_and(|(_, started)| {
+            !crate::ui::theme::animations_enabled()
+                || crate::platform::render::is_software_renderer_active()
+                || started.elapsed() >= HERO_CROSSFADE_DURATION
+        }) {
+            self.prev_hero = None;
+        }
     }
 
     /// Returns `true` if any thumbnail texture other than the active track's Player Bar
@@ -301,8 +395,8 @@ impl ArtworkCache {
             }
         }
         let evicted = self.evict_scratch.len();
-        for key in self.evict_scratch.drain(..) {
-            self.textures.pop(&key);
+        while let Some(key) = self.evict_scratch.pop() {
+            self.pop_thumb(&key);
         }
         if evicted > 0 || !self.inflight.is_empty() {
             self.fetch_gen.fetch_add(1, Ordering::AcqRel);
@@ -343,8 +437,8 @@ impl ArtworkCache {
             }
         }
         let evicted = self.evict_scratch.len();
-        for key in self.evict_scratch.drain(..) {
-            self.textures.pop(&key);
+        while let Some(key) = self.evict_scratch.pop() {
+            self.pop_thumb(&key);
         }
         evicted
     }
@@ -359,9 +453,10 @@ impl ArtworkCache {
 
     /// Evicts thumbnail GPU textures that have left both the viewport and its 1-row buffer
     /// for more than `OFFSCREEN_GRACE_FRAMES` rendered frames, while preserving the active
-    /// track's Player Bar thumbnail.
+    /// track's Player Bar thumbnail and enforcing the 2 MiB thumbnail VRAM byte budget.
     pub fn evict_offscreen(&mut self, active_raw_url: Option<&str>) {
         let _ = self.evict_thumbs_older_than(active_raw_url, OFFSCREEN_GRACE_FRAMES);
+        self.evict_for_byte_budget(active_raw_url);
     }
 
     #[cfg(test)]
@@ -380,7 +475,7 @@ impl ArtworkCache {
             ArtworkMode::Full => {}
             ArtworkMode::NowPlayingOnly => {
                 self.fetch_gen.fetch_add(1, Ordering::AcqRel);
-                self.textures.clear();
+                self.clear_thumbs();
                 self.desired_ambient_compact = None;
                 self.inflight.clear();
                 self.inflight.shrink_to_fit();
@@ -400,11 +495,12 @@ impl ArtworkCache {
     /// backdrop (freed to `0 B` in [`Self::release_gpu_textures`]).
     pub fn release_hero(&mut self) -> bool {
         let had_hero = self.hero.take().is_some();
-        if had_hero || self.hero_inflight.is_some() {
+        let had_prev = self.prev_hero.take().is_some();
+        if had_hero || had_prev || self.hero_inflight.is_some() {
             self.hero_gen.fetch_add(1, Ordering::AcqRel);
             self.hero_inflight = None;
         }
-        had_hero
+        had_hero || had_prev
     }
 
     /// Drops all decoded thumbnail & hero GPU textures (plus any unread decoded images in the
@@ -413,7 +509,7 @@ impl ArtworkCache {
     pub fn release_gpu_textures(&mut self) {
         self.fetch_gen.fetch_add(1, Ordering::AcqRel);
         self.hero_gen.fetch_add(1, Ordering::AcqRel);
-        self.textures.clear();
+        self.clear_thumbs();
         self.release_hero();
         self.active_ambient = None;
         self.desired_ambient_compact = None;
@@ -426,9 +522,27 @@ impl ArtworkCache {
         while self.rx.try_recv().is_ok() {}
     }
 
+    /// Returns `true` strictly during the transient 220ms hero cover crossfade.
+    pub fn is_hero_fading(&self) -> bool {
+        self.prev_hero
+            .as_ref()
+            .is_some_and(|(_, started)| started.elapsed() < HERO_CROSSFADE_DURATION)
+    }
+
     /// Uploads newly decoded images onto GPU textures; evicted LRU entries drop immediately.
     /// Returns the count of newly decoded images uploaded on this frame.
+    #[cfg(test)]
     pub fn drain_ready(&mut self, ctx: &Context) -> usize {
+        self.drain_ready_with_active(ctx, None)
+    }
+
+    /// Uploads newly decoded images onto GPU textures while protecting `active_raw_url`
+    /// during byte-budget eviction.
+    pub fn drain_ready_with_active(
+        &mut self,
+        ctx: &Context,
+        active_raw_url: Option<&str>,
+    ) -> usize {
         let mut uploaded = 0usize;
         while let Ok(item) = self.rx.try_recv() {
             if item.url.starts_with(crate::local::LOCAL_ART_PREFIX)
@@ -458,6 +572,18 @@ impl ArtworkCache {
                         color_img,
                         TextureOptions::LINEAR,
                     );
+                    let prev_different = self.hero.take().and_then(|(old_url, _, old_handle)| {
+                        (old_url != item.url).then_some(old_handle)
+                    });
+                    if let Some(old_handle) = prev_different {
+                        if crate::ui::theme::animations_enabled()
+                            && !crate::platform::render::is_software_renderer_active()
+                        {
+                            self.prev_hero = Some((old_handle, Instant::now()));
+                        } else {
+                            self.prev_hero = None;
+                        }
+                    }
                     self.hero = Some((item.url.clone(), item.size_px, handle));
                     uploaded = uploaded.saturating_add(1);
                     if let Some(amb) = item.ambient_64 {
@@ -484,17 +610,21 @@ impl ArtworkCache {
             }
             if let Some(color_img) = item.image {
                 self.failed.remove(&item.url);
+                let rgba_bytes = color_image_rgba_bytes(&color_img);
                 let handle = ctx.load_texture(&item.url, color_img, TextureOptions::LINEAR);
                 let entry = CachedThumb {
                     handle,
+                    rgba_bytes,
                     last_seen_frame: self.frame_seq,
                     loaded_at: Instant::now(),
                 };
                 if self.mode == ArtworkMode::NowPlayingOnly {
                     // Strictly single-slot (`<= 1` `96×96` active track avatar = 36 KiB max).
-                    self.textures.clear();
+                    self.clear_thumbs();
                 }
-                if let Some((evicted_url, _)) = self.textures.push(item.url.clone(), entry) {
+                if let Some((evicted_url, _)) =
+                    self.insert_thumb(item.url.clone(), entry, active_raw_url)
+                {
                     if evicted_url != item.url {
                         let drop_entry = if let Some(meta) = self.color_meta.peek_mut(&evicted_url)
                         {
@@ -697,6 +827,42 @@ impl ArtworkCache {
             return self.hero.as_ref().map(|(_, _, h)| h);
         }
         self.get_or_request_thumb(ctx, raw_url, true)
+    }
+
+    /// Returns `(current_hero_id, optional (prev_hero_id, alpha))` for smooth 220ms track-change
+    /// crossfades while dropping `prev_hero` to `0 B` immediately once settled or disabled.
+    pub fn get_or_request_hero_with_fade(
+        &mut self,
+        ctx: &Context,
+        raw_url: &str,
+        target_px: u32,
+        animations_on: bool,
+    ) -> (Option<TextureId>, Option<(TextureId, f32)>) {
+        if self.mode == ArtworkMode::Off {
+            self.prev_hero = None;
+            return (None, None);
+        }
+        if !animations_on
+            || crate::platform::render::is_software_renderer_active()
+            || self
+                .prev_hero
+                .as_ref()
+                .is_some_and(|(_, started)| started.elapsed() >= HERO_CROSSFADE_DURATION)
+        {
+            self.prev_hero = None;
+        }
+        let curr_id = self
+            .get_or_request_hero_for_size(ctx, raw_url, target_px)
+            .map(|h| h.id());
+        let fade = match (curr_id, self.prev_hero.as_ref()) {
+            (Some(curr), Some((prev_handle, started))) if prev_handle.id() != curr => {
+                let t = (started.elapsed().as_secs_f32() / HERO_CROSSFADE_SECS).clamp(0.0, 1.0);
+                let alpha = crate::ui::theme::ease_out_cubic(t);
+                Some((prev_handle.id(), alpha))
+            }
+            _ => None,
+        };
+        (curr_id, fade)
     }
 
     /// Returns a lightweight thumbnail handle for the currently playing track in Player Bar /
@@ -1059,14 +1225,17 @@ impl ArtworkCache {
     ) {
         if let Some(compact) = compact_artwork_url(Some(raw_url)) {
             let compact = compact.into_owned();
+            let rgba_bytes = color_image_rgba_bytes(&color_img);
             let handle = ctx.load_texture(&compact, color_img, TextureOptions::LINEAR);
-            self.textures.put(
+            self.insert_thumb(
                 compact.clone(),
                 CachedThumb {
                     handle,
+                    rgba_bytes,
                     last_seen_frame: self.frame_seq,
                     loaded_at: Instant::now() - Duration::from_secs(1),
                 },
+                Some(raw_url),
             );
             self.color_meta.put(
                 compact,
@@ -1888,5 +2057,136 @@ mod tests {
         assert_eq!(uploaded, 0);
         assert!(cache.inflight.contains(&url));
         assert!(!cache.textures.contains(&url));
+    }
+
+    #[test]
+    fn byte_budget_evicts_oldest_unseen_thumbs_down_to_2_mib() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let hidden = Arc::new(AtomicBool::new(false));
+        let mut cache =
+            ArtworkCache::new(rt.handle().clone(), crate::api::test_http_client(), hidden);
+        let ctx = Context::default();
+
+        // Advance past frame 2 so frame-0 entries are eligible for eviction.
+        for i in 0..40usize {
+            let url = format!("https://i1.sndcdn.com/artworks-budget-{i}-t200x200.jpg");
+            let img = ColorImage::new([128, 128], vec![Color32::GRAY; 128 * 128]);
+            let handle = ctx.load_texture(&url, img, TextureOptions::LINEAR);
+            cache.insert_thumb(
+                url,
+                CachedThumb {
+                    handle,
+                    rgba_bytes: 128 * 128 * 4,
+                    last_seen_frame: 0,
+                    loaded_at: Instant::now(),
+                },
+                None,
+            );
+            if i == 30 {
+                cache.begin_frame();
+                cache.begin_frame();
+            }
+        }
+        cache.evict_for_byte_budget(None);
+        assert!(cache.thumbs_rgba_bytes() <= MAX_THUMB_VRAM_BYTES);
+        assert_eq!(cache.thumbs_rgba_bytes(), cache.textures.len() * 128 * 128 * 4);
+    }
+
+    #[test]
+    fn byte_budget_never_evicts_current_or_previous_frame_or_active_thumb() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let hidden = Arc::new(AtomicBool::new(false));
+        let mut cache =
+            ArtworkCache::new(rt.handle().clone(), crate::api::test_http_client(), hidden);
+        let ctx = Context::default();
+        cache.begin_frame();
+        cache.begin_frame();
+        let active_raw = "https://i1.sndcdn.com/artworks-active-large.jpg";
+        let active_key = compact_artwork_url(Some(active_raw)).unwrap().into_owned();
+        let active_img = ColorImage::new([128, 128], vec![Color32::RED; 128 * 128]);
+        let active_handle = ctx.load_texture(&active_key, active_img, TextureOptions::LINEAR);
+        cache.insert_thumb(
+            active_key.clone(),
+            CachedThumb {
+                handle: active_handle,
+                rgba_bytes: 128 * 128 * 4,
+                last_seen_frame: 0,
+                loaded_at: Instant::now(),
+            },
+            Some(active_raw),
+        );
+
+        // Insert 36 covers all marked seen on current/previous frame (> 2 MiB total).
+        for i in 0..36usize {
+            let url = format!("https://i1.sndcdn.com/artworks-vis-{i}-t200x200.jpg");
+            let img = ColorImage::new([128, 128], vec![Color32::BLUE; 128 * 128]);
+            let handle = ctx.load_texture(&url, img, TextureOptions::LINEAR);
+            let seen_frame = if i % 2 == 0 {
+                cache.frame_seq
+            } else {
+                cache.frame_seq - 1
+            };
+            cache.insert_thumb(
+                url,
+                CachedThumb {
+                    handle,
+                    rgba_bytes: 128 * 128 * 4,
+                    last_seen_frame: seen_frame,
+                    loaded_at: Instant::now(),
+                },
+                Some(active_raw),
+            );
+        }
+        assert!(cache.textures.contains(&active_key));
+        assert_eq!(cache.textures.len(), 37);
+    }
+
+    #[test]
+    fn push_replacing_existing_key_and_clear_local_art_keep_bytes_exact() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let hidden = Arc::new(AtomicBool::new(false));
+        let mut cache =
+            ArtworkCache::new(rt.handle().clone(), crate::api::test_http_client(), hidden);
+        let ctx = Context::default();
+
+        let local_key = format!("{}42", crate::local::LOCAL_ART_PREFIX);
+        let img1 = ColorImage::new([96, 96], vec![Color32::RED; 96 * 96]);
+        let h1 = ctx.load_texture(&local_key, img1, TextureOptions::LINEAR);
+        cache.insert_thumb(
+            local_key.clone(),
+            CachedThumb {
+                handle: h1,
+                rgba_bytes: 96 * 96 * 4,
+                last_seen_frame: 1,
+                loaded_at: Instant::now(),
+            },
+            None,
+        );
+        let img2 = ColorImage::new([128, 128], vec![Color32::GREEN; 128 * 128]);
+        let h2 = ctx.load_texture(&local_key, img2, TextureOptions::LINEAR);
+        cache.insert_thumb(
+            local_key.clone(),
+            CachedThumb {
+                handle: h2,
+                rgba_bytes: 128 * 128 * 4,
+                last_seen_frame: 1,
+                loaded_at: Instant::now(),
+            },
+            None,
+        );
+        assert_eq!(cache.thumbs_rgba_bytes(), 128 * 128 * 4);
+
+        cache.clear_local_art_cache();
+        assert_eq!(cache.thumbs_rgba_bytes(), 0);
+        assert!(!cache.is_hero_fading());
     }
 }

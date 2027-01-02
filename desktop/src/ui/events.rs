@@ -260,10 +260,10 @@ impl MotlyApp {
                     if append {
                         self.search_tracks_offset =
                             self.search_tracks_offset.saturating_add(fetched_len);
-                        self.search_results.extend(tracks);
+                        Arc::make_mut(&mut self.search_results).extend(tracks);
                     } else {
                         self.search_tracks_offset = fetched_len;
-                        self.search_results = tracks;
+                        self.search_results = Arc::new(tracks);
                         self.search_tracks_reset_scroll = true;
                     }
                 }
@@ -358,9 +358,9 @@ impl MotlyApp {
                         {
                             self.resolved_artist_alias = None;
                         }
-                        self.profile_popular = popular;
+                        self.profile_popular = Arc::new(popular);
                         self.profile_popular_cleared = false;
-                        self.profile_tracks = tracks;
+                        self.profile_tracks = Arc::new(tracks);
                         self.profile_tracks_next = tracks_next;
                         self.profile_playlists = playlists;
                         if stale_own_count {
@@ -446,8 +446,7 @@ impl MotlyApp {
                         self.search_gen = self.search_gen.wrapping_add(1);
                         self.search_mode = SearchMode::Users;
                         self.search_query = query.clone();
-                        self.search_results.clear();
-                        self.search_results.shrink_to_fit();
+                        self.search_results = Arc::new(Vec::new());
                         self.search_tracks_offset = 0;
                         self.search_tracks_reset_scroll = true;
                         self.search_has_more = false;
@@ -471,7 +470,7 @@ impl MotlyApp {
                         self.stamp_confirmed_likes(&mut tracks);
                         self.scan_tracks_scripts(&tracks);
                         self.profile_tracks_busy = false;
-                        self.profile_tracks.extend(tracks);
+                        Arc::make_mut(&mut self.profile_tracks).extend(tracks);
                         self.profile_tracks_next = next_href;
                     }
                 }
@@ -541,7 +540,7 @@ impl MotlyApp {
                         };
                         *busy_slot = false;
                         playback_actions::merge_confirmed_likes_page(
-                            list_slot,
+                            Arc::make_mut(list_slot),
                             tracks,
                             append,
                             Some(cap),

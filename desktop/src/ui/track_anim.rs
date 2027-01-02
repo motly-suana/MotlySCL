@@ -126,6 +126,9 @@ pub(crate) fn anim_bool(
     target: bool,
     secs: f32,
 ) -> f32 {
+    if !crate::ui::theme::animations_enabled() {
+        return if target { 1.0 } else { 0.0 };
+    }
     let (now, stable_dt) = ctx.input(|i| (i.time, i.stable_dt));
     let (val, needs_repaint) = TRACK_ANIM_CACHE.with(|c| {
         c.borrow_mut()

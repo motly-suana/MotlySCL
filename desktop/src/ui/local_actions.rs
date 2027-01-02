@@ -10,6 +10,7 @@ use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::i18n::tr;
@@ -103,7 +104,7 @@ impl MotlyApp {
         if !entries.is_empty() {
             let (tracks, meta) = split_cached_entries(entries);
             self.local_tracks_cached_count = tracks.len();
-            self.local_tracks = tracks;
+            self.local_tracks = Arc::new(tracks);
             self.local_meta = meta;
             self.local_tracks_rev = self.local_tracks_rev.wrapping_add(1);
             self.local_cache_saved_rev = Some(self.local_tracks_rev);
@@ -144,8 +145,7 @@ impl MotlyApp {
             return false;
         }
         self.local_tracks_cached_count = self.local_tracks.len();
-        self.local_tracks.clear();
-        self.local_tracks.shrink_to_fit();
+        self.local_tracks = Arc::new(Vec::new());
         self.local_meta.clear();
         self.local_meta.shrink_to_fit();
         self.local_tracks_evicted_for_tray = true;
@@ -177,16 +177,20 @@ impl MotlyApp {
             self.local_scan_busy = false;
             let mut kept_tracks = Vec::new();
             let mut kept_meta = Vec::new();
-            for (t, m) in self.local_tracks.drain(..).zip(self.local_meta.drain(..)) {
+            for (t, m) in self
+                .local_tracks
+                .iter()
+                .zip(self.local_meta.drain(..))
+            {
                 if m.standalone {
-                    kept_tracks.push(t);
+                    kept_tracks.push(t.clone());
                     kept_meta.push(m);
                 }
             }
             kept_tracks.shrink_to_fit();
             kept_meta.shrink_to_fit();
             self.local_tracks_cached_count = kept_tracks.len();
-            self.local_tracks = kept_tracks;
+            self.local_tracks = Arc::new(kept_tracks);
             self.local_meta = kept_meta;
             self.local_tracks_rev = self.local_tracks_rev.wrapping_add(1);
             self.local_filter_cache = None;
@@ -428,11 +432,12 @@ impl MotlyApp {
         if idx >= self.local_tracks.len() {
             return;
         }
-        let removed = self.local_tracks.remove(idx);
+        let local_tracks = Arc::make_mut(&mut self.local_tracks);
+        let removed = local_tracks.remove(idx);
         if idx < self.local_meta.len() {
             self.local_meta.remove(idx);
         }
-        self.local_tracks.shrink_to_fit();
+        local_tracks.shrink_to_fit();
         self.local_meta.shrink_to_fit();
         // Record removed ID before persisting so an in-flight folder scan filters it out
         // before committing `local_library.json` (zero resurrection on hidden-window quit).
@@ -560,7 +565,7 @@ impl MotlyApp {
 
         let (tracks, meta) = split_cached_entries(result.entries);
         self.local_tracks_cached_count = tracks.len();
-        self.local_tracks = tracks;
+        self.local_tracks = Arc::new(tracks);
         self.local_meta = meta;
         self.local_tracks_rev = self.local_tracks_rev.wrapping_add(1);
         let latest_write_gen = self.local_cache_write_gen.load(Ordering::Acquire);
@@ -737,7 +742,7 @@ impl MotlyApp {
                         has_embedded_art: entry.has_embedded_art,
                         standalone: entry.standalone,
                     });
-                    self.local_tracks.push(entry.track);
+                    Arc::make_mut(&mut self.local_tracks).push(entry.track);
                     added_tracks = true;
                 }
             }

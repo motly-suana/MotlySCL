@@ -16,6 +16,7 @@ pub mod tray;
 pub mod wayland_lifecycle;
 #[cfg(target_os = "windows")]
 pub mod win_frameless;
+pub mod win_memory_trim;
 #[cfg(target_os = "windows")]
 pub mod win_taskbar;
 pub mod window_geometry;
@@ -163,10 +164,8 @@ pub fn configure_process_allocator() {
 /// when idling in tray/menu bar, minimizing to taskbar/Dock, or unloading heavy features.
 pub fn trim_process_memory() {
     #[cfg(target_os = "windows")]
-    unsafe {
-        use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
-        use windows_sys::Win32::System::Threading::GetCurrentProcess;
-        let _ = K32EmptyWorkingSet(GetCurrentProcess());
+    {
+        let _ = win_memory_trim::execute_working_set_trim();
     }
 
     #[cfg(target_os = "macos")]

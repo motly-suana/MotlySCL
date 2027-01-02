@@ -11,7 +11,7 @@ use std::cell::{Cell, RefCell};
 
 use egui::{Context, Id};
 
-use crate::ui::theme::backdrop_effects_enabled;
+use crate::ui::theme::animations_enabled;
 
 const MAX_DT_SECS: f32 = 0.05;
 const SUBSTEP_SECS: f32 = 1.0 / 120.0;
@@ -317,7 +317,7 @@ impl SpringState {
 }
 
 /// Evaluates a 1D physical spring stored in `egui`'s per-widget memory.
-/// Returns `(position, velocity)`. When `backdrop_effects_enabled()` is `false`
+/// Returns `(position, velocity)`. When `animations_enabled()` is `false`
 /// (e.g. Ultra-Lite / Reduce Motion), snaps immediately to `target` with zero repaint overhead.
 pub fn spring_f32(
     ctx: &Context,
@@ -328,7 +328,7 @@ pub fn spring_f32(
     pos_eps: f32,
 ) -> (f32, f32) {
     let (now, stable_dt) = ctx.input(|i| (i.time, i.stable_dt));
-    if !backdrop_effects_enabled() {
+    if !animations_enabled() {
         return (target, 0.0);
     }
 
@@ -377,7 +377,7 @@ pub fn spring_ephemeral_f32(
     pos_eps: f32,
     rest_value: f32,
 ) -> f32 {
-    if !backdrop_effects_enabled() {
+    if !animations_enabled() {
         ctx.data_mut(|d| {
             d.remove_temp::<SpringState>(id);
         });
@@ -430,7 +430,7 @@ fn eval_hover_scale(
     spec: HoverSpringSpec,
 ) -> f32 {
     let key = id.value();
-    if !backdrop_effects_enabled() {
+    if !animations_enabled() {
         HOVER_SPRING_POOL.with(|pool| pool.borrow_mut().remove(key));
         return if pressed {
             spec.reduced_motion_press_scale

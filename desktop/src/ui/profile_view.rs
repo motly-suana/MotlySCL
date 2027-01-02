@@ -26,7 +26,7 @@ use crate::ui::theme::{
 use crate::ui::widgets::{
     chip_toggle, effective_profile_likes_delta, effective_track_like, empty_state,
     layout_mode_toggle, paint_artwork, paint_liquid_glass_card, paint_spinner, pill_button,
-    playlist_card, render_playlist_detail, render_tracks_in_layout, soft_shadow, text_elided,
+    playlist_card, render_playlist_detail, render_tracks_virtualized, soft_shadow, text_elided,
     RemoveTrackTarget,
 };
 use crate::waveform::WaveformCache;
@@ -66,6 +66,14 @@ pub struct ProfileViewProps<'a> {
     pub lang: Language,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProfileSharedList {
+    Popular,
+    Tracks,
+    Reposts,
+    Likes,
+}
+
 #[derive(Default)]
 pub struct ProfileViewAction {
     pub back: bool,
@@ -76,6 +84,7 @@ pub struct ProfileViewAction {
     pub load_more_tracks: bool,
     pub load_more_reposts: bool,
     pub load_more_likes: bool,
+    pub play_shared_list: Option<(ProfileSharedList, usize, Option<f64>)>,
     pub play_track_in_list: Option<(usize, Vec<Track>)>,
     pub play_track_in_list_at: Option<(usize, Vec<Track>, f64)>,
     pub toggle_play_pause: bool,
@@ -542,14 +551,20 @@ pub fn render_profile_view(ui: &mut Ui, props: ProfileViewProps<'_>) -> ProfileV
 
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        let play_src = if !props.popular.is_empty() || props.popular_cleared {
+                        let use_popular_header = !props.popular.is_empty() || props.popular_cleared;
+                        let play_src = if use_popular_header {
                             props.popular
                         } else {
                             props.tracks
                         };
+                        let play_kind = if use_popular_header {
+                            ProfileSharedList::Popular
+                        } else {
+                            ProfileSharedList::Tracks
+                        };
                         if !play_src.is_empty() {
                             if pill_button(ui, s.play_popular_btn, true, props.accent).clicked() {
-                                action.play_track_in_list = Some((0, play_src.to_vec()));
+                                action.play_shared_list = Some((play_kind, 0, None));
                             }
                             if pill_button(ui, s.shuffle_btn, false, props.accent).clicked() {
                                 action.play_shuffled_list = Some(play_src.to_vec());
@@ -738,10 +753,18 @@ pub fn render_profile_view(ui: &mut Ui, props: ProfileViewProps<'_>) -> ProfileV
             ProfileTab::Playlists => unreachable!(),
         };
         let use_popular_list = !props.popular.is_empty() || props.popular_cleared;
+        let shared_kind = match active_tab {
+            ProfileTab::Popular if use_popular_list => ProfileSharedList::Popular,
+            ProfileTab::Popular | ProfileTab::Tracks => ProfileSharedList::Tracks,
+            ProfileTab::Reposts => ProfileSharedList::Reposts,
+            ProfileTab::Likes => ProfileSharedList::Likes,
+            ProfileTab::Playlists => unreachable!(),
+        };
         if render_profile_track_list(
             ui,
             scroll_id,
             list,
+            shared_kind,
             has_more,
             busy,
             empty_title,
@@ -781,8 +804,9 @@ pub fn render_profile_view(ui: &mut Ui, props: ProfileViewProps<'_>) -> ProfileV
 #[allow(clippy::too_many_arguments)]
 fn render_profile_track_list(
     ui: &mut Ui,
-    scroll_id: &str,
+    scroll_id: &'static str,
     tracks: &[Track],
+    shared_kind: ProfileSharedList,
     has_more: bool,
     busy: bool,
     empty_title: &str,
@@ -802,7 +826,6 @@ fn render_profile_track_list(
     make_remove_target: impl FnOnce(usize) -> RemoveTrackTarget,
 ) -> bool {
     let s = tr(lang);
-    let mut want_more = false;
     if tracks.is_empty() {
         if busy {
             ui.add_space(40.0);
@@ -816,76 +839,64 @@ fn render_profile_track_list(
         return false;
     }
 
-    ScrollArea::vertical()
-        .id_salt(scroll_id)
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            if let Some((i, r)) = render_tracks_in_layout(
-                ui,
-                scroll_id,
-                layout,
-                tracks,
-                current_id,
-                is_playing,
-                active_pos_secs,
-                compact,
-                artwork,
-                waveform,
-                accent,
-                time,
-                lang,
-            ) {
-                if let Some(t) = tracks.get(i) {
-                    if r.toggle_play_pause {
-                        action.toggle_play_pause = true;
-                    } else if let Some(secs) = r.resolved_seek_secs(t) {
-                        if current_id == Some(t.id) {
-                            action.seek_current_secs = Some(secs);
-                        } else {
-                            action.play_track_in_list_at = Some((i, tracks.to_vec(), secs));
-                        }
-                    } else if r.play {
-                        action.play_track_in_list = Some((i, tracks.to_vec()));
-                    }
-                    if r.toggle_like {
-                        let (liked, _) = effective_track_like(t);
-                        action.toggle_like = Some((t.id, !liked));
-                    }
-                    if r.enqueue {
-                        action.enqueue_track = Some(t.clone());
-                    }
-                    if r.play_next {
-                        action.play_next_track = Some(t.clone());
-                    }
-                    if r.remove {
-                        action.remove_track = Some(make_remove_target(i));
-                    }
-                    if r.copy_link {
-                        action.copy_track_link = t.permalink_url.clone();
-                    }
-                    if let Some(aid) = r.open_artist {
-                        action.open_artist = Some(aid);
-                    }
+    let load_more_label = (show_more_btn && has_more).then_some(if busy {
+        s.loading
+    } else {
+        s.load_more
+    });
+    let virt = render_tracks_virtualized(
+        ui,
+        layout,
+        scroll_id,
+        scroll_id,
+        tracks.len(),
+        |idx| tracks.get(idx).map(|t| (t, None, None)),
+        current_id,
+        is_playing,
+        active_pos_secs,
+        compact,
+        artwork,
+        waveform,
+        accent,
+        time,
+        lang,
+        load_more_label,
+        busy,
+    );
+    if let Some((i, r)) = virt.hit {
+        if let Some(t) = tracks.get(i) {
+            if r.toggle_play_pause {
+                action.toggle_play_pause = true;
+            } else if let Some(secs) = r.resolved_seek_secs(t) {
+                if current_id == Some(t.id) {
+                    action.seek_current_secs = Some(secs);
+                } else {
+                    action.play_shared_list = Some((shared_kind, i, Some(secs)));
                 }
+            } else if r.play {
+                action.play_shared_list = Some((shared_kind, i, None));
             }
-            if show_more_btn && has_more {
-                ui.add_space(12.0);
-                ui.vertical_centered(|ui| {
-                    if pill_button(
-                        ui,
-                        if busy { s.loading } else { s.load_more },
-                        false,
-                        accent,
-                    )
-                    .clicked()
-                        && !busy
-                    {
-                        want_more = true;
-                    }
-                });
+            if r.toggle_like {
+                let (liked, _) = effective_track_like(t);
+                action.toggle_like = Some((t.id, !liked));
             }
-            ui.add_space(crate::ui::player_bar::FLOATING_BAR_CLEARANCE);
-        });
+            if r.enqueue {
+                action.enqueue_track = Some(t.clone());
+            }
+            if r.play_next {
+                action.play_next_track = Some(t.clone());
+            }
+            if r.remove {
+                action.remove_track = Some(make_remove_target(i));
+            }
+            if r.copy_link {
+                action.copy_track_link = t.permalink_url.clone();
+            }
+            if let Some(aid) = r.open_artist {
+                action.open_artist = Some(aid);
+            }
+        }
+    }
 
-    want_more
+    virt.load_more_clicked
 }

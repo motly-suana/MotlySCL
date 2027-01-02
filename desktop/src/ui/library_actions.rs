@@ -49,8 +49,7 @@ impl MotlyApp {
             // Invalidate any stale results on the other tab (or on query change) and trim RAM
             // so switching between Tracks and Artists always syncs to the latest query.
             if self.search_tracks_query != trimmed || mode == SearchMode::Tracks {
-                self.search_results.clear();
-                self.search_results.shrink_to_fit();
+                self.search_results = Arc::new(Vec::new());
                 self.search_tracks_offset = 0;
                 self.search_tracks_reset_scroll = true;
                 self.search_has_more = false;
@@ -138,22 +137,18 @@ impl MotlyApp {
         if clear_main {
             self.active_profile = None;
             self.profile_tab = ProfileTab::Popular;
-            self.profile_popular.clear();
-            self.profile_popular.shrink_to_fit();
+            self.profile_popular = Arc::new(Vec::new());
             self.profile_popular_cleared = false;
             self.profile_follow_busy = false;
-            self.profile_tracks.clear();
-            self.profile_tracks.shrink_to_fit();
+            self.profile_tracks = Arc::new(Vec::new());
             self.profile_tracks_next = None;
             self.profile_playlists.clear();
             self.profile_playlists.shrink_to_fit();
         }
-        self.profile_reposts.clear();
-        self.profile_reposts.shrink_to_fit();
+        self.profile_reposts = Arc::new(Vec::new());
         self.profile_reposts_next = None;
         self.profile_reposts_loaded = false;
-        self.profile_likes.clear();
-        self.profile_likes.shrink_to_fit();
+        self.profile_likes = Arc::new(Vec::new());
         self.profile_likes_next = None;
         self.profile_likes_loaded = false;
     }

@@ -15,6 +15,7 @@ use crate::config::{AccentMode, ThemePreset};
 
 static ACTIVE_THEME: AtomicU8 = AtomicU8::new(0);
 static BACKDROP_EFFECTS_ENABLED: AtomicBool = AtomicBool::new(true);
+static ANIMATIONS_ENABLED: AtomicBool = AtomicBool::new(true);
 static FORCE_DARK_SURFACE: AtomicBool = AtomicBool::new(false);
 static QUEUED_FONT_DEFS_EPOCH: AtomicU64 = AtomicU64::new(0);
 const ATLAS_EPOCH_FAMILY_PREFIX: &str = "__motly_atlas_epoch_";
@@ -126,6 +127,14 @@ pub fn set_backdrop_effects_enabled(enabled: bool) {
 
 pub fn backdrop_effects_enabled() -> bool {
     BACKDROP_EFFECTS_ENABLED.load(Ordering::Relaxed)
+}
+
+pub fn set_animations_enabled(enabled: bool) {
+    ANIMATIONS_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+pub fn animations_enabled() -> bool {
+    ANIMATIONS_ENABLED.load(Ordering::Relaxed)
 }
 
 const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color32 {
@@ -242,6 +251,9 @@ pub fn ease_out_cubic(t: f32) -> f32 {
 }
 
 pub fn anim_bool(ctx: &egui::Context, id: egui::Id, on: bool, secs: f32) -> f32 {
+    if !animations_enabled() {
+        return if on { 1.0 } else { 0.0 };
+    }
     ctx.animate_bool_with_time(id, on, secs)
 }
 

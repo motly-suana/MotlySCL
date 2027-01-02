@@ -57,6 +57,7 @@ pub struct LocalViewAction {
     pub rescan: bool,
     pub play_all: bool,
     pub play_shuffled: bool,
+    pub play_unfiltered_index: Option<(usize, Option<f64>)>,
     pub layout_changed: bool,
     pub remove_track_index: Option<usize>,
     pub track: TrackListActions,
@@ -523,13 +524,42 @@ pub fn render_local_view(ui: &mut Ui, props: LocalViewProps<'_>) -> LocalViewAct
             if r.remove {
                 action.remove_track_index = Some(orig_idx);
             }
-            action.track.apply(track, props.current_id, r, || {
-                let list: Vec<Track> = visible_indices
-                    .iter()
-                    .filter_map(|&i| props.tracks.get(i).cloned())
-                    .collect();
-                (display_idx, list)
-            });
+            let unfiltered = props.filter.trim().is_empty();
+            if unfiltered && !r.toggle_play_pause {
+                if let Some(secs) = r.resolved_seek_secs(track) {
+                    if props.current_id == Some(track.id) {
+                        action.track.seek_current_secs = Some(secs);
+                    } else {
+                        action.play_unfiltered_index = Some((orig_idx, Some(secs)));
+                    }
+                    let mut aux = r;
+                    aux.play = false;
+                    aux.seek_fraction = None;
+                    aux.seek_secs = None;
+                    action.track.apply(track, props.current_id, aux, || {
+                        (display_idx, Vec::new())
+                    });
+                } else if r.play {
+                    action.play_unfiltered_index = Some((orig_idx, None));
+                    let mut aux = r;
+                    aux.play = false;
+                    action.track.apply(track, props.current_id, aux, || {
+                        (display_idx, Vec::new())
+                    });
+                } else {
+                    action.track.apply(track, props.current_id, r, || {
+                        (display_idx, Vec::new())
+                    });
+                }
+            } else {
+                action.track.apply(track, props.current_id, r, || {
+                    let list: Vec<Track> = visible_indices
+                        .iter()
+                        .filter_map(|&i| props.tracks.get(i).cloned())
+                        .collect();
+                    (display_idx, list)
+                });
+            }
         }
     }
 

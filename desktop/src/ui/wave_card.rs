@@ -956,11 +956,11 @@ pub fn render_track_wave(
 }
 
 /// Renders a virtualized, zero-clone vertical Wave stream inside `ScrollArea::show_rows`
-/// (O(visible rows) layout & paint cost, ideal for Likes and Following Feed).
+/// (O(visible rows) layout & paint cost, shared across Likes, Feed, Local, Profile, Playlists, Search).
 #[allow(clippy::too_many_arguments)]
-pub fn render_track_wave_virtualized<'a, F>(
+pub(crate) fn render_track_wave_virtualized_with_reset<'a, F>(
     ui: &mut Ui,
-    scroll_id: impl std::hash::Hash,
+    scroll_id: impl std::hash::Hash + Copy,
     id_prefix: impl std::hash::Hash + Copy,
     count: usize,
     mut get_item: F,
@@ -973,6 +973,7 @@ pub fn render_track_wave_virtualized<'a, F>(
     lang: Language,
     load_more_label: Option<&str>,
     load_more_busy: bool,
+    reset_scroll: bool,
 ) -> crate::ui::widgets::VirtualizedTracksResult
 where
     F: FnMut(usize) -> Option<(&'a Track, Option<&'a str>, Option<&'a str>)>,
@@ -981,47 +982,64 @@ where
     let total_rows = count + load_more_row + 1;
     let mut hit = None;
     let mut load_more_clicked = false;
-    let mut near_bottom = false;
 
-    ui.scope(|ui| {
-        ui.spacing_mut().item_spacing.y = WAVE_ROW_GAP;
-        let scroll_out = ScrollArea::vertical()
+    let prev_spacing_y = ui.spacing().item_spacing.y;
+    ui.spacing_mut().item_spacing.y = WAVE_ROW_GAP;
+    let sa = crate::ui::widgets::apply_optional_scroll_reset(
+        ui,
+        scroll_id,
+        reset_scroll,
+        ScrollArea::vertical()
             .id_salt(scroll_id)
-            .auto_shrink([false, false])
-            .show_rows(ui, WAVE_ROW_H, total_rows, |ui, row_range| {
-                for row_idx in row_range {
-                    if row_idx == count && load_more_label.is_some() {
-                        if let Some(label) = load_more_label {
-                            ui.allocate_ui(vec2(ui.available_width(), WAVE_ROW_H), |ui| {
-                                ui.add_space(16.0);
-                                ui.vertical_centered(|ui| {
-                                    if pill_button(ui, label, false, accent).clicked() && !load_more_busy {
-                                        load_more_clicked = true;
-                                    }
-                                });
-                            });
-                        }
-                        continue;
-                    }
-                    if row_idx >= count + load_more_row {
-                        let _ = ui.allocate_exact_size(vec2(1.0, WAVE_ROW_H), Sense::hover());
-                        continue;
-                    }
-                    if let Some((t, badge, reposter)) = get_item(row_idx) {
-                        let r = track_wave_card(ui, (id_prefix, row_idx, t.id), t, current_id == Some(t.id), is_playing, active_pos_secs, badge, reposter, artwork, waveform, accent, lang);
-                        if r.any_triggered() {
-                            hit = Some((row_idx, r));
-                        }
-                    }
+            .auto_shrink([false, false]),
+    );
+    let scroll_out = sa.show_rows(ui, WAVE_ROW_H, total_rows, |ui, row_range| {
+        for row_idx in row_range {
+            if row_idx == count && load_more_label.is_some() {
+                if let Some(label) = load_more_label {
+                    ui.allocate_ui(vec2(ui.available_width(), WAVE_ROW_H), |ui| {
+                        ui.add_space(16.0);
+                        ui.vertical_centered(|ui| {
+                            if pill_button(ui, label, false, accent).clicked() && !load_more_busy {
+                                load_more_clicked = true;
+                            }
+                        });
+                    });
                 }
-            });
-        near_bottom = crate::ui::widgets::is_scroll_near_bottom(
-            scroll_out.state.offset.y,
-            scroll_out.inner_rect.height(),
-            scroll_out.content_size.y,
-            crate::ui::widgets::INFINITE_SCROLL_THRESHOLD_PX,
-        );
+                continue;
+            }
+            if row_idx >= count + load_more_row {
+                let _ = ui.allocate_exact_size(vec2(1.0, WAVE_ROW_H), Sense::hover());
+                continue;
+            }
+            if let Some((t, badge, reposter)) = get_item(row_idx) {
+                let r = track_wave_card(
+                    ui,
+                    (id_prefix, row_idx, t.id),
+                    t,
+                    current_id == Some(t.id),
+                    is_playing,
+                    active_pos_secs,
+                    badge,
+                    reposter,
+                    artwork,
+                    waveform,
+                    accent,
+                    lang,
+                );
+                if r.any_triggered() {
+                    hit = Some((row_idx, r));
+                }
+            }
+        }
     });
+    ui.spacing_mut().item_spacing.y = prev_spacing_y;
+    let near_bottom = crate::ui::widgets::is_scroll_near_bottom(
+        scroll_out.state.offset.y,
+        scroll_out.inner_rect.height(),
+        scroll_out.content_size.y,
+        crate::ui::widgets::INFINITE_SCROLL_THRESHOLD_PX,
+    );
 
     crate::ui::widgets::VirtualizedTracksResult {
         hit,
