@@ -60,6 +60,9 @@ pub enum BgAction {
     /// resume while hidden in System Tray without waking GPU rendering.
     #[cfg(target_os = "windows")]
     RefreshPresence,
+    /// FIFO barrier used on direct tray quit so any queued `BgAction::SetVolume` drains
+    /// before `on_exit` persists the latest MPRIS volume.
+    FlushVolume(Sender<Option<f32>>),
     /// Sent FIFO when the window wakes from Tray/Minimize so the mirrored queue buffer
     /// is released after all in-flight background actions drain (zero duplicate queue RAM while open).
     ReleaseQueue,
@@ -306,9 +309,15 @@ impl HeadlessController {
         })
     }
 
-    /// Extracts any volume change applied while hidden in System Tray (used on direct tray
-    /// quit so `on_exit` persists the latest MPRIS volume without needing another UI frame).
+    /// Drains any already-queued `BgAction::SetVolume` FIFO on the headless worker (bounded
+    /// timeout) and extracts the latest pending MPRIS volume for durable persistence on exit.
     pub fn take_pending_volume(&self) -> Option<f32> {
+        let (ack_tx, ack_rx) = crossbeam_channel::bounded(1);
+        if self.tx.send(BgAction::FlushVolume(ack_tx)).is_ok() {
+            if let Ok(vol) = ack_rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                return vol;
+            }
+        }
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.volume.take()
     }
@@ -977,6 +986,13 @@ fn handle_bg_action(
                 );
             }
         }
+        BgAction::FlushVolume(ack) => {
+            let vol = {
+                let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+                g.volume.take()
+            };
+            let _ = ack.send(vol);
+        }
         BgAction::ReleaseQueue => {
             release_queue_when_visible(state, window_hidden);
         }
@@ -1010,6 +1026,11 @@ fn apply_bg_volume(state: &Arc<Mutex<SharedInner>>, raw: f32) -> Option<f32> {
     }
     let clamped = raw.clamp(0.0, 1.0);
     let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+    if g.volume
+        .is_some_and(|prev| !crate::audio::media_keys::volume_changed(prev, clamped))
+    {
+        return None;
+    }
     g.volume = Some(clamped);
     g.dirty = true;
     Some(clamped)
@@ -1204,9 +1225,13 @@ mod tests {
         assert!(!state.lock().unwrap().dirty);
 
         assert_eq!(apply_bg_volume(&state, 1.4), Some(1.0));
+        assert_eq!(apply_bg_volume(&state, 1.0), None);
         assert_eq!(apply_bg_volume(&state, 0.35), Some(0.35));
+        assert_eq!(apply_bg_volume(&state, 0.35001), None);
+        assert_eq!(apply_bg_volume(&state, 0.0), Some(0.0));
+        assert_eq!(apply_bg_volume(&state, 0.0), None);
         let mut g = state.lock().unwrap();
         assert!(g.dirty);
-        assert_eq!(g.volume.take(), Some(0.35));
+        assert_eq!(g.volume.take(), Some(0.0));
     }
 }

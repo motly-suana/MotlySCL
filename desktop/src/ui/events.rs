@@ -30,7 +30,7 @@ impl MotlyApp {
                 self.show_toast(ctx, ToastKind::Error, msg);
             }
             if let Some(vol) = synced.volume {
-                if (vol - self.config.volume).abs() >= 1e-4 {
+                if crate::audio::media_keys::volume_changed(vol, self.config.volume) {
                     self.config.volume = vol;
                     if vol > 0.0 {
                         self.muted_restore = None;
@@ -1531,7 +1531,7 @@ impl MotlyApp {
                 MediaAction::SetVolume(vol) => {
                     if vol.is_finite() {
                         let clamped = vol.clamp(0.0, 1.0);
-                        if (clamped - self.config.volume).abs() >= 1e-4 {
+                        if crate::audio::media_keys::volume_changed(clamped, self.config.volume) {
                             self.config.volume = clamped;
                             if clamped > 0.0 {
                                 self.muted_restore = None;

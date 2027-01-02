@@ -56,6 +56,13 @@ fn safe_secs(secs: f64) -> f64 {
     }
 }
 
+/// Returns `true` when two normalized volume levels (`0.0..=1.0`) differ meaningfully
+/// (`>= 1e-4`) or cross exact mute (`0.0`) / full-scale (`1.0`) boundaries.
+#[inline]
+pub fn volume_changed(a: f32, b: f32) -> bool {
+    (a - b).abs() >= 1e-4 || (a == 0.0) != (b == 0.0) || (a == 1.0) != (b == 1.0)
+}
+
 /// Validates and clamps an OS MPRIS volume value (`0.0..=1.0`), rejecting `NaN`/`Inf`.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn sanitize_mpris_volume(raw: f64) -> Option<f32> {
@@ -307,6 +314,7 @@ impl MediaController {
                                 }
                             }
                         });
+                        let mut last_sent_vol: Option<f64> = None;
                         while let Ok(cmd) = cmd_rx.recv() {
                             match cmd {
                                 MediaCmd::SetMetadata {
@@ -349,7 +357,11 @@ impl MediaController {
                                     let _ = controls.set_playback(state);
                                 }
                                 MediaCmd::SetVolume(vol) => {
-                                    let _ = controls.set_volume(vol);
+                                    let unchanged = last_sent_vol
+                                        .is_some_and(|prev| !volume_changed(prev as f32, vol as f32));
+                                    if !unchanged && controls.set_volume(vol).is_ok() {
+                                        last_sent_vol = Some(vol);
+                                    }
                                 }
                             }
                         }

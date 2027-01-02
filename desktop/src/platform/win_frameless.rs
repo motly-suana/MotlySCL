@@ -93,13 +93,13 @@ fn install_window_proc_inner(hw: HWND, enable_frameless: bool) -> bool {
             return true;
         }
     }
+    let live_dpi = unsafe { GetDpiForWindow(hw) };
+    let cached_dpi = if live_dpi >= 96 { live_dpi } else { 96 };
     let proc_addr = frameless_wndproc as *const () as usize as isize;
     let prev = unsafe { SetWindowLongPtrW(hw, GWLP_WNDPROC, proc_addr) };
     if prev == 0 || prev == proc_addr {
         return prev == proc_addr;
     }
-    let live_dpi = unsafe { GetDpiForWindow(hw) };
-    let cached_dpi = if live_dpi >= 96 { live_dpi } else { 96 };
     let mut guard = window_procs().lock().unwrap_or_else(|e| e.into_inner());
     guard.insert(
         key,
@@ -322,7 +322,9 @@ pub fn show_from_tray(hwnd: *mut c_void, want_maximized: bool) {
             };
             if GetWindowPlacement(hw, &mut wp) != 0 {
                 wp.showCmd = SW_SHOWMAXIMIZED as u32;
-                let _ = SetWindowPlacement(hw, &wp);
+                if SetWindowPlacement(hw, &wp) == 0 {
+                    ShowWindow(hw, SW_SHOWMAXIMIZED);
+                }
             } else {
                 ShowWindow(hw, SW_SHOWMAXIMIZED);
             }
@@ -399,14 +401,24 @@ unsafe fn monitor_info_for_window(hwnd: HWND) -> Option<MONITORINFO> {
     }
 }
 
-unsafe fn call_orig(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    let prev = lookup_entry(hwnd).map(|e| e.orig_proc).unwrap_or(0);
-    if prev != 0 {
-        let proc_fn: WNDPROC = std::mem::transmute::<isize, WNDPROC>(prev);
+unsafe fn call_orig_proc(
+    orig_proc: isize,
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if orig_proc != 0 {
+        let proc_fn: WNDPROC = std::mem::transmute::<isize, WNDPROC>(orig_proc);
         CallWindowProcW(proc_fn, hwnd, msg, wparam, lparam)
     } else {
         DefWindowProcW(hwnd, msg, wparam, lparam)
     }
+}
+
+unsafe fn call_orig(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let prev = lookup_entry(hwnd).map(|e| e.orig_proc).unwrap_or(0);
+    call_orig_proc(prev, hwnd, msg, wparam, lparam)
 }
 
 unsafe extern "system" fn frameless_wndproc(
@@ -440,31 +452,33 @@ unsafe extern "system" fn frameless_wndproc(
 
     if msg == WM_DPICHANGED {
         let new_dpi = (wparam & 0xFFFF) as u32;
-        if new_dpi >= 96 {
-            if let Some(entry) = window_procs()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get_mut(&(hwnd as isize))
-            {
-                entry.cached_dpi = new_dpi;
+        let orig_proc = {
+            let mut guard = window_procs().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.get_mut(&(hwnd as isize)) {
+                if new_dpi >= 96 {
+                    entry.cached_dpi = new_dpi;
+                }
+                entry.orig_proc
+            } else {
+                0
             }
-        }
+        };
         // Never call `SetWindowPos` here: forwarding straight to winit 0.30 avoids
         // double-resizing and recursive DPI feedback loops.
-        return call_orig(hwnd, msg, wparam, lparam);
+        return call_orig_proc(orig_proc, hwnd, msg, wparam, lparam);
     }
 
     let Some(entry) = lookup_entry(hwnd) else {
-        return call_orig(hwnd, msg, wparam, lparam);
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
     };
     if !entry.frameless {
-        return call_orig(hwnd, msg, wparam, lparam);
+        return call_orig_proc(entry.orig_proc, hwnd, msg, wparam, lparam);
     }
 
     match msg {
         WM_GETMINMAXINFO => {
             // Let winit / DefWindowProc populate `ptMinTrackSize` / `ptMaxTrackSize` first.
-            let res = call_orig(hwnd, msg, wparam, lparam);
+            let res = call_orig_proc(entry.orig_proc, hwnd, msg, wparam, lparam);
             if lparam == 0 {
                 return res;
             }
@@ -516,10 +530,10 @@ unsafe extern "system" fn frameless_wndproc(
                 }
                 return 0;
             }
-            call_orig(hwnd, msg, wparam, lparam)
+            call_orig_proc(entry.orig_proc, hwnd, msg, wparam, lparam)
         }
         WM_NCHITTEST => {
-            let hit = call_orig(hwnd, msg, wparam, lparam);
+            let hit = call_orig_proc(entry.orig_proc, hwnd, msg, wparam, lparam);
             if hit == HTCLIENT as isize && IsZoomed(hwnd) == 0 {
                 let mut rc = RECT {
                     left: 0,
@@ -567,6 +581,6 @@ unsafe extern "system" fn frameless_wndproc(
             hit
         }
         WM_ERASEBKGND => 1,
-        _ => call_orig(hwnd, msg, wparam, lparam),
+        _ => call_orig_proc(entry.orig_proc, hwnd, msg, wparam, lparam),
     }
 }

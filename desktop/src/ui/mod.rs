@@ -2918,7 +2918,7 @@ impl NativeApp for MotlyApp {
                 self.persist_window_geometry_on_exit(window);
                 let mut headless_vol_dirty = false;
                 if let Some(vol) = self.headless.take_pending_volume() {
-                    if (vol - self.config.volume).abs() >= 1e-4 {
+                    if crate::audio::media_keys::volume_changed(vol, self.config.volume) {
                         self.config.volume = vol;
                         headless_vol_dirty = true;
                     }
