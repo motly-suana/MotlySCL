@@ -104,6 +104,10 @@ fn write_panic_log_entry_if_enabled(
     if let Some(parent) = log_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    platform::log_redact::rotate_crash_log_if_oversized(
+        log_path,
+        platform::log_redact::MAX_CRASH_LOG_FILE_BYTES,
+    );
     if let Ok(mut file) = open_private_append(log_path) {
         return writeln!(file, "{entry}").is_ok();
     }
@@ -111,28 +115,41 @@ fn write_panic_log_entry_if_enabled(
 }
 
 fn install_panic_logger(log_path: PathBuf) {
+    // Capture home directory once before installing the panic hook so the hook itself
+    // never queries environment variables during an unwind.
+    let home_dir = std::env::var("HOME")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var("USERPROFILE").ok().filter(|v| !v.is_empty()));
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         if is_crash_log_enabled() {
             let thread = std::thread::current();
-            let tname = thread.name().unwrap_or("unnamed");
-            let loc = info
+            let tname_raw = thread.name().unwrap_or("unnamed");
+            let loc_raw = info
                 .location()
                 .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
                 .unwrap_or_else(|| "unknown".to_string());
-            let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            let msg_raw = if let Some(s) = info.payload().downcast_ref::<&str>() {
                 (*s).to_string()
             } else if let Some(s) = info.payload().downcast_ref::<String>() {
                 s.clone()
             } else {
                 "non-string panic payload".to_string()
             };
+            let tname = platform::log_redact::redact_crash_text(tname_raw, home_dir.as_deref());
+            let loc = platform::log_redact::redact_crash_text(&loc_raw, home_dir.as_deref());
+            let msg = platform::log_redact::redact_crash_text(&msg_raw, home_dir.as_deref());
             let ts = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            let entry = format!("[{ts}] PANIC on thread '{tname}' at {loc}: {msg}");
-            let _ = write_panic_log_entry_if_enabled(is_crash_log_enabled(), &log_path, &entry);
+            let raw_entry = format!("[{ts}] PANIC on thread '{tname}' at {loc}: {msg}");
+            let entry = platform::log_redact::truncate_utf8_safe(
+                &raw_entry,
+                platform::log_redact::MAX_CRASH_LOG_ENTRY_BYTES,
+            );
+            let _ = write_panic_log_entry_if_enabled(is_crash_log_enabled(), &log_path, entry);
         }
         prev(info);
     }));

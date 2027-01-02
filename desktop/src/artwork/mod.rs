@@ -11,7 +11,7 @@ pub use ambient_color::{
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
@@ -160,7 +160,7 @@ pub struct ArtworkCache {
     evict_scratch: Vec<String>,
     tx: Sender<LoadedArtwork>,
     rx: Receiver<LoadedArtwork>,
-    http: reqwest::Client,
+    http_slot: Arc<OnceLock<reqwest::Client>>,
     sem: Arc<Semaphore>,
     /// Dedicated priority lane for the active track's Player Bar thumb and Now Playing
     /// hero cover so restoring from tray never queues behind 18 list thumbnails.
@@ -180,7 +180,7 @@ pub struct ArtworkCache {
 impl ArtworkCache {
     pub fn new(
         rt: tokio::runtime::Handle,
-        shared_http: reqwest::Client,
+        http_slot: Arc<OnceLock<reqwest::Client>>,
         window_hidden: Arc<AtomicBool>,
     ) -> Self {
         let (tx, rx) = crossbeam_channel::unbounded();
@@ -199,7 +199,7 @@ impl ArtworkCache {
             evict_scratch: Vec::new(),
             tx,
             rx,
-            http: shared_http,
+            http_slot,
             sem: Arc::new(Semaphore::new(MAX_CONCURRENT_DOWNLOADS)),
             hero_sem: Arc::new(Semaphore::new(1)),
             rt,
@@ -1057,7 +1057,7 @@ impl ArtworkCache {
 
     fn spawn_fetch(&self, ctx: Context, url: String, size_px: u32, is_hero: bool, priority: bool) {
         let tx = self.tx.clone();
-        let http = self.http.clone();
+        let http_slot = Arc::clone(&self.http_slot);
         let sem = if is_hero || priority {
             self.hero_sem.clone()
         } else {
@@ -1175,7 +1175,17 @@ impl ArtworkCache {
                     send_cancelled(url);
                     return;
                 }
-                let Ok(mut resp) = http.get(&candidate).send().await else {
+                let http = http_slot.get_or_init(crate::api::build_no_redirect_http_client);
+                let Ok(mut resp) = crate::api::send_verified_cdn_get(
+                    http,
+                    &candidate,
+                    crate::api::is_allowed_artwork_cdn_url,
+                    None,
+                    None,
+                    2,
+                )
+                .await
+                else {
                     continue;
                 };
                 if !resp.status().is_success() {
@@ -1385,14 +1395,15 @@ fn normalize_artwork_scheme(raw: &str) -> String {
 /// size variant (e.g. older avatars/tracks returning 404 for `-t200x200.` or `-t500x500.`).
 fn artwork_fallback_candidates(url: &str, is_hero: bool) -> Vec<String> {
     let t = url.trim();
-    if t.starts_with(crate::local::LOCAL_ART_PREFIX) {
+    if t.is_empty() || t.contains("..") || t.starts_with(crate::local::LOCAL_ART_PREFIX) {
         return Vec::new();
     }
     let primary = normalize_artwork_scheme(t);
-    let mut out = Vec::with_capacity(4);
-    if !primary.is_empty() {
-        out.push(primary.clone());
+    if !crate::api::is_allowed_artwork_cdn_url(&primary) {
+        return Vec::new();
     }
+    let mut out = Vec::with_capacity(4);
+    out.push(primary.clone());
     const VARIANTS: &[&str] = &[
         "-t200x200.",
         "-t500x500.",
@@ -1410,7 +1421,7 @@ fn artwork_fallback_candidates(url: &str, is_hero: bool) -> Vec<String> {
         for &target in fallbacks {
             if target != matched {
                 let cand = primary.replace(matched, target);
-                if !out.contains(&cand) {
+                if crate::api::is_allowed_artwork_cdn_url(&cand) && !out.contains(&cand) {
                     out.push(cand);
                 }
             }
@@ -1561,7 +1572,7 @@ mod tests {
     #[test]
     fn artwork_mode_off_and_now_playing_skip_list_requests() {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let http = crate::api::test_http_client();
+        let http = crate::api::test_no_redirect_http_slot();
         let hidden = Arc::new(AtomicBool::new(false));
         let mut cache = ArtworkCache::new(rt.handle().clone(), http, hidden);
         let ctx = Context::default();
@@ -1584,7 +1595,7 @@ mod tests {
     #[test]
     fn set_mode_off_and_release_gpu_textures_drain_channel_and_clear_failed() {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let http = crate::api::test_http_client();
+        let http = crate::api::test_no_redirect_http_slot();
         let hidden = Arc::new(AtomicBool::new(false));
         let mut cache = ArtworkCache::new(rt.handle().clone(), http, hidden);
 
@@ -1654,12 +1665,28 @@ mod tests {
             artwork_fallback_candidates("https://i1.sndcdn.com/artworks-123-t500x500.jpg", true);
         assert_eq!(hero[0], "https://i1.sndcdn.com/artworks-123-t500x500.jpg");
         assert!(hero.contains(&"https://i1.sndcdn.com/artworks-123-large.jpg".to_string()));
+
+        // Untrusted / SSRF / traversal URLs must be rejected before issuing any network request.
+        assert!(artwork_fallback_candidates("http://127.0.0.1/art.jpg", false).is_empty());
+        assert!(
+            artwork_fallback_candidates("https://169.254.169.254/latest/meta-data", true)
+                .is_empty()
+        );
+        assert!(artwork_fallback_candidates("https://evil.example.com/a-large.jpg", false).is_empty());
+        assert!(
+            artwork_fallback_candidates("https://i1.sndcdn.com:8443/artworks-1-large.jpg", false)
+                .is_empty()
+        );
+        assert!(
+            artwork_fallback_candidates("https://i1.sndcdn.com/art/../secret.jpg", false)
+                .is_empty()
+        );
     }
 
     #[test]
     fn priority_hero_lane_is_isolated_from_saturated_list_thumbnail_semaphore() {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let http = crate::api::test_http_client();
+        let http = crate::api::test_no_redirect_http_slot();
         let hidden = Arc::new(AtomicBool::new(false));
         let mut cache = ArtworkCache::new(rt.handle().clone(), http, hidden.clone());
         let ctx = Context::default();
@@ -1687,7 +1714,7 @@ mod tests {
     #[test]
     fn offscreen_eviction_keeps_active_and_buffer_and_size_switch_clears_thumbs() {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let http = crate::api::test_http_client();
+        let http = crate::api::test_no_redirect_http_slot();
         let hidden = Arc::new(AtomicBool::new(false));
         let mut cache = ArtworkCache::new(rt.handle().clone(), http, hidden);
         let ctx = Context::default();
@@ -1771,7 +1798,7 @@ mod tests {
             .unwrap();
         let mut cache = ArtworkCache::new(
             rt.handle().clone(),
-            crate::api::test_http_client(),
+            crate::api::test_no_redirect_http_slot(),
             Arc::new(AtomicBool::new(false)),
         );
         let ctx = egui::Context::default();
@@ -1845,7 +1872,7 @@ mod tests {
             .unwrap();
         let hidden = Arc::new(AtomicBool::new(false));
         let mut cache =
-            ArtworkCache::new(rt.handle().clone(), crate::api::test_http_client(), hidden);
+            ArtworkCache::new(rt.handle().clone(), crate::api::test_no_redirect_http_slot(), hidden);
         let ctx = Context::default();
         let raw = "https://i1.sndcdn.com/artworks-abc123-large.jpg";
         let hero = hero_artwork_url(raw);
@@ -1985,7 +2012,7 @@ mod tests {
             .unwrap();
         let hidden = Arc::new(AtomicBool::new(false));
         let mut cache =
-            ArtworkCache::new(rt.handle().clone(), crate::api::test_http_client(), hidden);
+            ArtworkCache::new(rt.handle().clone(), crate::api::test_no_redirect_http_slot(), hidden);
         let ctx = Context::default();
 
         let active_raw = "https://i1.sndcdn.com/artworks-active-large.jpg";
@@ -2046,7 +2073,7 @@ mod tests {
             .unwrap();
         let hidden = Arc::new(AtomicBool::new(false));
         let mut cache =
-            ArtworkCache::new(rt.handle().clone(), crate::api::test_http_client(), hidden);
+            ArtworkCache::new(rt.handle().clone(), crate::api::test_no_redirect_http_slot(), hidden);
 
         let raw_a = "https://i1.sndcdn.com/artworks-meta-a-large.jpg";
         let raw_b = "https://i1.sndcdn.com/artworks-meta-b-large.jpg";
@@ -2092,7 +2119,7 @@ mod tests {
             .unwrap();
         let hidden = Arc::new(AtomicBool::new(false));
         let mut cache =
-            ArtworkCache::new(rt.handle().clone(), crate::api::test_http_client(), hidden);
+            ArtworkCache::new(rt.handle().clone(), crate::api::test_no_redirect_http_slot(), hidden);
         let ctx = Context::default();
         let url = "https://i1.sndcdn.com/artworks-switch-t200x200.jpg".to_string();
         let old_gen = cache.fetch_gen.load(Ordering::Acquire);
@@ -2129,7 +2156,7 @@ mod tests {
             .unwrap();
         let hidden = Arc::new(AtomicBool::new(false));
         let mut cache =
-            ArtworkCache::new(rt.handle().clone(), crate::api::test_http_client(), hidden);
+            ArtworkCache::new(rt.handle().clone(), crate::api::test_no_redirect_http_slot(), hidden);
         let ctx = Context::default();
 
         // Advance past frame 2 so frame-0 entries are eligible for eviction.
@@ -2165,7 +2192,7 @@ mod tests {
             .unwrap();
         let hidden = Arc::new(AtomicBool::new(false));
         let mut cache =
-            ArtworkCache::new(rt.handle().clone(), crate::api::test_http_client(), hidden);
+            ArtworkCache::new(rt.handle().clone(), crate::api::test_no_redirect_http_slot(), hidden);
         let ctx = Context::default();
         cache.begin_frame();
         cache.begin_frame();
@@ -2217,7 +2244,7 @@ mod tests {
             .unwrap();
         let hidden = Arc::new(AtomicBool::new(false));
         let mut cache =
-            ArtworkCache::new(rt.handle().clone(), crate::api::test_http_client(), hidden);
+            ArtworkCache::new(rt.handle().clone(), crate::api::test_no_redirect_http_slot(), hidden);
         let ctx = Context::default();
 
         let local_key = format!("{}42", crate::local::LOCAL_ART_PREFIX);
@@ -2260,7 +2287,7 @@ mod tests {
             .unwrap();
         let hidden = Arc::new(AtomicBool::new(false));
         let mut cache =
-            ArtworkCache::new(rt.handle().clone(), crate::api::test_http_client(), hidden);
+            ArtworkCache::new(rt.handle().clone(), crate::api::test_no_redirect_http_slot(), hidden);
         let ctx = Context::default();
 
         let track_a_raw = "https://i1.sndcdn.com/artworks-track-a-large.jpg";

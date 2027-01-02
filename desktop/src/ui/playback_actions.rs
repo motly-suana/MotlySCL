@@ -333,7 +333,7 @@ impl MotlyApp {
 
         self.reset_lyrics_state();
         crate::ui::lyrics_view::clear_lyrics_cache(&self.egui_ctx);
-        self.ensure_visible_lyrics_loaded();
+        self.ensure_visible_lyrics_loaded_debounced();
         self.record_history(track_for_history);
         self.sync_headless();
     }

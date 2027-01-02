@@ -259,6 +259,9 @@ pub struct LyricsLookupOptions {
     pub local_audio_path: Option<PathBuf>,
     /// Skip remote online lyrics lookup (used for untagged local tracks to avoid leaking filenames).
     pub skip_online_lookup: bool,
+    /// Optional delay inserted strictly AFTER local `.lrc` & disk cache misses and BEFORE
+    /// remote HTTP lookups so rapid Next/Prev track skipping aborts at 0 network requests.
+    pub network_debounce: Duration,
 }
 
 #[cfg(test)]

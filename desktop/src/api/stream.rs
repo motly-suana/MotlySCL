@@ -522,12 +522,16 @@ fn resolve_url(url: &str, base: &Url) -> String {
         .unwrap_or_else(|_| url.to_string())
 }
 
-async fn send_media_ok(client: &Client, url: &str) -> Result<reqwest::Response, String> {
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("Stream request error: {}", e.without_url()))?;
+async fn send_media_ok(no_redirect_client: &Client, url: &str) -> Result<reqwest::Response, String> {
+    let resp = crate::api::send_verified_cdn_get(
+        no_redirect_client,
+        url,
+        crate::api::is_allowed_media_cdn_url,
+        None,
+        None,
+        3,
+    )
+    .await?;
     let status = resp.status();
     if !status.is_success() {
         return Err(format!("HTTP {status}"));
@@ -576,11 +580,15 @@ async fn fetch_segment_with_retry(
 }
 
 async fn fetch_hls_aes_key(sc: &SoundCloudClient, key_url: &str) -> Result<[u8; 16], String> {
+    if !crate::api::is_allowed_media_cdn_url(key_url) {
+        return Err("Rejected untrusted HLS key URL".to_string());
+    }
     let parsed = Url::parse(key_url).ok();
     let host = parsed
         .as_ref()
         .and_then(|u| u.host_str())
         .unwrap_or("")
+        .trim_end_matches('.')
         .to_ascii_lowercase();
 
     let mut target = key_url.to_string();
@@ -593,16 +601,17 @@ async fn fetch_hls_aes_key(sc: &SoundCloudClient, key_url: &str) -> Result<[u8; 
 
     // Exact well-known hosts only: a bare `ends_with("soundcloud.com")` also
     // matched attacker-registrable domains like `fakesoundcloud.com`, which
-    // then received the OAuth token.
+    // then received the OAuth token. Always use the redirect-free client so a
+    // 30x response can neither pivot to internal hosts nor forward credentials.
     let is_sc_host = host == "api-v2.soundcloud.com"
         || host == "soundcloud.com"
         || host == "secure.soundcloud.com"
         || host.ends_with(".soundcloud.com")
         || host.ends_with(".soundcloud.cloud");
     let mut req = if is_sc_host {
-        sc.sc_api_request(Method::GET, &target)
+        sc.sc_no_redirect_api_request(Method::GET, &target)
     } else {
-        sc.http.get(&target)
+        sc.no_redirect_http_ref().get(&target)
     };
     if is_sc_host && crate::api::is_trusted_soundcloud_auth_url(&target) {
         if let Some(tok) = sc.oauth_token_value().await {
@@ -1058,21 +1067,42 @@ pub(crate) async fn stream_progressive_prefix_from_response(
         if sink.is_aborted() {
             return Err("Stream aborted".to_string());
         }
-        let mut req = resume_client.get(resume_target);
-        if let Some((hk, hv)) = resume_auth_header {
-            req = req.header(hk, hv);
-        }
-        if use_range {
-            req = req.header(RANGE, format!("bytes={received}-"));
-            if let Some(ref tag) = etag {
-                req = req.header(IF_RANGE, tag.as_str());
+        let range_hdr = use_range.then(|| format!("bytes={received}-"));
+        let if_range_hdr = if use_range { etag.as_deref() } else { None };
+        let cont_resp = if resume_url_override.is_none() && resume_auth_header.is_none() {
+            match crate::api::send_verified_cdn_get(
+                resume_client,
+                resume_target,
+                crate::api::is_allowed_media_cdn_url,
+                range_hdr.as_deref(),
+                if_range_hdr,
+                3,
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    last_resume_err = format!("Progressive resume send error: {e}");
+                    continue;
+                }
             }
-        }
-        let cont_resp = match req.send().await {
-            Ok(r) => r,
-            Err(e) => {
-                last_resume_err = format!("Progressive resume send error: {}", e.without_url());
-                continue;
+        } else {
+            let mut req = resume_client.get(resume_target);
+            if let Some((hk, hv)) = resume_auth_header {
+                req = req.header(hk, hv);
+            }
+            if let Some(ref rh) = range_hdr {
+                req = req.header(RANGE, rh.as_str());
+            }
+            if let Some(tag) = if_range_hdr {
+                req = req.header(IF_RANGE, tag);
+            }
+            match req.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    last_resume_err = format!("Progressive resume send error: {}", e.without_url());
+                    continue;
+                }
             }
         };
         let cstatus = cont_resp.status();
@@ -1258,17 +1288,24 @@ async fn stream_progressive_from_offset_inner(
     if !allow_preview && is_preview_url(url) {
         return Err("Rejected 30s preview stream URL".to_string());
     }
+    if !crate::api::is_allowed_media_cdn_url(url) {
+        return Err("Rejected untrusted media CDN URL".to_string());
+    }
     let mut allow_byte_range = start_offset_secs > 0.5 && duration_hint_secs > 1.0;
 
     if allow_byte_range {
         // Probe first 512 bytes: MP4 (`ftyp`) & Ogg require their byte-0 headers, whereas
         // MP3/ADTS frames can resync cleanly from an arbitrary HTTP 206 byte offset.
-        let probe = client
-            .get(url)
-            .header(RANGE, "bytes=0-511")
-            .send()
-            .await
-            .map_err(|e| format!("Range probe error: {}", e.without_url()))?;
+        let probe = crate::api::send_verified_cdn_get(
+            client,
+            url,
+            crate::api::is_allowed_media_cdn_url,
+            Some("bytes=0-511"),
+            None,
+            3,
+        )
+        .await
+        .map_err(|e| format!("Range probe error: {e}"))?;
 
         if probe.status() == StatusCode::PARTIAL_CONTENT {
             let total_bytes = probe
@@ -1295,12 +1332,17 @@ async fn stream_progressive_from_offset_inner(
             if !is_mp4_or_ogg && total_bytes >= 64 * 1024 {
                 let frac = (start_offset_secs / duration_hint_secs).clamp(0.0, 0.97);
                 let byte_offset = (frac * total_bytes as f64) as u64;
-                let resp = client
-                    .get(url)
-                    .header(RANGE, format!("bytes={byte_offset}-"))
-                    .send()
-                    .await
-                    .map_err(|e| format!("Range stream error: {}", e.without_url()))?;
+                let range_val = format!("bytes={byte_offset}-");
+                let resp = crate::api::send_verified_cdn_get(
+                    client,
+                    url,
+                    crate::api::is_allowed_media_cdn_url,
+                    Some(&range_val),
+                    None,
+                    3,
+                )
+                .await
+                .map_err(|e| format!("Range stream error: {e}"))?;
 
                 if resp.status() == StatusCode::PARTIAL_CONTENT {
                     let remaining = resp.content_length().unwrap_or(0);
@@ -1348,12 +1390,17 @@ async fn stream_progressive_from_offset_inner(
         if start_offset_secs <= 0.5 {
             if let Some(gate) = sink.prefetch_gate().filter(|g| g.is_holding()) {
                 let prefix_end = PARTIAL_PREFETCH_PROG_BYTES - 1;
-                let prefix_resp = client
-                    .get(url)
-                    .header(RANGE, format!("bytes=0-{prefix_end}"))
-                    .send()
-                    .await
-                    .map_err(|e| format!("Progressive prefix error: {}", e.without_url()))?;
+                let prefix_range = format!("bytes=0-{prefix_end}");
+                let prefix_resp = crate::api::send_verified_cdn_get(
+                    client,
+                    url,
+                    crate::api::is_allowed_media_cdn_url,
+                    Some(&prefix_range),
+                    None,
+                    3,
+                )
+                .await
+                .map_err(|e| format!("Progressive prefix error: {e}"))?;
                 let status = prefix_resp.status();
                 let valid_prefix = status.is_success()
                     && (status != StatusCode::PARTIAL_CONTENT
@@ -1487,9 +1534,10 @@ async fn stream_hls_from_offset_inner(
         return Err("Rejected 30s preview HLS URL".to_string());
     }
 
+    let no_redirect = sc.no_redirect_http_ref();
     let mut playlist_url = m3u8_url.to_string();
     let m3u8_bytes =
-        fetch_segment_with_retry(&sc.http, &playlist_url, MAX_HLS_PLAYLIST_BYTES).await?;
+        fetch_segment_with_retry(no_redirect, &playlist_url, MAX_HLS_PLAYLIST_BYTES).await?;
     let mut m3u8_text = String::from_utf8_lossy(&m3u8_bytes).into_owned();
 
     if let Some(variant_url) = resolve_master_m3u8_variant(&m3u8_text, &playlist_url) {
@@ -1497,7 +1545,7 @@ async fn stream_hls_from_offset_inner(
             return Err("Rejected 30s preview HLS variant".to_string());
         }
         let variant_bytes =
-            fetch_segment_with_retry(&sc.http, &variant_url, MAX_HLS_PLAYLIST_BYTES).await?;
+            fetch_segment_with_retry(no_redirect, &variant_url, MAX_HLS_PLAYLIST_BYTES).await?;
         playlist_url = variant_url;
         m3u8_text = String::from_utf8_lossy(&variant_bytes).into_owned();
     }
@@ -1522,7 +1570,8 @@ async fn stream_hls_from_offset_inner(
     let mut emitted_audio_header = false;
     let mut emitted_bytes = 0u64;
     if let Some(ref init) = playlist.init_url {
-        let mut init_data = fetch_segment_with_retry(&sc.http, init, MAX_HLS_SEGMENT_BYTES).await?;
+        let mut init_data =
+            fetch_segment_with_retry(no_redirect, init, MAX_HLS_SEGMENT_BYTES).await?;
         if let HlsKeyDirective::Aes128 { uri, iv } = &playlist.init_key {
             let key = resolve_hls_aes_key(sc, uri, &mut key_cache, sink).await?;
             let computed_iv = segment_iv(*iv, playlist.media_sequence, 0);
@@ -1537,7 +1586,7 @@ async fn stream_hls_from_offset_inner(
     } else if !is_complete {
         // Check whether segment 0 contains Ogg Opus headers needed when jumping mid-stream.
         let mut seg0 =
-            fetch_segment_with_retry(&sc.http, &playlist.segments[0].url, MAX_HLS_SEGMENT_BYTES)
+            fetch_segment_with_retry(no_redirect, &playlist.segments[0].url, MAX_HLS_SEGMENT_BYTES)
                 .await?;
         if let HlsKeyDirective::Aes128 { uri, iv } = &playlist.segments[0].key {
             let key = resolve_hls_aes_key(sc, uri, &mut key_cache, sink).await?;
@@ -1572,7 +1621,7 @@ async fn stream_hls_from_offset_inner(
             HLS_PREFETCH_SEGMENTS
         };
         while next_idx < total_segs && inflight.len() < max_inflight {
-            let c = sc.http.clone();
+            let c = no_redirect.clone();
             let u = playlist.segments[next_idx].url.clone();
             let idx = next_idx;
             inflight.push_back(async move {
@@ -1600,7 +1649,7 @@ async fn stream_hls_from_offset_inner(
                 refreshed_after_pause = true;
                 inflight.clear();
                 let fresh_bytes =
-                    fetch_segment_with_retry(&sc.http, &playlist_url, MAX_HLS_PLAYLIST_BYTES)
+                    fetch_segment_with_retry(no_redirect, &playlist_url, MAX_HLS_PLAYLIST_BYTES)
                         .await?;
                 let fresh_text = String::from_utf8_lossy(&fresh_bytes);
                 let fresh_pl = parse_m3u8_timed(&fresh_text, &playlist_url);
@@ -1616,7 +1665,7 @@ async fn stream_hls_from_offset_inner(
                 playlist = fresh_pl;
                 next_idx = orig_idx + 1;
                 fetch_segment_with_retry(
-                    &sc.http,
+                    no_redirect,
                     &playlist.segments[orig_idx].url,
                     MAX_HLS_SEGMENT_BYTES,
                 )
@@ -1807,7 +1856,7 @@ impl SoundCloudClient {
             sink.on_preview_mode(preview_dur_secs);
             let res = if is_progressive_protocol(proto) {
                 stream_progressive_from_offset_inner(
-                    &self.http,
+                    self.no_redirect_http_ref(),
                     &media_url,
                     preview_offset,
                     preview_dur_secs,
@@ -2084,7 +2133,7 @@ impl SoundCloudClient {
                 let is_progressive = is_progressive_protocol(proto);
                 let res = if is_progressive {
                     stream_progressive_from_offset(
-                        &self.http,
+                        self.no_redirect_http_ref(),
                         &media_url,
                         start_offset_secs,
                         effective_duration_secs,
@@ -2195,7 +2244,7 @@ impl SoundCloudClient {
                     sink.on_stream_quality(candidate_quality);
                     let res = if is_progressive_protocol(proto) {
                         stream_progressive_from_offset(
-                            &self.http,
+                            self.no_redirect_http_ref(),
                             &media_url,
                             start_offset_secs,
                             effective_duration_secs,

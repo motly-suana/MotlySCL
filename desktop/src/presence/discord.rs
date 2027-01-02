@@ -26,6 +26,55 @@ const IPC_IO_TIMEOUT: Duration = Duration::from_secs(2);
 const SHUTDOWN_IO_TIMEOUT: Duration = Duration::from_millis(350);
 const PAUSE_IDLE_CLEAR_AFTER: Duration = Duration::from_secs(60);
 const RECONNECT_BACKOFF_SECS: [u64; 3] = [5, 15, 30];
+/// Discord Rich Presence enforces 5 `SET_ACTIVITY` updates per 20-second sliding window.
+const RPC_RATE_LIMIT_MAX_EVENTS: usize = 5;
+const RPC_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(20);
+const RPC_RATE_LIMIT_RETRY_PAD: Duration = Duration::from_millis(100);
+
+/// Zero-allocation sliding-window rate limiter enforcing Discord's 5 updates / 20s cap.
+struct RpcRateLimiter {
+    slots: [Option<std::time::Instant>; RPC_RATE_LIMIT_MAX_EVENTS],
+}
+
+impl RpcRateLimiter {
+    fn new() -> Self {
+        Self {
+            slots: [None; RPC_RATE_LIMIT_MAX_EVENTS],
+        }
+    }
+
+    /// Records a frame emission at `now` when budget is available, or returns the earliest
+    /// `Instant` when the oldest in-window event expires (+ safety pad).
+    fn check_and_record(&mut self, now: std::time::Instant) -> Result<(), std::time::Instant> {
+        let mut free_idx: Option<usize> = None;
+        let mut oldest: Option<std::time::Instant> = None;
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
+            if let Some(ts) = *slot {
+                if now.saturating_duration_since(ts) >= RPC_RATE_LIMIT_WINDOW {
+                    *slot = None;
+                    if free_idx.is_none() {
+                        free_idx = Some(idx);
+                    }
+                } else {
+                    oldest = Some(match oldest {
+                        Some(prev) => prev.min(ts),
+                        None => ts,
+                    });
+                }
+            } else if free_idx.is_none() {
+                free_idx = Some(idx);
+            }
+        }
+        if let Some(idx) = free_idx {
+            self.slots[idx] = Some(now);
+            Ok(())
+        } else {
+            let retry_at =
+                oldest.unwrap_or(now) + RPC_RATE_LIMIT_WINDOW + RPC_RATE_LIMIT_RETRY_PAD;
+            Err(retry_at)
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PresenceTrack {
@@ -536,6 +585,39 @@ fn drain_coalesced(
     None
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn send_activity_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    snapshot: &PresenceSnapshot,
+    now: std::time::Instant,
+    pid: u32,
+    req_seq: &mut u64,
+    activity_active: &mut bool,
+    last_sent: &mut Option<(PresenceSnapshot, std::time::Instant)>,
+) -> Option<SessionOutcome> {
+    let live = snapshot.materialized_at(now);
+    *req_seq = req_seq.wrapping_add(1);
+    let payload = build_set_activity_payload(&live, current_unix_secs(), pid, *req_seq);
+    if write_frame(writer, OP_FRAME, &payload, IPC_IO_TIMEOUT)
+        .await
+        .is_err()
+    {
+        return Some(SessionOutcome::Disconnected);
+    }
+    *activity_active = live.track.is_some();
+    *last_sent = if *activity_active {
+        Some((live, now))
+    } else {
+        None
+    };
+    if !*activity_active {
+        // Disconnect gracefully when playback is fully cleared to release socket FD.
+        close_ipc_writer(writer, pid, false).await;
+        return Some(SessionOutcome::IdleDisconnected);
+    }
+    None
+}
+
 async fn run_connected_session(
     stream: IpcStream,
     rx: &mut mpsc::Receiver<DiscordCmd>,
@@ -547,6 +629,9 @@ async fn run_connected_session(
     let (mut reader, mut writer) = tokio::io::split(stream);
     let mut activity_active = false;
     let mut last_sent: Option<(PresenceSnapshot, std::time::Instant)> = None;
+    let mut limiter = RpcRateLimiter::new();
+    let mut pending_snapshot: Option<PresenceSnapshot> = None;
+    let mut rate_limit_deadline: Option<tokio::time::Instant> = None;
     let mut paused_deadline = if snapshot.track.is_some() && !snapshot.is_playing {
         Some(tokio::time::Instant::now() + PAUSE_IDLE_CLEAR_AFTER)
     } else {
@@ -555,23 +640,32 @@ async fn run_connected_session(
 
     if snapshot.track.is_some() {
         let now = std::time::Instant::now();
-        let live = snapshot.materialized_at(now);
-        *req_seq = req_seq.wrapping_add(1);
-        let payload = build_set_activity_payload(&live, current_unix_secs(), pid, *req_seq);
-        if write_frame(&mut writer, OP_FRAME, &payload, IPC_IO_TIMEOUT)
-            .await
-            .is_err()
+        if let Some(outcome) = send_activity_frame(
+            &mut writer,
+            snapshot,
+            now,
+            pid,
+            req_seq,
+            &mut activity_active,
+            &mut last_sent,
+        )
+        .await
         {
-            return SessionOutcome::Disconnected;
+            return outcome;
         }
-        last_sent = Some((live, now));
-        activity_active = true;
+        let _ = limiter.check_and_record(now);
     }
 
     let mut read_buf: Vec<u8> = Vec::with_capacity(256);
     loop {
         let pause_sleep = async {
             match paused_deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        let rate_limit_sleep = async {
+            match rate_limit_deadline {
                 Some(deadline) => tokio::time::sleep_until(deadline).await,
                 None => std::future::pending::<()>().await,
             }
@@ -618,26 +712,79 @@ async fn run_connected_session(
                     };
 
                     if snapshot.track.is_some() || activity_active {
-                        let live = snapshot.materialized_at(now);
-                        *req_seq = req_seq.wrapping_add(1);
-                        let payload = build_set_activity_payload(&live, current_unix_secs(), pid, *req_seq);
-                        if write_frame(&mut writer, OP_FRAME, &payload, IPC_IO_TIMEOUT)
-                            .await
-                            .is_err()
+                        match limiter.check_and_record(now) {
+                            Ok(()) => {
+                                pending_snapshot = None;
+                                rate_limit_deadline = None;
+                                if let Some(outcome) = send_activity_frame(
+                                    &mut writer,
+                                    snapshot,
+                                    now,
+                                    pid,
+                                    req_seq,
+                                    &mut activity_active,
+                                    &mut last_sent,
+                                )
+                                .await
+                                {
+                                    return outcome;
+                                }
+                            }
+                            Err(retry_at) => {
+                                pending_snapshot = Some(snapshot.clone());
+                                rate_limit_deadline =
+                                    Some(tokio::time::Instant::from_std(retry_at));
+                            }
+                        }
+                    } else {
+                        pending_snapshot = None;
+                        rate_limit_deadline = None;
+                    }
+                } else {
+                    pending_snapshot = None;
+                    rate_limit_deadline = None;
+                    // Restore pause idle-clear deadline if a rate-limited resume-then-pause
+                    // collapsed back to the previously sent paused state.
+                    if snapshot.track.is_some() && !snapshot.is_playing && paused_deadline.is_none()
+                    {
+                        paused_deadline = Some(tokio::time::Instant::now() + PAUSE_IDLE_CLEAR_AFTER);
+                    }
+                }
+            }
+            _ = rate_limit_sleep => {
+                let Some(queued) = pending_snapshot.take() else {
+                    rate_limit_deadline = None;
+                    continue;
+                };
+                let now = std::time::Instant::now();
+                let dirty = match &last_sent {
+                    Some((prev, prev_at)) => !snapshot_equivalent(prev, *prev_at, &queued, now),
+                    None => queued.track.is_some(),
+                };
+                if !dirty || (queued.track.is_none() && !activity_active) {
+                    rate_limit_deadline = None;
+                    continue;
+                }
+                match limiter.check_and_record(now) {
+                    Ok(()) => {
+                        rate_limit_deadline = None;
+                        if let Some(outcome) = send_activity_frame(
+                            &mut writer,
+                            &queued,
+                            now,
+                            pid,
+                            req_seq,
+                            &mut activity_active,
+                            &mut last_sent,
+                        )
+                        .await
                         {
-                            return SessionOutcome::Disconnected;
+                            return outcome;
                         }
-                        activity_active = live.track.is_some();
-                        last_sent = if activity_active {
-                            Some((live, now))
-                        } else {
-                            None
-                        };
-                        if !activity_active {
-                            // Disconnect gracefully when playback is fully cleared to release socket FD.
-                            close_ipc_writer(&mut writer, pid, false).await;
-                            return SessionOutcome::IdleDisconnected;
-                        }
+                    }
+                    Err(retry_at) => {
+                        pending_snapshot = Some(queued);
+                        rate_limit_deadline = Some(tokio::time::Instant::from_std(retry_at));
                     }
                 }
             }
@@ -1018,5 +1165,48 @@ mod tests {
             sanitize_http_url(Some("  https://i1.sndcdn.com/artworks-1-t500x500.jpg  "), 256),
             Some("https://i1.sndcdn.com/artworks-1-t500x500.jpg".to_string())
         );
+    }
+
+    #[test]
+    fn rpc_rate_limiter_enforces_five_updates_per_twenty_seconds() {
+        let mut limiter = RpcRateLimiter::new();
+        let t0 = std::time::Instant::now();
+
+        for i in 0..RPC_RATE_LIMIT_MAX_EVENTS {
+            assert!(limiter
+                .check_and_record(t0 + Duration::from_secs(i as u64))
+                .is_ok());
+        }
+
+        // 6th update inside the 20s window must defer until oldest + 20s + 100ms pad.
+        let retry_at = limiter
+            .check_and_record(t0 + Duration::from_secs(10))
+            .unwrap_err();
+        assert_eq!(retry_at, t0 + RPC_RATE_LIMIT_WINDOW + RPC_RATE_LIMIT_RETRY_PAD);
+
+        // Once the oldest slot expires, sending succeeds again.
+        assert!(limiter.check_and_record(retry_at).is_ok());
+        // Still capped at 5 within the sliding window (t0+1..t0+4 + retry_at).
+        let retry_2 = limiter.check_and_record(retry_at).unwrap_err();
+        assert_eq!(
+            retry_2,
+            t0 + Duration::from_secs(1) + RPC_RATE_LIMIT_WINDOW + RPC_RATE_LIMIT_RETRY_PAD
+        );
+    }
+
+    #[test]
+    fn rpc_rate_limiter_rapid_20_skip_burst_never_exceeds_window_cap() {
+        let mut limiter = RpcRateLimiter::new();
+        let t0 = std::time::Instant::now();
+        let mut sent = 0usize;
+        for i in 0..20u64 {
+            if limiter
+                .check_and_record(t0 + Duration::from_millis(i * 250))
+                .is_ok()
+            {
+                sent += 1;
+            }
+        }
+        assert_eq!(sent, RPC_RATE_LIMIT_MAX_EVENTS);
     }
 }

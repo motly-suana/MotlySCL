@@ -60,6 +60,10 @@ pub struct TrackBookmarksEntry {
 #[serde(default)]
 pub struct BookmarkStore {
     entries: Vec<TrackBookmarksEntry>,
+    /// Set when `load()` encountered an unreadable, oversized, or corrupted `bookmarks.json`
+    /// so later saves refuse to overwrite the original user file with an empty store.
+    #[serde(skip)]
+    read_only_rejected: bool,
 }
 
 pub fn bookmarks_path(cfg_path: &Path) -> PathBuf {
@@ -474,27 +478,46 @@ fn normalize_bookmark_fields(
 
 impl BookmarkStore {
     /// Loads `<cfg_dir>/bookmarks.json` with a hard `MAX_BOOKMARKS_FILE_BYTES` (6 MiB) read cap.
+    /// When an existing file is oversized, unreadable, invalid UTF-8, or corrupt JSON, creates a
+    /// one-time `0o600` `bookmarks.json.bad` backup and enters read-only recovery mode so future
+    /// edits never clobber the user's original file.
     pub fn load(cfg_path: &Path) -> Self {
         let path = bookmarks_path(cfg_path);
-        let Ok(file) = fs::File::open(&path) else {
-            return Self::default();
+        let reject_existing = || {
+            let _ = crate::config::copy_rejected_backup_once_capped(
+                &path,
+                &path.with_extension("json.bad"),
+                MAX_BOOKMARKS_FILE_BYTES,
+            );
+            Self {
+                entries: Vec::new(),
+                read_only_rejected: true,
+            }
+        };
+        let file = match fs::File::open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+            Err(_) => return reject_existing(),
         };
         if file
             .metadata()
             .is_ok_and(|meta| meta.len() > MAX_BOOKMARKS_FILE_BYTES)
         {
-            return Self::default();
+            return reject_existing();
         }
         let mut buf = Vec::new();
         let mut limited = file.take(MAX_BOOKMARKS_FILE_BYTES + 1);
         if limited.read_to_end(&mut buf).is_err() || buf.len() as u64 > MAX_BOOKMARKS_FILE_BYTES {
-            return Self::default();
+            return reject_existing();
         }
         let Ok(raw) = String::from_utf8(buf) else {
-            return Self::default();
+            return reject_existing();
         };
         let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
-        let mut store = serde_json::from_str::<Self>(raw).unwrap_or_default();
+        let Ok(mut store) = serde_json::from_str::<Self>(raw) else {
+            return reject_existing();
+        };
+        store.read_only_rejected = false;
         store.sanitize();
         store
     }
@@ -505,6 +528,9 @@ impl BookmarkStore {
     /// on disk so `save()` can never write a store that `load()` would refuse to open, and
     /// surfaces unexpected filesystem errors when removing the file for an empty store.
     pub fn save(&self, cfg_path: &Path) -> Result<(), String> {
+        if self.read_only_rejected {
+            return Err("Bookmarks storage is in read-only recovery mode".to_string());
+        }
         let path = bookmarks_path(cfg_path);
         if self.entries.is_empty() {
             return match fs::remove_file(&path) {
@@ -540,7 +566,7 @@ impl BookmarkStore {
         if !changed(&result) {
             return Ok(result);
         }
-        if read_only {
+        if read_only || self.read_only_rejected {
             *self = snapshot;
             return Err("Storage is in read-only recovery mode".to_string());
         }
@@ -555,6 +581,12 @@ impl BookmarkStore {
     pub fn clear_memory(&mut self) {
         self.entries.clear();
         self.entries.shrink_to_fit();
+    }
+
+    /// Resets in-memory bookmarks and clears read-only recovery state after a full Factory Reset purge.
+    pub fn reset_after_purge(&mut self) {
+        self.clear_memory();
+        self.read_only_rejected = false;
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1094,6 +1126,42 @@ mod tests {
             big.bookmarks_for(MAX_BOOKMARKED_TRACKS as u64 + 25).len(),
             1
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_bookmarks_creates_bad_backup_and_blocks_overwrite() {
+        let dir = std::env::temp_dir().join(format!(
+            "motly_bookmarks_corrupt_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("config.json");
+        let bm_path = bookmarks_path(&cfg);
+        let bad_path = bm_path.with_extension("json.bad");
+        let corrupt = b"{not valid bookmarks json";
+        fs::write(&bm_path, corrupt).unwrap();
+
+        let mut loaded = BookmarkStore::load(&cfg);
+        assert!(loaded.is_empty());
+        assert!(loaded.read_only_rejected);
+        assert_eq!(fs::read(&bad_path).unwrap(), corrupt);
+
+        // Subsequent mutations & saves refuse to clobber the user's corrupt file.
+        let err = loaded
+            .mutate_and_save(
+                &cfg,
+                false,
+                |s| s.add_or_update(42, 10.0, None, "Intro", Some(60.0)),
+                |&changed| changed,
+            )
+            .unwrap_err();
+        assert!(err.contains("read-only"));
+        assert!(loaded.is_empty());
+        assert_eq!(fs::read(&bm_path).unwrap(), corrupt);
+        assert!(loaded.save(&cfg).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

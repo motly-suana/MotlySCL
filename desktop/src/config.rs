@@ -743,7 +743,7 @@ pub(crate) fn read_file_to_string_bounded(path: &Path, max_bytes: u64) -> std::i
 /// alongside the already-encrypted envelope string, skipping redundant OS keystore/DPAPI/
 /// D-Bus writes on trivial UI saves while guaranteeing ANY token add/update/refresh/clear
 /// or directory change always re-persists cleanly.
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct PersistedSecretsCache {
     cfg_dir: Option<PathBuf>,
     oauth_token: Option<([u8; 32], String)>,
@@ -756,6 +756,41 @@ struct PersistedSecretsCache {
     preserved_oauth_token: Option<String>,
     preserved_oauth_session_id: Option<String>,
     preserved_web_discover_token: Option<String>,
+}
+
+impl std::fmt::Debug for PersistedSecretsCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PersistedSecretsCache")
+            .field("cfg_dir", &self.cfg_dir)
+            .field("oauth_token", &self.oauth_token.as_ref().map(|_| "<redacted>"))
+            .field(
+                "oauth_session_id",
+                &self.oauth_session_id.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "web_discover_token",
+                &self.web_discover_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "preserved_oauth_token",
+                &self.preserved_oauth_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "preserved_oauth_session_id",
+                &self
+                    .preserved_oauth_session_id
+                    .as_ref()
+                    .map(|_| "<redacted>"),
+            )
+            .field(
+                "preserved_web_discover_token",
+                &self
+                    .preserved_web_discover_token
+                    .as_ref()
+                    .map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 impl PersistedSecretsCache {
@@ -821,7 +856,7 @@ fn secret_sha256(plain: &str) -> [u8; 32] {
 }
 
 /// Persistent application settings stored in `config.json`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub oauth_token: Option<String>,
@@ -1029,6 +1064,30 @@ pub struct AppConfig {
     /// User-selected local music directories scanned on demand (never counted in `PERF_FEATURE_COUNT`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub local_music_dirs: Vec<String>,
+}
+
+impl std::fmt::Debug for AppConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppConfig")
+            .field("oauth_token", &self.oauth_token.as_ref().map(|_| "<redacted>"))
+            .field(
+                "oauth_session_id",
+                &self.oauth_session_id.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "web_discover_token",
+                &self.web_discover_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("persisted_secrets", &self.persisted_secrets)
+            .field("unreadable_secrets", &self.unreadable_secrets)
+            .field("oauth_api_host", &self.oauth_api_host)
+            .field("custom_oauth_api_host", &self.custom_oauth_api_host)
+            .field("volume", &self.volume)
+            .field("prefer_hq", &self.prefer_hq)
+            .field("language", &self.language)
+            .field("theme_preset", &self.theme_preset)
+            .finish_non_exhaustive()
+    }
 }
 
 pub const PERF_FEATURE_COUNT: usize = 21;
@@ -2058,15 +2117,48 @@ pub(crate) fn write_atomic_private_opts(
     }
 
     if keep_backup && path.exists() {
-        let _ = copy_private_file_opts(path, &path.with_extension("json.bak"), false);
+        let bak = path.with_extension("json.bak");
+        let bak_tmp = path.with_extension(format!("json.bak.tmp.{}.{}", std::process::id(), seq));
+        if copy_private_file_opts(path, &bak_tmp, false).is_ok() {
+            if fs::rename(&bak_tmp, &bak).is_err() {
+                let _ = copy_private_file_opts(&bak_tmp, &bak, false);
+                let _ = fs::remove_file(&bak_tmp);
+            }
+        } else {
+            let _ = fs::remove_file(&bak_tmp);
+        }
     }
-    if fs::rename(&tmp, path).is_err() {
+    #[cfg(windows)]
+    let renamed = {
+        let mut ok = fs::rename(&tmp, path).is_ok();
+        if !ok {
+            // Retry briefly on Windows where Defender or Explorer indexing can hold a transient lock.
+            for delay_ms in [5u64, 10, 20] {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                if fs::rename(&tmp, path).is_ok() {
+                    ok = true;
+                    break;
+                }
+            }
+        }
+        ok
+    };
+    #[cfg(not(windows))]
+    let renamed = fs::rename(&tmp, path).is_ok();
+    if !renamed {
         // Second chance on filesystems where cross-rename fails.
         if copy_private_file_opts(&tmp, path, durable_fsync).is_err() {
             let _ = fs::remove_file(&tmp);
             return Err("Failed to commit file".to_string());
         }
         let _ = fs::remove_file(&tmp);
+    } else if durable_fsync {
+        #[cfg(unix)]
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if let Ok(dir) = fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
     }
     Ok(())
 }
@@ -2077,8 +2169,17 @@ const MAX_REJECTED_BACKUP_BYTES: u64 = 4 * 1024 * 1024;
 /// existing backup is never clobbered and dangling symlinks are never followed), enforcing
 /// `0o600` permissions on Unix and skipping unbounded copies above `MAX_REJECTED_BACKUP_BYTES`.
 fn copy_rejected_backup_once(src: &Path, dst: &Path) -> std::io::Result<()> {
-    let meta = fs::metadata(src)?;
-    if meta.len() > MAX_REJECTED_BACKUP_BYTES {
+    copy_rejected_backup_once_capped(src, dst, MAX_REJECTED_BACKUP_BYTES)
+}
+
+/// Variant of [`copy_rejected_backup_once`] with an explicit byte cap for larger JSON stores.
+pub(crate) fn copy_rejected_backup_once_capped(
+    src: &Path,
+    dst: &Path,
+    max_bytes: u64,
+) -> std::io::Result<()> {
+    let meta = fs::symlink_metadata(src)?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > max_bytes {
         return Ok(());
     }
     let reader = fs::File::open(src)?;
@@ -2099,7 +2200,7 @@ fn copy_rejected_backup_once(src: &Path, dst: &Path) -> std::io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let _ = writer.set_permissions(fs::Permissions::from_mode(0o600));
     }
-    let mut limited = reader.take(MAX_REJECTED_BACKUP_BYTES);
+    let mut limited = reader.take(max_bytes);
     if let Err(err) = std::io::copy(&mut limited, &mut writer) {
         drop(writer);
         let _ = fs::remove_file(dst);
@@ -2114,10 +2215,28 @@ fn copy_private_file_opts(src: &Path, dst: &Path, durable_fsync: bool) -> std::i
     #[cfg(unix)]
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        if let Ok(meta) = fs::symlink_metadata(dst) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing symlink or non-regular destination",
+                ));
+            }
+        }
         let mut reader = fs::File::open(src)?;
         let mut opts = fs::OpenOptions::new();
-        opts.create(true).write(true).truncate(true).mode(0o600);
+        opts.create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .custom_flags(crate::platform::unix_o_nofollow());
         let mut writer = opts.open(dst)?;
+        if !writer.metadata()?.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing non-regular destination",
+            ));
+        }
         writer.set_permissions(fs::Permissions::from_mode(0o600))?;
         std::io::copy(&mut reader, &mut writer)?;
         if durable_fsync {
@@ -3754,5 +3873,38 @@ mod tests {
             AppConfig::parse_from_str(&val.to_string()).expect("preserve explicit animations");
         assert!(explicit.enable_animations);
         assert!(!explicit.is_ultra_lite());
+    }
+
+    #[test]
+    fn debug_output_redacts_all_secret_tokens() {
+        let fake_jwt = [
+            "eyJ",
+            "hbGciOiJIUzI1NiJ9",
+            ".",
+            "eyJzdWIiOiI0MiJ9",
+            ".",
+            "RedactionDebugTestSig99",
+        ]
+        .concat();
+        let fake_session = "sess_super_secret_debug_value";
+        let fake_discover = "discover_super_secret_debug_value";
+
+        let mut cfg = AppConfig::default();
+        cfg.oauth_token = Some(fake_jwt.clone());
+        cfg.oauth_session_id = Some(fake_session.to_string());
+        cfg.web_discover_token = Some(fake_discover.to_string());
+        {
+            let mut cache = cfg.persisted_secrets.lock().unwrap();
+            cache.oauth_token = Some(([0u8; 32], "local:v1:encrypted_envelope_secret".to_string()));
+            cache.preserved_oauth_session_id = Some("dpapi:v1:preserved_secret".to_string());
+        }
+
+        let cfg_dbg = format!("{cfg:?}");
+        assert!(!cfg_dbg.contains(&fake_jwt));
+        assert!(!cfg_dbg.contains(fake_session));
+        assert!(!cfg_dbg.contains(fake_discover));
+        assert!(!cfg_dbg.contains("encrypted_envelope_secret"));
+        assert!(!cfg_dbg.contains("preserved_secret"));
+        assert!(cfg_dbg.contains("<redacted>"));
     }
 }
