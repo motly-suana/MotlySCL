@@ -24,6 +24,7 @@
 //! 5. **Strict O(log N) viewport culling**: Only the ~8–12 visible rows are tessellated and
 //!    drawn per frame; offscreen lines perform zero layout, mesh, or interaction work.
 
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -316,6 +317,7 @@ fn scroll_step_dt(now: f64, last_anim_time: f64) -> f32 {
 #[allow(clippy::too_many_arguments)]
 #[inline]
 const fn should_smooth_pace_lyrics(
+    animations_on: bool,
     is_playing: bool,
     focused: bool,
     has_synced_lines: bool,
@@ -325,7 +327,7 @@ const fn should_smooth_pace_lyrics(
     bg_karaoke_active: bool,
     interlude_active: bool,
 ) -> bool {
-    (is_playing && focused && has_synced_lines)
+    (animations_on && is_playing && focused && has_synced_lines)
         || scroll_animating
         || row_animating
         || karaoke_sweep_active
@@ -343,10 +345,62 @@ pub fn clear_lyrics_layout_cache(ctx: &egui::Context) {
     });
 }
 
+/// Reusable per-frame lyric draw descriptor (`'static` index into `cache.rows` / `lyr.synced`)
+/// stored in a bounded thread-local scratch buffer (`<= 64` capacity, cleared on every frame
+/// exit and shrunk to `0 B` in `clear_lyrics_cache`).
+struct VisibleDrawIdx {
+    idx: usize,
+    row_rect: Rect,
+    text_origin: Pos2,
+    pivot: Pos2,
+    galley: Arc<egui::Galley>,
+    scale: f32,
+    alpha: f32,
+    act_t: f32,
+    is_active: bool,
+    is_past: bool,
+    is_rtl: bool,
+    hover_t: f32,
+}
+
+const MAX_VISIBLE_DRAWS_SCRATCH_CAP: usize = 64;
+
+thread_local! {
+    static VISIBLE_DRAWS_SCRATCH: RefCell<Vec<VisibleDrawIdx>> = const { RefCell::new(Vec::new()) };
+}
+
+struct VisibleDrawsGuard(Vec<VisibleDrawIdx>);
+
+impl VisibleDrawsGuard {
+    fn take(capacity_hint: usize) -> Self {
+        let mut buf = VISIBLE_DRAWS_SCRATCH.with(|c| std::mem::take(&mut *c.borrow_mut()));
+        buf.clear();
+        buf.reserve(capacity_hint);
+        Self(buf)
+    }
+}
+
+impl Drop for VisibleDrawsGuard {
+    fn drop(&mut self) {
+        self.0.clear();
+        if self.0.capacity() > MAX_VISIBLE_DRAWS_SCRATCH_CAP {
+            self.0.shrink_to(MAX_VISIBLE_DRAWS_SCRATCH_CAP);
+        }
+        VISIBLE_DRAWS_SCRATCH.with(|c| {
+            *c.borrow_mut() = std::mem::take(&mut self.0);
+        });
+    }
+}
+
 /// Drops cached lyric layout jobs, scroll metadata, smooth clock state, and resets
 /// slot-indexed row activation animations so returning from Cover -> Lyrics never replays
 /// stale fade-out/fade-in motion from previously visited slots.
 pub fn clear_lyrics_cache(ctx: &egui::Context) {
+    VISIBLE_DRAWS_SCRATCH.with(|c| {
+        let mut buf = c.borrow_mut();
+        buf.clear();
+        buf.shrink_to_fit();
+    });
     let has_any = ctx.data(|d| {
         d.get_temp::<Arc<LyricsLayoutCache>>(Id::new(LAYOUT_CACHE_ID))
             .is_some()
@@ -1405,7 +1459,9 @@ fn render_synced_depth_lyrics(
     // One single clamped wall-clock `frame_dt` drives `ScrollArea`, monotonic waterfall lag,
     // and per-row `(scale, alpha, act)` easing in exact lockstep (zero multi-clock drift).
     let frame_dt = scroll_step_dt(props.time, meta.last_anim_time);
-    let cascade_enabled = props.lyrics_style.uses_cascade() && backdrop_effects_enabled();
+    let animations_on = crate::ui::theme::animations_enabled();
+    let cascade_enabled =
+        props.lyrics_style.uses_cascade() && backdrop_effects_enabled() && animations_on;
 
     let mut sa = ScrollArea::vertical()
         .id_salt(scroll_id)
@@ -1420,7 +1476,7 @@ fn render_synced_depth_lyrics(
     } else if auto_scroll_allowed {
         if let Some(tgt) = desired_tgt {
             let diff = tgt - prev_off;
-            if diff.abs() > 0.20 {
+            if animations_on && diff.abs() > 0.20 {
                 // Unified Apple Music exponential glide (`LYRICS_SCROLL_RATE = 11.0 rad/s`).
                 let k = 1.0 - (-frame_dt * LYRICS_SCROLL_RATE).exp();
                 let next_off = (prev_off + diff * k).max(0.0);
@@ -1444,7 +1500,7 @@ fn render_synced_depth_lyrics(
     let karaoke_on = props.karaoke_enabled;
     let bright_rgb = lerp_color(Color32::WHITE, props.accent, 0.10);
     let mut row_animating = false;
-    let effects_on = backdrop_effects_enabled();
+    let effects_on = backdrop_effects_enabled() && animations_on;
     let manual_scroll_dur = if meta.needs_reset {
         0.0
     } else if user_holding_sharp {
@@ -1514,24 +1570,10 @@ fn render_synced_depth_lyrics(
 
         // Step A: fetch all visible galleys FIRST (100% GalleyCache hit in steady state)
         // so `font_image_size()` below reflects any first-frame atlas growth!
-        struct VisibleDraw<'a> {
-            idx: usize,
-            line: &'a LyricLine,
-            cached_row: &'a CachedLyricRow,
-            row_rect: Rect,
-            text_origin: Pos2,
-            pivot: Pos2,
-            galley: Arc<egui::Galley>,
-            scale: f32,
-            alpha: f32,
-            act_t: f32,
-            is_active: bool,
-            is_past: bool,
-            is_rtl: bool,
-            hover_t: f32,
-        }
-
-        let mut visible_draws = Vec::with_capacity(last_vis.saturating_sub(first_vis));
+        // Reuses bounded thread-local scratch capacity; RAII `Drop` releases all `Arc<Galley>`
+        // refs immediately on frame exit even if unwinding.
+        let mut visible_draws_guard = VisibleDrawsGuard::take(last_vis.saturating_sub(first_vis));
+        let visible_draws = &mut visible_draws_guard.0;
         let word_float_enabled = effects_on && style_uses_float;
         let mut prev_visible_lag = 0.0_f32;
 
@@ -1657,7 +1699,14 @@ fn render_synced_depth_lyrics(
                 inactive_bg_scale,
             );
             let (scale, alpha, act_t) = if let Some(slot) = motion.rows.get_mut(i) {
-                if step_row_motion(slot, target, frame_dt, is_active, hovered, meta.needs_reset) {
+                if step_row_motion(
+                    slot,
+                    target,
+                    frame_dt,
+                    is_active,
+                    hovered,
+                    meta.needs_reset || !animations_on,
+                ) {
                     row_animating = true;
                 }
                 (slot.scale, slot.alpha, slot.act)
@@ -1680,10 +1729,8 @@ fn render_synced_depth_lyrics(
             }
             let galley = Arc::clone(&cached_row.galley);
 
-            visible_draws.push(VisibleDraw {
+            visible_draws.push(VisibleDrawIdx {
                 idx: i,
-                line,
-                cached_row,
                 row_rect,
                 text_origin,
                 pivot,
@@ -1762,7 +1809,9 @@ fn render_synced_depth_lyrics(
                 }
             }
         }
-        for item in &visible_draws {
+        for item in visible_draws.iter() {
+            let line = &lyr.synced[item.idx];
+            let cached_row = &cache.rows[item.idx];
             if item.hover_t > 0.01 && !item.is_active {
                 let edge_fade = vertical_edge_dissolve(item.row_rect.center().y, viewport);
                 let pill_a = (20.0 * item.hover_t * edge_fade).round() as u8;
@@ -1784,7 +1833,7 @@ fn render_synced_depth_lyrics(
             // full lift on Windows 100%/125%/150%/200% displays (zero resting half-pixel blur).
             let float_amp = if !word_float_enabled || !karaoke_on || item.is_rtl {
                 0.0
-            } else if item.cached_row.is_background {
+            } else if cached_row.is_background {
                 snap_to_pixel(BG_WORD_FLOAT_PX, ppp)
             } else {
                 snap_to_pixel(LEAD_WORD_FLOAT_PX, ppp)
@@ -1794,7 +1843,7 @@ fn render_synced_depth_lyrics(
                 && !item.is_rtl
                 && (item.is_active || (item.is_past && item.act_t > 0.005));
             if render_karaoke_pass {
-                let next_time = if item.line.is_background {
+                let next_time = if line.is_background {
                     None
                 } else {
                     next_lead_time_after(&lyr.synced, item.idx)
@@ -1806,9 +1855,9 @@ fn render_synced_depth_lyrics(
                 paint_scaled_karaoke_galley(
                     painter,
                     &item.galley,
-                    item.line,
-                    &item.cached_row.word_char_counts,
-                    item.cached_row.total_word_chars,
+                    line,
+                    &cached_row.word_char_counts,
+                    cached_row.total_word_chars,
                     next_time,
                     effective_pos,
                     item.text_origin,
@@ -1898,6 +1947,7 @@ fn render_synced_depth_lyrics(
         });
     let interlude_active = props.is_playing && karaoke_on && interlude.is_some();
     let needs_smooth = should_smooth_pace_lyrics(
+        animations_on,
         props.is_playing,
         focused,
         !lyr.synced.is_empty(),
@@ -2610,17 +2660,21 @@ mod tests {
         assert!((scroll_step_dt(100.016, 100.0) - 0.016).abs() < 1e-5);
         assert!((scroll_step_dt(100.0, 0.0) - 0.016).abs() < 1e-6);
 
-        // Focused playing synced lyrics (even with Karaoke OFF) stays smooth 60 FPS.
+        // Focused playing synced lyrics (even with Karaoke OFF) stays smooth 60 FPS when animations are ON.
         assert!(should_smooth_pace_lyrics(
-            true, true, true, false, false, false, false, false
+            true, true, true, true, false, false, false, false, false
+        ));
+        // Reduced Motion (animations OFF) sleeps between line boundaries when Karaoke sweep is inactive.
+        assert!(!should_smooth_pace_lyrics(
+            false, true, true, true, false, false, false, false, false
         ));
         // Unfocused Karaoke-OFF without active scroll sleeps between line boundaries.
         assert!(!should_smooth_pace_lyrics(
-            true, false, true, false, false, false, false, false
+            true, true, false, true, false, false, false, false, false
         ));
         // Paused synced lyrics without active scroll/row motion parks at 0 Hz.
         assert!(!should_smooth_pace_lyrics(
-            false, true, true, false, false, false, false, false
+            true, false, true, true, false, false, false, false, false
         ));
     }
 

@@ -37,6 +37,8 @@ use crate::platform::render::{
     is_software_renderer_active, RenderBackend, RenderDisplay, RenderMode,
 };
 use crate::platform::tray::{TrayWakeFn, TrayWakeIntent};
+#[cfg(target_os = "windows")]
+use crate::platform::win_memory_trim::WinTrimDriver;
 use crate::platform::wayland_lifecycle::{
     clamp_non_blocking_swap_deadline, classify_window_restore_event, merge_textures_delta,
     should_enter_minimized_sleep_on_command, should_ignore_destroyed_window,
@@ -159,6 +161,17 @@ pub trait NativeApp {
     fn is_background_playback_active(&self) -> bool {
         false
     }
+    /// Returns `true` while an audio crossfade transition is actively blending two decks.
+    #[cfg(target_os = "windows")]
+    fn is_audio_crossfading(&self) -> bool {
+        false
+    }
+    /// Exposes the app's existing Tokio runtime handle for one-shot off-thread tasks
+    /// without spawning dedicated background OS threads.
+    #[cfg(target_os = "windows")]
+    fn tokio_handle(&self) -> Option<&tokio::runtime::Handle> {
+        None
+    }
     /// Mirrors UI playback queue/state into `HeadlessController` right BEFORE
     /// `window_hidden` flips to `true` so Tray/Minimize background playback is
     /// 100% race-free without holding a duplicate queue clone while the window is open.
@@ -274,6 +287,7 @@ fn viewport_repaint_deadline(
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 const STARTUP_TRIM_DELAY: Duration = Duration::from_secs(4);
 /// One-shot post-hide settle delay (`22s`, just past the `20s` HTTP idle pool timeout and
 /// `20s` idle audio output suspend) to reclaim pages faulted in by finishing background tasks
@@ -720,6 +734,8 @@ struct ActiveRunner {
     last_cover_check: Instant,
     #[cfg(target_os = "windows")]
     hi_res_timer: ScopedHiResTimer,
+    #[cfg(target_os = "windows")]
+    win_trim: WinTrimDriver,
     shutdown_done: bool,
     suppress_repaint_cb: Arc<AtomicBool>,
     window_focused: Arc<AtomicBool>,
@@ -754,7 +770,15 @@ impl MotlyRunner {
         };
         let occ_gpu =
             occluded_gpu_release_deadline(occluded, st.occluded_since, st.occluded_gpu_released);
-        [st.startup_trim_at, idle_gpu, occ_gpu]
+        #[cfg(target_os = "windows")]
+        let win_trim_due = if occluded {
+            None
+        } else {
+            st.win_trim.next_deadline()
+        };
+        #[cfg(not(target_os = "windows"))]
+        let win_trim_due: Option<Instant> = None;
+        [st.startup_trim_at, idle_gpu, occ_gpu, win_trim_due]
             .into_iter()
             .flatten()
             .min()
@@ -977,7 +1001,10 @@ impl MotlyRunner {
         st.redraw_queued_at = None;
         st.last_smooth_lyrics_paint = None;
         #[cfg(target_os = "windows")]
-        st.hi_res_timer.set(false);
+        {
+            st.hi_res_timer.set(false);
+            st.win_trim.set_hidden_or_occluded(true, Instant::now());
+        }
 
         if should_park_windowless_for_tray(st.is_wayland) {
             // Wayland true Windowless Headless Tray:
@@ -1047,7 +1074,10 @@ impl MotlyRunner {
         st.redraw_queued_at = None;
         st.last_smooth_lyrics_paint = None;
         #[cfg(target_os = "windows")]
-        st.hi_res_timer.set(false);
+        {
+            st.hi_res_timer.set(false);
+            st.win_trim.set_hidden_or_occluded(true, Instant::now());
+        }
 
         // Release GPU textures, heavy CJK fonts, and trim working set while keeping
         // the Taskbar button intact and routing track changes via HeadlessController.
@@ -1112,6 +1142,12 @@ impl MotlyRunner {
         st.occluded_gpu_released = false;
         st.present_failure_streak = 0;
         st.hidden_trim.clear();
+        #[cfg(target_os = "windows")]
+        {
+            let now = Instant::now();
+            st.win_trim.set_hidden_or_occluded(false, now);
+            st.win_trim.notify_activity(now);
+        }
         if sess.backend.ensure_ready(&sess.window) {
             Self::flush_pending_textures_into(&mut st.pending_textures_delta, &mut sess.backend);
             let inner = sess.window.inner_size();
@@ -1139,6 +1175,8 @@ impl MotlyRunner {
         st.redraw_queued_at = None;
         st.last_smooth_lyrics_paint = None;
         st.held_mouse_buttons = 0;
+        #[cfg(target_os = "windows")]
+        st.win_trim.set_hidden_or_occluded(true, Instant::now());
         st.app.on_windowless_recreate_failed(&st.egui_ctx);
         if st.app.explicit_quit_requested() {
             Self::shutdown_once(st);
@@ -1228,7 +1266,14 @@ impl MotlyRunner {
         st.redraw_queued_at = None;
         st.last_smooth_lyrics_paint = None;
         st.held_mouse_buttons = 0;
-        st.startup_trim_at = Some(Instant::now() + STARTUP_TRIM_DELAY);
+        #[cfg(not(target_os = "windows"))]
+        {
+            st.startup_trim_at = Some(Instant::now() + STARTUP_TRIM_DELAY);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            st.win_trim.reset(Instant::now());
+        }
         hidden.store(false, Ordering::Release);
 
         sess.present_dark_initial_frame();
@@ -1826,7 +1871,14 @@ impl MotlyRunner {
 
                 if !st.first_frame_shown {
                     st.first_frame_shown = true;
-                    st.startup_trim_at = Some(Instant::now() + STARTUP_TRIM_DELAY);
+                    #[cfg(not(target_os = "windows"))]
+                    {
+                        st.startup_trim_at = Some(Instant::now() + STARTUP_TRIM_DELAY);
+                    }
+                    #[cfg(target_os = "windows")]
+                    {
+                        st.win_trim.reset(Instant::now());
+                    }
                     sess.window.set_visible(true);
                 }
 
@@ -2008,6 +2060,8 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             last_cover_check: Instant::now(),
             #[cfg(target_os = "windows")]
             hi_res_timer: ScopedHiResTimer::default(),
+            #[cfg(target_os = "windows")]
+            win_trim: WinTrimDriver::new(Instant::now()),
             shutdown_done: false,
             suppress_repaint_cb,
             window_focused: self.window_focused.clone(),
@@ -2362,6 +2416,14 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             WindowEvent::MouseInput { button, state, .. } => {
                 st.held_mouse_buttons =
                     update_held_mouse_buttons(st.held_mouse_buttons, *button, *state);
+                #[cfg(target_os = "windows")]
+                st.win_trim.notify_activity(Instant::now());
+            }
+            WindowEvent::KeyboardInput { .. }
+            | WindowEvent::MouseWheel { .. }
+            | WindowEvent::Resized(_) => {
+                #[cfg(target_os = "windows")]
+                st.win_trim.notify_activity(Instant::now());
             }
             WindowEvent::Focused(false) => {
                 st.held_mouse_buttons = 0;
@@ -2514,6 +2576,18 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
                     crate::platform::trim_process_memory();
                 }
             }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let busy_hint =
+                active_ui_anim || smooth_lyrics_visible || st.app.is_audio_crossfading();
+            st.win_trim.tick(
+                now,
+                occluded,
+                st.app.is_background_playback_active(),
+                busy_hint,
+                st.app.tokio_handle(),
+            );
         }
 
         let focused = st.session.as_ref().is_some_and(|s| s.window.has_focus());

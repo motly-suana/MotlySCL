@@ -20,7 +20,7 @@ use crate::ui::icons::{
     LUCIDE_X,
 };
 use crate::ui::theme::{
-    anim_bool, backdrop_effects_enabled, bold, ease_out_cubic, glass, is_light_theme, lerp_color,
+    anim_bool, animations_enabled, bold, ease_out_cubic, glass, is_light_theme, lerp_color,
     regular, semibold, ui_text_muted, ui_text_primary, ui_text_secondary, with_alpha, GREEN_GO,
 };
 use crate::ui::widgets::{
@@ -179,7 +179,7 @@ fn paint_text_cached(
 
 fn wake_sidebar_motion(ctx: &egui::Context, action: &mut SidebarAction) {
     action.collapsed_changed = true;
-    if backdrop_effects_enabled() {
+    if animations_enabled() {
         action.animating = true;
         crate::ui::spring::mark_active();
     }
@@ -225,7 +225,7 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
         && !props.any_overlay_open
     {
         let prev_t = effective_prev_collapse_t(
-            backdrop_effects_enabled(),
+            animations_enabled(),
             crate::ui::spring::peek_f32(ctx, collapse_sp_id),
         );
         let prev_w = snap_px(

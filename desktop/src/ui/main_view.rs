@@ -57,8 +57,9 @@ use crate::ui::widgets::{
     horizontal_bar_row, horizontal_wrapped_bar_row, layout_mode_toggle, layout_pill_button,
     paint_scroll_edge_fade, paint_spinner, pill_button, pill_button_with_galley, pill_input_box,
     playlist_card, render_centered_signin_buttons, render_playlist_detail,
-    render_track_context_menu, render_tracks_in_layout, render_tracks_virtualized, track_row,
-    RemoveTrackTarget, TrackListActions, TrackRowAction,
+    render_track_context_menu, render_tracks_in_layout, render_tracks_virtualized,
+    render_tracks_virtualized_with_reset, track_row, RemoveTrackTarget, TrackListActions,
+    TrackRowAction,
 };
 use crate::updater::{InstallChannel, UpdateInfo};
 use crate::waveform::WaveformCache;
@@ -216,9 +217,9 @@ pub struct MainViewAction {
     pub play_track_in_list_at: Option<(usize, Vec<Track>, f64)>,
     pub play_likes_index: Option<usize>,
     pub play_likes_index_at: Option<(usize, f64)>,
+    pub play_all_search: bool,
     pub toggle_play_pause: bool,
     pub seek_current_secs: Option<f64>,
-    pub play_all_list: Option<Vec<Track>>,
     pub play_shuffled_list: Option<Vec<Track>>,
     pub play_queue_index: Option<usize>,
     pub remove_queue_index: Option<usize>,
@@ -451,7 +452,7 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                 0u8
             },
         );
-        let slide_y = if !props.config.enable_backdrop_effects {
+        let slide_y = if !props.config.enable_animations || !props.config.enable_backdrop_effects {
             0.0
         } else {
             let key_id = Id::new("motly_page_key");
@@ -1186,7 +1187,7 @@ fn render_search_tab(
                 )
                 .clicked()
                 {
-                    action.play_all_list = Some(results.to_vec());
+                    action.play_all_search = true;
                 }
             }
         });
@@ -1195,60 +1196,43 @@ fn render_search_tab(
         ui.add_space(6.0);
         if pill_button_with_galley(ui, res_play_g, res_play_sz, res_play_fg, true, accent).clicked()
         {
-            action.play_all_list = Some(results.to_vec());
+            action.play_all_search = true;
         }
     }
     ui.add_space(10.0);
 
-    let tracks_sa = reset_vertical_scroll_if_needed(
+    let load_more_label = has_more.then_some(if busy { s.loading } else { s.load_more });
+    let virt = render_tracks_virtualized_with_reset(
         ui,
+        *track_layout,
         "motly_search_scroll",
+        "sr",
+        results.len(),
+        |idx| results.get(idx).map(|t| (t, None, None)),
+        current_id,
+        is_playing,
+        active_pos_secs,
+        compact,
+        artwork,
+        waveform,
+        accent,
+        time,
+        lang,
+        load_more_label,
+        busy,
         tracks_reset_scroll,
-        ScrollArea::vertical()
-            .id_salt("motly_search_scroll")
-            .auto_shrink([false, false]),
     );
-    tracks_sa.show(ui, |ui| {
-        if let Some((i, r)) = render_tracks_in_layout(
-            ui,
-            "sr",
-            *track_layout,
-            results,
-            current_id,
-            is_playing,
-            active_pos_secs,
-            compact,
-            artwork,
-            waveform,
-            accent,
-            time,
-            lang,
-        ) {
-            if let Some(t) = results.get(i) {
-                if r.remove {
-                    action.remove_list_track = Some(RemoveTrackTarget::Search(i));
-                }
-                action.apply_track_action(t, current_id, r, || (0, vec![t.clone()]));
+    if let Some((i, r)) = virt.hit {
+        if let Some(t) = results.get(i) {
+            if r.remove {
+                action.remove_list_track = Some(RemoveTrackTarget::Search(i));
             }
+            action.apply_track_action(t, current_id, r, || (0, vec![t.clone()]));
         }
-        if has_more {
-            ui.add_space(12.0);
-            ui.vertical_centered(|ui| {
-                if pill_button(
-                    ui,
-                    if busy { s.loading } else { s.load_more },
-                    false,
-                    accent,
-                )
-                .clicked()
-                    && !busy
-                {
-                    action.load_more_search = true;
-                }
-            });
-        }
-        ui.add_space(FLOATING_BAR_CLEARANCE);
-    });
+    }
+    if virt.load_more_clicked {
+        action.load_more_search = true;
+    }
 }
 
 fn render_signin_empty_state(

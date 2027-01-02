@@ -131,8 +131,8 @@ use crate::ui::sidebar::{render_sidebar, SidebarProps};
 use crate::ui::theme::{
     apply_theme, detect_script_mask, ensure_script_fonts, lerp_color,
     reclaim_bloated_font_atlas_if_needed, reset_fonts_for_sleep, reset_heavy_script_fonts,
-    resolve_accent, restore_ui_fonts, semibold, set_active_theme, set_backdrop_effects_enabled,
-    sync_egui_theme, sync_script_fonts, with_alpha, BG_BASE, ERROR_RED, GLASS_MODAL, GREEN_GO,
+    resolve_accent, restore_ui_fonts, semibold, set_active_theme, set_animations_enabled,
+    set_backdrop_effects_enabled, sync_egui_theme, sync_script_fonts, with_alpha, BG_BASE, ERROR_RED, GLASS_MODAL, GREEN_GO,
     TEXT_PRIMARY,
 };
 use crate::ui::titlebar::{handle_resize_edges, render_window_controls};
@@ -411,7 +411,7 @@ pub struct MotlyApp {
     search_gen: u64,
     search_tracks_query: String,
     search_users_query: String,
-    search_results: Vec<Track>,
+    search_results: Arc<Vec<Track>>,
     search_tracks_offset: usize,
     search_tracks_reset_scroll: bool,
     search_has_more: bool,
@@ -426,16 +426,16 @@ pub struct MotlyApp {
     pending_profile_target: Option<artist_links::ArtistTarget>,
     resolved_artist_alias: Option<(String, u64)>,
     profile_tab: ProfileTab,
-    profile_popular: Vec<Track>,
+    profile_popular: Arc<Vec<Track>>,
     profile_popular_cleared: bool,
-    profile_tracks: Vec<Track>,
+    profile_tracks: Arc<Vec<Track>>,
     profile_tracks_next: Option<String>,
-    profile_reposts: Vec<Track>,
+    profile_reposts: Arc<Vec<Track>>,
     profile_reposts_next: Option<String>,
     profile_reposts_loaded: bool,
     profile_playlists: Vec<Playlist>,
     profile_selected_playlist: Option<Playlist>,
-    profile_likes: Vec<Track>,
+    profile_likes: Arc<Vec<Track>>,
     profile_likes_next: Option<String>,
     profile_likes_loaded: bool,
     profile_busy: bool,
@@ -458,7 +458,7 @@ pub struct MotlyApp {
     likes_error: Option<String>,
 
     // Local Music Library (strictly offline, metadata-only cache, zero background polling)
-    local_tracks: Vec<Track>,
+    local_tracks: Arc<Vec<Track>>,
     local_meta: Vec<LocalTrackMeta>,
     local_tracks_cached_count: usize,
     local_tracks_rev: u64,
@@ -936,6 +936,7 @@ impl MotlyApp {
         sync_egui_theme(egui_ctx, config.theme_preset);
         let initial_accent = resolve_accent(config.accent_mode, None);
         set_backdrop_effects_enabled(config.enable_backdrop_effects);
+        set_animations_enabled(config.enable_animations);
         glass_gl::set_shader_enabled(config.enable_liquid_glass_shader);
         let (imported_playlists, imported_playlists_read_only) = if migration_failed_read_only {
             (Vec::new(), true)
@@ -1053,7 +1054,7 @@ impl MotlyApp {
             search_gen: 0,
             search_tracks_query: String::new(),
             search_users_query: String::new(),
-            search_results: Vec::new(),
+            search_results: Arc::new(Vec::new()),
             search_tracks_offset: 0,
             search_tracks_reset_scroll: false,
             search_has_more: false,
@@ -1067,16 +1068,16 @@ impl MotlyApp {
             pending_profile_target: None,
             resolved_artist_alias: None,
             profile_tab: ProfileTab::Popular,
-            profile_popular: Vec::new(),
+            profile_popular: Arc::new(Vec::new()),
             profile_popular_cleared: false,
-            profile_tracks: Vec::new(),
+            profile_tracks: Arc::new(Vec::new()),
             profile_tracks_next: None,
-            profile_reposts: Vec::new(),
+            profile_reposts: Arc::new(Vec::new()),
             profile_reposts_next: None,
             profile_reposts_loaded: false,
             profile_playlists: Vec::new(),
             profile_selected_playlist: None,
-            profile_likes: Vec::new(),
+            profile_likes: Arc::new(Vec::new()),
             profile_likes_next: None,
             profile_likes_loaded: false,
             profile_busy: false,
@@ -1094,7 +1095,7 @@ impl MotlyApp {
             likes_empty_append_pages: 0,
             likes_busy: false,
             likes_error: None,
-            local_tracks: Vec::new(),
+            local_tracks: Arc::new(Vec::new()),
             local_meta: Vec::new(),
             local_tracks_cached_count: 0,
             local_tracks_rev: 0,
@@ -1297,8 +1298,8 @@ impl MotlyApp {
             if let Some(prof) = d.profile {
                 app.profile_view_open = true;
                 app.active_profile = Some(prof);
-                app.profile_popular = d.profile_popular.clone();
-                app.profile_tracks = d.profile_popular;
+                app.profile_popular = Arc::new(d.profile_popular.clone());
+                app.profile_tracks = Arc::new(d.profile_popular);
                 app.profile_playlists = d.profile_playlists;
             }
             app.queue = Arc::new(d.tracks);
@@ -1546,8 +1547,7 @@ impl MotlyApp {
         self.search_tracks_query.shrink_to_fit();
         self.search_users_query.clear();
         self.search_users_query.shrink_to_fit();
-        self.search_results.clear();
-        self.search_results.shrink_to_fit();
+        self.search_results = Arc::new(Vec::new());
         self.search_tracks_offset = 0;
         self.search_tracks_reset_scroll = true;
         self.search_users.clear();
@@ -1572,17 +1572,13 @@ impl MotlyApp {
         self.profile_reposts_loaded = false;
         self.profile_likes_next = None;
         self.profile_likes_loaded = false;
-        self.profile_popular.clear();
-        self.profile_popular.shrink_to_fit();
+        self.profile_popular = Arc::new(Vec::new());
         self.profile_popular_cleared = false;
-        self.profile_tracks.clear();
-        self.profile_tracks.shrink_to_fit();
-        self.profile_reposts.clear();
-        self.profile_reposts.shrink_to_fit();
+        self.profile_tracks = Arc::new(Vec::new());
+        self.profile_reposts = Arc::new(Vec::new());
         self.profile_playlists.clear();
         self.profile_playlists.shrink_to_fit();
-        self.profile_likes.clear();
-        self.profile_likes.shrink_to_fit();
+        self.profile_likes = Arc::new(Vec::new());
     }
 
     fn clear_recent_history(&mut self) {
@@ -2099,6 +2095,7 @@ impl MotlyApp {
         self.audio
             .set_play_history_reporting(self.config.sync_play_history);
         set_backdrop_effects_enabled(self.config.enable_backdrop_effects);
+        set_animations_enabled(self.config.enable_animations);
         glass_gl::set_shader_enabled(self.config.enable_liquid_glass_shader);
         if !self.config.enable_backdrop_effects {
             self.backdrop.release_texture();
@@ -2831,6 +2828,16 @@ impl NativeApp for MotlyApp {
         self.audio.is_background_playback_active()
     }
 
+    #[cfg(target_os = "windows")]
+    fn is_audio_crossfading(&self) -> bool {
+        self.audio.is_crossfading()
+    }
+
+    #[cfg(target_os = "windows")]
+    fn tokio_handle(&self) -> Option<&tokio::runtime::Handle> {
+        Some(&self.rt)
+    }
+
     fn sync_headless_for_sleep(&self) {
         self.sync_headless_inner(true);
     }
@@ -2989,7 +2996,15 @@ impl NativeApp for MotlyApp {
             self.last_user_input_at = Instant::now();
         }
         self.artwork.begin_frame();
-        if self.artwork.drain_ready(ctx) > 0 {
+        let active_drain_art = self
+            .queue_index
+            .and_then(|idx| self.queue.get(idx))
+            .and_then(|t| t.artwork_url.as_deref());
+        if self
+            .artwork
+            .drain_ready_with_active(ctx, active_drain_art)
+            > 0
+        {
             self.open_idle_trim.note_activity(Instant::now());
         }
         if self.config.track_layout == TrackLayout::Wave && self.waveform.poll(ctx) > 0 {
@@ -3070,9 +3085,14 @@ impl NativeApp for MotlyApp {
             .and_then(|t| t.artwork_url.as_deref());
         let extracted = self.artwork.accent_for(art_url);
         let target_accent = resolve_accent(self.config.accent_mode, extracted);
-        let accent_shifting = self.accent_color != target_accent;
-        if accent_shifting {
-            self.accent_color = lerp_color(self.accent_color, target_accent, 0.14);
+        let mut accent_shifting = false;
+        if self.accent_color != target_accent {
+            if !self.config.enable_animations {
+                self.accent_color = target_accent;
+            } else {
+                self.accent_color = lerp_color(self.accent_color, target_accent, 0.14);
+                accent_shifting = true;
+            }
         }
         let target_dom = self
             .artwork
@@ -3080,7 +3100,7 @@ impl NativeApp for MotlyApp {
             .map(|p| p.dominant)
             .unwrap_or(self.accent_color);
         if self.dominant_tint != target_dom {
-            if !self.config.enable_backdrop_effects {
+            if !self.config.enable_backdrop_effects || !self.config.enable_animations {
                 self.dominant_tint = target_dom;
             } else {
                 self.dominant_tint = lerp_color(self.dominant_tint, target_dom, 0.14);
@@ -3114,6 +3134,7 @@ impl NativeApp for MotlyApp {
             effective_theme == crate::config::ThemePreset::ApplePearlLight,
         );
         set_backdrop_effects_enabled(self.config.enable_backdrop_effects);
+        set_animations_enabled(self.config.enable_animations);
         glass_gl::set_shader_enabled(self.config.enable_liquid_glass_shader);
         // `⌘M` belongs to the standard Window ▸ Minimize item on macOS, so the
         // floating miniplayer uses `⇧⌘M` there to avoid an AppKit key-equivalent clash.
@@ -4036,6 +4057,16 @@ impl NativeApp for MotlyApp {
         if let Some(idx) = main_action.play_likes_index {
             self.play_shared_likes_track(idx, None);
         }
+        if let Some((kind, idx, start_secs)) = main_action.profile.play_shared_list {
+            let list = match kind {
+                profile_view::ProfileSharedList::Popular => Arc::clone(&self.profile_popular),
+                profile_view::ProfileSharedList::Tracks => Arc::clone(&self.profile_tracks),
+                profile_view::ProfileSharedList::Reposts => Arc::clone(&self.profile_reposts),
+                profile_view::ProfileSharedList::Likes => Arc::clone(&self.profile_likes),
+            };
+            let auto_skip = self.shuffle;
+            self.play_shared_track_list(list, idx, start_secs, auto_skip, true);
+        }
         if let Some((idx, list, start_secs)) = main_action
             .play_track_in_list_at
             .or(main_action.profile.play_track_in_list_at)
@@ -4048,13 +4079,8 @@ impl NativeApp for MotlyApp {
         {
             self.play_selected_list_track(idx, list, None);
         }
-        if let Some(list) = main_action.play_all_list {
-            if !list.is_empty() {
-                let start = self.replace_queue(list, 0);
-                self.consecutive_unplayable_skips = 0;
-                self.auto_skip_unplayable = true;
-                self.play_queue_at_opts(start, false);
-            }
+        if main_action.play_all_search && !self.search_results.is_empty() {
+            self.play_shared_track_list(Arc::clone(&self.search_results), 0, None, true, false);
         }
         if let Some(list) = main_action
             .play_shuffled_list
@@ -4114,15 +4140,21 @@ impl NativeApp for MotlyApp {
         if main_action.local.rescan {
             self.trigger_local_rescan();
         }
+        if let Some((idx, start_secs)) = main_action.local.play_unfiltered_index {
+            let auto_skip = self.shuffle;
+            self.play_shared_track_list(
+                Arc::clone(&self.local_tracks),
+                idx,
+                start_secs,
+                auto_skip,
+                true,
+            );
+        }
         if main_action.local.play_all && !self.local_tracks.is_empty() {
-            let list = self.local_tracks.clone();
-            let start = self.replace_queue(list, 0);
-            self.consecutive_unplayable_skips = 0;
-            self.auto_skip_unplayable = true;
-            self.play_queue_at_opts(start, false);
+            self.play_shared_track_list(Arc::clone(&self.local_tracks), 0, None, true, false);
         }
         if main_action.local.play_shuffled && !self.local_tracks.is_empty() {
-            let list = self.local_tracks.clone();
+            let list = (*self.local_tracks).clone();
             self.replace_queue_shuffled(list);
         }
         if let Some(track) = main_action
@@ -5219,8 +5251,11 @@ impl NativeApp for MotlyApp {
             self.run_hidden_list_cache_eviction(ctx, active_art_url);
         }
 
-        self.ui_animation_active =
-            spring::any_active_this_frame() || sheet_animating || self.sidebar_animating;
+        self.ui_animation_active = self.config.enable_animations
+            && (spring::any_active_this_frame()
+                || sheet_animating
+                || self.sidebar_animating
+                || self.artwork.is_hero_fading());
         self.poll_deferred_sidebar_save(ctx);
         self.poll_deferred_trim(ctx, library_lists_visible, active_art_url);
         track_anim::prune();
@@ -5234,10 +5269,15 @@ impl NativeApp for MotlyApp {
             synced_lyrics_active && main_action.now_playing.lyrics_needs_smooth_pacing;
         self.lyrics_smooth_pacing = lyrics_smooth_needed && snap.is_playing;
         let visible_spinner = self.any_visible_spinner();
-        let animating_ui = crossfading || accent_shifting || sheet_animating;
+        let animating_ui = self.config.enable_animations
+            && (crossfading
+                || accent_shifting
+                || sheet_animating
+                || self.artwork.is_hero_fading());
         let in_now_playing =
             (self.now_playing_open || now_playing_t > 0.01) && !self.miniplayer_mode;
         let living_backdrop_active = self.config.enable_backdrop_effects
+            && self.config.enable_animations
             && chrome::living_backdrop_motion_scale(self.config.backdrop_style, in_now_playing)
                 > 0.0;
         let now_playing_active = self.now_playing_open && !lyrics_smooth_needed;
@@ -5289,7 +5329,7 @@ impl MotlyApp {
         if !self.config.sidebar_collapsed {
             self.config.sidebar_collapsed = true;
             self.mark_sidebar_state_dirty();
-            if crate::ui::theme::backdrop_effects_enabled() {
+            if crate::ui::theme::animations_enabled() {
                 self.sidebar_animating = true;
                 spring::mark_active();
             }
@@ -5486,8 +5526,7 @@ impl MotlyApp {
         self.local_cache_write_gen.fetch_add(1, Ordering::AcqRel);
         self.local_input_gen = self.local_input_gen.wrapping_add(1);
         self.local_scan_busy = false;
-        self.local_tracks.clear();
-        self.local_tracks.shrink_to_fit();
+        self.local_tracks = Arc::new(Vec::new());
         self.local_meta.clear();
         self.local_meta.shrink_to_fit();
         self.local_tracks_cached_count = 0;
@@ -5615,8 +5654,7 @@ impl MotlyApp {
         self.search_query.clear();
         self.search_tracks_query.clear();
         self.search_users_query.clear();
-        self.search_results.clear();
-        self.search_results.shrink_to_fit();
+        self.search_results = Arc::new(Vec::new());
         self.search_tracks_offset = 0;
         self.search_tracks_reset_scroll = true;
         self.search_has_more = false;

@@ -3972,6 +3972,12 @@ impl AudioEngine {
         );
     }
 
+    /// Returns `true` while an audio crossfade/DJ transition is actively blending two decks.
+    #[cfg(target_os = "windows")]
+    pub fn is_crossfading(&self) -> bool {
+        self.fx.crossfade_active.load(Ordering::Acquire)
+    }
+
     /// Returns `true` while audio playback, stream loading, crossfade, or Cast streaming is active.
     pub fn is_background_playback_active(&self) -> bool {
         if self.cast.is_active() || self.loading_gen.load(Ordering::Acquire) != 0 {

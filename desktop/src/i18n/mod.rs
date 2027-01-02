@@ -747,6 +747,8 @@ pub struct Strings {
     pub local_folder_invalid_toast: &'static str,
     pub local_no_audio_dropped_toast: &'static str,
     pub local_folder_limit_toast: &'static str,
+    pub perf_animations_title: &'static str,
+    pub perf_animations_sub: &'static str,
 }
 
 pub const fn tr(lang: Language) -> &'static Strings {

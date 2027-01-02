@@ -116,18 +116,39 @@ impl MotlyApp {
         clamped_idx
     }
 
+    pub(super) fn play_shared_track_list(
+        &mut self,
+        list: Arc<Vec<Track>>,
+        idx: usize,
+        explicit_start_secs: Option<f64>,
+        auto_skip: bool,
+        allow_resume: bool,
+    ) {
+        if list.is_empty() {
+            return;
+        }
+        self.consecutive_unplayable_skips = 0;
+        self.auto_skip_unplayable = auto_skip;
+        let start = self.replace_queue_shared(list, idx);
+        self.play_queue_at_start_secs(
+            start,
+            explicit_start_secs,
+            allow_resume && explicit_start_secs.is_none(),
+        );
+    }
+
     pub(super) fn play_shared_likes_track(
         &mut self,
         idx: usize,
         explicit_start_secs: Option<f64>,
     ) {
-        self.consecutive_unplayable_skips = 0;
-        self.auto_skip_unplayable = self.shuffle;
-        let start = self.replace_queue_shared(Arc::clone(&self.likes_tracks), idx);
-        self.play_queue_at_start_secs(
-            start,
+        let auto_skip = self.shuffle;
+        self.play_shared_track_list(
+            Arc::clone(&self.likes_tracks),
+            idx,
             explicit_start_secs,
-            explicit_start_secs.is_none(),
+            auto_skip,
+            true,
         );
     }
 
@@ -1033,7 +1054,7 @@ impl MotlyApp {
         use widgets::RemoveTrackTarget;
         match target {
             RemoveTrackTarget::Search(idx) => {
-                remove_and_shrink(&mut self.search_results, idx);
+                remove_and_shrink(Arc::make_mut(&mut self.search_results), idx);
             }
             RemoveTrackTarget::RecentHistory(idx) => {
                 if idx < self.recent_history.len() {
@@ -1126,20 +1147,20 @@ impl MotlyApp {
                 remove_and_shrink(&mut self.feed_items, idx);
             }
             RemoveTrackTarget::ProfilePopular(idx) => {
-                if remove_and_shrink(&mut self.profile_popular, idx)
+                if remove_and_shrink(Arc::make_mut(&mut self.profile_popular), idx)
                     && self.profile_popular.is_empty()
                 {
                     self.profile_popular_cleared = true;
                 }
             }
             RemoveTrackTarget::ProfileTracks(idx) => {
-                remove_and_shrink(&mut self.profile_tracks, idx);
+                remove_and_shrink(Arc::make_mut(&mut self.profile_tracks), idx);
             }
             RemoveTrackTarget::ProfileReposts(idx) => {
-                remove_and_shrink(&mut self.profile_reposts, idx);
+                remove_and_shrink(Arc::make_mut(&mut self.profile_reposts), idx);
             }
             RemoveTrackTarget::ProfileLikes(idx) => {
-                remove_and_shrink(&mut self.profile_likes, idx);
+                remove_and_shrink(Arc::make_mut(&mut self.profile_likes), idx);
             }
             RemoveTrackTarget::ProfilePlaylist(idx) => {
                 let removed = self
@@ -1156,28 +1177,34 @@ impl MotlyApp {
     fn for_each_secondary_track_mut(
         &mut self,
         include_profile_likes: bool,
-        visit_queue: bool,
+        matches: impl Fn(&Track) -> bool,
         mut f: impl FnMut(&mut Track),
     ) {
-        for list in [
-            &mut self.discover_tracks,
-            &mut self.search_results,
-            &mut self.recent_history,
+        for t in &mut self.discover_tracks {
+            f(t);
+        }
+        if self.search_results.iter().any(&matches) {
+            for t in Arc::make_mut(&mut self.search_results).iter_mut() {
+                f(t);
+            }
+        }
+        for t in &mut self.recent_history {
+            f(t);
+        }
+        for arc_list in [
             &mut self.profile_popular,
             &mut self.profile_tracks,
             &mut self.profile_reposts,
+            &mut self.queue,
         ] {
-            for t in list.iter_mut() {
-                f(t);
+            if arc_list.iter().any(&matches) {
+                for t in Arc::make_mut(arc_list).iter_mut() {
+                    f(t);
+                }
             }
         }
-        if visit_queue {
-            for t in Arc::make_mut(&mut self.queue).iter_mut() {
-                f(t);
-            }
-        }
-        if include_profile_likes {
-            for t in &mut self.profile_likes {
+        if include_profile_likes && self.profile_likes.iter().any(&matches) {
+            for t in Arc::make_mut(&mut self.profile_likes).iter_mut() {
                 f(t);
             }
         }
@@ -1214,17 +1241,20 @@ impl MotlyApp {
 
         let mut any_changed = false;
         let mut candidate: Option<Track> = None;
-        let visit_queue = self.queue.iter().any(|t| t.id == track_id);
-        self.for_each_secondary_track_mut(!sync_own_profile_likes, visit_queue, |t| {
-            if t.id == track_id {
-                if apply_track_like_change(t, liked) {
-                    any_changed = true;
+        self.for_each_secondary_track_mut(
+            !sync_own_profile_likes,
+            |t| t.id == track_id,
+            |t| {
+                if t.id == track_id {
+                    if apply_track_like_change(t, liked) {
+                        any_changed = true;
+                    }
+                    if liked && candidate.is_none() {
+                        candidate = Some(t.clone());
+                    }
                 }
-                if liked && candidate.is_none() {
-                    candidate = Some(t.clone());
-                }
-            }
-        });
+            },
+        );
         if liked && candidate.is_none() {
             candidate = fallback_snapshot;
         }
@@ -1253,16 +1283,17 @@ impl MotlyApp {
         }
 
         let profile_likes_changed = if sync_own_profile_likes {
+            let profile_likes = Arc::make_mut(&mut self.profile_likes);
             let changed = commit_confirmed_likes_vec(
-                &mut self.profile_likes,
+                profile_likes,
                 track_id,
                 liked,
                 profile_candidate,
                 Some(MAX_PROFILE_LIST_TRACKS),
             );
             if changed {
-                shrink_excess_capacity(&mut self.profile_likes);
-                if self.profile_likes.len() >= MAX_PROFILE_LIST_TRACKS {
+                shrink_excess_capacity(profile_likes);
+                if profile_likes.len() >= MAX_PROFILE_LIST_TRACKS {
                     self.profile_likes_next = None;
                 }
             }
@@ -1409,15 +1440,15 @@ impl MotlyApp {
             return;
         }
         let liked_ids: HashSet<u64> = self.likes_tracks.iter().map(|t| t.id).collect();
-        let visit_queue = self
-            .queue
-            .iter()
-            .any(|t| !t.liked && liked_ids.contains(&t.id));
-        self.for_each_secondary_track_mut(true, visit_queue, |t| {
-            if liked_ids.contains(&t.id) {
-                t.liked = true;
-            }
-        });
+        self.for_each_secondary_track_mut(
+            true,
+            |t| !t.liked && liked_ids.contains(&t.id),
+            |t| {
+                if liked_ids.contains(&t.id) {
+                    t.liked = true;
+                }
+            },
+        );
     }
 }
 

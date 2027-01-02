@@ -3,11 +3,11 @@
 
 //! Apple System Settings / Linear-style Performance & Resource Manager:
 //! - Compact 1-row 3-mode Segmented Bar (Ultra-Lite · Balanced · Full) with accurate
-//!   20-flag detection and honest artwork/RAM summaries across all 6 locales.
+//!   21-flag detection and honest artwork/RAM summaries across all 6 locales.
 //! - 4 collapsible Feature-Cluster Disclosure Groups (collapsed by default for calm scan;
 //!   click chevron/header to reveal indented individual sub-toggles, or flip the cluster's
 //!   tri-state Master Toggle to switch the whole group in 1 click).
-//! - 100% `AppConfig` compatible (`PERF_FEATURE_COUNT = 20`, 0 B extra persisted state).
+//! - 100% `AppConfig` compatible (`PERF_FEATURE_COUNT = 21`, 0 B extra persisted state).
 
 use egui::{pos2, vec2, Color32, Sense, Ui};
 
@@ -65,7 +65,7 @@ pub(crate) fn apply_balanced_profile(config: &mut AppConfig) {
 }
 
 /// Returns `true` strictly when the exact Ultra-Lite preset (`NowPlayingOnly` artwork,
-/// all 20 performance features disabled, and opt-in notifications off) is active so toggling
+/// all 21 performance features disabled, and opt-in notifications off) is active so toggling
 /// `ArtworkMode::Off` or enabling notifications inside Ultra-Lite lets clicking Ultra-Lite
 /// reapply the full Ultra-Lite preset cleanly.
 pub(crate) fn is_exact_ultra_lite_profile(config: &AppConfig) -> bool {
@@ -74,11 +74,12 @@ pub(crate) fn is_exact_ultra_lite_profile(config: &AppConfig) -> bool {
         && !config.enable_track_notifications
 }
 
-/// Checks ALL 20 performance feature flags so `Balanced` highlights strictly when the exact
+/// Checks ALL 21 performance feature flags so `Balanced` highlights strictly when the exact
 /// Balanced profile is active (never falsely when optional audio/interface flags are disabled).
 pub(crate) fn is_balanced_profile(config: &AppConfig) -> bool {
     config.artwork_mode == ArtworkMode::NowPlayingOnly
         && !config.enable_backdrop_effects
+        && config.enable_animations
         && !config.enable_liquid_glass_shader
         && !config.enable_cjk_fonts
         && !config.enable_following_feed
@@ -99,14 +100,15 @@ pub(crate) fn is_balanced_profile(config: &AppConfig) -> bool {
         && config.enable_miniplayer
 }
 
-// ── 4 Feature Clusters (4 + 6 + 4 + 6 = 20 = PERF_FEATURE_COUNT) ─────────────
+// ── 4 Feature Clusters (5 + 6 + 4 + 6 = 21 = PERF_FEATURE_COUNT) ─────────────
 
 fn visual_cluster_counts(config: &AppConfig) -> (usize, usize) {
     let on = usize::from(config.artwork_mode == ArtworkMode::Full)
         + usize::from(config.enable_cjk_fonts)
         + usize::from(config.enable_liquid_glass_shader)
-        + usize::from(config.enable_backdrop_effects);
-    (on, 4)
+        + usize::from(config.enable_backdrop_effects)
+        + usize::from(config.enable_animations);
+    (on, 5)
 }
 
 fn set_visual_cluster(config: &mut AppConfig, enabled: bool) {
@@ -118,6 +120,7 @@ fn set_visual_cluster(config: &mut AppConfig, enabled: bool) {
     config.enable_cjk_fonts = enabled;
     config.enable_liquid_glass_shader = enabled;
     config.enable_backdrop_effects = enabled;
+    config.enable_animations = enabled;
 }
 
 fn audio_cluster_counts(config: &AppConfig) -> (usize, usize) {
@@ -290,27 +293,27 @@ pub fn render_performance_tab(
         }
         .to_string()
     } else if is_full {
+        let total = crate::config::PERF_FEATURE_COUNT;
         match lang {
-            Language::Vietnamese => {
-                "~45–65 MB RAM · Bật toàn bộ 20/20 tính năng gồm Liquid Glass GLSL, ảnh bìa đầy đủ & DSP."
-            }
-            Language::German => {
-                "~45–65 MB RAM · Alle 20/20 Funktionen aktiv inkl. Liquid Glass GLSL, Cover-Galerie & DSP."
-            }
-            Language::Russian => {
-                "~45–65 МБ ОЗУ · Включены все 20/20 функций, включая Liquid Glass GLSL, обложки и DSP."
-            }
-            Language::Spanish => {
-                "~45–65 MB RAM · Todas las 20/20 funciones activas: Liquid Glass GLSL, portadas y DSP."
-            }
-            Language::ChineseSimplified => {
-                "约 45–65 MB 内存 · 启用全部 20/20 功能，包括 Liquid Glass GLSL、完整封面与音频 DSP。"
-            }
-            Language::English => {
-                "~45–65 MB RAM · All 20/20 features active including Liquid Glass GLSL, full artwork & DSP."
-            }
+            Language::Vietnamese => format!(
+                "~45–65 MB RAM · Bật toàn bộ {total}/{total} tính năng gồm Liquid Glass GLSL, ảnh bìa đầy đủ & DSP."
+            ),
+            Language::German => format!(
+                "~45–65 MB RAM · Alle {total}/{total} Funktionen aktiv inkl. Liquid Glass GLSL, Cover-Galerie & DSP."
+            ),
+            Language::Russian => format!(
+                "~45–65 МБ ОЗУ · Включены все {total}/{total} функций, включая Liquid Glass GLSL, обложки и DSP."
+            ),
+            Language::Spanish => format!(
+                "~45–65 MB RAM · Todas las {total}/{total} funciones activas: Liquid Glass GLSL, portadas y DSP."
+            ),
+            Language::ChineseSimplified => format!(
+                "约 45–65 MB 内存 · 启用全部 {total}/{total} 功能，包括 Liquid Glass GLSL、完整封面与音频 DSP。"
+            ),
+            Language::English => format!(
+                "~45–65 MB RAM · All {total}/{total} features active including Liquid Glass GLSL, full artwork & DSP."
+            ),
         }
-        .to_string()
     } else {
         perf_custom_status_label(lang, disabled_cnt)
     };
@@ -499,6 +502,18 @@ pub fn render_performance_tab(
                     s.perf_backdrop_sub,
                     "-1~3 MB + GPU",
                     &mut config.enable_backdrop_effects,
+                    accent,
+                );
+
+                card_divider(ui);
+                feature_switch_row(
+                    ui,
+                    action,
+                    "perf_animations",
+                    s.perf_animations_title,
+                    s.perf_animations_sub,
+                    "-CPU/GPU",
+                    &mut config.enable_animations,
                     accent,
                 );
             });
@@ -1174,7 +1189,10 @@ mod tests {
             + interface_cluster_counts(&cfg).0;
         assert_eq!(sum_on_default, PERF_FEATURE_COUNT);
         assert_eq!(
-            ClusterToggleState::from_counts(visual_cluster_counts(&cfg).0, 4),
+            ClusterToggleState::from_counts(
+                visual_cluster_counts(&cfg).0,
+                visual_cluster_counts(&cfg).1
+            ),
             ClusterToggleState::AllOn
         );
 
@@ -1207,7 +1225,7 @@ mod tests {
     }
 
     #[test]
-    fn balanced_profile_checks_all_20_flags() {
+    fn balanced_profile_checks_all_21_flags() {
         let mut cfg = AppConfig::default();
         assert!(!is_balanced_profile(&cfg));
 
@@ -1227,6 +1245,9 @@ mod tests {
         cfg.enable_miniplayer = false;
         assert!(!is_balanced_profile(&cfg));
         cfg.enable_miniplayer = true;
+        cfg.enable_animations = false;
+        assert!(!is_balanced_profile(&cfg));
+        cfg.enable_animations = true;
         assert!(is_balanced_profile(&cfg));
     }
 
