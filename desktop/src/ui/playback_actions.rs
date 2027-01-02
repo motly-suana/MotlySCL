@@ -1180,13 +1180,18 @@ impl MotlyApp {
         matches: impl Fn(&Track) -> bool,
         mut f: impl FnMut(&mut Track),
     ) {
-        for list in [&mut self.discover_tracks, &mut self.recent_history] {
-            for t in list.iter_mut() {
+        for t in &mut self.discover_tracks {
+            f(t);
+        }
+        if self.search_results.iter().any(&matches) {
+            for t in Arc::make_mut(&mut self.search_results).iter_mut() {
                 f(t);
             }
         }
+        for t in &mut self.recent_history {
+            f(t);
+        }
         for arc_list in [
-            &mut self.search_results,
             &mut self.profile_popular,
             &mut self.profile_tracks,
             &mut self.profile_reposts,

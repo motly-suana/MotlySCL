@@ -113,6 +113,23 @@ impl ActiveTrimController {
         }
     }
 
+    /// Cancels pending post-trim settle bookkeeping when an off-thread trim did not run
+    /// (e.g. host RAM load jumped above 85% before execution or dispatch failed), avoiding
+    /// a false rebound backoff penalty while still respecting idle freeze when paused.
+    pub fn on_trim_skipped(&mut self, now: Instant, playing: bool) {
+        if self.awaiting_settle_before_bytes.take().is_none() {
+            return;
+        }
+        if self.disabled || self.hidden {
+            return;
+        }
+        self.next_check = if self.should_idle_freeze(now, playing) {
+            None
+        } else {
+            Some(now + BACKOFF_MIN)
+        };
+    }
+
     #[inline]
     pub fn next_deadline(&self) -> Option<Instant> {
         if self.disabled || self.hidden {
@@ -576,5 +593,43 @@ mod tests {
         let t2 = t1 + Duration::from_secs(60);
         ctrl.set_hidden_or_occluded(false, t2);
         assert_eq!(ctrl.next_deadline(), Some(t2 + LOOK_EVERY));
+    }
+
+    #[test]
+    fn on_trim_skipped_clears_settle_without_rebound_backoff_and_respects_idle_freeze() {
+        let t0 = Instant::now();
+        let mut ctrl = ActiveTrimController::new(t0);
+        let t1 = t0 + START_DELAY;
+        let _ = ctrl.evaluate(t1, ready(70, 40), false, true);
+        let t2 = t1 + LOOK_EVERY;
+        assert_eq!(
+            ctrl.evaluate(t2, ready(70, 40), false, true),
+            TrimDecision::TriggerTrim
+        );
+        assert!(ctrl.awaiting_settle_before_bytes.is_some());
+
+        // Load-gated skip during active playback cancels settle and keeps BACKOFF_MIN (not 60s).
+        let t3 = t2 + Duration::from_secs(1);
+        ctrl.on_trim_skipped(t3, true);
+        assert!(ctrl.awaiting_settle_before_bytes.is_none());
+        assert_eq!(ctrl.backoff, BACKOFF_MIN);
+        assert_eq!(ctrl.next_deadline(), Some(t3 + BACKOFF_MIN));
+
+        // Duplicate/stale on_trim_skipped when no settle is pending is a no-op.
+        ctrl.on_trim_skipped(t3 + Duration::from_secs(5), true);
+        assert_eq!(ctrl.next_deadline(), Some(t3 + BACKOFF_MIN));
+
+        // Trigger again while paused & past IDLE_FREEZE_AFTER: skip freezes cleanly at 0 Hz.
+        let mut ctrl_idle = ActiveTrimController::new(t0);
+        let _ = ctrl_idle.evaluate(t1, ready(70, 40), false, false);
+        assert_eq!(
+            ctrl_idle.evaluate(t2, ready(70, 40), false, false),
+            TrimDecision::TriggerTrim
+        );
+        let t_idle = t0 + IDLE_FREEZE_AFTER + Duration::from_secs(5);
+        ctrl_idle.on_trim_skipped(t_idle, false);
+        assert!(ctrl_idle.awaiting_settle_before_bytes.is_none());
+        assert_eq!(ctrl_idle.backoff, BACKOFF_MIN);
+        assert_eq!(ctrl_idle.next_deadline(), None);
     }
 }
