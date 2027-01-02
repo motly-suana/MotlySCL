@@ -3,7 +3,7 @@
 
 //! Apple System Settings / Linear-style Performance & Resource Manager:
 //! - Compact 1-row 3-mode Segmented Bar (Ultra-Lite · Balanced · Full) with accurate
-//!   20-flag detection and honest artwork/RAM summaries across all 6 locales.
+//!   21-flag detection and honest artwork/RAM summaries across all 6 locales.
 //! - 4 collapsible Feature-Cluster Disclosure Groups (collapsed by default for calm scan;
 //!   click chevron/header to reveal indented individual sub-toggles, or flip the cluster's
 //!   tri-state Master Toggle to switch the whole group in 1 click).

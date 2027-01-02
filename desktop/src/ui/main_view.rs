@@ -452,7 +452,7 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                 0u8
             },
         );
-        let slide_y = if !props.config.enable_backdrop_effects {
+        let slide_y = if !props.config.enable_animations || !props.config.enable_backdrop_effects {
             0.0
         } else {
             let key_id = Id::new("motly_page_key");

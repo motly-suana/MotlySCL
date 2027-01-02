@@ -30,7 +30,7 @@ const SHELF_VIEWPORT_BUFFER_Y: f32 = 420.0;
 /// Zero-RAM scroll-reveal entrance progress (`alpha`, `y_offset_px`).
 /// Animates for ~240ms as a card enters the viewport, then settles at `(1.0, 0.0)` with 0% idle CPU.
 fn card_reveal(ctx: &egui::Context, id: Id, visible: bool) -> (f32, f32) {
-    if !crate::ui::theme::backdrop_effects_enabled() {
+    if !crate::ui::theme::animations_enabled() || !crate::ui::theme::backdrop_effects_enabled() {
         return (1.0, 0.0);
     }
     let t = ease_out_cubic(anim_bool(ctx, id.with("rev"), visible, 0.24));

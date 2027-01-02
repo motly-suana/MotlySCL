@@ -35,7 +35,8 @@ use crate::ui::theme::{
 };
 use crate::ui::widgets::{
     attach_like_hover, effective_track_like, paint_artwork, paint_cover_repost_badge,
-    paint_cover_resume_bar, paint_liquid_glass_card, pill_button, render_track_context_menu,
+    paint_cover_resume_bar, paint_liquid_glass_card, render_track_context_menu,
+    render_virtualized_load_more,
     render_track_context_menu_items, text_elided, TrackRowAction,
 };
 use crate::waveform::{fallback_waveform_bars, WaveformCache, WAVEFORM_BARS};
@@ -368,18 +369,18 @@ pub fn track_wave_card(
         });
 
         let mut right_meta_w = 0.0_f32;
-        if let Some(ref age) = age_str {
+        if let Some(age) = age_str {
             let g = ui
                 .painter()
-                .layout_no_wrap(age.clone(), regular(11.0), ui_text_muted());
+                .layout_no_wrap(age, regular(11.0), ui_text_muted());
             right_meta_w = right_meta_w.max(g.size().x + 8.0);
             ui.painter()
                 .galley(pos2(content_right - g.size().x, top_y + 1.0), g, ui_text_muted());
         }
-        if let Some(ref gtxt) = genre_pill_text {
+        if let Some(gtxt) = genre_pill_text {
             let gg = ui
                 .painter()
-                .layout_no_wrap(gtxt.clone(), semibold(10.5), ui_text_secondary());
+                .layout_no_wrap(gtxt, semibold(10.5), ui_text_secondary());
             let pill_w = gg.size().x + 14.0;
             right_meta_w = right_meta_w.max(pill_w + 8.0);
             let pill_r = Rect::from_min_size(
@@ -997,14 +998,16 @@ where
         for row_idx in row_range {
             if row_idx == count && load_more_label.is_some() {
                 if let Some(label) = load_more_label {
-                    ui.allocate_ui(vec2(ui.available_width(), WAVE_ROW_H), |ui| {
-                        ui.add_space(16.0);
-                        ui.vertical_centered(|ui| {
-                            if pill_button(ui, label, false, accent).clicked() && !load_more_busy {
-                                load_more_clicked = true;
-                            }
-                        });
-                    });
+                    if render_virtualized_load_more(
+                        ui,
+                        WAVE_ROW_H,
+                        16.0,
+                        label,
+                        load_more_busy,
+                        accent,
+                    ) {
+                        load_more_clicked = true;
+                    }
                 }
                 continue;
             }

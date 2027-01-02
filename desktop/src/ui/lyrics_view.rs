@@ -317,6 +317,7 @@ fn scroll_step_dt(now: f64, last_anim_time: f64) -> f32 {
 #[allow(clippy::too_many_arguments)]
 #[inline]
 const fn should_smooth_pace_lyrics(
+    animations_on: bool,
     is_playing: bool,
     focused: bool,
     has_synced_lines: bool,
@@ -326,7 +327,7 @@ const fn should_smooth_pace_lyrics(
     bg_karaoke_active: bool,
     interlude_active: bool,
 ) -> bool {
-    (is_playing && focused && has_synced_lines)
+    (animations_on && is_playing && focused && has_synced_lines)
         || scroll_animating
         || row_animating
         || karaoke_sweep_active
@@ -1458,7 +1459,9 @@ fn render_synced_depth_lyrics(
     // One single clamped wall-clock `frame_dt` drives `ScrollArea`, monotonic waterfall lag,
     // and per-row `(scale, alpha, act)` easing in exact lockstep (zero multi-clock drift).
     let frame_dt = scroll_step_dt(props.time, meta.last_anim_time);
-    let cascade_enabled = props.lyrics_style.uses_cascade() && backdrop_effects_enabled();
+    let animations_on = crate::ui::theme::animations_enabled();
+    let cascade_enabled =
+        props.lyrics_style.uses_cascade() && backdrop_effects_enabled() && animations_on;
 
     let mut sa = ScrollArea::vertical()
         .id_salt(scroll_id)
@@ -1473,7 +1476,7 @@ fn render_synced_depth_lyrics(
     } else if auto_scroll_allowed {
         if let Some(tgt) = desired_tgt {
             let diff = tgt - prev_off;
-            if diff.abs() > 0.20 {
+            if animations_on && diff.abs() > 0.20 {
                 // Unified Apple Music exponential glide (`LYRICS_SCROLL_RATE = 11.0 rad/s`).
                 let k = 1.0 - (-frame_dt * LYRICS_SCROLL_RATE).exp();
                 let next_off = (prev_off + diff * k).max(0.0);
@@ -1497,7 +1500,7 @@ fn render_synced_depth_lyrics(
     let karaoke_on = props.karaoke_enabled;
     let bright_rgb = lerp_color(Color32::WHITE, props.accent, 0.10);
     let mut row_animating = false;
-    let effects_on = backdrop_effects_enabled();
+    let effects_on = backdrop_effects_enabled() && animations_on;
     let manual_scroll_dur = if meta.needs_reset {
         0.0
     } else if user_holding_sharp {
@@ -1696,7 +1699,14 @@ fn render_synced_depth_lyrics(
                 inactive_bg_scale,
             );
             let (scale, alpha, act_t) = if let Some(slot) = motion.rows.get_mut(i) {
-                if step_row_motion(slot, target, frame_dt, is_active, hovered, meta.needs_reset) {
+                if step_row_motion(
+                    slot,
+                    target,
+                    frame_dt,
+                    is_active,
+                    hovered,
+                    meta.needs_reset || !animations_on,
+                ) {
                     row_animating = true;
                 }
                 (slot.scale, slot.alpha, slot.act)
@@ -1937,6 +1947,7 @@ fn render_synced_depth_lyrics(
         });
     let interlude_active = props.is_playing && karaoke_on && interlude.is_some();
     let needs_smooth = should_smooth_pace_lyrics(
+        animations_on,
         props.is_playing,
         focused,
         !lyr.synced.is_empty(),
@@ -2649,17 +2660,21 @@ mod tests {
         assert!((scroll_step_dt(100.016, 100.0) - 0.016).abs() < 1e-5);
         assert!((scroll_step_dt(100.0, 0.0) - 0.016).abs() < 1e-6);
 
-        // Focused playing synced lyrics (even with Karaoke OFF) stays smooth 60 FPS.
+        // Focused playing synced lyrics (even with Karaoke OFF) stays smooth 60 FPS when animations are ON.
         assert!(should_smooth_pace_lyrics(
-            true, true, true, false, false, false, false, false
+            true, true, true, true, false, false, false, false, false
+        ));
+        // Reduced Motion (animations OFF) sleeps between line boundaries when Karaoke sweep is inactive.
+        assert!(!should_smooth_pace_lyrics(
+            false, true, true, true, false, false, false, false, false
         ));
         // Unfocused Karaoke-OFF without active scroll sleeps between line boundaries.
         assert!(!should_smooth_pace_lyrics(
-            true, false, true, false, false, false, false, false
+            true, true, false, true, false, false, false, false, false
         ));
         // Paused synced lyrics without active scroll/row motion parks at 0 Hz.
         assert!(!should_smooth_pace_lyrics(
-            false, true, true, false, false, false, false, false
+            true, false, true, true, false, false, false, false, false
         ));
     }
 

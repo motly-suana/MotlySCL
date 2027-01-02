@@ -2997,12 +2997,12 @@ impl NativeApp for MotlyApp {
         }
         self.artwork.begin_frame();
         let active_drain_art = self
-            .current_track()
-            .and_then(|t| t.artwork_url.as_deref())
-            .map(str::to_owned);
+            .queue_index
+            .and_then(|idx| self.queue.get(idx))
+            .and_then(|t| t.artwork_url.as_deref());
         if self
             .artwork
-            .drain_ready_with_active(ctx, active_drain_art.as_deref())
+            .drain_ready_with_active(ctx, active_drain_art)
             > 0
         {
             self.open_idle_trim.note_activity(Instant::now());
@@ -3085,12 +3085,13 @@ impl NativeApp for MotlyApp {
             .and_then(|t| t.artwork_url.as_deref());
         let extracted = self.artwork.accent_for(art_url);
         let target_accent = resolve_accent(self.config.accent_mode, extracted);
-        let accent_shifting = self.accent_color != target_accent;
-        if accent_shifting {
+        let mut accent_shifting = false;
+        if self.accent_color != target_accent {
             if !self.config.enable_animations {
                 self.accent_color = target_accent;
             } else {
                 self.accent_color = lerp_color(self.accent_color, target_accent, 0.14);
+                accent_shifting = true;
             }
         }
         let target_dom = self
@@ -5273,6 +5274,7 @@ impl NativeApp for MotlyApp {
         let in_now_playing =
             (self.now_playing_open || now_playing_t > 0.01) && !self.miniplayer_mode;
         let living_backdrop_active = self.config.enable_backdrop_effects
+            && self.config.enable_animations
             && chrome::living_backdrop_motion_scale(self.config.backdrop_style, in_now_playing)
                 > 0.0;
         let now_playing_active = self.now_playing_open && !lyrics_smooth_needed;
@@ -5324,7 +5326,7 @@ impl MotlyApp {
         if !self.config.sidebar_collapsed {
             self.config.sidebar_collapsed = true;
             self.mark_sidebar_state_dirty();
-            if crate::ui::theme::backdrop_effects_enabled() {
+            if crate::ui::theme::animations_enabled() {
                 self.sidebar_animating = true;
                 spring::mark_active();
             }

@@ -24,7 +24,7 @@ use crate::ui::theme::{
     ui_text_muted, ui_text_primary, ui_text_secondary,
 };
 use crate::ui::widgets::{
-    chip_toggle, effective_profile_likes_delta, effective_track_like, empty_state,
+    apply_secondary_row_actions, chip_toggle, effective_profile_likes_delta, empty_state,
     layout_mode_toggle, paint_artwork, paint_liquid_glass_card, paint_spinner, pill_button,
     playlist_card, render_playlist_detail, render_tracks_virtualized, soft_shadow, text_elided,
     RemoveTrackTarget,
@@ -876,24 +876,17 @@ fn render_profile_track_list(
             } else if r.play {
                 action.play_shared_list = Some((shared_kind, i, None));
             }
-            if r.toggle_like {
-                let (liked, _) = effective_track_like(t);
-                action.toggle_like = Some((t.id, !liked));
-            }
-            if r.enqueue {
-                action.enqueue_track = Some(t.clone());
-            }
-            if r.play_next {
-                action.play_next_track = Some(t.clone());
-            }
+            apply_secondary_row_actions(
+                t,
+                &r,
+                &mut action.toggle_like,
+                &mut action.enqueue_track,
+                &mut action.play_next_track,
+                &mut action.copy_track_link,
+                &mut action.open_artist,
+            );
             if r.remove {
                 action.remove_track = Some(make_remove_target(i));
-            }
-            if r.copy_link {
-                action.copy_track_link = t.permalink_url.clone();
-            }
-            if let Some(aid) = r.open_artist {
-                action.open_artist = Some(aid);
             }
         }
     }

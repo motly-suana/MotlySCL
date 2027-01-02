@@ -16,8 +16,6 @@
 //!    freed on transition to tray, the Win32 working set is trimmed once while parked, and
 //!    the UI thread sleeps in kernel `WaitMessage()` at 0.0% CPU.
 
-#[cfg(target_os = "windows")]
-use std::sync::atomic::AtomicU8;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -40,7 +38,7 @@ use crate::platform::render::{
 };
 use crate::platform::tray::{TrayWakeFn, TrayWakeIntent};
 #[cfg(target_os = "windows")]
-use crate::platform::win_memory_trim::{self, ActiveTrimController, TrimDecision};
+use crate::platform::win_memory_trim::WinTrimDriver;
 use crate::platform::wayland_lifecycle::{
     clamp_non_blocking_swap_deadline, classify_window_restore_event, merge_textures_delta,
     should_enter_minimized_sleep_on_command, should_ignore_destroyed_window,
@@ -737,11 +735,7 @@ struct ActiveRunner {
     #[cfg(target_os = "windows")]
     hi_res_timer: ScopedHiResTimer,
     #[cfg(target_os = "windows")]
-    win_trim: ActiveTrimController,
-    #[cfg(target_os = "windows")]
-    win_trim_state: Arc<AtomicU8>,
-    #[cfg(target_os = "windows")]
-    win_trim_prev_playing: bool,
+    win_trim: WinTrimDriver,
     shutdown_done: bool,
     suppress_repaint_cb: Arc<AtomicBool>,
     window_focused: Arc<AtomicBool>,
@@ -750,15 +744,6 @@ struct ActiveRunner {
     #[cfg(feature = "demo-capture")]
     screenshot_saved: bool,
 }
-
-#[cfg(target_os = "windows")]
-const WIN_TRIM_IDLE: u8 = 0;
-#[cfg(target_os = "windows")]
-const WIN_TRIM_INFLIGHT: u8 = 1;
-#[cfg(target_os = "windows")]
-const WIN_TRIM_DONE_TRIMMED: u8 = 2;
-#[cfg(target_os = "windows")]
-const WIN_TRIM_DONE_SKIPPED: u8 = 3;
 
 pub struct MotlyRunner {
     cfg: NativeWindowConfig,
@@ -1018,7 +1003,6 @@ impl MotlyRunner {
         #[cfg(target_os = "windows")]
         {
             st.hi_res_timer.set(false);
-            st.win_trim_prev_playing = false;
             st.win_trim.set_hidden_or_occluded(true, Instant::now());
         }
 
@@ -1092,7 +1076,6 @@ impl MotlyRunner {
         #[cfg(target_os = "windows")]
         {
             st.hi_res_timer.set(false);
-            st.win_trim_prev_playing = false;
             st.win_trim.set_hidden_or_occluded(true, Instant::now());
         }
 
@@ -1289,8 +1272,7 @@ impl MotlyRunner {
         }
         #[cfg(target_os = "windows")]
         {
-            st.win_trim_prev_playing = false;
-            st.win_trim = ActiveTrimController::new(Instant::now());
+            st.win_trim.reset(Instant::now());
         }
         hidden.store(false, Ordering::Release);
 
@@ -1895,8 +1877,7 @@ impl MotlyRunner {
                     }
                     #[cfg(target_os = "windows")]
                     {
-                        st.win_trim_prev_playing = false;
-                        st.win_trim = ActiveTrimController::new(Instant::now());
+                        st.win_trim.reset(Instant::now());
                     }
                     sess.window.set_visible(true);
                 }
@@ -2080,11 +2061,7 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             #[cfg(target_os = "windows")]
             hi_res_timer: ScopedHiResTimer::default(),
             #[cfg(target_os = "windows")]
-            win_trim: ActiveTrimController::new(Instant::now()),
-            #[cfg(target_os = "windows")]
-            win_trim_state: Arc::new(AtomicU8::new(WIN_TRIM_IDLE)),
-            #[cfg(target_os = "windows")]
-            win_trim_prev_playing: false,
+            win_trim: WinTrimDriver::new(Instant::now()),
             shutdown_done: false,
             suppress_repaint_cb,
             window_focused: self.window_focused.clone(),
@@ -2602,81 +2579,15 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
         }
         #[cfg(target_os = "windows")]
         {
-            let playing = st.app.is_background_playback_active();
-            if playing && !st.win_trim_prev_playing {
-                st.win_trim.notify_activity(now);
-            }
-            st.win_trim_prev_playing = playing;
-            st.win_trim.set_hidden_or_occluded(occluded, now);
-            match st.win_trim_state.load(Ordering::Acquire) {
-                WIN_TRIM_DONE_TRIMMED => {
-                    let _ = st.win_trim_state.compare_exchange(
-                        WIN_TRIM_DONE_TRIMMED,
-                        WIN_TRIM_IDLE,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    );
-                }
-                WIN_TRIM_DONE_SKIPPED
-                    if st
-                        .win_trim_state
-                        .compare_exchange(
-                            WIN_TRIM_DONE_SKIPPED,
-                            WIN_TRIM_IDLE,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        )
-                        .is_ok() =>
-                {
-                    st.win_trim.on_trim_skipped(now, playing);
-                }
-                _ => {}
-            }
-            if !occluded && st.win_trim.next_deadline().is_some_and(|d| now >= d) {
-                let busy = active_ui_anim
-                    || st.app.is_audio_crossfading()
-                    || st.win_trim_state.load(Ordering::Acquire) != WIN_TRIM_IDLE
-                    || st.app.tokio_handle().is_none();
-                let probe = win_memory_trim::probe_process_memory();
-                if st.win_trim.evaluate(now, probe, busy, playing) == TrimDecision::TriggerTrim {
-                    if let Some(rt) = st.app.tokio_handle() {
-                        if st
-                            .win_trim_state
-                            .compare_exchange(
-                                WIN_TRIM_IDLE,
-                                WIN_TRIM_INFLIGHT,
-                                Ordering::AcqRel,
-                                Ordering::Acquire,
-                            )
-                            .is_ok()
-                        {
-                            let trim_state = Arc::clone(&st.win_trim_state);
-                            rt.spawn_blocking(move || {
-                                struct TrimStateGuard {
-                                    state: Arc<AtomicU8>,
-                                    outcome: u8,
-                                }
-                                impl Drop for TrimStateGuard {
-                                    fn drop(&mut self) {
-                                        self.state.store(self.outcome, Ordering::Release);
-                                    }
-                                }
-                                let mut guard = TrimStateGuard {
-                                    state: trim_state,
-                                    outcome: WIN_TRIM_DONE_SKIPPED,
-                                };
-                                if win_memory_trim::execute_working_set_trim() {
-                                    guard.outcome = WIN_TRIM_DONE_TRIMMED;
-                                }
-                            });
-                        } else {
-                            st.win_trim.on_trim_skipped(now, playing);
-                        }
-                    } else {
-                        st.win_trim.on_trim_skipped(now, playing);
-                    }
-                }
-            }
+            let busy_hint =
+                active_ui_anim || smooth_lyrics_visible || st.app.is_audio_crossfading();
+            st.win_trim.tick(
+                now,
+                occluded,
+                st.app.is_background_playback_active(),
+                busy_hint,
+                st.app.tokio_handle(),
+            );
         }
 
         let focused = st.session.as_ref().is_some_and(|s| s.window.has_focus());

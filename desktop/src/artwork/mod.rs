@@ -260,20 +260,21 @@ impl ArtworkCache {
             return;
         }
         let active_compact = compact_artwork_url(active_raw_url);
-        let min_protected_frame = self.frame_seq.saturating_sub(1);
-        while self.thumbs_rgba_bytes > MAX_THUMB_VRAM_BYTES {
-            let victim = self
-                .textures
-                .iter()
-                .rev()
-                .find(|(k, v)| {
-                    active_compact.as_deref() != Some(k.as_str())
-                        && v.last_seen_frame < min_protected_frame
-                })
-                .map(|(k, _)| k.clone());
-            let Some(victim_key) = victim else {
+        let now_seq = self.frame_seq;
+        self.evict_scratch.clear();
+        let mut planned_free = 0usize;
+        for (k, v) in self.textures.iter().rev() {
+            if self.thumbs_rgba_bytes.saturating_sub(planned_free) <= MAX_THUMB_VRAM_BYTES {
                 break;
-            };
+            }
+            if active_compact.as_deref() != Some(k.as_str())
+                && now_seq.wrapping_sub(v.last_seen_frame) > 1
+            {
+                planned_free = planned_free.saturating_add(v.rgba_bytes);
+                self.evict_scratch.push(k.clone());
+            }
+        }
+        while let Some(victim_key) = self.evict_scratch.pop() {
             self.pop_thumb(&victim_key);
             let drop_meta = if let Some(meta) = self.color_meta.peek_mut(&victim_key) {
                 meta.accent = None;
@@ -841,16 +842,23 @@ impl ArtworkCache {
             self.last_hero_fallback_url = None;
             return self.hero.as_ref().map(|(_, _, h)| h);
         }
-        let has_thumb = self.get_or_request_thumb(ctx, raw_url, true).is_some();
-        if has_thumb {
-            self.last_hero_fallback_url = Some(hero_url);
-            self.prev_hero = None;
-            return self.get_or_request_thumb(ctx, raw_url, true);
+        if let Some(compact) = compact_artwork_url(Some(raw_url)) {
+            if self.textures.contains(compact.as_ref()) {
+                if self.last_hero_fallback_url.as_deref() != Some(hero_url.as_str()) {
+                    self.last_hero_fallback_url = Some(hero_url);
+                }
+                self.prev_hero = None;
+                let frame_seq = self.frame_seq;
+                return self.textures.get_mut(compact.as_ref()).map(|entry| {
+                    entry.last_seen_frame = frame_seq;
+                    &entry.handle
+                });
+            }
         }
         if self.last_hero_fallback_url.as_deref() != Some(hero_url.as_str()) {
             self.last_hero_fallback_url = None;
         }
-        None
+        self.get_or_request_thumb(ctx, raw_url, true)
     }
 
     /// Returns `(current_hero_id, optional (prev_hero_id, alpha))` for smooth 220ms track-change

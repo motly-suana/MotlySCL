@@ -1679,6 +1679,62 @@ impl TrackListActions {
     }
 }
 
+/// Dispatches playback-independent [`TrackRowAction`] fields shared by Playlist Detail and
+/// Artist Profile views (`like`, `enqueue`, `play_next`, `copy_link`, `open_artist`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_secondary_row_actions(
+    track: &Track,
+    r: &TrackRowAction,
+    toggle_like: &mut Option<(u64, bool)>,
+    enqueue_track: &mut Option<Track>,
+    play_next_track: &mut Option<Track>,
+    copy_track_link: &mut Option<String>,
+    open_artist: &mut Option<u64>,
+) {
+    if r.toggle_like {
+        let (liked, _) = effective_track_like(track);
+        *toggle_like = Some((track.id, !liked));
+    }
+    if r.enqueue {
+        *enqueue_track = Some(track.clone());
+    }
+    if r.play_next {
+        *play_next_track = Some(track.clone());
+    }
+    if r.copy_link {
+        *copy_track_link = track.permalink_url.clone();
+    }
+    if let Some(aid) = r.open_artist {
+        *open_artist = Some(aid);
+    }
+}
+
+/// Renders the centered load-more / loading row inside virtualized List, Grid, and Wave
+/// views, visually disabling interaction while `busy == true` so hover/click states stay honest.
+pub(crate) fn render_virtualized_load_more(
+    ui: &mut Ui,
+    row_h: f32,
+    top_pad: f32,
+    label: &str,
+    busy: bool,
+    accent: Color32,
+) -> bool {
+    let mut clicked = false;
+    ui.allocate_ui(vec2(ui.available_width(), row_h), |ui| {
+        ui.add_space(top_pad);
+        ui.vertical_centered(|ui| {
+            let (galley, size, fg) = layout_pill_button(ui, label, false, accent);
+            if pill_button_with_galley_enabled(ui, galley, size, fg, false, accent, !busy)
+                .clicked()
+                && !busy
+            {
+                clicked = true;
+            }
+        });
+    });
+    clicked
+}
+
 /// Paints the subtle YouTube-style resume bar along the bottom edge of square track artwork.
 pub(crate) fn paint_cover_resume_bar(
     painter: &Painter,
@@ -2792,14 +2848,10 @@ where
         for row_idx in row_range {
             if row_idx == grid_rows && load_more_label.is_some() {
                 if let Some(label) = load_more_label {
-                    ui.allocate_ui(vec2(ui.available_width(), card_h), |ui| {
-                        ui.add_space(12.0);
-                        ui.vertical_centered(|ui| {
-                            if pill_button(ui, label, false, accent).clicked() && !load_more_busy {
-                                load_more_clicked = true;
-                            }
-                        });
-                    });
+                    if render_virtualized_load_more(ui, card_h, 12.0, label, load_more_busy, accent)
+                    {
+                        load_more_clicked = true;
+                    }
                 }
                 continue;
             }
@@ -2889,16 +2941,16 @@ where
             for row_idx in row_range {
                 if row_idx == count && load_more_label.is_some() {
                     if let Some(label) = load_more_label {
-                        ui.allocate_ui(vec2(ui.available_width(), row_h), |ui| {
-                            ui.add_space(8.0);
-                            ui.vertical_centered(|ui| {
-                                if pill_button(ui, label, false, accent).clicked()
-                                    && !load_more_busy
-                                {
-                                    load_more_clicked = true;
-                                }
-                            });
-                        });
+                        if render_virtualized_load_more(
+                            ui,
+                            row_h,
+                            8.0,
+                            label,
+                            load_more_busy,
+                            accent,
+                        ) {
+                            load_more_clicked = true;
+                        }
                     }
                     continue;
                 }
@@ -3308,24 +3360,17 @@ pub fn render_playlist_detail(
             } else if r.play {
                 act.play_track_at = Some((i, pl.tracks.clone()));
             }
-            if r.toggle_like {
-                let (liked, _) = effective_track_like(t);
-                act.toggle_like = Some((t.id, !liked));
-            }
-            if r.enqueue {
-                act.enqueue_track = Some(t.clone());
-            }
-            if r.play_next {
-                act.play_next_track = Some(t.clone());
-            }
+            apply_secondary_row_actions(
+                t,
+                &r,
+                &mut act.toggle_like,
+                &mut act.enqueue_track,
+                &mut act.play_next_track,
+                &mut act.copy_track_link,
+                &mut act.open_artist,
+            );
             if r.remove {
                 act.remove_track_index = Some(i);
-            }
-            if r.copy_link {
-                act.copy_track_link = t.permalink_url.clone();
-            }
-            if let Some(aid) = r.open_artist {
-                act.open_artist = Some(aid);
             }
         }
     }

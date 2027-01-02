@@ -130,6 +130,16 @@ impl ActiveTrimController {
         };
     }
 
+    /// Defers the next check by [`LOOK_EVERY`] without querying OS memory counters when
+    /// the UI or audio engine is already known to be busy.
+    pub fn defer_while_busy(&mut self, now: Instant) {
+        if self.disabled || self.hidden {
+            self.next_check = None;
+            return;
+        }
+        self.next_check = Some(now + LOOK_EVERY);
+    }
+
     #[inline]
     pub fn next_deadline(&self) -> Option<Instant> {
         if self.disabled || self.hidden {
@@ -188,12 +198,8 @@ impl ActiveTrimController {
             return TrimDecision::DisablePermanently;
         }
 
-        if probe.system_memory_load_pct >= MAX_SYSTEM_MEMORY_LOAD_PCT || busy {
-            self.next_check = if !busy && self.should_idle_freeze(now, playing) {
-                None
-            } else {
-                Some(now + LOOK_EVERY)
-            };
+        if busy {
+            self.next_check = Some(now + LOOK_EVERY);
             return TrimDecision::Skip;
         }
 
@@ -215,6 +221,15 @@ impl ActiveTrimController {
                     Some(now + LOOK_EVERY)
                 };
             }
+            return TrimDecision::Skip;
+        }
+
+        if probe.system_memory_load_pct >= MAX_SYSTEM_MEMORY_LOAD_PCT {
+            self.next_check = if self.should_idle_freeze(now, playing) {
+                None
+            } else {
+                Some(now + LOOK_EVERY)
+            };
             return TrimDecision::Skip;
         }
 
@@ -276,7 +291,7 @@ fn system_memory_load_pct() -> Option<u32> {
 #[cfg(target_os = "windows")]
 pub fn probe_process_memory() -> MemoryProbeResult {
     use windows_sys::Win32::Foundation::{
-        GetLastError, ERROR_BAD_LENGTH, ERROR_INSUFFICIENT_BUFFER,
+        GetLastError, ERROR_BAD_LENGTH, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER,
     };
     use windows_sys::Win32::System::ProcessStatus::{
         K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX2,
@@ -294,7 +309,10 @@ pub fn probe_process_memory() -> MemoryProbeResult {
         );
         if ok == 0 {
             let err = GetLastError();
-            if err == ERROR_BAD_LENGTH || err == ERROR_INSUFFICIENT_BUFFER {
+            if err == ERROR_BAD_LENGTH
+                || err == ERROR_INSUFFICIENT_BUFFER
+                || err == ERROR_INVALID_PARAMETER
+            {
                 return MemoryProbeResult::Unsupported;
             }
             return MemoryProbeResult::Unavailable;
@@ -326,6 +344,150 @@ pub fn execute_working_set_trim() -> bool {
 
     // SAFETY: `GetCurrentProcess()` returns the current process pseudo-handle (no close needed).
     unsafe { SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0) != 0 }
+}
+
+#[cfg(target_os = "windows")]
+const TRIM_STATE_IDLE: u8 = 0;
+#[cfg(target_os = "windows")]
+const TRIM_STATE_INFLIGHT: u8 = 1;
+#[cfg(target_os = "windows")]
+const TRIM_STATE_DONE_TRIMMED: u8 = 2;
+#[cfg(target_os = "windows")]
+const TRIM_STATE_DONE_SKIPPED: u8 = 3;
+
+/// Event-loop driver wrapping [`ActiveTrimController`] with lock-free off-thread dispatch
+/// (`AtomicU8` outcome handoff + panic-safe guard), keeping `runner.rs` free of trim plumbing.
+#[cfg(target_os = "windows")]
+pub struct WinTrimDriver {
+    ctrl: ActiveTrimController,
+    state: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    prev_playing: bool,
+}
+
+#[cfg(target_os = "windows")]
+impl WinTrimDriver {
+    pub fn new(now: Instant) -> Self {
+        Self {
+            ctrl: ActiveTrimController::new(now),
+            state: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(TRIM_STATE_IDLE)),
+            prev_playing: false,
+        }
+    }
+
+    pub fn reset(&mut self, now: Instant) {
+        self.ctrl = ActiveTrimController::new(now);
+        self.prev_playing = false;
+    }
+
+    pub fn notify_activity(&mut self, now: Instant) {
+        self.ctrl.notify_activity(now);
+    }
+
+    pub fn set_hidden_or_occluded(&mut self, hidden: bool, now: Instant) {
+        if hidden {
+            self.prev_playing = false;
+        }
+        self.ctrl.set_hidden_or_occluded(hidden, now);
+    }
+
+    #[inline]
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.ctrl.next_deadline()
+    }
+
+    pub fn tick(
+        &mut self,
+        now: Instant,
+        occluded: bool,
+        playing: bool,
+        busy_hint: bool,
+        rt: Option<&tokio::runtime::Handle>,
+    ) {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        use std::sync::Arc;
+
+        if playing && !self.prev_playing {
+            self.ctrl.notify_activity(now);
+        }
+        self.prev_playing = playing;
+        self.ctrl.set_hidden_or_occluded(occluded, now);
+
+        match self.state.load(Ordering::Acquire) {
+            TRIM_STATE_DONE_TRIMMED => {
+                let _ = self.state.compare_exchange(
+                    TRIM_STATE_DONE_TRIMMED,
+                    TRIM_STATE_IDLE,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            }
+            TRIM_STATE_DONE_SKIPPED
+                if self
+                    .state
+                    .compare_exchange(
+                        TRIM_STATE_DONE_SKIPPED,
+                        TRIM_STATE_IDLE,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok() =>
+            {
+                self.ctrl.on_trim_skipped(now, playing);
+            }
+            _ => {}
+        }
+
+        if occluded || !self.ctrl.next_deadline().is_some_and(|d| now >= d) {
+            return;
+        }
+
+        let busy =
+            busy_hint || self.state.load(Ordering::Acquire) != TRIM_STATE_IDLE || rt.is_none();
+        if busy {
+            self.ctrl.defer_while_busy(now);
+            return;
+        }
+
+        let probe = probe_process_memory();
+        if self.ctrl.evaluate(now, probe, false, playing) == TrimDecision::TriggerTrim {
+            if let Some(rt) = rt {
+                if self
+                    .state
+                    .compare_exchange(
+                        TRIM_STATE_IDLE,
+                        TRIM_STATE_INFLIGHT,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    let trim_state = Arc::clone(&self.state);
+                    rt.spawn_blocking(move || {
+                        struct TrimStateGuard {
+                            state: Arc<AtomicU8>,
+                            outcome: u8,
+                        }
+                        impl Drop for TrimStateGuard {
+                            fn drop(&mut self) {
+                                self.state.store(self.outcome, Ordering::Release);
+                            }
+                        }
+                        let mut guard = TrimStateGuard {
+                            state: trim_state,
+                            outcome: TRIM_STATE_DONE_SKIPPED,
+                        };
+                        if execute_working_set_trim() {
+                            guard.outcome = TRIM_STATE_DONE_TRIMMED;
+                        }
+                    });
+                } else {
+                    self.ctrl.on_trim_skipped(now, playing);
+                }
+            } else {
+                self.ctrl.on_trim_skipped(now, playing);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -631,5 +793,45 @@ mod tests {
         assert!(ctrl_idle.awaiting_settle_before_bytes.is_none());
         assert_eq!(ctrl_idle.backoff, BACKOFF_MIN);
         assert_eq!(ctrl_idle.next_deadline(), None);
+    }
+
+    #[test]
+    fn settle_completes_and_freezes_idle_even_if_system_load_reaches_85_pct() {
+        let t0 = Instant::now();
+        let mut ctrl = ActiveTrimController::new(t0);
+        let t1 = t0 + START_DELAY;
+        let _ = ctrl.evaluate(t1, ready(70, 40), false, false);
+        let t2 = t1 + LOOK_EVERY;
+        assert_eq!(
+            ctrl.evaluate(t2, ready(70, 40), false, false),
+            TrimDecision::TriggerTrim
+        );
+        // Host RAM jumps to 90% during SETTLE_WAIT while paused & idle >= 30s:
+        // settle bookkeeping still finishes cleanly and freezes at 0 Hz (no 5s infinite wake loop).
+        let t3 = t2 + SETTLE_WAIT;
+        assert_eq!(
+            ctrl.evaluate(t3, ready(30, 90), false, false),
+            TrimDecision::Skip
+        );
+        assert!(ctrl.awaiting_settle_before_bytes.is_none());
+        assert_eq!(ctrl.settled_bytes, Some(30 * MIB));
+        assert_eq!(ctrl.next_deadline(), None);
+    }
+
+    #[test]
+    fn defer_while_busy_advances_deadline_without_losing_settle_state() {
+        let t0 = Instant::now();
+        let mut ctrl = ActiveTrimController::new(t0);
+        let t1 = t0 + START_DELAY;
+        let _ = ctrl.evaluate(t1, ready(70, 40), false, true);
+        let t2 = t1 + LOOK_EVERY;
+        assert_eq!(
+            ctrl.evaluate(t2, ready(70, 40), false, true),
+            TrimDecision::TriggerTrim
+        );
+        let t3 = t2 + SETTLE_WAIT;
+        ctrl.defer_while_busy(t3);
+        assert!(ctrl.awaiting_settle_before_bytes.is_some());
+        assert_eq!(ctrl.next_deadline(), Some(t3 + LOOK_EVERY));
     }
 }
